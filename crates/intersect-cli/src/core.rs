@@ -1,0 +1,301 @@
+//! State shared by the deep-study and review runtimes: the vault, the index, the shared
+//! provider, the belief worker, and the effect handlers that do not depend on a reducer.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use intersect_agents::{AgentError, LiveSocraticTutor, LlmProvider, TutorPromptParams};
+use intersect_domain::{
+    ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect, FlawSpotterArtifact,
+    MasteryLevel, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase,
+    TurnExchange, TurnMode, TutorTurnOutput, UserSubmission, VaultMutation,
+};
+use intersect_memory::{SqliteIndex, VaultConfig, VaultStore};
+
+use crate::beliefs::{BeliefJob, BeliefWorker, DRAIN_TIMEOUT};
+use crate::runtime::RuntimeError;
+
+/// Anything a runtime can run on. `Box<dyn LlmProvider>` and `Box<ConcreteProvider>` keep
+/// working next to the `Arc<dyn LlmProvider>` that `ProviderRegistry::build_shared_client` returns.
+pub trait IntoSharedProvider {
+    fn into_shared(self) -> Arc<dyn LlmProvider>;
+}
+
+impl IntoSharedProvider for Arc<dyn LlmProvider> {
+    fn into_shared(self) -> Arc<dyn LlmProvider> {
+        self
+    }
+}
+
+impl IntoSharedProvider for Box<dyn LlmProvider> {
+    fn into_shared(self) -> Arc<dyn LlmProvider> {
+        Arc::from(self)
+    }
+}
+
+impl<T: LlmProvider + 'static> IntoSharedProvider for Box<T> {
+    fn into_shared(self) -> Arc<dyn LlmProvider> {
+        Arc::new(*self)
+    }
+}
+
+impl<T: LlmProvider + 'static> IntoSharedProvider for Arc<T> {
+    fn into_shared(self) -> Arc<dyn LlmProvider> {
+        self
+    }
+}
+
+/// The fields of `Effect::InvokeTutorAgent`, unpacked.
+#[derive(Debug, Clone)]
+pub(crate) struct TutorInvocation {
+    pub topic_id: TopicId,
+    pub subskill_id: Option<SubskillId>,
+    pub phase: TrackPhase,
+    pub turn_mode: TurnMode,
+    pub stage: SessionStage,
+    pub synthesis_targets: Vec<SubskillId>,
+    pub difficulty: DifficultyBias,
+    pub failed_attempts: u8,
+    pub reveal_threshold: u8,
+    pub scaffolds_used: u8,
+    pub validation_feedback: Option<String>,
+    pub attempt: u8,
+}
+
+impl TutorInvocation {
+    pub(crate) fn from_effect(effect: Effect) -> Result<Self, Box<Effect>> {
+        match effect {
+            Effect::InvokeTutorAgent {
+                topic_id,
+                subskill_id,
+                phase,
+                turn_mode,
+                stage,
+                synthesis_targets,
+                difficulty,
+                failed_attempts,
+                reveal_threshold,
+                scaffolds_used,
+                validation_feedback,
+                attempt,
+            } => Ok(Self {
+                topic_id,
+                subskill_id,
+                phase,
+                turn_mode,
+                stage,
+                synthesis_targets,
+                difficulty,
+                failed_attempts,
+                reveal_threshold,
+                scaffolds_used,
+                validation_feedback,
+                attempt,
+            }),
+            other => Err(Box::new(other)),
+        }
+    }
+}
+
+pub(crate) struct Core {
+    pub vault: VaultStore,
+    pub index: SqliteIndex,
+    pub config: VaultConfig,
+    pub provider: Arc<dyn LlmProvider>,
+    pub beliefs: BeliefWorker,
+    /// The question the learner is currently answering, when the runtime saw the tutor ask it.
+    last_question: Option<String>,
+}
+
+impl Core {
+    /// Opens the index and spawns the belief worker. Must run inside a tokio runtime.
+    pub(crate) fn open(
+        vault: VaultStore,
+        provider: Arc<dyn LlmProvider>,
+        config: VaultConfig,
+    ) -> Result<Self, RuntimeError> {
+        let index = SqliteIndex::open_or_rebuild(&vault)?;
+        let worker_index = SqliteIndex::open_or_rebuild(&vault)?;
+        let beliefs = BeliefWorker::spawn(
+            vault.clone(),
+            worker_index,
+            Arc::clone(&provider),
+            config.models.extractor.clone(),
+        );
+        Ok(Self {
+            vault,
+            index,
+            config,
+            provider,
+            beliefs,
+            last_question: None,
+        })
+    }
+
+    /// Applies one model to every role.
+    pub(crate) fn override_models(config: &mut VaultConfig, model: &str) {
+        config.models.tutor = model.to_owned();
+        config.models.architect = model.to_owned();
+        config.models.extractor = model.to_owned();
+        config.models.author = model.to_owned();
+    }
+
+    pub(crate) fn set_model_override(&mut self, model: String) {
+        Self::override_models(&mut self.config, &model);
+        self.beliefs.set_model(model);
+    }
+
+    /// Applies the vault mutations among `effects`, then refreshes the index rows they touch.
+    pub(crate) fn persist(
+        &mut self,
+        effects: &[Effect],
+        target_level: MasteryLevel,
+    ) -> Result<(), RuntimeError> {
+        for eff in effects {
+            let Effect::PersistVaultMutation { mutation } = eff else {
+                continue;
+            };
+            if let Some(conflict) = self.vault.apply_vault_mutation(mutation, target_level)? {
+                eprintln!("intersect: vault changed under a session, kept the vault value: {conflict:?}");
+            }
+            match mutation {
+                VaultMutation::MergeCurriculum(curr) => {
+                    let topic = self.vault.load_topic(&curr.topic_id)?;
+                    self.index.upsert_topic(&topic)?;
+                    for s in &curr.subskills {
+                        let sub = self.vault.load_subskill(&s.id)?;
+                        self.index.upsert_subskill(&sub)?;
+                    }
+                }
+                // Re-upserting keeps the `fsrs_due` column behind `due_subskills` fresh.
+                VaultMutation::ApplyMasteryUpdate { subskill_id, .. }
+                | VaultMutation::ApplyFsrsUpdate { subskill_id, .. } => {
+                    let sub = self.vault.load_subskill(subskill_id)?;
+                    self.index.upsert_subskill(&sub)?;
+                }
+                VaultMutation::WriteSessionDebrief { session_id, .. } => {
+                    let path = self.vault.session_debrief_path(session_id);
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        self.index.upsert_session_debrief(session_id, &content)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The question text behind the view the learner is looking at.
+    fn view_question(view: &ActiveWorkspaceView) -> String {
+        match &view.surface {
+            SemanticSurface::PromptAndReasonSurface {
+                prompt_markdown, ..
+            } => prompt_markdown.clone(),
+            SemanticSurface::FlawSpotterSurface {
+                prompt_question, ..
+            } => prompt_question.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// The question the pending submission answers. Prefers what the tutor last asked, which
+    /// differs from the banner during a stealth surprise review.
+    pub(crate) fn answered_question(&self, view: &ActiveWorkspaceView) -> String {
+        self.last_question
+            .clone()
+            .unwrap_or_else(|| Self::view_question(view))
+    }
+
+    pub(crate) fn note_question(&mut self, question: &str) {
+        self.last_question = Some(question.to_owned());
+    }
+
+    /// Calls the tutor for the owed turn.
+    pub(crate) async fn tutor_turn(
+        &self,
+        dag: &intersect_domain::SkillDag,
+        inv: &TutorInvocation,
+        window: &VecDeque<TurnExchange>,
+        submission: Option<&UserSubmission>,
+        flaw_key: Option<&FlawSpotterArtifact>,
+    ) -> Result<TutorTurnOutput, AgentError> {
+        let beliefs = self.vault.load_beliefs().unwrap_or_default();
+        // The answer key only goes out while a FlawSpotter submission is being graded.
+        let flaw_key = flaw_key
+            .filter(|_| matches!(submission, Some(UserSubmission::FlawSpotter { .. })));
+        LiveSocraticTutor::new(self.provider.as_ref(), &self.config.models.tutor)
+            .next_turn(
+                dag,
+                &beliefs,
+                window,
+                &TutorPromptParams {
+                    topic_id: &inv.topic_id,
+                    subskill_id: inv.subskill_id.as_ref(),
+                    phase: inv.phase,
+                    turn_mode: inv.turn_mode,
+                    difficulty: inv.difficulty,
+                    failed_attempts: inv.failed_attempts,
+                    reveal_threshold: inv.reveal_threshold,
+                    scaffolds_used: inv.scaffolds_used,
+                    latest_submission: submission,
+                    validation_feedback: inv.validation_feedback.as_deref(),
+                    stage: inv.stage,
+                    synthesis_targets: &inv.synthesis_targets,
+                    flaw_key,
+                },
+            )
+            .await
+    }
+
+    /// Hands every `ExtractBeliefs` among `effects` to the belief worker and returns the rest.
+    pub(crate) fn dispatch_extractions(
+        &self,
+        effects: Vec<Effect>,
+        question: &str,
+    ) -> Vec<Effect> {
+        let mut rest = Vec::with_capacity(effects.len());
+        for effect in effects {
+            match effect {
+                Effect::ExtractBeliefs {
+                    session_id,
+                    turn,
+                    subskill_id,
+                    scratchpad,
+                    answer,
+                    misconceptions,
+                } => self.beliefs.submit(BeliefJob {
+                    session_id,
+                    turn,
+                    subskill_id,
+                    question: question.to_owned(),
+                    scratchpad,
+                    answer,
+                    misconceptions,
+                }),
+                other => rest.push(other),
+            }
+        }
+        rest
+    }
+
+    pub(crate) fn pending_captures(&self) -> Result<Vec<CaptureItem>, RuntimeError> {
+        Ok(self
+            .vault
+            .list_captures()?
+            .into_iter()
+            .filter(|c| c.status == CaptureStatus::Pending)
+            .collect())
+    }
+
+    pub(crate) async fn flush_beliefs(&self) {
+        self.beliefs.flush().await;
+    }
+
+    pub(crate) async fn shutdown(&mut self, timeout: Duration) -> bool {
+        self.beliefs.shutdown(timeout).await
+    }
+
+    pub(crate) async fn shutdown_default(&mut self) -> bool {
+        self.shutdown(DRAIN_TIMEOUT).await
+    }
+}

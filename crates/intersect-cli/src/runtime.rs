@@ -1,21 +1,26 @@
 use std::collections::VecDeque;
-use std::fs;
 use std::future::Future;
+use std::time::Duration;
 
 use chrono::Utc;
-use intersect_agents::{
-    AgentError, CurriculumArchitect, LiveSocraticTutor, LlmProvider, TutorPromptParams,
-};
+use intersect_agents::{AgentError, CurriculumArchitect, ExerciseAuthor};
 use intersect_domain::{
-    ActiveWorkspaceView, Command, DomainError, Effect, EventEnvelope, MasteryLevel, RuntimeEvent,
-    SchedulerConfig, SessionId, SkillDag, TopicId, TrackPhase, VaultMutation,
+    ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DifficultyBias,
+    DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MasteryLevel, RuntimeEvent,
+    SchedulerConfig, SessionId, SkillDag, SubskillId, TopicId, TrackPhase, validate_flaw_artifact,
 };
 use intersect_engine::{
     EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, SessionState, reduce,
+    tutor_effect,
 };
-use intersect_memory::{SqliteIndex, VaultConfig, VaultError, VaultStore};
+use intersect_memory::{VaultError, VaultStore};
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::core::{Core, IntoSharedProvider, TutorInvocation};
+
+/// Hard stop for one effect cascade, so a reducer bug cannot spin forever.
+const MAX_EFFECT_STEPS: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -36,10 +41,7 @@ pub enum RuntimeError {
 }
 
 pub struct SessionRuntime {
-    vault: VaultStore,
-    index: SqliteIndex,
-    config: VaultConfig,
-    provider: Box<dyn LlmProvider>,
+    core: Core,
     lock: intersect_memory::SessionLock,
     state: SessionState,
 }
@@ -47,7 +49,7 @@ pub struct SessionRuntime {
 impl SessionRuntime {
     pub async fn start_track_with_model(
         vault: VaultStore,
-        provider: Box<dyn LlmProvider>,
+        provider: impl IntoSharedProvider,
         topic_prompt: String,
         target_level: Option<MasteryLevel>,
         ambiguous_intent: bool,
@@ -55,10 +57,8 @@ impl SessionRuntime {
     ) -> Result<Self, RuntimeError> {
         let mut config = vault.load_config()?;
         if let Some(model) = model_override {
-            config.models.tutor = model.clone();
-            config.models.architect = model;
+            Core::override_models(&mut config, &model);
         }
-        let index = SqliteIndex::open_or_rebuild(&vault)?;
         let session_id = SessionId::new(format!(
             "sess-{}",
             &Uuid::new_v4().simple().to_string()[..8]
@@ -66,6 +66,10 @@ impl SessionRuntime {
         let lock = vault.acquire_session_lock(&session_id)?;
         let target = target_level.unwrap_or(config.default_target_level);
         let dag = vault.load_dag()?;
+        let scheduler = SchedulerConfig {
+            desired_retention: config.desired_retention,
+            ..Default::default()
+        };
 
         let out = reduce(
             None,
@@ -76,62 +80,57 @@ impl SessionRuntime {
                 target_level: target,
                 reveal_threshold: config.reveal_threshold,
                 ambiguous_intent,
-                scheduler: SchedulerConfig {
-                    desired_retention: config.desired_retention,
-                    ..Default::default()
-                },
+                scheduler,
             }),
             Utc::now(),
         )?;
 
-        vault.append_events(&lock, &out.events)?;
+        let core = Core::open(vault, provider.into_shared(), config)?;
+        core.vault.append_events(&lock, &out.events)?;
         let mut rt = Self {
-            vault,
-            index,
-            config,
-            provider,
+            core,
             lock,
             state: out.state,
         };
-        rt.index.upsert_events(&session_id, &out.events)?;
+        rt.core.index.upsert_events(&session_id, &out.events)?;
         rt.drain_effects(out.effects).await?;
         Ok(rt)
     }
 
     pub async fn start_track(
         vault: VaultStore,
-        provider: Box<dyn LlmProvider>,
+        provider: impl IntoSharedProvider,
         topic_prompt: String,
         target_level: Option<MasteryLevel>,
         ambiguous_intent: bool,
     ) -> Result<Self, RuntimeError> {
-        Self::start_track_with_model(vault, provider, topic_prompt, target_level, ambiguous_intent, None).await
+        Self::start_track_with_model(
+            vault,
+            provider,
+            topic_prompt,
+            target_level,
+            ambiguous_intent,
+            None,
+        )
+        .await
     }
 
     pub async fn resume_session_with_model(
         vault: VaultStore,
-        provider: Box<dyn LlmProvider>,
+        provider: impl IntoSharedProvider,
         session_id: SessionId,
         model_override: Option<String>,
     ) -> Result<Self, RuntimeError> {
         let mut config = vault.load_config()?;
         if let Some(model) = model_override {
-            config.models.tutor = model.clone();
-            config.models.architect = model;
+            Core::override_models(&mut config, &model);
         }
-        let index = SqliteIndex::open_or_rebuild(&vault)?;
         let lock = vault.acquire_session_lock(&session_id)?;
         let events = vault.load_session_events(&session_id)?;
         let state = SessionState::replay(&events)?;
 
-        let mut rt = Self {
-            vault,
-            index,
-            config,
-            provider,
-            lock,
-            state,
-        };
+        let core = Core::open(vault, provider.into_shared(), config)?;
+        let mut rt = Self { core, lock, state };
         if rt.state.paused {
             rt.dispatch(Command::ResumeSession).await?;
         }
@@ -141,7 +140,7 @@ impl SessionRuntime {
 
     pub async fn resume_session(
         vault: VaultStore,
-        provider: Box<dyn LlmProvider>,
+        provider: impl IntoSharedProvider,
         session_id: SessionId,
     ) -> Result<Self, RuntimeError> {
         Self::resume_session_with_model(vault, provider, session_id, None).await
@@ -151,7 +150,7 @@ impl SessionRuntime {
     /// that an earlier crash or failed agent call left unfinished. A no-op when nothing is owed.
     /// Used on resume and by a learner whose retries ran out mid-session.
     pub async fn retry_pending(&mut self) -> Result<(), RuntimeError> {
-        let dag = self.vault.load_dag()?;
+        let dag = self.core.vault.load_dag()?;
         let recovery = self.pending_recovery_effects(&dag);
         if !recovery.is_empty() {
             self.drain_effects(recovery).await?;
@@ -167,6 +166,7 @@ impl SessionRuntime {
         let mut candidates: Vec<(chrono::DateTime<Utc>, SessionId)> = Vec::new();
         for sid in ids {
             let events = vault.load_session_events(&sid)?;
+            // Standalone review logs fail replay here and are skipped.
             if let Ok(state) = SessionState::replay(&events) {
                 if state.phase == TrackPhase::Completed {
                     continue;
@@ -188,8 +188,7 @@ impl SessionRuntime {
     }
 
     pub fn set_model_override(&mut self, model: String) {
-        self.config.models.tutor = model.clone();
-        self.config.models.architect = model;
+        self.core.set_model_override(model);
     }
 
     pub fn session_id(&self) -> &SessionId {
@@ -205,25 +204,55 @@ impl SessionRuntime {
     }
 
     pub fn vault(&self) -> &VaultStore {
-        &self.vault
+        &self.core.vault
+    }
+
+    /// Captures still waiting to be mapped, for the block debrief.
+    pub fn pending_captures(&self) -> Result<Vec<CaptureItem>, RuntimeError> {
+        self.core.pending_captures()
+    }
+
+    /// Marks a capture `Mapped` to this session's topic and refreshes its index row.
+    pub fn mark_capture_mapped(&mut self, id: &CaptureId) -> Result<(), RuntimeError> {
+        let mut capture = self.core.vault.load_capture(id)?;
+        capture.status = CaptureStatus::Mapped {
+            topic_id: self.state.topic_id.clone(),
+        };
+        self.core.vault.save_capture(&capture)?;
+        self.core.index.upsert_capture(&capture)?;
+        Ok(())
+    }
+
+    /// Waits until every belief extraction queued so far has been written. Tests call this
+    /// before reading `beliefs/`; the CLI never needs it mid-session.
+    pub async fn flush_beliefs(&self) {
+        self.core.flush_beliefs().await;
+    }
+
+    /// Normal-exit drain: waits up to `timeout` for queued belief extractions (decision 8).
+    /// Returns false when the wait timed out and queued jobs were dropped.
+    pub async fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
+        self.core.shutdown(timeout).await
+    }
+
+    /// [`Self::shutdown_with_timeout`] with the 10 s default.
+    pub async fn shutdown(&mut self) -> bool {
+        self.core.shutdown_default().await
     }
 
     fn pending_recovery_effects(&self, dag: &SkillDag) -> Vec<Effect> {
         if self.state.paused || self.state.phase == TrackPhase::Completed {
             return Vec::new();
         }
+        let owes_tutor = self.state.awaiting_tutor_turn || self.state.pending_submission.is_some();
         match self.state.phase {
             TrackPhase::CurriculumMapping => vec![Effect::GenerateCurriculum {
                 topic_id: self.state.topic_id.clone(),
                 topic_prompt: self.state.topic_title.clone(),
                 target_level: self.state.target_level,
             }],
-            TrackPhase::Diagnostic | TrackPhase::FinalAssessment => {
-                if self.state.awaiting_tutor_turn || self.state.pending_submission.is_some() {
-                    vec![self.tutor_effect_from_state(None, 0)]
-                } else {
-                    Vec::new()
-                }
+            TrackPhase::Diagnostic | TrackPhase::FinalAssessment if owes_tutor => {
+                vec![tutor_effect(&self.state, None, 0)]
             }
             TrackPhase::DeepStudySession => {
                 if dag.all_topic_subskills_mastered(&self.state.topic_id) {
@@ -231,9 +260,10 @@ impl SessionRuntime {
                         topic_id: self.state.topic_id.clone(),
                         subskills: self.state.topic_subskills.clone(),
                     }]
-                } else if self.state.awaiting_tutor_turn || self.state.pending_submission.is_some()
-                {
-                    vec![self.tutor_effect_from_state(None, 0)]
+                } else if owes_tutor {
+                    // Stage, surprise target, synthesis item and repair frames all come from
+                    // state, so a resumed block asks exactly what the live reducer asked.
+                    vec![tutor_effect(&self.state, None, 0)]
                 } else {
                     Vec::new()
                 }
@@ -242,15 +272,11 @@ impl SessionRuntime {
         }
     }
 
-    fn tutor_effect_from_state(&self, validation_feedback: Option<String>, attempt: u8) -> Effect {
-        intersect_engine::tutor_effect(&self.state, validation_feedback, attempt)
-    }
-
     pub async fn dispatch(
         &mut self,
         cmd: Command,
     ) -> Result<ActiveWorkspaceView, RuntimeError> {
-        let dag = self.vault.load_dag()?;
+        let dag = self.core.vault.load_dag()?;
         let out = reduce(Some(&self.state), &dag, EngineInput::Command(cmd), Utc::now())?;
         self.commit_step(out.state, &out.events, &out.effects)?;
         self.drain_effects(out.effects).await?;
@@ -266,42 +292,22 @@ impl SessionRuntime {
         // Strict commit order: append and fsync events.jsonl FIRST, then apply idempotent
         // Markdown mutations and incremental SQLite upserts.
         if !events.is_empty() {
-            self.vault.append_events(&self.lock, events)?;
+            self.core.vault.append_events(&self.lock, events)?;
         }
         self.state = next_state;
         if !events.is_empty() {
-            self.index.upsert_events(&self.state.session_id, events)?;
+            self.core
+                .index
+                .upsert_events(&self.state.session_id, events)?;
         }
+        self.core.persist(effects, self.state.target_level)
+    }
 
-        for eff in effects {
-            if let Effect::PersistVaultMutation { mutation } = eff {
-                self.vault
-                    .apply_vault_mutation(mutation, self.state.target_level)?;
-                match mutation {
-                    VaultMutation::MergeCurriculum(curr) => {
-                        let topic = self.vault.load_topic(&curr.topic_id)?;
-                        self.index.upsert_topic(&topic)?;
-                        for s in &curr.subskills {
-                            let sub = self.vault.load_subskill(&s.id)?;
-                            self.index.upsert_subskill(&sub)?;
-                        }
-                    }
-                    VaultMutation::ApplyMasteryUpdate { subskill_id, .. } => {
-                        let sub = self.vault.load_subskill(subskill_id)?;
-                        self.index.upsert_subskill(&sub)?;
-                    }
-                    // Placeholder until the CLI slice (S6) re-indexes after FSRS updates.
-                    VaultMutation::ApplyFsrsUpdate { .. } => {}
-                    VaultMutation::WriteSessionDebrief { session_id, .. } => {
-                        let path = self.vault.session_debrief_path(session_id);
-                        if let Ok(content) = fs::read_to_string(&path) {
-                            self.index.upsert_session_debrief(session_id, &content)?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+    /// Commits a reducer output and returns the effects still to run. Belief extractions are
+    /// handed to the worker here, with the question the learner answered.
+    fn commit_output(&mut self, out: ReduceOutput, answered_question: &str) -> Result<Vec<Effect>, RuntimeError> {
+        self.commit_step(out.state, &out.events, &out.effects)?;
+        Ok(self.core.dispatch_extractions(out.effects, answered_question))
     }
 
     async fn drain_effects(&mut self, initial: Vec<Effect>) -> Result<(), RuntimeError> {
@@ -310,24 +316,34 @@ impl SessionRuntime {
 
         while let Some(effect) = queue.pop_front() {
             steps += 1;
-            if steps > 32 {
+            if steps > MAX_EFFECT_STEPS {
                 return Err(RuntimeError::EffectLoopLimit);
             }
 
             match effect {
+                // Surface updates are already in the committed state; vault mutations were
+                // applied by `commit_step`.
                 Effect::UpdateUiSurface { .. } | Effect::PersistVaultMutation { .. } => {}
-                // Placeholders until the CLI slice (S6) wires the extractor and author agents.
-                Effect::ExtractBeliefs { .. } | Effect::AuthorArtifact { .. } => {}
+                Effect::ExtractBeliefs { .. } => {
+                    // Normally intercepted at commit time. This arm covers an extraction that
+                    // reaches the queue some other way.
+                    let question = self.core.answered_question(&self.state.active_view);
+                    let rest = self.core.dispatch_extractions(vec![effect], &question);
+                    queue.extend(rest);
+                }
                 Effect::GenerateCurriculum {
                     topic_id,
                     topic_prompt,
                     target_level,
                 } => {
-                    let architect =
-                        CurriculumArchitect::new(self.provider.as_ref(), &self.config.models.architect);
-                    let dag = self.vault.load_dag()?;
+                    let architect = CurriculumArchitect::new(
+                        self.core.provider.as_ref(),
+                        &self.core.config.models.architect,
+                    );
+                    let dag = self.core.vault.load_dag()?;
                     let state = &self.state;
-                    let (dag, topic_id, topic_prompt, architect) = (&dag, &topic_id, &topic_prompt, &architect);
+                    let (dag, topic_id, topic_prompt, architect) =
+                        (&dag, &topic_id, &topic_prompt, &architect);
                     let out = retry_bounded(|feedback| async move {
                         let curriculum = architect
                             .map_curriculum(topic_id, topic_prompt, target_level, feedback.as_deref())
@@ -340,16 +356,18 @@ impl SessionRuntime {
                         )?)
                     })
                     .await?;
-                    self.commit_step(out.state, &out.events, &out.effects)?;
-                    queue.extend(out.effects);
+                    let rest = self.commit_output(out, "")?;
+                    queue.extend(rest);
                 }
                 Effect::GenerateFinalExam {
                     topic_id,
                     subskills,
                 } => {
-                    let architect =
-                        CurriculumArchitect::new(self.provider.as_ref(), &self.config.models.architect);
-                    let dag = self.vault.load_dag()?;
+                    let architect = CurriculumArchitect::new(
+                        self.core.provider.as_ref(),
+                        &self.core.config.models.architect,
+                    );
+                    let dag = self.core.vault.load_dag()?;
                     let state = &self.state;
                     let out = retry_bounded(|_feedback| async {
                         let plan = architect.generate_final_exam(&topic_id, &subskills).await?;
@@ -361,88 +379,137 @@ impl SessionRuntime {
                         )?)
                     })
                     .await?;
-                    self.commit_step(out.state, &out.events, &out.effects)?;
-                    queue.extend(out.effects);
+                    let rest = self.commit_output(out, "")?;
+                    queue.extend(rest);
                 }
-                Effect::InvokeTutorAgent {
-                    topic_id,
+                Effect::AuthorArtifact {
                     subskill_id,
-                    phase,
-                    turn_mode,
                     difficulty,
-                    failed_attempts,
-                    reveal_threshold,
-                    scaffolds_used,
-                    validation_feedback,
-                    attempt,
-                    // Stage and synthesis wiring into the tutor prompt belongs to the CLI/prompt slice.
-                    ..
                 } => {
-                    let dag = self.vault.load_dag()?;
-                    let beliefs = self.vault.load_beliefs()?;
-                    let tutor =
-                        LiveSocraticTutor::new(self.provider.as_ref(), &self.config.models.tutor);
-                    let generated = tutor
-                        .next_turn(
-                            &dag,
-                            &beliefs,
-                            &self.state.exchange_window,
-                            &TutorPromptParams {
-                                topic_id: &topic_id,
-                                subskill_id: subskill_id.as_ref(),
-                                phase,
-                                turn_mode,
-                                difficulty,
-                                failed_attempts,
-                                reveal_threshold,
-                                scaffolds_used,
-                                latest_submission: self.state.pending_submission.as_ref(),
-                                validation_feedback: validation_feedback.as_deref(),
-                            },
-                        )
-                        .await;
-
-                    // A reply that is not parseable JSON is retried exactly like one that fails
-                    // structural validation; both go through TutorValidationFailed.
-                    let failure_reason = match generated {
-                        Ok(output) => match reduce(
-                            Some(&self.state),
-                            &dag,
-                            EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                                output: Box::new(output),
-                            }),
-                            Utc::now(),
-                        ) {
-                            Ok(out) => {
-                                self.commit_step(out.state, &out.events, &out.effects)?;
-                                queue.extend(out.effects);
-                                None
-                            }
-                            Err(EngineError::Validation(val_err)) => Some(val_err.to_string()),
-                            Err(err) => return Err(err.into()),
-                        },
-                        Err(AgentError::Parse(reason)) => Some(reason),
-                        Err(err) => return Err(err.into()),
-                    };
-
-                    if let Some(reason) = failure_reason {
-                        let retry_out = reduce(
-                            Some(&self.state),
-                            &dag,
-                            EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
-                                reason,
-                                attempt,
-                            }),
-                            Utc::now(),
-                        )?;
-                        self.commit_step(retry_out.state, &retry_out.events, &retry_out.effects)?;
-                        queue.extend(retry_out.effects);
+                    // Best effort: when authoring keeps failing the learner keeps the tutor
+                    // question the turn already committed.
+                    if let Some(rest) = self.author_artifact(&subskill_id, difficulty).await? {
+                        queue.extend(rest);
                     }
+                }
+                invoke @ Effect::InvokeTutorAgent { .. } => {
+                    let Ok(inv) = TutorInvocation::from_effect(invoke) else {
+                        continue;
+                    };
+                    let rest = self.invoke_tutor(inv).await?;
+                    queue.extend(rest);
                 }
             }
         }
 
         Ok(())
+    }
+
+    /// Runs one tutor turn and commits it. A reply that is not parseable JSON is retried
+    /// exactly like one that fails structural validation; both go through `TutorValidationFailed`.
+    async fn invoke_tutor(&mut self, inv: TutorInvocation) -> Result<Vec<Effect>, RuntimeError> {
+        let dag = self.core.vault.load_dag()?;
+        let answered_question = self.core.answered_question(&self.state.active_view);
+        let generated = self
+            .core
+            .tutor_turn(
+                &dag,
+                &inv,
+                &self.state.exchange_window,
+                self.state.pending_submission.as_ref(),
+                self.state.pending_flaw_key.as_ref(),
+            )
+            .await;
+
+        let attempt = inv.attempt;
+        let failure_reason = match generated {
+            Ok(output) => {
+                let asked = output.question.clone();
+                match reduce(
+                    Some(&self.state),
+                    &dag,
+                    EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+                        output: Box::new(output),
+                    }),
+                    Utc::now(),
+                ) {
+                    Ok(out) => {
+                        let rest = self.commit_output(out, &answered_question)?;
+                        self.core.note_question(&asked);
+                        return Ok(rest);
+                    }
+                    Err(EngineError::Validation(val_err)) => val_err.to_string(),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(AgentError::Parse(reason)) => reason,
+            Err(err) => return Err(err.into()),
+        };
+
+        let retry_out = reduce(
+            Some(&self.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
+                reason: failure_reason,
+                attempt,
+            }),
+            Utc::now(),
+        )?;
+        self.commit_output(retry_out, &answered_question)
+    }
+
+    /// Authors and presents a FlawSpotter artifact. Returns the effects of the commit, or
+    /// `None` when authoring failed (logged, not fatal).
+    async fn author_artifact(
+        &mut self,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+    ) -> Result<Option<Vec<Effect>>, RuntimeError> {
+        let dag = self.core.vault.load_dag()?;
+        let author =
+            ExerciseAuthor::new(self.core.provider.as_ref(), &self.core.config.models.author);
+        let mut last_error = String::new();
+        let mut authored: Option<FlawSpotterArtifact> = None;
+        for _ in 0..=MAX_VALIDATION_RETRIES {
+            match author
+                .author_flaw_spotter(&dag, subskill_id, difficulty)
+                .await
+            {
+                Ok(artifact) => match validate_flaw_artifact(&artifact) {
+                    Ok(()) => {
+                        authored = Some(artifact);
+                        break;
+                    }
+                    Err(reason) => last_error = reason,
+                },
+                Err(AgentError::Parse(reason)) => last_error = reason,
+                Err(err) => {
+                    last_error = err.to_string();
+                    break;
+                }
+            }
+        }
+        let Some(artifact) = authored else {
+            eprintln!("intersect: FlawSpotter authoring for {subskill_id} failed: {last_error}");
+            return Ok(None);
+        };
+        let prompt = artifact.prompt_question.clone();
+        match reduce(
+            Some(&self.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::ArtifactAuthored { artifact }),
+            Utc::now(),
+        ) {
+            Ok(out) => {
+                let rest = self.commit_output(out, "")?;
+                self.core.note_question(&prompt);
+                Ok(Some(rest))
+            }
+            Err(err) => {
+                eprintln!("intersect: FlawSpotter artifact for {subskill_id} rejected: {err}");
+                Ok(None)
+            }
+        }
     }
 }
 
