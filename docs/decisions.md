@@ -1,0 +1,43 @@
+# Intersect architecture decisions
+
+This document records the settled design decisions that refine [prd.md](prd.md) for implementation.
+
+## Naming and workspace
+
+- Workspace crates use `intersect-*` (`intersect-domain`, `intersect-engine`, `intersect-memory`, `intersect-agents`, `intersect-exec`, `intersect-daemon`, `intersect-cli`, `intersect-ui-rune`).
+- The CLI binary is `intersect`, the default vault path is `~/.intersect/vault` (overridable via `--vault` or `INTERSECT_VAULT`), and the derived SQLite index is `.intersect-index.sqlite`.
+- The Cargo workspace uses Rust edition 2024 from M1 so `anomalyco/rune` integrates in M4 without an edition migration.
+
+## Canonical storage and single authority
+
+- `vault/subskills/*.md` is canonical truth for durable learner mastery, prerequisites, FSRS state, evidence, and notes.
+- `vault/sessions/<session-id>.events.jsonl` is canonical truth for in-session control flow and turn replay, paired with a human-readable `<session-id>.md` debrief.
+- Every JSONL line is wrapped in `EventEnvelope { schema_version, seq, at, event }`. Existing `DomainEvent` variants follow an append-only policy and must load `crates/intersect-memory/tests/fixtures/m1_session.events.jsonl`.
+- Commit order is strict: acquire `vault/sessions/<id>.lock` (`fs4`), append and `fsync` `.events.jsonl`, then apply idempotent atomic `.md` updates and incremental SQLite upserts.
+- `Subskill` stores a per-session `last_applied_events: BTreeMap<SessionId, EventSeq>` map. Opening a vault runs `reconcile_all_sessions` to heal any crash between event fsync and Markdown write while checking `before_level` so one session never undoes another session's newer promotion on a shared subskill.
+- `load_session_events` truncates a single torn trailing JSONL line after a crash and fails hard on mid-file corruption or sequence gaps.
+- Deleting `.intersect-index.sqlite` loses zero active or historical state; `SqliteIndex::open_or_rebuild` reconstructs relational tables and `FTS5` from the vault.
+
+## Domain model and replay
+
+- `Subskill` is a first-class vault node with `topics: Vec<TopicId>` so prerequisites can be shared across topics without duplication. `merge_mapped_dag` never overwrites existing subskill mastery, evidence, or body notes, and never overwrites existing topic `overview_markdown`.
+- `DeepStudySession` scopes to one active `Topic` subgraph. Standalone `review` (M2) spans due subskills across the whole vault.
+- `DomainEvent` records resolved outcomes, never raw inputs. `SessionState::replay` is a pure fold over `EventEnvelope` with zero DAG, config, or provider arguments.
+- `SessionState.awaiting_tutor_turn` tracks whether an agent turn is still owed so `resume_session` recovers cleanly from interrupted mapping, diagnostic, study, `just_tell_me`, or final-exam steps.
+
+## LLM providers and CLI harnesses
+
+- Local self-hosted model runtimes (Ollama, vLLM, bundled ONNX) are skipped.
+- Default execution uses local AI CLI harnesses via `CliHarnessClient` (`WireProtocol::CliHarness`) with zero API keys required:
+  - `opencode-cli` (`opencode run --archived --format json`, defaulting to free `opencode/deepseek-v4.1-flash-free`)
+  - `agy` (`agy -p --output-format json --disable-slash-commands`)
+  - `claude-code` (`claude -p --output-format json --tools "" --no-session-persistence`)
+  - `codex` (`codex exec --ephemeral --skip-git-repo-check --sandbox read-only --json`)
+- Direct cloud HTTP providers remain supported via `AnthropicClient` (with `cache_control: ephemeral` on the static prefix) and `OpenAiCompatibleClient` with presets for `anthropic`, `openai`, `opencode`, `openrouter`, and custom `base_url`.
+- M6 `sqlite-vec` chunk embeddings use OpenAI-compatible `/v1/embeddings` behind an `Embedder` trait plus a deterministic offline hash embedder for tests.
+
+## Deterministic Rust seam and milestone split
+
+- Rust enforces structural single-question checks (allowing zero-`?` imperatives and ignoring fenced/inline code and quoted literals) and per-`(phase, turn_mode)` field allow-lists (`scaffold_markdown`, `explanation_markdown`, `verdict.explanation_of_gap`) with up to 2 retries. Free-text answer leakage inside `question` is mitigated by prompt rules in M1.
+- FIRe upward failure routing requires a targeted `PrereqCheck` turn before demoting a prerequisite nominated by a verdict. Wrong answers during `ForcedRetest` never route away to `PrereqCheck`.
+- PRD Milestone 5 is split into M5 (`intersect-exec` sandboxed evaluators + `intersect-daemon --mcp`) and M6 (`sqlite-vec` source ingestion + `ExcerptInterrogationSurface`) so each milestone stays compact and independently verifiable.

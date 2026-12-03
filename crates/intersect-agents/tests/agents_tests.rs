@@ -1,0 +1,159 @@
+use std::collections::VecDeque;
+
+use intersect_agents::{
+    AnthropicClient, CliHarnessClient, CompletionRequest, CurriculumArchitect, LiveSocraticTutor,
+    MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, TutorPromptParams, strip_json_fence,
+};
+use intersect_domain::{
+    DifficultyBias, MasteryLevel, SkillDag, TopicId, TrackPhase, TurnMode,
+};
+use intersect_memory::{HarnessKind, VaultConfig, WireProtocol};
+
+#[test]
+fn resolves_all_harness_and_cloud_provider_presets() {
+    let cfg = VaultConfig::default();
+    assert_eq!(cfg.default_provider, "opencode-cli");
+
+    let oc_cli = ProviderRegistry::resolve_config(&cfg, Some("opencode-cli")).unwrap();
+    assert_eq!(oc_cli.config.protocol, WireProtocol::CliHarness);
+    assert_eq!(oc_cli.config.harness, Some(HarnessKind::Opencode));
+
+    let agy = ProviderRegistry::resolve_config(&cfg, Some("agy")).unwrap();
+    assert_eq!(agy.config.protocol, WireProtocol::CliHarness);
+    assert_eq!(agy.config.harness, Some(HarnessKind::Agy));
+
+    let cc = ProviderRegistry::resolve_config(&cfg, Some("claude-code")).unwrap();
+    assert_eq!(cc.config.protocol, WireProtocol::CliHarness);
+    assert_eq!(cc.config.harness, Some(HarnessKind::ClaudeCode));
+
+    let codex = ProviderRegistry::resolve_config(&cfg, Some("codex")).unwrap();
+    assert_eq!(codex.config.protocol, WireProtocol::CliHarness);
+    assert_eq!(codex.config.harness, Some(HarnessKind::Codex));
+
+    let anthropic = ProviderRegistry::resolve_config(&cfg, Some("anthropic")).unwrap();
+    assert_eq!(anthropic.config.protocol, WireProtocol::Anthropic);
+    assert_eq!(anthropic.config.base_url, "https://api.anthropic.com");
+    assert_eq!(anthropic.config.api_key_env, "ANTHROPIC_API_KEY");
+
+    let openai = ProviderRegistry::resolve_config(&cfg, Some("openai")).unwrap();
+    assert_eq!(openai.config.protocol, WireProtocol::OpenAiCompatible);
+    assert_eq!(openai.config.base_url, "https://api.openai.com/v1");
+
+    let opencode = ProviderRegistry::resolve_config(&cfg, Some("opencode")).unwrap();
+    assert_eq!(opencode.config.base_url, "https://opencode.ai/zen/v1");
+    assert_eq!(opencode.config.api_key_env, "OPENCODE_API_KEY");
+
+    let openrouter = ProviderRegistry::resolve_config(&cfg, Some("openrouter")).unwrap();
+    assert_eq!(openrouter.config.base_url, "https://openrouter.ai/api/v1");
+    assert_eq!(openrouter.config.api_key_env, "OPENROUTER_API_KEY");
+}
+
+#[test]
+fn builds_harness_args_and_parses_opencode_and_claude_json_output() {
+    let req = CompletionRequest {
+        model: "opencode/deepseek-v4.1-flash-free".into(),
+        static_system_prefix: "System".into(),
+        dynamic_prompt: "Prompt".into(),
+        max_tokens: 512,
+    };
+
+    let oc_args = CliHarnessClient::build_command_args(HarnessKind::Opencode, &req);
+    assert_eq!(&oc_args[0..4], &["run", "--archived", "--format", "json"]);
+    assert_eq!(&oc_args[4..6], &["-m", "opencode/deepseek-v4.1-flash-free"]);
+
+    let cc_args = CliHarnessClient::build_command_args(HarnessKind::ClaudeCode, &req);
+    assert!(cc_args.contains(&"--no-session-persistence".to_owned()));
+    assert!(cc_args.contains(&"--system-prompt".to_owned()));
+
+    let oc_ndjson = concat!(
+        "{\"type\":\"step_start\",\"part\":{\"type\":\"step-start\"}}\n",
+        "{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"{\\\"ok\\\": true}\"}}\n",
+        "{\"type\":\"step_finish\",\"part\":{\"type\":\"step-finish\"}}\n"
+    );
+    assert_eq!(
+        CliHarnessClient::parse_harness_output(HarnessKind::Opencode, oc_ndjson).unwrap(),
+        "{\"ok\": true}"
+    );
+
+    let claude_json = "{\"type\":\"result\",\"result\":\"{\\\"ok\\\": true}\"}";
+    assert_eq!(
+        CliHarnessClient::parse_harness_output(HarnessKind::ClaudeCode, claude_json).unwrap(),
+        "{\"ok\": true}"
+    );
+}
+
+#[test]
+fn formats_anthropic_cache_control_and_openai_payloads() {
+    let req = CompletionRequest {
+        model: "claude-sonnet-4-5".into(),
+        static_system_prefix: "Socratic rules prefix".into(),
+        dynamic_prompt: "Turn tail".into(),
+        max_tokens: 512,
+    };
+
+    let anth_body = AnthropicClient::build_request_body(&req);
+    assert_eq!(
+        anth_body.pointer("/system/0/cache_control/type").and_then(|v| v.as_str()),
+        Some("ephemeral")
+    );
+    assert_eq!(
+        anth_body.pointer("/system/0/text").and_then(|v| v.as_str()),
+        Some("Socratic rules prefix")
+    );
+
+    let oai_body = OpenAiCompatibleClient::build_request_body(&req);
+    assert_eq!(
+        oai_body.pointer("/response_format/type").and_then(|v| v.as_str()),
+        Some("json_object")
+    );
+    assert_eq!(
+        oai_body.pointer("/messages/0/role").and_then(|v| v.as_str()),
+        Some("system")
+    );
+}
+
+#[test]
+fn strips_markdown_json_fences() {
+    let fenced = "```json\n{\"ok\": true}\n```";
+    assert_eq!(strip_json_fence(fenced), "{\"ok\": true}");
+}
+
+#[tokio::test]
+async fn mock_architect_and_tutor_produce_valid_domain_payloads() {
+    let mock = MockLlmProvider::new();
+    let topic = TopicId::new("raft-consensus").unwrap();
+
+    let arch = CurriculumArchitect::new(&mock, "mock-architect");
+    let curr = arch
+        .map_curriculum(&topic, "Raft Consensus", MasteryLevel::INDEPENDENT, None)
+        .await
+        .unwrap();
+    assert_eq!(curr.subskills.len(), 4);
+
+    let tutor = LiveSocraticTutor::new(&mock, "mock-tutor");
+    let dag = SkillDag::new();
+    let exchanges = VecDeque::new();
+    let turn = tutor
+        .next_turn(
+            &dag,
+            &[],
+            &exchanges,
+            &TutorPromptParams {
+                topic_id: &topic,
+                subskill_id: Some(&curr.subskills[0].id),
+                phase: TrackPhase::Diagnostic,
+                turn_mode: TurnMode::Normal,
+                difficulty: DifficultyBias::Standard,
+                failed_attempts: 0,
+                reveal_threshold: 2,
+                scaffolds_used: 0,
+                latest_submission: None,
+                validation_feedback: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(turn.scaffold_markdown.is_none());
+    assert!(turn.explanation_markdown.is_none());
+    assert!(!turn.question.is_empty());
+}

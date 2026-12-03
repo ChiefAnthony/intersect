@@ -1,0 +1,729 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::process::Command as StdCommand;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use intersect_domain::{
+    AssessmentVerdict, CheckKind, FinalExamItem, FinalExamPlan, MappedCurriculum,
+    PrerequisiteWeight, ProposedSubskill, SemanticSurface, SubskillId, TopicId, TutorTurnOutput,
+    VerdictKind,
+};
+use intersect_memory::{HarnessKind, ProviderConfig, VaultConfig, WireProtocol};
+use reqwest::Client;
+use serde_json::{Value, json};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("unknown provider `{0}` in config.toml")]
+    UnknownProvider(String),
+    #[error("missing API key in environment variable `{0}`")]
+    MissingApiKey(String),
+    #[error("http request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("provider returned HTTP {status}: {body}")]
+    ProviderHttp { status: u16, body: String },
+    #[error("failed to parse provider response: {0}")]
+    Parse(String),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("cli harness `{binary}` failed (status {status:?}): {stderr}")]
+    HarnessFailed {
+        binary: String,
+        status: Option<i32>,
+        stderr: String,
+    },
+    #[error("cli harness io error for `{binary}`: {source}")]
+    HarnessIo {
+        binary: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cli harness provider `{0}` is missing `harness` kind in config.toml")]
+    MissingHarnessKind(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionRequest {
+    pub model: String,
+    pub static_system_prefix: String,
+    pub dynamic_prompt: String,
+    pub max_tokens: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionResponse {
+    pub content: String,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait LlmProvider: Send + Sync {
+    fn complete<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>>;
+}
+
+#[derive(Debug, Clone)]
+pub struct AnthropicClient {
+    http: Client,
+    base_url: String,
+    api_key: String,
+    use_bearer_auth: bool,
+}
+
+impl AnthropicClient {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let use_bearer_auth = base_url.contains("opencode.ai");
+        Self {
+            http: Client::new(),
+            base_url,
+            api_key: api_key.into(),
+            use_bearer_auth,
+        }
+    }
+
+    pub fn endpoint(&self) -> String {
+        if self.base_url.ends_with("/v1") {
+            format!("{}/messages", self.base_url)
+        } else {
+            format!("{}/v1/messages", self.base_url)
+        }
+    }
+
+    pub fn build_request_body(req: &CompletionRequest) -> Value {
+        json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens,
+            "system": [
+                {
+                    "type": "text",
+                    "text": req.static_system_prefix,
+                    "cache_control": { "type": "ephemeral" }
+                }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": req.dynamic_prompt
+                }
+            ]
+        })
+    }
+}
+
+impl LlmProvider for AnthropicClient {
+    fn complete<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
+        Box::pin(async move {
+            let body = Self::build_request_body(req);
+            let mut builder = self
+                .http
+                .post(self.endpoint())
+                .header("anthropic-version", "2023-06-01")
+                .json(&body);
+            if self.use_bearer_auth {
+                builder = builder.bearer_auth(&self.api_key);
+            } else {
+                builder = builder.header("x-api-key", &self.api_key);
+            }
+            let resp = builder.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(AgentError::ProviderHttp {
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+            let parsed: Value = serde_json::from_str(&text)?;
+            let content = parsed
+                .get("content")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|block| block.get("text").and_then(|t| t.as_str()))
+                })
+                .ok_or_else(|| {
+                    AgentError::Parse("missing content[0].text in Anthropic response".into())
+                })?;
+            Ok(CompletionResponse {
+                content: content.to_owned(),
+            })
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatibleClient {
+    http: Client,
+    base_url: String,
+    api_key: String,
+}
+
+impl OpenAiCompatibleClient {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            http: Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            api_key: api_key.into(),
+        }
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
+    }
+
+    pub fn build_request_body(req: &CompletionRequest) -> Value {
+        json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens,
+            "response_format": { "type": "json_object" },
+            "messages": [
+                { "role": "system", "content": req.static_system_prefix },
+                { "role": "user", "content": req.dynamic_prompt }
+            ]
+        })
+    }
+}
+
+impl LlmProvider for OpenAiCompatibleClient {
+    fn complete<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
+        Box::pin(async move {
+            let body = Self::build_request_body(req);
+            let resp = self
+                .http
+                .post(self.endpoint())
+                .bearer_auth(&self.api_key)
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(AgentError::ProviderHttp {
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+            let parsed: Value = serde_json::from_str(&text)?;
+            let content = parsed
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    AgentError::Parse(
+                        "missing choices[0].message.content in OpenAI-compatible response".into(),
+                    )
+                })?;
+            Ok(CompletionResponse {
+                content: content.to_owned(),
+            })
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CliHarnessClient {
+    harness: HarnessKind,
+    binary: String,
+}
+
+impl CliHarnessClient {
+    pub fn new(harness: HarnessKind, binary: impl Into<String>) -> Self {
+        Self {
+            harness,
+            binary: binary.into(),
+        }
+    }
+
+    pub fn resolve_binary(binary: &str) -> String {
+        if binary.contains('/') {
+            return binary.to_owned();
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for dir in [
+                home.join(".opencode").join("bin"),
+                home.join(".local").join("bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+            ] {
+                let candidate = dir.join(binary);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+        binary.to_owned()
+    }
+
+    pub fn build_command_args(harness: HarnessKind, req: &CompletionRequest) -> Vec<String> {
+        let combined = format!(
+            "{}\n\n---\n\n{}",
+            req.static_system_prefix, req.dynamic_prompt
+        );
+        match harness {
+            HarnessKind::Opencode => {
+                let mut args = vec![
+                    "run".into(),
+                    "--archived".into(),
+                    "--format".into(),
+                    "json".into(),
+                ];
+                if !req.model.trim().is_empty() {
+                    args.push("-m".into());
+                    args.push(req.model.clone());
+                }
+                args.push(combined);
+                args
+            }
+            HarnessKind::Agy => {
+                let mut args = vec![
+                    "-p".into(),
+                    "--output-format".into(),
+                    "json".into(),
+                    "--disable-slash-commands".into(),
+                ];
+                if !req.model.trim().is_empty() {
+                    args.push("--model".into());
+                    args.push(req.model.clone());
+                }
+                args.push(combined);
+                args
+            }
+            HarnessKind::ClaudeCode => {
+                let mut args = vec![
+                    "-p".into(),
+                    "--output-format".into(),
+                    "json".into(),
+                    "--tools".into(),
+                    "".into(),
+                    "--no-session-persistence".into(),
+                    "--system-prompt".into(),
+                    req.static_system_prefix.clone(),
+                ];
+                if !req.model.trim().is_empty() {
+                    args.push("--model".into());
+                    args.push(req.model.clone());
+                }
+                args.push(req.dynamic_prompt.clone());
+                args
+            }
+            HarnessKind::Codex => {
+                let mut args = vec![
+                    "exec".into(),
+                    "--ephemeral".into(),
+                    "--skip-git-repo-check".into(),
+                    "--sandbox".into(),
+                    "read-only".into(),
+                    "--json".into(),
+                ];
+                if !req.model.trim().is_empty() {
+                    args.push("-m".into());
+                    args.push(req.model.clone());
+                }
+                args.push(combined);
+                args
+            }
+        }
+    }
+
+    pub fn parse_harness_output(harness: HarnessKind, stdout: &str) -> Result<String, AgentError> {
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Err(AgentError::Parse("cli harness returned empty stdout".into()));
+        }
+
+        match harness {
+            HarnessKind::Opencode => {
+                let mut chunks = Vec::new();
+                for line in trimmed.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(line)
+                        && val.get("type").and_then(|v| v.as_str()) == Some("text")
+                        && let Some(txt) = val.pointer("/part/text").and_then(|v| v.as_str())
+                    {
+                        chunks.push(txt.to_owned());
+                    }
+                }
+                if !chunks.is_empty() {
+                    return Ok(chunks.join(""));
+                }
+                Ok(trimmed.to_owned())
+            }
+            HarnessKind::Agy | HarnessKind::ClaudeCode => {
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    for ptr in ["/result", "/text", "/content", "/response"] {
+                        if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
+                            return Ok(s.to_owned());
+                        }
+                    }
+                }
+                Ok(trimmed.to_owned())
+            }
+            HarnessKind::Codex => {
+                let mut last_text: Option<String> = None;
+                for line in trimmed.lines() {
+                    if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                        for ptr in [
+                            "/item/text",
+                            "/item/content/0/text",
+                            "/msg/text",
+                            "/message/content",
+                        ] {
+                            if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
+                                last_text = Some(s.to_owned());
+                            }
+                        }
+                    }
+                }
+                Ok(last_text.unwrap_or_else(|| trimmed.to_owned()))
+            }
+        }
+    }
+}
+
+impl LlmProvider for CliHarnessClient {
+    fn complete<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
+        Box::pin(async move {
+            let bin = Self::resolve_binary(&self.binary);
+            let args = Self::build_command_args(self.harness, req);
+            let bin_for_err = bin.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                StdCommand::new(&bin).args(&args).output()
+            })
+            .await
+            .map_err(|e| AgentError::Parse(format!("harness task join error: {e}")))?
+            .map_err(|source| AgentError::HarnessIo {
+                binary: bin_for_err.clone(),
+                source,
+            })?;
+
+            if !output.status.success() {
+                return Err(AgentError::HarnessFailed {
+                    binary: bin_for_err,
+                    status: output.status.code(),
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                });
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let content = Self::parse_harness_output(self.harness, &stdout)?;
+            Ok(CompletionResponse { content })
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProvider {
+    pub name: String,
+    pub config: ProviderConfig,
+}
+
+pub struct ProviderRegistry;
+
+impl ProviderRegistry {
+    pub fn resolve_config(
+        config: &VaultConfig,
+        provider_override: Option<&str>,
+    ) -> Result<ResolvedProvider, AgentError> {
+        let name = provider_override.unwrap_or(&config.default_provider);
+        let cfg = config
+            .providers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| AgentError::UnknownProvider(name.to_owned()))?;
+        Ok(ResolvedProvider {
+            name: name.to_owned(),
+            config: cfg,
+        })
+    }
+
+    pub fn build_client(
+        config: &VaultConfig,
+        provider_override: Option<&str>,
+    ) -> Result<Box<dyn LlmProvider>, AgentError> {
+        let resolved = Self::resolve_config(config, provider_override)?;
+        match resolved.config.protocol {
+            WireProtocol::CliHarness => {
+                let harness = resolved
+                    .config
+                    .harness
+                    .ok_or_else(|| AgentError::MissingHarnessKind(resolved.name.clone()))?;
+                let default_bin = match harness {
+                    HarnessKind::Opencode => "opencode",
+                    HarnessKind::Agy => "agy",
+                    HarnessKind::ClaudeCode => "claude",
+                    HarnessKind::Codex => "codex",
+                };
+                let binary = resolved
+                    .config
+                    .binary
+                    .unwrap_or_else(|| default_bin.to_owned());
+                Ok(Box::new(CliHarnessClient::new(harness, binary)))
+            }
+            WireProtocol::Anthropic => {
+                let api_key = std::env::var(&resolved.config.api_key_env)
+                    .map_err(|_| AgentError::MissingApiKey(resolved.config.api_key_env.clone()))?;
+                Ok(Box::new(AnthropicClient::new(
+                    resolved.config.base_url,
+                    api_key,
+                )))
+            }
+            WireProtocol::OpenAiCompatible => {
+                let api_key = std::env::var(&resolved.config.api_key_env)
+                    .map_err(|_| AgentError::MissingApiKey(resolved.config.api_key_env.clone()))?;
+                Ok(Box::new(OpenAiCompatibleClient::new(
+                    resolved.config.base_url,
+                    api_key,
+                )))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MockLlmProvider {
+    scripted: Mutex<VecDeque<String>>,
+    turn_counter: Mutex<u32>,
+    recorded: Arc<Mutex<Vec<CompletionRequest>>>,
+}
+
+impl MockLlmProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_recorder(recorded: Arc<Mutex<Vec<CompletionRequest>>>) -> Self {
+        Self {
+            scripted: Mutex::new(VecDeque::new()),
+            turn_counter: Mutex::new(0),
+            recorded,
+        }
+    }
+
+    pub fn recorder(&self) -> Arc<Mutex<Vec<CompletionRequest>>> {
+        Arc::clone(&self.recorded)
+    }
+
+    pub fn push_response(&self, content: impl Into<String>) {
+        self.scripted.lock().unwrap().push_back(content.into());
+    }
+
+    fn extract_marker<'a>(prompt: &'a str, key: &str) -> Option<&'a str> {
+        for line in prompt.lines() {
+            if let Some(rest) = line.strip_prefix(key) {
+                return Some(rest.trim());
+            }
+        }
+        None
+    }
+
+    fn default_response(&self, req: &CompletionRequest) -> String {
+        let mut count = self.turn_counter.lock().unwrap();
+        *count += 1;
+        let turn_idx = *count;
+
+        if req.dynamic_prompt.contains("ROLE=architect") {
+            let topic_slug = Self::extract_marker(&req.dynamic_prompt, "TOPIC_ID=")
+                .unwrap_or("study-topic");
+            let topic_title = Self::extract_marker(&req.dynamic_prompt, "TOPIC_TITLE=")
+                .unwrap_or("Study Topic");
+            let w = PrerequisiteWeight::new(0.7).unwrap();
+            let s1 = SubskillId::new(format!("{topic_slug}-foundations")).unwrap();
+            let s2 = SubskillId::new(format!("{topic_slug}-mechanics")).unwrap();
+            let s3 = SubskillId::new(format!("{topic_slug}-edge-cases")).unwrap();
+            let s4 = SubskillId::new(format!("{topic_slug}-synthesis")).unwrap();
+
+            let curr = MappedCurriculum {
+                topic_id: TopicId::new(topic_slug).unwrap(),
+                title: topic_title.to_owned(),
+                subskills: vec![
+                    ProposedSubskill {
+                        id: s1.clone(),
+                        title: format!("{topic_title} Foundations"),
+                        prerequisites: vec![],
+                        prerequisite_weights: BTreeMap::new(),
+                        initial_notes: format!("Core mental models for {topic_title}.\n"),
+                    },
+                    ProposedSubskill {
+                        id: s2.clone(),
+                        title: format!("{topic_title} Core Mechanics"),
+                        prerequisites: vec![s1.clone()],
+                        prerequisite_weights: BTreeMap::from([(s1.clone(), w)]),
+                        initial_notes: format!("Primary state transitions in {topic_title}.\n"),
+                    },
+                    ProposedSubskill {
+                        id: s3.clone(),
+                        title: format!("{topic_title} Failure Modes"),
+                        prerequisites: vec![s2.clone()],
+                        prerequisite_weights: BTreeMap::from([(s2.clone(), w)]),
+                        initial_notes: format!("Edge cases and invariants in {topic_title}.\n"),
+                    },
+                    ProposedSubskill {
+                        id: s4,
+                        title: format!("{topic_title} Integrative Synthesis"),
+                        prerequisites: vec![s3.clone()],
+                        prerequisite_weights: BTreeMap::from([(s3, w)]),
+                        initial_notes: format!("End-to-end reasoning across {topic_title}.\n"),
+                    },
+                ],
+                overview_markdown: format!("# {topic_title}\n\nStructured mastery DAG.\n"),
+            };
+            return serde_json::to_string(&curr).unwrap();
+        }
+
+        if req.dynamic_prompt.contains("ROLE=final_exam") {
+            let subskills_raw = Self::extract_marker(&req.dynamic_prompt, "SUBSKILLS=")
+                .unwrap_or("study-topic-foundations");
+            let ids: Vec<SubskillId> = subskills_raw
+                .split(',')
+                .filter_map(|s| SubskillId::new(s.trim()).ok())
+                .collect();
+            let mut items: Vec<FinalExamItem> = ids
+                .iter()
+                .map(|id| FinalExamItem {
+                    target_subskills: vec![id.clone()],
+                    prompt: format!(
+                        "Without notes, explain the key invariant governing `{}`.",
+                        id
+                    ),
+                    integrative: false,
+                })
+                .collect();
+            items.push(FinalExamItem {
+                target_subskills: ids,
+                prompt: "Trace a multi-step failure scenario that combines all subskills in this track."
+                    .into(),
+                integrative: true,
+            });
+            return serde_json::to_string(&FinalExamPlan { items }).unwrap();
+        }
+
+        let phase = Self::extract_marker(&req.dynamic_prompt, "PHASE=").unwrap_or("deep_study");
+        let mode = Self::extract_marker(&req.dynamic_prompt, "MODE=").unwrap_or("normal");
+        let subskill = Self::extract_marker(&req.dynamic_prompt, "SUBSKILL=").unwrap_or("core");
+        let has_answer = req.dynamic_prompt.contains("HAS_SUBMISSION=true");
+        let answer_text = Self::extract_marker(&req.dynamic_prompt, "FINAL_ANSWER=").unwrap_or("");
+        let scaffolds_used: u8 = Self::extract_marker(&req.dynamic_prompt, "SCAFFOLDS_USED=")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        let verdict = if has_answer {
+            let lower = answer_text.to_ascii_lowercase();
+            let kind = if lower.contains("wrong") || lower.contains("idk") || lower.trim().is_empty()
+            {
+                VerdictKind::Incorrect
+            } else if lower.contains("vague") {
+                VerdictKind::Vague
+            } else {
+                VerdictKind::Correct
+            };
+            let check_kind = match mode {
+                "edge_case_probe" => CheckKind::EdgeCase,
+                "teach_back" => CheckKind::TeachBack,
+                _ => CheckKind::Prediction,
+            };
+            Some(AssessmentVerdict {
+                verdict: kind,
+                check_kind,
+                explanation_of_gap: if phase == "diagnostic" {
+                    None
+                } else if kind != VerdictKind::Correct {
+                    Some("Pinpoint the exact invariant being violated.".into())
+                } else {
+                    None
+                },
+                suspected_weak_prereq: None,
+                detected_misconceptions: vec![],
+            })
+        } else {
+            None
+        };
+
+        let scaffold_markdown = if phase == "deep_study_session"
+            && mode == "micro_scaffold"
+            && scaffolds_used == 0
+        {
+            Some(format!(
+                "Foothold for `{subskill}`: focus on the single invariant that prevents inconsistent state."
+            ))
+        } else {
+            None
+        };
+
+        let explanation_markdown = if mode == "just_tell_me" {
+            Some(format!(
+                "Direct explanation for `{subskill}`: the invariant holds because each transition validates preconditions before committing."
+            ))
+        } else {
+            None
+        };
+
+        let question = match (phase, mode) {
+            ("diagnostic", _) => {
+                format!("Diagnostic probe #{turn_idx} on `{subskill}`: predict what breaks first under stress?")
+            }
+            (_, "just_tell_me") => {
+                format!("Fresh-angle retest for `{subskill}`: apply that rule to a brand-new boundary case.")
+            }
+            (_, "devils_advocate") => {
+                format!("Challenge on `{subskill}`: could an adversary still violate your claim if timing shifts?")
+            }
+            (_, "teach_back") => {
+                format!("Teach `{subskill}` from scratch so a peer could apply it without notes.")
+            }
+            (_, "edge_case_probe") => {
+                format!("Identify the nastiest boundary condition in `{subskill}` and justify how it holds.")
+            }
+            _ => {
+                format!("Probe #{turn_idx} on `{subskill}`: why does this invariant hold under failure?")
+            }
+        };
+
+        let output = TutorTurnOutput {
+            verdict,
+            scaffold_markdown: scaffold_markdown.clone(),
+            explanation_markdown: explanation_markdown.clone(),
+            question: question.clone(),
+            surface: SemanticSurface::PromptAndReasonSurface {
+                prompt_markdown: question,
+                scaffold_card: scaffold_markdown,
+                explanation_card: explanation_markdown,
+                timer_seconds: None,
+                hint_locked: phase == "diagnostic" || phase == "final_assessment",
+            },
+        };
+        serde_json::to_string(&output).unwrap()
+    }
+}
+
+impl LlmProvider for MockLlmProvider {
+    fn complete<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
+        Box::pin(async move {
+            self.recorded.lock().unwrap().push(req.clone());
+            if let Some(next) = self.scripted.lock().unwrap().pop_front() {
+                return Ok(CompletionResponse { content: next });
+            }
+            Ok(CompletionResponse {
+                content: self.default_response(req),
+            })
+        })
+    }
+}

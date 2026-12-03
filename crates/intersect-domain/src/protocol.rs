@@ -1,0 +1,271 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{EventSeq, SessionId, SubskillId, TopicId, TurnNumber};
+use crate::session::{
+    DifficultyBias, SessionStage, TrackPhase, TurnMode, TutorTurnOutput,
+};
+use crate::skill::{EvidenceRecord, MasteryLevel, PrerequisiteWeight};
+use crate::surface::{ActiveWorkspaceView, DebriefSummary, UserSubmission};
+
+pub const EVENT_SCHEMA_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposedSubskill {
+    pub id: SubskillId,
+    pub title: String,
+    pub prerequisites: Vec<SubskillId>,
+    pub prerequisite_weights: BTreeMap<SubskillId, PrerequisiteWeight>,
+    #[serde(default)]
+    pub initial_notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MappedCurriculum {
+    pub topic_id: TopicId,
+    pub title: String,
+    pub subskills: Vec<ProposedSubskill>,
+    #[serde(default)]
+    pub overview_markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalExamItem {
+    pub target_subskills: Vec<SubskillId>,
+    pub prompt: String,
+    pub integrative: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalExamPlan {
+    pub items: Vec<FinalExamItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventEnvelope {
+    pub schema_version: u16,
+    pub seq: EventSeq,
+    pub at: DateTime<Utc>,
+    pub event: DomainEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DomainEvent {
+    SessionStarted {
+        session_id: SessionId,
+        topic_id: TopicId,
+        topic_title: String,
+        target_level: MasteryLevel,
+        reveal_threshold: u8,
+        initial_prompt: String,
+        ambiguous_intent: bool,
+        view: ActiveWorkspaceView,
+    },
+    IntentResolved {
+        chosen_mastery_track: bool,
+        next_phase: TrackPhase,
+        view: ActiveWorkspaceView,
+    },
+    CurriculumMapped {
+        topic_id: TopicId,
+        subskill_ids: Vec<SubskillId>,
+        initial_frontier: Vec<SubskillId>,
+        diagnostic_target_turns: u8,
+        active_subskill: SubskillId,
+        view: ActiveWorkspaceView,
+    },
+    DiagnosticTurnRecorded {
+        turn: TurnNumber,
+        subskill_id: SubskillId,
+        completed_diagnostic_turns: u8,
+        estimates: BTreeMap<SubskillId, MasteryLevel>,
+        next_phase: TrackPhase,
+        view: ActiveWorkspaceView,
+    },
+    PlacementConfirmed {
+        focus_subskill: SubskillId,
+        overridden: bool,
+        next_phase: TrackPhase,
+        next_mode: TurnMode,
+        view: ActiveWorkspaceView,
+    },
+    LearnerSubmitted {
+        turn: TurnNumber,
+        subskill_id: Option<SubskillId>,
+        submission: UserSubmission,
+    },
+    TutorTurnCommitted {
+        turn: TurnNumber,
+        subskill_id: Option<SubskillId>,
+        output: Box<TutorTurnOutput>,
+        next_phase: TrackPhase,
+        next_stage: SessionStage,
+        next_mode: TurnMode,
+        failed_attempts: u8,
+        scaffolds_used_on_subskill: u8,
+        recent_hint_turn: Option<TurnNumber>,
+        view: ActiveWorkspaceView,
+    },
+    DevilsAdvocateHeld {
+        subskill_id: SubskillId,
+        held_evidence: EvidenceRecord,
+        next_mode: TurnMode,
+    },
+    DevilsAdvocateResolved {
+        subskill_id: SubskillId,
+        passed: bool,
+        failed_attempts: u8,
+        next_mode: TurnMode,
+    },
+    MasteryUpdated {
+        subskill_id: SubskillId,
+        before_level: MasteryLevel,
+        after_level: MasteryLevel,
+        evidence_added: Option<EvidenceRecord>,
+        evidence_cleared: bool,
+    },
+    ProgressViewed {
+        view: ActiveWorkspaceView,
+    },
+    ReturnedToStudy {
+        view: ActiveWorkspaceView,
+    },
+    DifficultyChanged {
+        difficulty: DifficultyBias,
+    },
+    JustTellMeInvoked {
+        subskill_id: SubskillId,
+        next_mode: TurnMode,
+    },
+    SessionPaused {
+        view: ActiveWorkspaceView,
+    },
+    SessionResumed {
+        view: ActiveWorkspaceView,
+    },
+    FinalAssessmentQueued {
+        items: Vec<FinalExamItem>,
+        next_phase: TrackPhase,
+        view: ActiveWorkspaceView,
+    },
+    FinalAssessmentItemScored {
+        item_index: usize,
+        passed: bool,
+        missed_subskills: Vec<SubskillId>,
+    },
+    TrackCompleted {
+        debrief: DebriefSummary,
+        view: ActiveWorkspaceView,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    StartTrack {
+        session_id: SessionId,
+        topic_prompt: String,
+        target_level: MasteryLevel,
+        reveal_threshold: u8,
+        ambiguous_intent: bool,
+    },
+    ConfirmIntent {
+        mastery_track: bool,
+    },
+    ConfirmPlacement {
+        override_focus: Option<SubskillId>,
+    },
+    OverrideFocus {
+        subskill_id: SubskillId,
+    },
+    SubmitAnswer {
+        submission: UserSubmission,
+    },
+    ShowProgress,
+    ReturnToStudy,
+    SetDifficulty {
+        direction: DifficultyDirection,
+    },
+    JustTellMe,
+    PauseSession,
+    ResumeSession,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DifficultyDirection {
+    Harder,
+    Easier,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuntimeEvent {
+    CurriculumMapped {
+        curriculum: MappedCurriculum,
+    },
+    TutorTurnGenerated {
+        output: Box<TutorTurnOutput>,
+    },
+    TutorValidationFailed {
+        reason: String,
+        attempt: u8,
+    },
+    FinalExamGenerated {
+        plan: FinalExamPlan,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VaultMutation {
+    MergeCurriculum(MappedCurriculum),
+    ApplyMasteryUpdate {
+        session_id: SessionId,
+        seq: EventSeq,
+        subskill_id: SubskillId,
+        before_level: MasteryLevel,
+        after_level: MasteryLevel,
+        evidence_added: Option<EvidenceRecord>,
+        evidence_cleared: bool,
+    },
+    WriteSessionDebrief {
+        session_id: SessionId,
+        debrief: DebriefSummary,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Effect {
+    GenerateCurriculum {
+        topic_id: TopicId,
+        topic_prompt: String,
+        target_level: MasteryLevel,
+    },
+    InvokeTutorAgent {
+        topic_id: TopicId,
+        subskill_id: Option<SubskillId>,
+        phase: TrackPhase,
+        turn_mode: TurnMode,
+        difficulty: DifficultyBias,
+        failed_attempts: u8,
+        reveal_threshold: u8,
+        scaffolds_used: u8,
+        validation_feedback: Option<String>,
+        attempt: u8,
+    },
+    GenerateFinalExam {
+        topic_id: TopicId,
+        subskills: Vec<SubskillId>,
+    },
+    UpdateUiSurface {
+        view: ActiveWorkspaceView,
+    },
+    PersistVaultMutation {
+        mutation: VaultMutation,
+    },
+}

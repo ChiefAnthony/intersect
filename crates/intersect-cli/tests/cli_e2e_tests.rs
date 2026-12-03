@@ -1,0 +1,328 @@
+use std::fs;
+use std::io::Write;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::{Arc, Mutex};
+
+use intersect_agents::MockLlmProvider;
+use intersect_cli::{RuntimeError, SessionRuntime};
+use intersect_domain::{
+    Command, ConfidencePct, MasteryLevel, SemanticSurface, TrackPhase, TurnMode, TutorTurnOutput,
+    UserSubmission,
+};
+use intersect_engine::{EngineError, SessionState};
+use intersect_memory::VaultStore;
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn bad_multi_question_json() -> String {
+    let bad_output = TutorTurnOutput {
+        verdict: None,
+        scaffold_markdown: None,
+        explanation_markdown: None,
+        question: "What is a term? And what is a quorum?".into(),
+        surface: SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown: "bad".into(),
+            scaffold_card: None,
+            explanation_card: None,
+            timer_seconds: None,
+            hint_locked: true,
+        },
+    };
+    serde_json::to_string(&bad_output).unwrap()
+}
+
+#[tokio::test]
+async fn runtime_retries_validation_failure_with_feedback_and_recovers() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+
+    let mock = MockLlmProvider::new();
+    let mut rt = SessionRuntime::start_track(
+        vault,
+        Box::new(mock),
+        "Raft Consensus".into(),
+        Some(MasteryLevel::INDEPENDENT),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rt.state().phase, TrackPhase::Diagnostic);
+
+    let sid = rt.session_id().clone();
+    rt.dispatch(Command::PauseSession).await.unwrap();
+    drop(rt);
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let retry_mock = MockLlmProvider::with_recorder(Arc::clone(&recorded));
+    retry_mock.push_response(bad_multi_question_json());
+    // Second call falls through to valid default MockLlmProvider response.
+
+    let vault2 = VaultStore::open(tmp.path()).unwrap();
+    let mut resumed = SessionRuntime::resume_session(vault2, Box::new(retry_mock), sid)
+        .await
+        .unwrap();
+    let view = resumed
+        .dispatch(Command::SubmitAnswer {
+            submission: UserSubmission::PromptAndReason {
+                reasoning_scratchpad: "monotonic counter".into(),
+                final_answer: "logical clock for elections".into(),
+                confidence_pct: ConfidencePct::new(80).unwrap(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.header.phase, TrackPhase::Diagnostic);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "expected initial attempt + 1 validation retry");
+    assert!(
+        reqs[1].dynamic_prompt.contains("VALIDATION_RETRY_FEEDBACK"),
+        "retry prompt must include structural validation feedback"
+    );
+}
+
+#[tokio::test]
+async fn runtime_exhausts_validation_retries_and_session_remains_replayable() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let mut rt = SessionRuntime::start_track(
+        vault,
+        Box::new(MockLlmProvider::new()),
+        "Raft Consensus".into(),
+        Some(MasteryLevel::INDEPENDENT),
+        false,
+    )
+    .await
+    .unwrap();
+    let sid = rt.session_id().clone();
+    rt.dispatch(Command::PauseSession).await.unwrap();
+    drop(rt);
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let failing_mock = MockLlmProvider::with_recorder(Arc::clone(&recorded));
+    for _ in 0..3 {
+        failing_mock.push_response(bad_multi_question_json());
+    }
+
+    let vault2 = VaultStore::open(tmp.path()).unwrap();
+    let mut resumed = SessionRuntime::resume_session(vault2, Box::new(failing_mock), sid.clone())
+        .await
+        .unwrap();
+    let err = resumed
+        .dispatch(Command::SubmitAnswer {
+            submission: UserSubmission::PromptAndReason {
+                reasoning_scratchpad: "attempt".into(),
+                final_answer: "answer".into(),
+                confidence_pct: ConfidencePct::new(75).unwrap(),
+            },
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RuntimeError::Engine(EngineError::ValidationRetriesExhausted { attempts: 2, .. })
+    ));
+    assert_eq!(recorded.lock().unwrap().len(), 3);
+    drop(resumed);
+
+    // Event log remains intact and replayable; resuming with a healthy provider finishes the pending turn.
+    let vault3 = VaultStore::open(tmp.path()).unwrap();
+    let events = vault3.load_session_events(&sid).unwrap();
+    let replayed = SessionState::replay(&events).unwrap();
+    assert!(replayed.pending_submission.is_some());
+
+    let recovered = SessionRuntime::resume_session(vault3, Box::new(MockLlmProvider::new()), sid)
+        .await
+        .unwrap();
+    assert!(recovered.state().pending_submission.is_none());
+    assert_eq!(recovered.state().diagnostic_completed_turns, 1);
+}
+
+#[tokio::test]
+async fn architect_failure_on_start_recovers_cleanly_on_resume() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+
+    // Fail all 3 architect attempts (initial + 2 bounded retries) with malformed JSON.
+    let failing_arch = MockLlmProvider::new();
+    failing_arch.push_response("not valid json");
+    failing_arch.push_response("still not json");
+    failing_arch.push_response("third failure");
+
+    let start_res = SessionRuntime::start_track(
+        vault,
+        Box::new(failing_arch),
+        "Raft Consensus".into(),
+        Some(MasteryLevel::INDEPENDENT),
+        false,
+    )
+    .await;
+    assert!(start_res.is_err());
+
+    // Session exists in CurriculumMapping and resumes cleanly with a working provider.
+    let vault2 = VaultStore::open(tmp.path()).unwrap();
+    let sid = SessionRuntime::find_latest_session(&vault2, None).unwrap();
+    let recovered = SessionRuntime::resume_session(vault2, Box::new(MockLlmProvider::new()), sid)
+        .await
+        .unwrap();
+    assert_eq!(recovered.state().phase, TrackPhase::Diagnostic);
+    assert_eq!(recovered.state().topic_subskills.len(), 4);
+}
+
+#[test]
+fn cli_json_mock_end_to_end_with_pause_sqlite_delete_resume_and_final_assessment() {
+    let tmp = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_intersect");
+
+    // Step 1: Start track, complete 4 diagnostic turns, confirm placement, check progress,
+    // trigger just_tell_me (locking ForcedRetest), then pause.
+    let mut cmds_phase1 = Vec::new();
+    for _ in 0..4 {
+        cmds_phase1.push(
+            serde_json::to_string(&Command::SubmitAnswer {
+                submission: UserSubmission::PromptAndReason {
+                    reasoning_scratchpad: "baseline".into(),
+                    final_answer: "idk".into(),
+                    confidence_pct: ConfidencePct::new(20).unwrap(),
+                },
+            })
+            .unwrap(),
+        );
+    }
+    cmds_phase1.push(
+        serde_json::to_string(&Command::ConfirmPlacement {
+            override_focus: None,
+        })
+        .unwrap(),
+    );
+    cmds_phase1.push(serde_json::to_string(&Command::ShowProgress).unwrap());
+    cmds_phase1.push(serde_json::to_string(&Command::ReturnToStudy).unwrap());
+    cmds_phase1.push(serde_json::to_string(&Command::JustTellMe).unwrap());
+    cmds_phase1.push(serde_json::to_string(&Command::PauseSession).unwrap());
+
+    let mut child = ProcessCommand::new(bin)
+        .args([
+            "--vault",
+            tmp.path().to_str().unwrap(),
+            "--mock",
+            "--json",
+            "start",
+            "Raft Consensus",
+            "--target",
+            "4",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for line in &cmds_phase1 {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "phase1 failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let frames: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let session_id = frames[0]["session_id"].as_str().unwrap().to_owned();
+    let last_frame = frames.last().unwrap();
+    assert_eq!(last_frame["view"]["header"]["paused"], true);
+    assert_eq!(
+        serde_json::from_value::<TurnMode>(last_frame["view"]["header"]["turn_mode"].clone())
+            .unwrap(),
+        TurnMode::ForcedRetest
+    );
+
+    // Step 2: Delete .intersect-index.sqlite while paused and resume!
+    let sqlite_path = tmp.path().join(".intersect-index.sqlite");
+    assert!(sqlite_path.exists());
+    fs::remove_file(&sqlite_path).unwrap();
+    assert!(!sqlite_path.exists());
+
+    // Submit enough confident correct answers to promote all 4 subskills to Level 4
+    // and pass all 5 Final Assessment items (4 individual + 1 integrative).
+    let mut cmds_phase2 = Vec::new();
+    for _ in 0..45 {
+        cmds_phase2.push(
+            serde_json::to_string(&Command::SubmitAnswer {
+                submission: UserSubmission::PromptAndReason {
+                    reasoning_scratchpad: "quorum invariant and term monotonicity".into(),
+                    final_answer: "consistent quorum commit rule".into(),
+                    confidence_pct: ConfidencePct::new(85).unwrap(),
+                },
+            })
+            .unwrap(),
+        );
+    }
+
+    let mut child2 = ProcessCommand::new(bin)
+        .args([
+            "--vault",
+            tmp.path().to_str().unwrap(),
+            "--mock",
+            "--json",
+            "resume",
+            &session_id,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child2.stdin.as_mut().unwrap();
+        for line in &cmds_phase2 {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+
+    let output2 = child2.wait_with_output().unwrap();
+    assert!(
+        output2.status.success(),
+        "phase2 failed: {}",
+        String::from_utf8_lossy(&output2.stderr)
+    );
+    assert!(sqlite_path.exists(), "SQLite index must be rebuilt on resume");
+
+    let stdout2 = String::from_utf8(output2.stdout).unwrap();
+    let frames2: Vec<Value> = stdout2
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // First frame after resume must still be in ForcedRetest!
+    assert_eq!(
+        serde_json::from_value::<TurnMode>(frames2[0]["view"]["header"]["turn_mode"].clone())
+            .unwrap(),
+        TurnMode::ForcedRetest
+    );
+
+    // Must reach FinalAssessment and finish at TrackPhase::Completed.
+    let saw_final_exam = frames2.iter().any(|f| {
+        serde_json::from_value::<TrackPhase>(f["view"]["header"]["phase"].clone()).ok()
+            == Some(TrackPhase::FinalAssessment)
+    });
+    assert!(saw_final_exam, "expected to pass through FinalAssessment");
+    let final_frame = frames2.last().unwrap();
+    assert_eq!(
+        serde_json::from_value::<TrackPhase>(final_frame["view"]["header"]["phase"].clone())
+            .unwrap(),
+        TrackPhase::Completed
+    );
+
+    // Verify human-readable session debrief Markdown was written to vault.
+    let debrief_md = tmp.path().join("sessions").join(format!("{session_id}.md"));
+    assert!(debrief_md.exists());
+}
