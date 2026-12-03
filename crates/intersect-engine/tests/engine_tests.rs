@@ -1105,6 +1105,19 @@ fn forced_retest_ignores_suspected_prereq_and_just_tell_me_clears_devils_advocat
     );
 }
 
+/// How the (fake) tutor answers the learner. The output is always structurally legitimate for the
+/// state it is delivered in (scaffold/explanation only where allowed, verdict only when a
+/// submission is pending), so any engine error on delivery is a real failure.
+#[derive(Debug, Clone)]
+struct ReplySpec {
+    verdict: VerdictKind,
+    check_kind: CheckKind,
+    weak_prereq: Option<usize>,
+    scaffold: bool,
+    explanation: bool,
+    question_variant: u8,
+}
+
 #[derive(Debug, Clone)]
 enum PropAction {
     ShowProgress,
@@ -1113,81 +1126,455 @@ enum PropAction {
     Easier,
     Pause,
     Resume,
-    SubmitCorrect(u8),
+    JustTellMe,
+    OverrideFocus(usize),
+    /// Always illegal once deep study has begun: exercises `InvalidPhaseForCommand`.
+    ConfirmPlacement,
+    Submit {
+        kind: u8,
+        confidence: u8,
+        /// `None` leaves the tutor turn owed so later steps hit `TutorTurnPending`.
+        reply: Option<ReplySpec>,
+    },
+    /// Delivers the owed tutor turn, if any.
+    Reply(ReplySpec),
+    ValidationFailed(u8),
+}
+
+fn reply_strategy() -> impl Strategy<Value = ReplySpec> {
+    (
+        prop_oneof![
+            5 => Just(VerdictKind::Correct),
+            1 => Just(VerdictKind::Partial),
+            1 => Just(VerdictKind::Vague),
+            3 => Just(VerdictKind::Incorrect),
+        ],
+        prop_oneof![
+            4 => Just(CheckKind::Prediction),
+            1 => Just(CheckKind::CausalExplanation),
+            1 => Just(CheckKind::EdgeCase),
+            1 => Just(CheckKind::TeachBack),
+        ],
+        prop::option::of(0usize..4),
+        any::<bool>(),
+        any::<bool>(),
+        0u8..8,
+    )
+        .prop_map(
+            |(verdict, check_kind, weak_prereq, scaffold, explanation, question_variant)| {
+                ReplySpec {
+                    verdict,
+                    check_kind,
+                    weak_prereq,
+                    scaffold,
+                    explanation,
+                    question_variant,
+                }
+            },
+        )
 }
 
 fn action_strategy() -> impl Strategy<Value = PropAction> {
+    let confidence = prop_oneof![3 => Just(85u8), 2 => 0u8..=49, 2 => 50u8..=100];
     prop_oneof![
-        Just(PropAction::ShowProgress),
-        Just(PropAction::ReturnToStudy),
-        Just(PropAction::Harder),
-        Just(PropAction::Easier),
-        Just(PropAction::Pause),
-        Just(PropAction::Resume),
-        (0u8..=100u8).prop_map(PropAction::SubmitCorrect),
+        1 => Just(PropAction::ShowProgress),
+        1 => Just(PropAction::ReturnToStudy),
+        1 => Just(PropAction::Harder),
+        1 => Just(PropAction::Easier),
+        1 => Just(PropAction::Pause),
+        2 => Just(PropAction::Resume),
+        1 => Just(PropAction::JustTellMe),
+        1 => (0usize..4).prop_map(PropAction::OverrideFocus),
+        1 => Just(PropAction::ConfirmPlacement),
+        10 => (0u8..4, confidence, prop::option::weighted(0.8, reply_strategy()))
+            .prop_map(|(kind, confidence, reply)| PropAction::Submit { kind, confidence, reply }),
+        4 => reply_strategy().prop_map(PropAction::Reply),
+        1 => (0..=MAX_VALIDATION_RETRIES).prop_map(PropAction::ValidationFailed),
     ]
 }
 
-proptest! {
-    #[test]
-    fn pure_replay_is_deterministic_even_if_dag_mutates_after_recording(
-        actions in prop::collection::vec(action_strategy(), 1..20)
-    ) {
-        let now = fixed_time();
-        let (mut state, mut dag, mut log) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
+fn varied_submission(kind: u8, confidence: u8) -> UserSubmission {
+    let confidence_pct = ConfidencePct::new(confidence).unwrap();
+    match kind {
+        0 => UserSubmission::PromptAndReason {
+            reasoning_scratchpad: "quorum intersection".into(),
+            final_answer: "committed entries survive elections".into(),
+            confidence_pct,
+        },
+        1 => UserSubmission::TeachBack {
+            structured_explanation: "a term is a logical clock".into(),
+            confidence_pct,
+        },
+        2 => UserSubmission::SandboxExercise {
+            submitted_artifact: "fn commit() {}".into(),
+            submit_final: true,
+            confidence_pct,
+        },
+        _ => UserSubmission::PromptAndReason {
+            reasoning_scratchpad: String::new(),
+            final_answer: "idk".into(),
+            confidence_pct,
+        },
+    }
+}
 
-        for action in actions {
-            let cmd = match action {
-                PropAction::ShowProgress => Command::ShowProgress,
-                PropAction::ReturnToStudy => Command::ReturnToStudy,
-                PropAction::Harder => Command::SetDifficulty { direction: DifficultyDirection::Harder },
-                PropAction::Easier => Command::SetDifficulty { direction: DifficultyDirection::Easier },
-                PropAction::Pause => Command::PauseSession,
-                PropAction::Resume => Command::ResumeSession,
-                PropAction::SubmitCorrect(conf) => {
-                    if state.paused || state.phase != TrackPhase::DeepStudySession {
-                        continue;
+fn exam_plan_for(state: &SessionState) -> FinalExamPlan {
+    let mut items: Vec<FinalExamItem> = state
+        .topic_subskills
+        .iter()
+        .map(|s| FinalExamItem {
+            target_subskills: vec![s.clone()],
+            prompt: format!("Without notes, explain {s}."),
+            integrative: false,
+        })
+        .collect();
+    items.push(FinalExamItem {
+        target_subskills: state.topic_subskills.clone(),
+        prompt: "Trace a failure that crosses every subskill.".into(),
+        integrative: true,
+    });
+    FinalExamPlan { items }
+}
+
+#[derive(Default)]
+struct Totals {
+    accepted: usize,
+    rejected: BTreeMap<&'static str, usize>,
+    not_applicable: usize,
+    events: BTreeMap<String, usize>,
+}
+
+/// Live session driven through the pure reducer, mirroring what `SessionRuntime` does: effects
+/// that mutate the vault are applied to the in-memory DAG, and an owed final exam is delivered.
+struct Harness {
+    state: SessionState,
+    dag: SkillDag,
+    log: Vec<EventEnvelope>,
+    accepted: usize,
+    rejected: BTreeMap<&'static str, usize>,
+    not_applicable: usize,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let (state, dag, log) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
+        Self {
+            state,
+            dag,
+            log,
+            accepted: 0,
+            rejected: BTreeMap::new(),
+            not_applicable: 0,
+        }
+    }
+
+    fn feed(&mut self, input: EngineInput) -> Result<(), EngineError> {
+        let out = reduce(Some(&self.state), &self.dag, input, fixed_time())?;
+        apply_mutations(&mut self.dag, &out.effects);
+        self.log.extend(out.events);
+        self.state = out.state;
+        if out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GenerateFinalExam { .. }))
+        {
+            let plan = exam_plan_for(&self.state);
+            let out = reduce(
+                Some(&self.state),
+                &self.dag,
+                EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
+                fixed_time(),
+            )
+            .expect("engine-requested final exam plan must be accepted");
+            self.log.extend(out.events);
+            self.state = out.state;
+        }
+        Ok(())
+    }
+
+    fn tutor_output(&self, spec: &ReplySpec) -> TutorTurnOutput {
+        let st = &self.state;
+        let deep = st.phase == TrackPhase::DeepStudySession;
+        let verdict = (st.pending_submission.is_some() && st.turn_mode != TurnMode::JustTellMe)
+            .then(|| AssessmentVerdict {
+                verdict: spec.verdict,
+                check_kind: spec.check_kind,
+                explanation_of_gap: None,
+                suspected_weak_prereq: spec
+                    .weak_prereq
+                    .and_then(|i| st.topic_subskills.get(i).cloned()),
+                detected_misconceptions: vec![],
+            });
+        let scaffold = (spec.scaffold
+            && deep
+            && st.turn_mode == TurnMode::MicroScaffold
+            && st.scaffolds_used_on_subskill == 0)
+            .then(|| "Foothold: focus on the single invariant.".to_owned());
+        let explanation = (spec.explanation
+            && deep
+            && (st.turn_mode == TurnMode::JustTellMe
+                || st.failed_attempts >= st.reveal_threshold))
+            .then(|| "Direct explanation of the invariant.".to_owned());
+        let question = format!(
+            "Variant {}: why does the invariant hold under failure?",
+            spec.question_variant
+        );
+        TutorTurnOutput {
+            verdict,
+            scaffold_markdown: scaffold.clone(),
+            explanation_markdown: explanation.clone(),
+            question: question.clone(),
+            surface: SemanticSurface::PromptAndReasonSurface {
+                prompt_markdown: question,
+                scaffold_card: scaffold,
+                explanation_card: explanation,
+                timer_seconds: None,
+                hint_locked: false,
+            },
+        }
+    }
+
+    fn deliver_reply(&mut self, spec: &ReplySpec) -> Result<(), String> {
+        let output = self.tutor_output(spec);
+        self.feed(EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(output),
+        }))
+        .map_err(|e| format!("legitimate tutor turn was rejected: {e}"))?;
+        self.accepted += 1;
+        Ok(())
+    }
+
+    /// Runs one command. Only the engine's documented rejections are tolerated, and each is
+    /// cross-checked against the state that should have caused it.
+    fn command(&mut self, cmd: Command) -> Result<bool, String> {
+        let before = self.state.clone();
+        let owed = before.pending_submission.is_some() || before.awaiting_tutor_turn;
+        let name = match &cmd {
+            Command::SubmitAnswer { .. } => "submit_answer",
+            Command::OverrideFocus { .. } => "override_focus",
+            Command::JustTellMe => "just_tell_me",
+            Command::ConfirmPlacement { .. } => "confirm_placement",
+            _ => "other",
+        };
+        match self.feed(EngineInput::Command(cmd)) {
+            Ok(()) => {
+                self.accepted += 1;
+                match name {
+                    "submit_answer" => {
+                        if before.paused || owed {
+                            return Err("submit accepted while paused or tutor owed".into());
+                        }
                     }
-                    Command::SubmitAnswer { submission: submission("answer", conf) }
+                    "override_focus" => {
+                        if owed || before.turn_mode == TurnMode::ForcedRetest {
+                            return Err("override_focus accepted while locked or owed".into());
+                        }
+                    }
+                    "just_tell_me" => {
+                        if before.paused {
+                            return Err("just_tell_me accepted while paused".into());
+                        }
+                    }
+                    "confirm_placement" => {
+                        return Err("confirm_placement accepted outside placement review".into());
+                    }
+                    _ => {}
                 }
-            };
+                Ok(true)
+            }
+            Err(EngineError::TutorTurnPending { .. }) => {
+                if !owed {
+                    return Err("TutorTurnPending although no tutor turn is owed".into());
+                }
+                *self.rejected.entry("tutor_turn_pending").or_default() += 1;
+                Ok(false)
+            }
+            Err(EngineError::SessionPaused) => {
+                if !before.paused {
+                    return Err("SessionPaused although session is not paused".into());
+                }
+                *self.rejected.entry("session_paused").or_default() += 1;
+                Ok(false)
+            }
+            Err(EngineError::ForcedRetestLocked) => {
+                if before.turn_mode != TurnMode::ForcedRetest {
+                    return Err("ForcedRetestLocked outside ForcedRetest".into());
+                }
+                *self.rejected.entry("forced_retest_locked").or_default() += 1;
+                Ok(false)
+            }
+            Err(EngineError::InvalidPhaseForCommand { phase, .. }) => {
+                if phase != before.phase {
+                    return Err("InvalidPhaseForCommand reports the wrong phase".into());
+                }
+                *self.rejected.entry("invalid_phase").or_default() += 1;
+                Ok(false)
+            }
+            Err(other) => Err(format!("unexpected engine error for `{name}`: {other}")),
+        }
+    }
 
-            if let Ok(out) = reduce(Some(&state), &dag, EngineInput::Command(cmd.clone()), now) {
-                log.extend(out.events);
-                state = out.state;
-
-                if matches!(cmd, Command::SubmitAnswer { .. }) {
-                    let tutor = reduce(
-                        Some(&state),
-                        &dag,
-                        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                            output: Box::new(TutorTurnOutput {
-                                verdict: Some(AssessmentVerdict {
-                                    verdict: VerdictKind::Correct,
-                                    check_kind: CheckKind::Prediction,
-                                    explanation_of_gap: None,
-                                    suspected_weak_prereq: None,
-                                    detected_misconceptions: vec![],
-                                }),
-                                scaffold_markdown: None,
-                                explanation_markdown: None,
-                                question: "Explain the next step.".into(),
-                                surface: prompt_surface("Explain the next step."),
-                            }),
-                        }),
-                        now,
-                    ).unwrap();
-                    apply_mutations(&mut dag, &tutor.effects);
-                    log.extend(tutor.events);
-                    state = tutor.state;
+    fn step(&mut self, action: &PropAction) -> Result<(), String> {
+        let subskill = |i: &usize, st: &SessionState| st.topic_subskills[*i % st.topic_subskills.len()].clone();
+        match action {
+            PropAction::ShowProgress => self.command(Command::ShowProgress).map(drop),
+            PropAction::ReturnToStudy => self.command(Command::ReturnToStudy).map(drop),
+            PropAction::Harder => self
+                .command(Command::SetDifficulty { direction: DifficultyDirection::Harder })
+                .map(drop),
+            PropAction::Easier => self
+                .command(Command::SetDifficulty { direction: DifficultyDirection::Easier })
+                .map(drop),
+            PropAction::Pause => self.command(Command::PauseSession).map(drop),
+            PropAction::Resume => self.command(Command::ResumeSession).map(drop),
+            PropAction::JustTellMe => self.command(Command::JustTellMe).map(drop),
+            PropAction::OverrideFocus(i) => {
+                let subskill_id = subskill(i, &self.state);
+                self.command(Command::OverrideFocus { subskill_id }).map(drop)
+            }
+            PropAction::ConfirmPlacement => self
+                .command(Command::ConfirmPlacement { override_focus: None })
+                .map(drop),
+            PropAction::Submit { kind, confidence, reply } => {
+                let accepted = self.command(Command::SubmitAnswer {
+                    submission: varied_submission(*kind, *confidence),
+                })?;
+                if let (true, Some(spec)) = (accepted, reply) {
+                    self.deliver_reply(spec)?;
+                }
+                Ok(())
+            }
+            PropAction::Reply(spec) => {
+                if self.state.awaiting_tutor_turn {
+                    self.deliver_reply(spec)
+                } else {
+                    self.not_applicable += 1;
+                    Ok(())
                 }
             }
+            PropAction::ValidationFailed(attempt) => {
+                let result = self.feed(EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
+                    reason: "two questions".into(),
+                    attempt: *attempt,
+                }));
+                match (result, *attempt >= MAX_VALIDATION_RETRIES) {
+                    (Ok(()), false) => self.accepted += 1,
+                    (Err(EngineError::ValidationRetriesExhausted { attempts, .. }), true)
+                        if attempts == *attempt =>
+                    {
+                        *self.rejected.entry("retries_exhausted").or_default() += 1;
+                    }
+                    (other, _) => {
+                        return Err(format!(
+                            "validation-failed attempt {attempt}: unexpected result {other:?}"
+                        ));
+                    }
+                }
+                Ok(())
+            }
         }
+    }
+}
 
-        // Replay takes zero DAG/config/provider arguments, so mutating DAG afterwards cannot change replay.
-        dag.subskills.clear();
-        let replayed = SessionState::replay(&log).unwrap();
-        prop_assert_eq!(replayed, state);
+const CASES: u32 = 64;
+/// Every case must accept at least one step, and the run as a whole must average this many
+/// (observed ~30 of ~42), so a generator the engine mostly rejects cannot pass vacuously. Single
+/// cases can legitimately be thin (e.g. paused from the first action).
+const MIN_ACCEPTED_PER_CASE: usize = 1;
+const MIN_ACCEPTED_AVG: usize = 15;
+
+#[test]
+fn replay_from_json_matches_live_state_for_mixed_command_and_runtime_sequences() {
+    let totals = std::sync::Mutex::new(Totals::default());
+    let config = ProptestConfig {
+        cases: CASES,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    let strategy = prop::collection::vec(action_strategy(), 25..60);
+
+    runner
+        .run(&strategy, |actions| {
+            let mut h = Harness::new();
+            let bootstrap_len = h.log.len();
+            for action in &actions {
+                if let Err(msg) = h.step(action) {
+                    return Err(TestCaseError::fail(format!("{msg} (after {action:?})")));
+                }
+            }
+            prop_assert!(
+                h.accepted >= MIN_ACCEPTED_PER_CASE,
+                "only {} accepted steps of {}",
+                h.accepted,
+                actions.len()
+            );
+            prop_assert!(h.log.len() > bootstrap_len);
+
+            // Replay from the JSON form on disk, not the in-memory events.
+            let json_lines: Vec<String> = h
+                .log
+                .iter()
+                .map(|e| serde_json::to_string(e).unwrap())
+                .collect();
+            let decoded: Vec<EventEnvelope> = json_lines
+                .iter()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            prop_assert_eq!(&decoded, &h.log);
+            let replayed = SessionState::replay(&decoded).map_err(|e| {
+                TestCaseError::fail(format!("replay of JSON log failed: {e}"))
+            })?;
+            prop_assert_eq!(replayed, h.state.clone());
+
+            let mut t = totals.lock().unwrap();
+            t.accepted += h.accepted;
+            t.not_applicable += h.not_applicable;
+            for (k, v) in &h.rejected {
+                *t.rejected.entry(k).or_default() += v;
+            }
+            for env in &h.log[bootstrap_len..] {
+                let ty = serde_json::to_value(&env.event).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                *t.events.entry(ty).or_default() += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let t = totals.lock().unwrap();
+    assert!(
+        t.accepted >= CASES as usize * MIN_ACCEPTED_AVG,
+        "only {} accepted steps across {CASES} cases",
+        t.accepted
+    );
+    for ty in [
+        "learner_submitted",
+        "tutor_turn_committed",
+        "mastery_updated",
+        "devils_advocate_held",
+        "difficulty_changed",
+        "session_paused",
+        "session_resumed",
+        "progress_viewed",
+        "returned_to_study",
+        "just_tell_me_invoked",
+        "placement_confirmed",
+    ] {
+        assert!(
+            t.events.get(ty).copied().unwrap_or(0) > 0,
+            "generator never produced `{ty}`; events: {:?}",
+            t.events
+        );
+    }
+    for reason in ["tutor_turn_pending", "session_paused", "invalid_phase"] {
+        assert!(
+            t.rejected.get(reason).copied().unwrap_or(0) > 0,
+            "generator never hit rejection `{reason}`: {:?}",
+            t.rejected
+        );
     }
 }
 
