@@ -31,6 +31,10 @@ pub enum EngineError {
     InvalidPhaseForCommand { command: &'static str, phase: TrackPhase },
     #[error("session is paused; resume before submitting answers")]
     SessionPaused,
+    #[error("command `{command}` is not allowed while a tutor turn is owed for the last submission")]
+    TutorTurnPending { command: &'static str },
+    #[error("focus is locked: complete the forced retest before changing focus")]
+    ForcedRetestLocked,
     #[error("subskill `{0}` not found in active topic")]
     UnknownSubskill(SubskillId),
     #[error("unsupported event schema version {0}")]
@@ -536,6 +540,14 @@ fn reduce_active(
                     phase: state.phase,
                 });
             }
+            if state.turn_mode == TurnMode::ForcedRetest {
+                return Err(EngineError::ForcedRetestLocked);
+            }
+            if state.pending_submission.is_some() {
+                return Err(EngineError::TutorTurnPending {
+                    command: "override_focus",
+                });
+            }
             let effective_dag = if state.phase == TrackPhase::PlacementReview {
                 emit_diagnostic_placement_updates(state, dag, &mut eb, &mut effects)
             } else {
@@ -597,6 +609,12 @@ fn reduce_active(
                 return Err(EngineError::InvalidPhaseForCommand {
                     command: "submit_answer",
                     phase: state.phase,
+                });
+            }
+
+            if state.pending_submission.is_some() {
+                return Err(EngineError::TutorTurnPending {
+                    command: "submit_answer",
                 });
             }
 
