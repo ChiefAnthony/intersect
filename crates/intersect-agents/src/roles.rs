@@ -1,13 +1,15 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
 
 use intersect_domain::{
-    BeliefRecord, FinalExamPlan, MappedCurriculum, MasteryLevel, SkillDag, SubskillId, TopicId,
-    TurnExchange, TutorTurnOutput,
+    BeliefId, BeliefRecord, BeliefStatus, DifficultyBias, FinalExamPlan, FlawSpotterArtifact,
+    MappedCurriculum, MasteryLevel, SkillDag, SubskillId, TopicId, TurnExchange, TutorTurnOutput,
 };
 
 use crate::prompt::{
-    TutorPromptParams, assemble_architect_prompt, assemble_final_exam_prompt,
-    assemble_tutor_prompt,
+    TutorPromptParams, assemble_architect_prompt, assemble_author_prompt_with_feedback,
+    assemble_extractor_prompt, assemble_final_exam_prompt, assemble_tutor_prompt,
 };
 use crate::provider::{AgentError, CompletionRequest, LlmProvider};
 
@@ -58,7 +60,9 @@ impl<'a> CurriculumArchitect<'a> {
             .await?;
         let cleaned = strip_json_fence(&resp.content);
         serde_json::from_str(cleaned).map_err(|e| {
-            AgentError::Parse(format!("invalid MappedCurriculum JSON: {e} (raw: {cleaned})"))
+            AgentError::Parse(format!(
+                "invalid MappedCurriculum JSON: {e} (raw: {cleaned})"
+            ))
         })
     }
 
@@ -118,7 +122,133 @@ impl<'a> LiveSocraticTutor<'a> {
             .await?;
         let cleaned = strip_json_fence(&resp.content);
         serde_json::from_str(cleaned).map_err(|e| {
-            AgentError::Parse(format!("invalid TutorTurnOutput JSON: {e} (raw: {cleaned})"))
+            AgentError::Parse(format!(
+                "invalid TutorTurnOutput JSON: {e} (raw: {cleaned})"
+            ))
+        })
+    }
+}
+
+/// A belief proposed by the extractor. The caller assigns the deterministic id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedBelief {
+    pub proposition: String,
+    pub reasoning_pattern: String,
+    pub status: BeliefStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BeliefExtraction {
+    #[serde(default)]
+    pub beliefs: Vec<ExtractedBelief>,
+    /// Ids of existing beliefs this answer resolves; unknown ids are dropped by the extractor.
+    #[serde(default)]
+    pub resolves: Vec<BeliefId>,
+}
+
+pub struct MemoryBeliefExtractor<'a> {
+    provider: &'a dyn LlmProvider,
+    model: String,
+}
+
+impl<'a> MemoryBeliefExtractor<'a> {
+    pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+        }
+    }
+
+    pub async fn extract(
+        &self,
+        subskill_id: &SubskillId,
+        question: &str,
+        scratchpad: &str,
+        final_answer: &str,
+        verdict_misconceptions: &[String],
+        existing_beliefs: &[BeliefRecord],
+    ) -> Result<BeliefExtraction, AgentError> {
+        let (static_system_prefix, dynamic_prompt) = assemble_extractor_prompt(
+            subskill_id,
+            question,
+            scratchpad,
+            final_answer,
+            verdict_misconceptions,
+            existing_beliefs,
+        );
+        let resp = self
+            .provider
+            .complete(&CompletionRequest {
+                model: self.model.clone(),
+                static_system_prefix,
+                dynamic_prompt,
+                max_tokens: 1024,
+            })
+            .await?;
+        let cleaned = strip_json_fence(&resp.content);
+        let mut extraction: BeliefExtraction = serde_json::from_str(cleaned).map_err(|e| {
+            AgentError::Parse(format!(
+                "invalid BeliefExtraction JSON: {e} (raw: {cleaned})"
+            ))
+        })?;
+        let known: BTreeSet<&BeliefId> = existing_beliefs.iter().map(|b| &b.id).collect();
+        extraction.resolves.retain(|id| known.contains(id));
+        extraction.resolves.dedup();
+        Ok(extraction)
+    }
+}
+
+pub struct ExerciseAuthor<'a> {
+    provider: &'a dyn LlmProvider,
+    model: String,
+}
+
+impl<'a> ExerciseAuthor<'a> {
+    pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+        }
+    }
+
+    /// Authors one artifact. Does not validate it; callers retry using [`intersect_domain::validate_flaw_artifact`].
+    pub async fn author_flaw_spotter(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+    ) -> Result<FlawSpotterArtifact, AgentError> {
+        self.author_flaw_spotter_with_feedback(dag, subskill_id, difficulty, None)
+            .await
+    }
+
+    pub async fn author_flaw_spotter_with_feedback(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+        validation_feedback: Option<&str>,
+    ) -> Result<FlawSpotterArtifact, AgentError> {
+        let (static_system_prefix, dynamic_prompt) = assemble_author_prompt_with_feedback(
+            dag,
+            subskill_id,
+            difficulty,
+            validation_feedback,
+        );
+        let resp = self
+            .provider
+            .complete(&CompletionRequest {
+                model: self.model.clone(),
+                static_system_prefix,
+                dynamic_prompt,
+                max_tokens: 2048,
+            })
+            .await?;
+        let cleaned = strip_json_fence(&resp.content);
+        serde_json::from_str(cleaned).map_err(|e| {
+            AgentError::Parse(format!(
+                "invalid FlawSpotterArtifact JSON: {e} (raw: {cleaned})"
+            ))
         })
     }
 }

@@ -1,13 +1,36 @@
 use std::fs;
 use std::path::PathBuf;
 
-use intersect_domain::{EventEnvelope, SessionId, Subskill, SubskillId, Topic};
+use chrono::{DateTime, SecondsFormat, Utc};
+use intersect_domain::{
+    BeliefId, BeliefRecord, CaptureId, CaptureItem, CaptureStatus, EventEnvelope, FsrsState,
+    SessionId, Subskill, SubskillId, Topic, TopicId,
+};
 use rusqlite::{Connection, params};
 use thiserror::Error;
 
 use crate::vault::{VaultError, VaultStore};
 
-const INDEX_SCHEMA_VERSION: i64 = 1;
+const INDEX_SCHEMA_VERSION: i64 = 2;
+
+fn due_text(fsrs: &FsrsState) -> Option<String> {
+    fsrs.due.map(|d| d.to_rfc3339_opts(SecondsFormat::Micros, true))
+}
+
+fn capture_status_text(status: &CaptureStatus) -> String {
+    match status {
+        CaptureStatus::Pending => "pending".to_owned(),
+        CaptureStatus::Mapped { topic_id } => format!("mapped:{topic_id}"),
+        CaptureStatus::Dismissed => "dismissed".to_owned(),
+    }
+}
+
+fn capture_fts_content(c: &CaptureItem) -> String {
+    match &c.source {
+        Some(src) => format!("{} {}", c.concept, src.path),
+        None => c.concept.clone(),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -26,6 +49,22 @@ pub struct FtsHit {
     pub title: String,
 }
 
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn is_busy_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Puts the index in WAL mode so the watcher's connection can read and write alongside the session's.
+fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    Ok(())
+}
+
 pub struct SqliteIndex {
     conn: Connection,
     path: PathBuf,
@@ -34,12 +73,15 @@ pub struct SqliteIndex {
 impl SqliteIndex {
     pub fn open_or_rebuild(vault: &VaultStore) -> Result<Self, IndexError> {
         let path = vault.index_path();
-        let mut idx = Self {
-            conn: Connection::open(&path)?,
-            path,
-        };
+        let conn = Connection::open(&path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let mut idx = Self { conn, path };
 
-        let version_ok = idx.read_schema_version().ok() == Some(INDEX_SCHEMA_VERSION);
+        let version_ok = match idx.read_schema_version() {
+            Ok(v) => v == INDEX_SCHEMA_VERSION,
+            Err(err) if is_busy_error(&err) => return Err(err.into()),
+            Err(_) => false,
+        };
         let stale = vault.take_index_stale();
         if !version_ok || stale {
             if !version_ok {
@@ -48,6 +90,7 @@ impl SqliteIndex {
             }
             idx.rebuild_from_vault(vault)?;
         }
+        configure_connection(&idx.conn)?;
         Ok(idx)
     }
 
@@ -69,6 +112,7 @@ impl SqliteIndex {
             }
         }
         self.conn = Connection::open(&self.path)?;
+        self.conn.busy_timeout(BUSY_TIMEOUT)?;
         Ok(())
     }
 
@@ -91,6 +135,7 @@ impl SqliteIndex {
         vault.reconcile_all_sessions()?;
         let dag = vault.load_dag()?;
         let beliefs = vault.load_beliefs()?;
+        let captures = vault.list_captures()?;
         let session_ids = vault.list_session_ids()?;
 
         let tx = self.conn.transaction()?;
@@ -100,6 +145,7 @@ impl SqliteIndex {
             DROP TABLE IF EXISTS topic_subskills;
             DROP TABLE IF EXISTS dag_edges;
             DROP TABLE IF EXISTS beliefs;
+            DROP TABLE IF EXISTS captures;
             DROP TABLE IF EXISTS session_events;
             DROP TABLE IF EXISTS subskills;
             DROP TABLE IF EXISTS topics;
@@ -123,6 +169,7 @@ impl SqliteIndex {
                 target_level INTEGER NOT NULL,
                 fsrs_stability REAL NOT NULL,
                 fsrs_difficulty REAL NOT NULL,
+                fsrs_due TEXT,
                 notes_markdown TEXT NOT NULL
             );
             CREATE TABLE topic_subskills (
@@ -143,6 +190,15 @@ impl SqliteIndex {
                 status TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE captures (
+                id TEXT PRIMARY KEY,
+                concept TEXT NOT NULL,
+                source_path TEXT,
+                source_line INTEGER,
+                captured_at TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            CREATE INDEX subskills_fsrs_due ON subskills (fsrs_due);
             CREATE TABLE session_events (
                 session_id TEXT NOT NULL,
                 seq INTEGER NOT NULL,
@@ -185,8 +241,8 @@ impl SqliteIndex {
 
         for sub in dag.subskills.values() {
             tx.execute(
-                "INSERT INTO subskills (id, title, mastery_level, target_level, fsrs_stability, fsrs_difficulty, notes_markdown)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO subskills (id, title, mastery_level, target_level, fsrs_stability, fsrs_difficulty, fsrs_due, notes_markdown)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     sub.id.as_str(),
                     sub.title,
@@ -194,6 +250,7 @@ impl SqliteIndex {
                     sub.target_level.as_u8() as i64,
                     sub.fsrs.stability,
                     sub.fsrs.difficulty,
+                    due_text(&sub.fsrs),
                     sub.notes_markdown,
                 ],
             )?;
@@ -240,6 +297,10 @@ impl SqliteIndex {
                     belief.reasoning_pattern
                 ],
             )?;
+        }
+
+        for capture in &captures {
+            Self::write_capture(&tx, capture)?;
         }
 
         for sid in &session_ids {
@@ -373,8 +434,8 @@ impl SqliteIndex {
     pub fn upsert_subskill(&mut self, sub: &Subskill) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO subskills (id, title, mastery_level, target_level, fsrs_stability, fsrs_difficulty, notes_markdown)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR REPLACE INTO subskills (id, title, mastery_level, target_level, fsrs_stability, fsrs_difficulty, fsrs_due, notes_markdown)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 sub.id.as_str(),
                 sub.title,
@@ -382,6 +443,7 @@ impl SqliteIndex {
                 sub.target_level.as_u8() as i64,
                 sub.fsrs.stability,
                 sub.fsrs.difficulty,
+                due_text(&sub.fsrs),
                 sub.notes_markdown,
             ],
         )?;
@@ -420,6 +482,162 @@ impl SqliteIndex {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn upsert_belief(&mut self, belief: &BeliefRecord) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO beliefs (id, proposition, reasoning_pattern, status, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                belief.id.as_str(),
+                belief.proposition,
+                belief.reasoning_pattern,
+                format!("{:?}", belief.status),
+                belief.updated_at.to_rfc3339(),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'belief' AND id = ?1",
+            params![belief.id.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('belief', ?1, ?2, ?3)",
+            params![belief.id.as_str(), belief.proposition, belief.reasoning_pattern],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_belief(&mut self, id: &BeliefId) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM beliefs WHERE id = ?1", params![id.as_str()])?;
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'belief' AND id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_capture(tx: &rusqlite::Transaction<'_>, c: &CaptureItem) -> Result<(), IndexError> {
+        tx.execute(
+            "INSERT OR REPLACE INTO captures (id, concept, source_path, source_line, captured_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                c.id.as_str(),
+                c.concept,
+                c.source.as_ref().map(|s| s.path.as_str()),
+                c.source.as_ref().and_then(|s| s.line).map(i64::from),
+                c.captured_at.to_rfc3339(),
+                capture_status_text(&c.status),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'capture' AND id = ?1",
+            params![c.id.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('capture', ?1, ?2, ?3)",
+            params![c.id.as_str(), c.concept, capture_fts_content(c)],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_capture(&mut self, capture: &CaptureItem) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        Self::write_capture(&tx, capture)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_capture(&mut self, id: &CaptureId) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM captures WHERE id = ?1", params![id.as_str()])?;
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'capture' AND id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes the subskill row, its topic membership, all incident DAG edges
+    /// (both as dependent and as prerequisite), and its FTS entry.
+    pub fn delete_subskill(&mut self, id: &SubskillId) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM subskills WHERE id = ?1", params![id.as_str()])?;
+        tx.execute(
+            "DELETE FROM topic_subskills WHERE subskill_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM dag_edges WHERE dependent_id = ?1 OR prereq_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'subskill' AND id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_topic(&mut self, id: &TopicId) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM topics WHERE id = ?1", params![id.as_str()])?;
+        tx.execute(
+            "DELETE FROM topic_subskills WHERE topic_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'topic' AND id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Subskills whose FSRS due time is at or before `now`, earliest due first.
+    pub fn due_subskills(
+        &self,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<SubskillId>, IndexError> {
+        let now = now.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM subskills WHERE fsrs_due IS NOT NULL AND fsrs_due <= ?1
+             ORDER BY fsrs_due ASC, id ASC LIMIT ?2",
+        )?;
+        let ids = stmt
+            .query_map(params![now, limit as i64], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|s| SubskillId::new(s).ok())
+            .collect())
+    }
+
+    pub fn capture_count(&self) -> Result<usize, IndexError> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM captures", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    pub fn belief_count(&self) -> Result<usize, IndexError> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM beliefs", [], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// RFC3339 (microsecond, `Z`) due text for a subskill, `None` if absent or not scheduled.
+    pub fn subskill_due(&self, id: &SubskillId) -> Result<Option<String>, IndexError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT fsrs_due FROM subskills WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id.as_str()])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get::<_, Option<String>>(0)?),
+            None => Ok(None),
+        }
     }
 
     pub fn upsert_session_debrief(

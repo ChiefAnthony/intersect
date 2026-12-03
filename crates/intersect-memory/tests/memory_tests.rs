@@ -10,7 +10,7 @@ use intersect_domain::{
     SubskillId, TopicId, TrackPhase, TurnMode, TurnNumber, WorkspaceHeader,
 };
 use intersect_engine::SessionState;
-use intersect_memory::{SqliteIndex, VaultError, VaultStore};
+use intersect_memory::{ConflictKind, SqliteIndex, VaultError, VaultStore};
 use tempfile::TempDir;
 
 fn fixed_time() -> chrono::DateTime<Utc> {
@@ -236,6 +236,7 @@ fn crash_between_event_fsync_and_markdown_write_is_healed_on_vault_open() {
                 reveal_threshold: 2,
                 initial_prompt: "Topic A".into(),
                 ambiguous_intent: false,
+                scheduler: Default::default(),
                 view: starter_view("topic-a", false),
             },
         },
@@ -318,6 +319,7 @@ fn two_sessions_sharing_subskill_detect_conflict_without_undoing_newer_promotion
                         reveal_threshold: 2,
                         initial_prompt: "Topic 1".into(),
                         ambiguous_intent: false,
+                        scheduler: Default::default(),
                         view: starter_view("topic-1", false),
                     },
                 },
@@ -340,8 +342,13 @@ fn two_sessions_sharing_subskill_detect_conflict_without_undoing_newer_promotion
 
     let report = vault.reconcile_all_sessions().unwrap();
     assert_eq!(report.conflicts.len(), 1);
-    assert_eq!(report.conflicts[0].expected_before, MasteryLevel::GUIDED);
-    assert_eq!(report.conflicts[0].actual_level, MasteryLevel::INDEPENDENT);
+    assert_eq!(
+        report.conflicts[0].kind,
+        ConflictKind::Mastery {
+            expected_before: MasteryLevel::GUIDED,
+            actual_level: MasteryLevel::INDEPENDENT,
+        }
+    );
 
     // Session B's Level 4 promotion must remain untouched.
     sub = vault.load_subskill(&sub_id).unwrap();
@@ -373,6 +380,7 @@ fn torn_trailing_jsonl_line_recovers_seq_gaps_fail_and_lockfile_blocks_concurren
             reveal_threshold: 2,
             initial_prompt: "Topic 1".into(),
             ambiguous_intent: false,
+            scheduler: Default::default(),
             view: starter_view("topic-1", false),
         },
     };
@@ -486,6 +494,7 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
                 reveal_threshold: 2,
                 initial_prompt: "Raft".into(),
                 ambiguous_intent: false,
+                scheduler: Default::default(),
                 view: starter_view("raft", false),
             },
         },
