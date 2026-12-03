@@ -391,6 +391,15 @@ fn torn_trailing_jsonl_line_recovers_seq_gaps_fail_and_lockfile_blocks_concurren
     let loaded = vault.load_session_events(&sid).unwrap();
     assert_eq!(loaded.len(), 1);
 
+    // Loading is read-only; drop the torn bytes by hand, as a locked append would.
+    {
+        let path = vault.session_events_path(&sid);
+        let mut bytes = fs::read(&path).unwrap();
+        let torn_start = bytes.iter().rposition(|&b| b == b'\n').unwrap() + 1;
+        bytes.truncate(torn_start);
+        fs::write(&path, bytes).unwrap();
+    }
+
     // Introduce a sequence gap (seq 1 followed by seq 3) and verify hard failure.
     {
         let mut f = OpenOptions::new()
@@ -697,4 +706,124 @@ fn failed_non_contiguous_append_writes_nothing() {
     drop(lock);
 
     assert!(vault.load_session_events(&sid).unwrap().is_empty());
+}
+
+#[test]
+fn concurrent_sessions_on_one_shared_subskill_lose_no_updates() {
+    const THREADS: u32 = 8;
+    const ROUNDS: u32 = 40;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let seed = VaultStore::open(&root).unwrap();
+
+    for round in 0..ROUNDS {
+        let sub_id = SubskillId::new(format!("shared-{round}")).unwrap();
+        seed.save_subskill(&Subskill {
+            id: sub_id.clone(),
+            title: "Shared".into(),
+            topics: vec![TopicId::new("topic-1").unwrap()],
+            mastery_level: MasteryLevel::DEVELOPING,
+            target_level: MasteryLevel::INDEPENDENT,
+            prerequisites: vec![],
+            prerequisite_weights: BTreeMap::new(),
+            fsrs: FsrsState::default(),
+            evidence_at_current_level: Vec::new(),
+            last_applied_events: BTreeMap::new(),
+            notes_markdown: String::new(),
+        })
+        .unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS as usize));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let root = root.clone();
+                let sub_id = sub_id.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    // Each thread is its own "process": a private VaultStore handle.
+                    let vault = VaultStore::open_without_reconcile(&root).unwrap();
+                    let evidence = EvidenceRecord {
+                        level: MasteryLevel::DEVELOPING,
+                        turn: TurnNumber::new(t + 1),
+                        kind: CheckKind::Prediction,
+                        unprompted: true,
+                        confidence_pct: ConfidencePct::new(80).unwrap(),
+                        recorded_at: fixed_time(),
+                    };
+                    barrier.wait();
+                    vault
+                        .apply_mastery_update_idempotent(
+                            &SessionId::new(format!("sess-{t}")).unwrap(),
+                            EventSeq::new(1),
+                            &sub_id,
+                            MasteryLevel::DEVELOPING,
+                            MasteryLevel::DEVELOPING,
+                            Some(&evidence),
+                            false,
+                        )
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let sub = seed.load_subskill(&sub_id).unwrap();
+        assert_eq!(
+            sub.last_applied_events.len(),
+            THREADS as usize,
+            "round {round}: lost last_applied_events entries: {:?}",
+            sub.last_applied_events
+        );
+        assert_eq!(
+            sub.evidence_at_current_level.len(),
+            THREADS as usize,
+            "round {round}: lost evidence"
+        );
+    }
+}
+
+#[test]
+fn lock_free_load_never_modifies_a_torn_log_and_locked_append_repairs_it() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let sid = SessionId::new("sess-torn-reader").unwrap();
+
+    let lock = vault.acquire_session_lock(&sid).unwrap();
+    vault
+        .append_events(&lock, &[difficulty_env(1), difficulty_env(2)])
+        .unwrap();
+
+    // Another process is mid-append: half a line is on disk.
+    let path = vault.session_events_path(&sid);
+    {
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"schema_version\":1,\"seq\":3,\"partial").unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+
+    // A lock-free reader sees the valid prefix and must not touch the writer's bytes.
+    let loaded = vault.load_session_events(&sid).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "lock-free load modified the event log"
+    );
+
+    // The lock holder repairs the torn tail before appending.
+    vault.append_events(&lock, &[difficulty_env(3)]).unwrap();
+    drop(lock);
+
+    let seqs: Vec<u64> = vault
+        .load_session_events(&sid)
+        .unwrap()
+        .iter()
+        .map(|e| e.seq.as_u64())
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("partial"));
+    assert!(raw.ends_with('\n'));
 }
