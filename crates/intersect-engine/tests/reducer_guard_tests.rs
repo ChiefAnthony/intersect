@@ -131,9 +131,8 @@ fn tutor(state: &SessionState, dag: &SkillDag, out: TutorTurnOutput) -> SessionS
     )
 }
 
-/// Start -> map -> diagnostic -> confirm placement -> opening deep-study question answered,
-/// leaving the session idle in DeepStudySession (no tutor turn owed).
-fn bootstrap_deep_study() -> (SessionState, SkillDag) {
+/// Start -> map -> diagnostic -> confirm placement, leaving the opening deep-study tutor turn owed.
+fn bootstrap_placement_confirmed() -> (SessionState, SkillDag) {
     let now = fixed_time();
     let curr = sample_curriculum();
     let target = MasteryLevel::INDEPENDENT;
@@ -179,7 +178,13 @@ fn bootstrap_deep_study() -> (SessionState, SkillDag) {
             override_focus: None,
         }),
     );
-    // Opening deep-study question.
+    (state, dag)
+}
+
+/// Placement confirmed and the opening deep-study question shown, leaving the session idle in
+/// DeepStudySession (no tutor turn owed).
+fn bootstrap_deep_study() -> (SessionState, SkillDag) {
+    let (mut state, dag) = bootstrap_placement_confirmed();
     state = tutor(&state, &dag, tutor_output(None, "Why does a candidate bump its term?"));
     assert_eq!(state.phase, TrackPhase::DeepStudySession);
     assert!(!state.awaiting_tutor_turn);
@@ -312,6 +317,35 @@ fn submit_while_tutor_turn_owed_is_rejected() {
         fixed_time(),
     );
     assert!(second.is_err(), "second submit must be rejected, got {second:?}");
+}
+
+#[test]
+fn submit_before_opening_tutor_question_is_rejected() {
+    let (state, dag) = bootstrap_placement_confirmed();
+    assert!(state.awaiting_tutor_turn);
+    let res = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Command(Command::SubmitAnswer {
+            submission: submission("answer to an unseen question", 50),
+        }),
+        fixed_time(),
+    );
+    assert!(res.is_err(), "submit before the opening question must be rejected, got {res:?}");
+}
+
+#[test]
+fn override_focus_before_opening_tutor_question_is_rejected() {
+    let (state, dag) = bootstrap_placement_confirmed();
+    let res = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Command(Command::OverrideFocus {
+            subskill_id: sub("safety-commit-rule"),
+        }),
+        fixed_time(),
+    );
+    assert!(res.is_err(), "override before the opening question must be rejected, got {res:?}");
 }
 
 // ---------- Bug 3: OverrideFocus must not escape ForcedRetest or a pending turn ----------

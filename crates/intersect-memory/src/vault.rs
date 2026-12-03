@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fs4::fs_std::FileExt;
 use chrono::{DateTime, Utc};
@@ -44,6 +46,8 @@ pub enum VaultError {
     Json(#[from] serde_json::Error),
     #[error("missing YAML frontmatter in {0}")]
     MissingFrontmatter(PathBuf),
+    #[error("duplicate id `{id}` in {path}")]
+    DuplicateId { id: String, path: PathBuf },
     #[error("corrupt event log {path}: {reason}")]
     CorruptEventLog { path: PathBuf, reason: String },
     #[error("session `{0}` is locked by another process")]
@@ -52,6 +56,43 @@ pub enum VaultError {
     SubskillNotFound(SubskillId),
     #[error("belief `{0}` not found in vault")]
     BeliefNotFound(BeliefId),
+}
+
+/// A topic/subskill note that could not be parsed and was left out of the loaded DAG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedNote {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DagLoad {
+    pub dag: SkillDag,
+    pub skipped: Vec<SkippedNote>,
+}
+
+/// Turns a parse failure (bad frontmatter, YAML, or wikilink) into a recorded skip. I/O errors
+/// are real faults and still propagate.
+fn skip_if_unparseable<T>(
+    loaded: Result<T, VaultError>,
+    path: &Path,
+    skipped: &mut Vec<SkippedNote>,
+) -> Result<Option<T>, VaultError> {
+    match loaded {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            e @ (VaultError::MissingFrontmatter(_)
+            | VaultError::Yaml { .. }
+            | VaultError::Domain(_)),
+        ) => {
+            skipped.push(SkippedNote {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            });
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +129,19 @@ pub struct SessionLock {
 }
 
 impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
+/// Vault-wide write lock guarding read-modify-write of shared subskill and topic files.
+/// Lock order: a session lock may be held when taking this, never the reverse, and nothing
+/// holding it may take a session lock or re-take this lock.
+struct VaultWriteLock {
+    _file: File,
+}
+
+impl Drop for VaultWriteLock {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self._file);
     }
@@ -214,44 +268,82 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
         Uuid::new_v4()
     );
     let tmp_path = parent.join(tmp_name);
-    {
-        let mut f = File::create(&tmp_path).map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
-        f.write_all(bytes).map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
-        f.sync_all().map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
+    let result = write_temp_and_rename(&tmp_path, path, bytes);
+    if result.is_err() {
+        // Best effort: the temp file may not exist if creation itself failed.
+        let _ = fs::remove_file(&tmp_path);
+        return result;
     }
-    fs::rename(&tmp_path, path).map_err(|e| VaultError::Io {
-        path: path.to_path_buf(),
+    // The rename is only durable once the directory entry itself reaches disk.
+    sync_dir(parent)
+}
+
+fn write_temp_and_rename(tmp_path: &Path, path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let mut f = File::create(tmp_path).map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
         source: e,
     })?;
+    f.write_all(bytes).map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
+        source: e,
+    })?;
+    f.sync_all().map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
+        source: e,
+    })?;
+    drop(f);
+    fs::rename(tmp_path, path).map_err(|e| VaultError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })
+}
+
+/// Flushes a directory's entries (new files, renames) to disk. Directories cannot be opened for
+/// syncing on non-unix platforms, so this is a no-op there.
+fn sync_dir(dir: &Path) -> Result<(), VaultError> {
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| VaultError::Io {
+                path: dir.to_path_buf(),
+                source: e,
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
 #[derive(Debug, Clone)]
 pub struct VaultStore {
     root: PathBuf,
+    /// Set when reconcile at open changed vault state the SQLite index has not seen.
+    index_stale: Arc<AtomicBool>,
 }
 
 impl VaultStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
-        let store = Self { root: root.into() };
-        store.ensure_layout()?;
-        store.reconcile_all_sessions()?;
+        let store = Self::open_without_reconcile(root)?;
+        let report = store.reconcile_all_sessions()?;
+        if report.reapplied > 0 || !report.conflicts.is_empty() {
+            store.index_stale.store(true, Ordering::SeqCst);
+        }
         Ok(store)
     }
 
     pub fn open_without_reconcile(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
-        let store = Self { root: root.into() };
+        let store = Self {
+            root: root.into(),
+            index_stale: Arc::new(AtomicBool::new(false)),
+        };
         store.ensure_layout()?;
         Ok(store)
+    }
+
+    /// Returns whether reconcile at open changed vault state, clearing the flag.
+    pub fn take_index_stale(&self) -> bool {
+        self.index_stale.swap(false, Ordering::SeqCst)
     }
 
     pub fn root(&self) -> &Path {
@@ -313,6 +405,10 @@ impl VaultStore {
 
     pub fn session_debrief_path(&self, id: &SessionId) -> PathBuf {
         self.sessions_dir().join(format!("{}.md", id.as_str()))
+    }
+
+    pub fn vault_write_lock_path(&self) -> PathBuf {
+        self.root.join(".vault-write.lock")
     }
 
     pub fn session_lock_path(&self, id: &SessionId) -> PathBuf {
@@ -377,6 +473,23 @@ impl VaultStore {
         })
     }
 
+    fn acquire_vault_write_lock(&self) -> Result<VaultWriteLock, VaultError> {
+        let path = self.vault_write_lock_path();
+        let io_err = |e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_err)?;
+        FileExt::lock_exclusive(&file).map_err(io_err)?;
+        Ok(VaultWriteLock { _file: file })
+    }
+
     pub fn append_events(
         &self,
         lock: &SessionLock,
@@ -385,23 +498,17 @@ impl VaultStore {
         if envelopes.is_empty() {
             return Ok(());
         }
-        let existing = self.load_session_events(&lock.session_id)?;
+        let (existing, valid_len) = self.read_session_events(&lock.session_id)?;
         let mut expected_seq = existing
             .last()
             .map(|e| e.seq.next())
             .unwrap_or_else(|| EventSeq::new(1));
 
         let path = self.session_events_path(&lock.session_id);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
-        let mut writer = BufWriter::new(&file);
 
+        // Validate and serialize the whole batch before touching the file so a rejected batch
+        // persists nothing.
+        let mut buf = Vec::new();
         for env in envelopes {
             if env.seq != expected_seq {
                 return Err(VaultError::CorruptEventLog {
@@ -412,46 +519,70 @@ impl VaultStore {
                     ),
                 });
             }
-            let line = serde_json::to_string(env)?;
-            writeln!(writer, "{line}").map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
+            serde_json::to_writer(&mut buf, env)?;
+            buf.push(b'\n');
             expected_seq = expected_seq.next();
         }
-        writer.flush().map_err(|e| VaultError::Io {
+
+        let io_err = |e| VaultError::Io {
             path: path.clone(),
             source: e,
-        })?;
-        file.sync_all().map_err(|e| VaultError::Io {
-            path,
-            source: e,
-        })?;
+        };
+        let newly_created = !path.exists();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(io_err)?;
+        // Only the lock holder may repair a torn trailing line: lock-free readers never write.
+        if file.metadata().map_err(io_err)?.len() > valid_len as u64 {
+            file.set_len(valid_len as u64).map_err(io_err)?;
+            file.sync_all().map_err(io_err)?;
+        }
+        // A crash can leave the last line complete but without its '\n'; terminate it so the
+        // next event does not get glued onto it.
+        if !ends_with_newline_or_empty(&path)? {
+            buf.insert(0, b'\n');
+        }
+        file.write_all(&buf).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
+        if newly_created && let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
         Ok(())
     }
 
-    /// Loads session events. Tolerates and truncates a single torn trailing line after a crash;
-    /// fails hard on mid-file corruption or non-contiguous sequence numbers.
+    /// Loads session events. Read-only: a single torn trailing line (a crash, or a live writer
+    /// mid-append) is ignored but left on disk for the lock holder to repair in `append_events`.
+    /// Fails hard on mid-file corruption or non-contiguous sequence numbers.
     pub fn load_session_events(
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<EventEnvelope>, VaultError> {
+        Ok(self.read_session_events(session_id)?.0)
+    }
+
+    /// Returns the valid events plus the byte length of the valid prefix of the log.
+    fn read_session_events(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(Vec<EventEnvelope>, usize), VaultError> {
         let path = self.session_events_path(session_id);
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let bytes = fs::read(&path).map_err(|e| VaultError::Io {
             path: path.clone(),
             source: e,
         })?;
         if bytes.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
-        // Split by '\n' preserving byte offsets so a torn trailing line can be truncated cleanly.
+        // Split by '\n' preserving byte offsets so the valid prefix length is known exactly.
         let mut events = Vec::new();
         let mut offset = 0usize;
-        let mut truncate_to: Option<usize> = None;
+        let mut valid_len = bytes.len();
         let mut expected_seq = EventSeq::new(1);
 
         while offset < bytes.len() {
@@ -499,8 +630,8 @@ impl VaultStore {
                     events.push(env);
                 }
                 Err(_err) if is_last => {
-                    // Single torn trailing line from a crash mid-append: truncate safely.
-                    truncate_to = Some(line_start);
+                    // Single torn trailing line: not part of the valid prefix.
+                    valid_len = line_start;
                     break;
                 }
                 Err(err) => {
@@ -512,25 +643,7 @@ impl VaultStore {
             }
         }
 
-        if let Some(len) = truncate_to {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(|e| VaultError::Io {
-                    path: path.clone(),
-                    source: e,
-                })?;
-            file.set_len(len as u64).map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
-            file.sync_all().map_err(|e| VaultError::Io {
-                path,
-                source: e,
-            })?;
-        }
-
-        Ok(events)
+        Ok((events, valid_len))
     }
 
     pub fn list_session_ids(&self) -> Result<Vec<SessionId>, VaultError> {
@@ -671,8 +784,18 @@ impl VaultStore {
         atomic_write(&self.topic_path(&topic.id), doc.as_bytes())
     }
 
+    /// Loads the DAG, ignoring notes that fail to parse. Use `load_dag_report` to see which.
     pub fn load_dag(&self) -> Result<SkillDag, VaultError> {
+        Ok(self.load_dag_report()?.dag)
+    }
+
+    /// Loads the DAG, skipping topic/subskill notes that are not valid vault documents (for
+    /// example a plain Obsidian note without frontmatter) and reporting them in `skipped`.
+    /// I/O failures and duplicate ids still fail the load. A valid subskill whose prerequisite
+    /// was skipped (or is simply absent) keeps its dangling edge, as before.
+    pub fn load_dag_report(&self) -> Result<DagLoad, VaultError> {
         let mut dag = SkillDag::new();
+        let mut skipped = Vec::new();
 
         for entry in fs::read_dir(self.topics_dir()).map_err(|e| VaultError::Io {
             path: self.topics_dir(),
@@ -687,7 +810,16 @@ impl VaultStore {
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(id) = TopicId::new(stem)
             {
-                let topic = self.load_topic(&id)?;
+                let Some(topic) = skip_if_unparseable(self.load_topic(&id), &path, &mut skipped)?
+                else {
+                    continue;
+                };
+                if dag.topics.contains_key(&topic.id) {
+                    return Err(VaultError::DuplicateId {
+                        id: topic.id.to_string(),
+                        path,
+                    });
+                }
                 dag.topics.insert(topic.id.clone(), topic);
             }
         }
@@ -705,12 +837,21 @@ impl VaultStore {
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(id) = SubskillId::new(stem)
             {
-                let sub = self.load_subskill(&id)?;
+                let Some(sub) = skip_if_unparseable(self.load_subskill(&id), &path, &mut skipped)?
+                else {
+                    continue;
+                };
+                if dag.subskills.contains_key(&sub.id) {
+                    return Err(VaultError::DuplicateId {
+                        id: sub.id.to_string(),
+                        path,
+                    });
+                }
                 dag.subskills.insert(sub.id.clone(), sub);
             }
         }
 
-        Ok(dag)
+        Ok(DagLoad { dag, skipped })
     }
 
     /// Loads every belief in `beliefs/`. Reads both the single-belief files written by
@@ -882,6 +1023,9 @@ impl VaultStore {
             proposed_edges.insert(s.id.clone(), s.prerequisites.clone());
         }
 
+        // Held to the end of the function: every load-modify-save below must be one critical
+        // section. The helpers it calls (load_*/save_*) do not take the lock.
+        let _write_guard = self.acquire_vault_write_lock()?;
         let existing = self.load_dag()?;
         existing.validate_acyclic_union(&proposed_edges)?;
 
@@ -1010,6 +1154,7 @@ impl VaultStore {
         evidence_added: Option<&EvidenceRecord>,
         evidence_cleared: bool,
     ) -> Result<Option<ReconcileConflict>, VaultError> {
+        let _write_guard = self.acquire_vault_write_lock()?;
         if !self.subskill_path(subskill_id).exists() {
             return Err(VaultError::SubskillNotFound(subskill_id.clone()));
         }
@@ -1025,8 +1170,10 @@ impl VaultStore {
         }
 
         // Guard against overwriting another session's newer promotion or manual Obsidian edit.
+        // The event is consumed either way, so a stale event cannot be applied later if the
+        // subskill happens to return to `before_level`.
         if sub.mastery_level != before_level {
-            return Ok(Some(ReconcileConflict {
+            let conflict = ReconcileConflict {
                 session_id: session_id.clone(),
                 seq,
                 subskill_id: subskill_id.clone(),
@@ -1034,7 +1181,10 @@ impl VaultStore {
                     expected_before: before_level,
                     actual_level: sub.mastery_level,
                 },
-            }));
+            };
+            sub.last_applied_events.insert(session_id.clone(), seq);
+            self.save_subskill(&sub)?;
+            return Ok(Some(conflict));
         }
 
         sub.mastery_level = after_level;
@@ -1058,6 +1208,7 @@ impl VaultStore {
         before: &FsrsState,
         after: &FsrsState,
     ) -> Result<Option<ReconcileConflict>, VaultError> {
+        let _write_guard = self.acquire_vault_write_lock()?;
         if !self.subskill_path(subskill_id).exists() {
             return Err(VaultError::SubskillNotFound(subskill_id.clone()));
         }
@@ -1069,8 +1220,9 @@ impl VaultStore {
         {
             return Ok(None);
         }
+        // Consume a conflicting event so it can never apply later, as mastery updates do.
         if sub.fsrs.last_reviewed != before.last_reviewed {
-            return Ok(Some(ReconcileConflict {
+            let conflict = ReconcileConflict {
                 session_id: session_id.clone(),
                 seq,
                 subskill_id: subskill_id.clone(),
@@ -1078,7 +1230,10 @@ impl VaultStore {
                     expected_last_reviewed: before.last_reviewed,
                     actual_last_reviewed: sub.fsrs.last_reviewed,
                 },
-            }));
+            };
+            sub.last_applied_events.insert(session_id.clone(), seq);
+            self.save_subskill(&sub)?;
+            return Ok(Some(conflict));
         }
         sub.fsrs = after.clone();
         sub.last_applied_events.insert(session_id.clone(), seq);
@@ -1166,4 +1321,19 @@ impl VaultStore {
         }
         Ok(report)
     }
+}
+
+fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {
+    let io_err = |e| VaultError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    };
+    let mut file = File::open(path).map_err(io_err)?;
+    if file.metadata().map_err(io_err)?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1)).map_err(io_err)?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last).map_err(io_err)?;
+    Ok(last[0] == b'\n')
 }
