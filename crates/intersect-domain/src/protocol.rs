@@ -222,6 +222,11 @@ pub enum DomainEvent {
         debrief: DebriefSummary,
         view: ActiveWorkspaceView,
     },
+    /// A queued review item was dropped because this session already updated its FSRS state
+    /// (FIRe credit or a prerequisite check), so asking it again would record nothing.
+    ReviewItemSkipped {
+        subskill_id: SubskillId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

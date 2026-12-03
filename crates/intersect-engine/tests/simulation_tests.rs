@@ -684,6 +684,10 @@ const SEEDS: [u64; 8] = [11, 22, 33, 44, 55, 66, 77, 88];
 struct Comparison {
     reduction: f64,
     retention_delta: f64,
+    /// Reduction in explicit reviews over every simulated day, study phase included.
+    all_days_reduction: f64,
+    /// Average re-asks of an item FIRe already refreshed that day, FIRe-on arm, all days.
+    reasks_on: f64,
 }
 
 /// Runs every seed with FIRe on and off, prints the table and the averages.
@@ -775,6 +779,8 @@ fn compare_fire(scenario: Scenario) -> Comparison {
     Comparison {
         reduction,
         retention_delta: r_on - r_off,
+        all_days_reduction: 1.0 - all_on / all_off,
+        reasks_on: avg(&on_runs, |r| r.reasks_all_days as f64),
     }
 }
 
@@ -806,10 +812,22 @@ fn fire_diagnostic_synchronized_study() {
         confidence: CONFIDENCE,
     });
     println!(
-        "synchronized study: reduction {:.1}%, retention delta {:+.2} pp",
+        "synchronized study: reduction {:.1}%, all-days reduction {:.1}%, retention delta {:+.2} pp",
         c.reduction * 100.0,
+        c.all_days_reduction * 100.0,
         c.retention_delta * 100.0
     );
+    // Regression for the queue-snapshot bug: before `ReviewItemSkipped`, the FIRe-on arm re-asked
+    // ~6 refreshed items per run and every answer was discarded by the one-review-per-day rule.
+    assert_eq!(c.reasks_on, 0.0, "review re-asked items FIRe already refreshed");
+    // When everything comes due together, FIRe's saving lands in the first week, before the
+    // 8-week window opens, so the bar applies to total load. Retention must not pay for it.
+    assert!(
+        c.all_days_reduction >= 0.20,
+        "FIRe all-days reduction {:.1}% is below 20%",
+        c.all_days_reduction * 100.0
+    );
+    assert!(c.retention_delta >= -0.02);
 }
 
 /// Diagnostic: the headline schedule with answers at confidence 70, so a recalled item is rated

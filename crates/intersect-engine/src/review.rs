@@ -11,7 +11,7 @@
 //! opening question about it, so the tutor never writes a question for a target
 //! the engine has not chosen yet.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use chrono::{DateTime, Utc};
 use intersect_domain::{
@@ -68,6 +68,10 @@ pub struct ReviewSessionState {
     pub implicit_refreshes: Vec<SubskillId>,
     /// Misconceptions named by assessed verdicts, in first-seen order.
     pub misconceptions: Vec<String>,
+    /// Skills whose FSRS state this session already updated, explicitly or by FIRe.
+    pub fsrs_touched: BTreeSet<SubskillId>,
+    /// Queued items skipped because they were already in `fsrs_touched`.
+    pub skipped: Vec<SubskillId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +135,8 @@ impl ReviewSessionState {
             last_seq: first.seq,
             active_view: view.clone(),
             implicit_refreshes: Vec::new(),
+            fsrs_touched: BTreeSet::new(),
+            skipped: Vec::new(),
             misconceptions: Vec::new(),
         };
         for env in &events[1..] {
@@ -211,15 +217,25 @@ impl ReviewSessionState {
                 self.active_view = view.clone();
             }
             DomainEvent::FsrsUpdated {
-                subskill_id,
-                credit: ReviewCredit::Implicit { .. },
-                ..
+                subskill_id, credit, ..
             } => {
-                if !self.implicit_refreshes.contains(subskill_id) {
+                self.fsrs_touched.insert(subskill_id.clone());
+                if matches!(credit, ReviewCredit::Implicit { .. })
+                    && !self.implicit_refreshes.contains(subskill_id)
+                {
                     self.implicit_refreshes.push(subskill_id.clone());
                 }
             }
-            DomainEvent::FsrsUpdated { .. } | DomainEvent::MasteryUpdated { .. } => {
+            DomainEvent::ReviewItemSkipped { subskill_id } => {
+                if self.queue.front() != Some(subskill_id) {
+                    return Err(EngineError::Replay(format!(
+                        "skipped `{subskill_id}` is not the next queued item"
+                    )));
+                }
+                self.queue.pop_front();
+                self.skipped.push(subskill_id.clone());
+            }
+            DomainEvent::MasteryUpdated { .. } => {
                 // Durable state lives in the vault via the matching mutations.
             }
             DomainEvent::ReviewItemScored {
@@ -488,6 +504,18 @@ fn tutor_effect(
         stage: SessionStage::ColdRecall,
         synthesis_targets: Vec::new(),
     })
+}
+
+/// The next queued item worth asking. Items this session already updated are skipped with an
+/// event: the one-review-per-day rule would discard a second answer, and FIRe has refreshed them.
+fn next_queued(em: &mut Emitter) -> Result<Option<SubskillId>, EngineError> {
+    while let Some(front) = em.state.queue.front().cloned() {
+        if !em.state.fsrs_touched.contains(&front) {
+            return Ok(Some(front));
+        }
+        em.emit(DomainEvent::ReviewItemSkipped { subskill_id: front })?;
+    }
+    Ok(None)
 }
 
 fn start_review(
@@ -760,7 +788,7 @@ fn handle_tutor_turn(
                 },
             });
         }
-        next_target = state.queue.front().map(|id| (id.clone(), TurnMode::Normal));
+        next_target = next_queued(em)?.map(|id| (id, TurnMode::Normal));
     } else {
         em.emit_fsrs(schedule_outcome(dag, &active, base, now, cfg))?;
         em.emit(DomainEvent::ReviewItemScored {
@@ -779,7 +807,7 @@ fn handle_tutor_turn(
         };
         next_target = match prereq {
             Some(p) => Some((p, TurnMode::PrereqCheck)),
-            None => state.queue.front().map(|id| (id.clone(), TurnMode::Normal)),
+            None => next_queued(em)?.map(|id| (id, TurnMode::Normal)),
         };
     }
 
