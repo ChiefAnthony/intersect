@@ -41,9 +41,17 @@ pub enum AgentError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "no model configured for endpoint `{0}`; set `[models]` in config.toml or pass --model"
+    )]
+    MissingModel(String),
     #[error("cli harness provider `{0}` is missing `harness` kind in config.toml")]
     MissingHarnessKind(String),
 }
+
+/// Used when the configured model is empty ("provider default").
+pub const DEFAULT_OPENCODE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionRequest {
@@ -96,8 +104,13 @@ impl AnthropicClient {
     }
 
     pub fn build_request_body(req: &CompletionRequest) -> Value {
+        let model = if req.model.trim().is_empty() {
+            DEFAULT_ANTHROPIC_MODEL
+        } else {
+            req.model.as_str()
+        };
         json!({
-            "model": req.model,
+            "model": model,
             "max_tokens": req.max_tokens,
             "system": [
                 {
@@ -199,6 +212,9 @@ impl LlmProvider for OpenAiCompatibleClient {
         req: &'a CompletionRequest,
     ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
         Box::pin(async move {
+            if req.model.trim().is_empty() {
+                return Err(AgentError::MissingModel(self.base_url.clone()));
+            }
             let body = Self::build_request_body(req);
             let resp = self
                 .http
@@ -277,10 +293,13 @@ impl CliHarnessClient {
                     "--format".into(),
                     "json".into(),
                 ];
-                if !req.model.trim().is_empty() {
-                    args.push("-m".into());
-                    args.push(req.model.clone());
-                }
+                let model = if req.model.trim().is_empty() {
+                    DEFAULT_OPENCODE_MODEL
+                } else {
+                    req.model.as_str()
+                };
+                args.push("-m".into());
+                args.push(model.to_owned());
                 args.push(combined);
                 args
             }
