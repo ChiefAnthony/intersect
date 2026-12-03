@@ -45,12 +45,51 @@ pub enum VaultError {
     Json(#[from] serde_json::Error),
     #[error("missing YAML frontmatter in {0}")]
     MissingFrontmatter(PathBuf),
+    #[error("duplicate id `{id}` in {path}")]
+    DuplicateId { id: String, path: PathBuf },
     #[error("corrupt event log {path}: {reason}")]
     CorruptEventLog { path: PathBuf, reason: String },
     #[error("session `{0}` is locked by another process")]
     SessionLocked(SessionId),
     #[error("subskill `{0}` not found in vault")]
     SubskillNotFound(SubskillId),
+}
+
+/// A topic/subskill note that could not be parsed and was left out of the loaded DAG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedNote {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DagLoad {
+    pub dag: SkillDag,
+    pub skipped: Vec<SkippedNote>,
+}
+
+/// Turns a parse failure (bad frontmatter, YAML, or wikilink) into a recorded skip. I/O errors
+/// are real faults and still propagate.
+fn skip_if_unparseable<T>(
+    loaded: Result<T, VaultError>,
+    path: &Path,
+    skipped: &mut Vec<SkippedNote>,
+) -> Result<Option<T>, VaultError> {
+    match loaded {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            e @ (VaultError::MissingFrontmatter(_)
+            | VaultError::Yaml { .. }
+            | VaultError::Domain(_)),
+        ) => {
+            skipped.push(SkippedNote {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            });
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,24 +218,50 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
         Uuid::new_v4()
     );
     let tmp_path = parent.join(tmp_name);
-    {
-        let mut f = File::create(&tmp_path).map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
-        f.write_all(bytes).map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
-        f.sync_all().map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
+    let result = write_temp_and_rename(&tmp_path, path, bytes);
+    if result.is_err() {
+        // Best effort: the temp file may not exist if creation itself failed.
+        let _ = fs::remove_file(&tmp_path);
+        return result;
     }
-    fs::rename(&tmp_path, path).map_err(|e| VaultError::Io {
-        path: path.to_path_buf(),
+    // The rename is only durable once the directory entry itself reaches disk.
+    sync_dir(parent)
+}
+
+fn write_temp_and_rename(tmp_path: &Path, path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let mut f = File::create(tmp_path).map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
         source: e,
     })?;
+    f.write_all(bytes).map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
+        source: e,
+    })?;
+    f.sync_all().map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
+        source: e,
+    })?;
+    drop(f);
+    fs::rename(tmp_path, path).map_err(|e| VaultError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })
+}
+
+/// Flushes a directory's entries (new files, renames) to disk. Directories cannot be opened for
+/// syncing on non-unix platforms, so this is a no-op there.
+fn sync_dir(dir: &Path) -> Result<(), VaultError> {
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| VaultError::Io {
+                path: dir.to_path_buf(),
+                source: e,
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
@@ -400,6 +465,7 @@ impl VaultStore {
             path: path.clone(),
             source: e,
         };
+        let newly_created = !path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -417,6 +483,9 @@ impl VaultStore {
         }
         file.write_all(&buf).map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
+        if newly_created && let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
         Ok(())
     }
 
@@ -652,8 +721,18 @@ impl VaultStore {
         atomic_write(&self.topic_path(&topic.id), doc.as_bytes())
     }
 
+    /// Loads the DAG, ignoring notes that fail to parse. Use `load_dag_report` to see which.
     pub fn load_dag(&self) -> Result<SkillDag, VaultError> {
+        Ok(self.load_dag_report()?.dag)
+    }
+
+    /// Loads the DAG, skipping topic/subskill notes that are not valid vault documents (for
+    /// example a plain Obsidian note without frontmatter) and reporting them in `skipped`.
+    /// I/O failures and duplicate ids still fail the load. A valid subskill whose prerequisite
+    /// was skipped (or is simply absent) keeps its dangling edge, as before.
+    pub fn load_dag_report(&self) -> Result<DagLoad, VaultError> {
         let mut dag = SkillDag::new();
+        let mut skipped = Vec::new();
 
         for entry in fs::read_dir(self.topics_dir()).map_err(|e| VaultError::Io {
             path: self.topics_dir(),
@@ -668,7 +747,16 @@ impl VaultStore {
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(id) = TopicId::new(stem)
             {
-                let topic = self.load_topic(&id)?;
+                let Some(topic) = skip_if_unparseable(self.load_topic(&id), &path, &mut skipped)?
+                else {
+                    continue;
+                };
+                if dag.topics.contains_key(&topic.id) {
+                    return Err(VaultError::DuplicateId {
+                        id: topic.id.to_string(),
+                        path,
+                    });
+                }
                 dag.topics.insert(topic.id.clone(), topic);
             }
         }
@@ -686,12 +774,21 @@ impl VaultStore {
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(id) = SubskillId::new(stem)
             {
-                let sub = self.load_subskill(&id)?;
+                let Some(sub) = skip_if_unparseable(self.load_subskill(&id), &path, &mut skipped)?
+                else {
+                    continue;
+                };
+                if dag.subskills.contains_key(&sub.id) {
+                    return Err(VaultError::DuplicateId {
+                        id: sub.id.to_string(),
+                        path,
+                    });
+                }
                 dag.subskills.insert(sub.id.clone(), sub);
             }
         }
 
-        Ok(dag)
+        Ok(DagLoad { dag, skipped })
     }
 
     pub fn load_beliefs(&self) -> Result<Vec<BeliefRecord>, VaultError> {
