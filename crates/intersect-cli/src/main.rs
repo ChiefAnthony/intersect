@@ -1,15 +1,22 @@
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 use intersect_agents::{LlmProvider, MockLlmProvider, ProviderRegistry};
-use intersect_cli::SessionRuntime;
+use intersect_cli::capture::{create_capture, parse_source};
+use intersect_cli::input::{DebriefChoice, parse_debrief_choice, parse_spans};
+use intersect_cli::render::render_view;
+use intersect_cli::{ReviewRuntime, RuntimeError, SessionRuntime};
 use intersect_domain::{
-    ActiveWorkspaceView, Command, ConfidencePct, DifficultyDirection, MasteryLevel,
-    SemanticSurface, SessionId, SubskillId, TopicId, TrackPhase, UserSubmission,
+    ActiveWorkspaceView, CaptureId, CaptureItem, Command, ConfidencePct, DifficultyDirection,
+    MasteryLevel, SemanticSurface, SessionId, SubskillId, TopicId, TrackPhase, UserSubmission,
 };
-use intersect_memory::{SqliteIndex, VaultStore};
+use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher, WatcherHandle};
 use serde_json::json;
+
+type BoxError = Box<dyn std::error::Error>;
 
 #[derive(Debug, Parser)]
 #[command(name = "intersect", about = "Local-first Socratic deep-study engine")]
@@ -42,18 +49,37 @@ struct Cli {
 enum Commands {
     /// Start a new mastery track on a topic
     Start {
-        topic: String,
+        /// Topic to study. Omit it when starting from a capture.
+        #[arg(required_unless_present = "capture", conflicts_with = "capture")]
+        topic: Option<String>,
         /// Target mastery level (4 = Independent, 5 = CanTeach)
         #[arg(long, default_value_t = 4)]
         target: u8,
         /// Trigger Intent Guard disambiguation before mapping curriculum
         #[arg(long)]
         ambiguous: bool,
+        /// Start from a pending capture: its concept becomes the topic, and the capture is
+        /// marked mapped once the track starts
+        #[arg(long)]
+        capture: Option<String>,
     },
     /// Start or resume a deep-study session for a topic
     Study { topic: Option<String> },
     /// Resume a paused or prior session by ID (defaults to latest)
     Resume { session_id: Option<String> },
+    /// Review everything due across the vault (up to 20 skills, 5 with --quick)
+    Review {
+        /// Cap the review at 5 skills
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Capture a concept to study later
+    Capture {
+        concept: String,
+        /// Where the concept came from, as `path` or `path:line`
+        #[arg(long)]
+        source: Option<String>,
+    },
     /// Vault maintenance commands
     Vault {
         #[command(subcommand)]
@@ -65,6 +91,8 @@ enum Commands {
 enum VaultAction {
     /// Rebuild .intersect-index.sqlite strictly from Markdown vault and .events.jsonl
     Rebuild,
+    /// Keep the SQLite index in sync with edits made in Obsidian, until Ctrl-C
+    Watch,
 }
 
 fn default_vault_path() -> PathBuf {
@@ -79,90 +107,102 @@ fn build_provider(
     vault: &VaultStore,
     provider_override: Option<&str>,
     use_mock: bool,
-) -> Result<Box<dyn LlmProvider>, Box<dyn std::error::Error>> {
+) -> Result<Arc<dyn LlmProvider>, BoxError> {
     if use_mock {
-        return Ok(Box::new(MockLlmProvider::new()));
+        return Ok(Arc::new(MockLlmProvider::new()));
     }
     let cfg = vault.load_config()?;
-    Ok(ProviderRegistry::build_client(&cfg, provider_override)?)
+    Ok(ProviderRegistry::build_shared_client(&cfg, provider_override)?)
 }
 
-fn print_json_frame(rt: &SessionRuntime) {
-    let frame = json!({
+/// What the input loops need from a running session, study or review.
+trait Driver {
+    fn session_id(&self) -> &SessionId;
+    fn view(&self) -> &ActiveWorkspaceView;
+    fn finished(&self) -> bool;
+    fn pending_captures(&self) -> Vec<CaptureItem>;
+    async fn dispatch(&mut self, cmd: Command) -> Result<(), RuntimeError>;
+    async fn retry(&mut self) -> Result<(), RuntimeError>;
+    /// A step is still owed by the tutor, so `retry` has something to do.
+    fn tutor_owed(&self) -> bool;
+}
+
+impl Driver for SessionRuntime {
+    fn session_id(&self) -> &SessionId {
+        SessionRuntime::session_id(self)
+    }
+    fn view(&self) -> &ActiveWorkspaceView {
+        self.active_view()
+    }
+    fn finished(&self) -> bool {
+        self.state().phase == TrackPhase::Completed
+    }
+    fn pending_captures(&self) -> Vec<CaptureItem> {
+        SessionRuntime::pending_captures(self).unwrap_or_default()
+    }
+    async fn dispatch(&mut self, cmd: Command) -> Result<(), RuntimeError> {
+        SessionRuntime::dispatch(self, cmd).await.map(|_| ())
+    }
+    async fn retry(&mut self) -> Result<(), RuntimeError> {
+        self.retry_pending().await
+    }
+    fn tutor_owed(&self) -> bool {
+        self.state().awaiting_tutor_turn || self.state().pending_submission.is_some()
+    }
+}
+
+impl Driver for ReviewRuntime {
+    fn session_id(&self) -> &SessionId {
+        ReviewRuntime::session_id(self)
+    }
+    fn view(&self) -> &ActiveWorkspaceView {
+        self.active_view()
+    }
+    fn finished(&self) -> bool {
+        self.is_complete()
+    }
+    fn pending_captures(&self) -> Vec<CaptureItem> {
+        ReviewRuntime::pending_captures(self).unwrap_or_default()
+    }
+    async fn dispatch(&mut self, cmd: Command) -> Result<(), RuntimeError> {
+        ReviewRuntime::dispatch(self, cmd).await.map(|_| ())
+    }
+    async fn retry(&mut self) -> Result<(), RuntimeError> {
+        self.retry_pending().await
+    }
+    fn tutor_owed(&self) -> bool {
+        self.state().awaiting_tutor_turn || self.state().pending_submission.is_some()
+    }
+}
+
+fn is_debrief(view: &ActiveWorkspaceView) -> bool {
+    matches!(view.surface, SemanticSurface::SessionDebriefSurface { .. })
+}
+
+fn print_json_frame(rt: &impl Driver) {
+    let mut frame = json!({
         "session_id": rt.session_id(),
-        "view": rt.active_view(),
+        "view": rt.view(),
     });
+    if is_debrief(rt.view()) {
+        frame["pending_captures"] = json!(rt.pending_captures());
+    }
     println!("{}", serde_json::to_string(&frame).unwrap());
     let _ = io::stdout().flush();
 }
 
-fn render_interactive_view(view: &ActiveWorkspaceView) {
-    let h = &view.header;
-    println!(
-        "\n====================================================================\n\
-         Topic: {} | Phase: {:?} | Focus: {} | Mode: {:?} | Difficulty: {:?}{}\n\
-         ====================================================================",
-        h.topic_id.as_ref().map(|t| t.as_str()).unwrap_or("-"),
-        h.phase,
-        h.visible_focus.as_ref().map(|s| s.as_str()).unwrap_or("-"),
-        h.turn_mode,
-        h.difficulty,
-        if h.paused { " [PAUSED]" } else { "" }
-    );
+fn print_json_error(err: &dyn std::fmt::Display) {
+    println!("{}", json!({ "error": err.to_string() }));
+    let _ = io::stdout().flush();
+}
 
-    match &view.surface {
-        SemanticSurface::PromptAndReasonSurface {
-            prompt_markdown,
-            scaffold_card,
-            explanation_card,
-            ..
-        } => {
-            if let Some(exp) = explanation_card {
-                println!("\n[Direct Explanation]\n{exp}");
-            }
-            if let Some(scaf) = scaffold_card {
-                println!("\n[Micro-Scaffold]\n{scaf}");
-            }
-            println!("\n[Prompt]\n{prompt_markdown}\n");
-        }
-        SemanticSurface::SkillMapSurface {
-            nodes,
-            proposed_focus,
-            placement_review,
-            ..
-        } => {
-            println!(
-                "\n[{}]",
-                if *placement_review {
-                    "Placement Review - Skill Map"
-                } else {
-                    "Knowledge Frontier & Progress"
-                }
-            );
-            for n in nodes {
-                println!(
-                    "  - {:<28} L{}/L{} {}",
-                    n.id.as_str(),
-                    n.mastery_level.as_u8(),
-                    n.target_level.as_u8(),
-                    if n.on_frontier { "[FRONTIER]" } else { "" }
-                );
-            }
-            if let Some(focus) = proposed_focus {
-                println!("Proposed starting focus: {focus}");
-            }
-            println!();
-        }
-        SemanticSurface::SessionDebriefSurface { debrief, .. } => {
-            println!("\n[Session Debrief]\n{}\n", debrief.summary_markdown);
-            for g in &debrief.frontier_gains {
-                println!("  * {g}");
-            }
-        }
-        other => {
-            println!("\n{}\n", serde_json::to_string_pretty(other).unwrap());
-        }
-    }
+fn render_interactive_view(rt: &impl Driver) {
+    let captures = if is_debrief(rt.view()) {
+        rt.pending_captures()
+    } else {
+        Vec::new()
+    };
+    println!("{}", render_view(rt.view(), &captures));
 }
 
 fn read_line(prompt: &str) -> io::Result<Option<String>> {
@@ -176,21 +216,37 @@ fn read_line(prompt: &str) -> io::Result<Option<String>> {
     Ok(Some(line.trim().to_owned()))
 }
 
+fn read_confidence() -> io::Result<Option<ConfidencePct>> {
+    let Some(raw) = read_line("Confidence (0-100) [70]: ")? else {
+        return Ok(None);
+    };
+    let value: u8 = if raw.is_empty() {
+        70
+    } else {
+        raw.parse().unwrap_or(70).min(100)
+    };
+    Ok(ConfidencePct::new(value).ok())
+}
+
 fn is_retry_request(line: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line)
         .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("retry"))
 }
 
 /// Printed after a failed step so the learner knows how to continue without restarting.
-fn report_step_error(err: &dyn std::fmt::Display, rt: &SessionRuntime) {
+fn report_step_error(err: &dyn std::fmt::Display, rt: &impl Driver) {
     eprintln!("Error: {err}");
-    if rt.state().awaiting_tutor_turn || rt.state().pending_submission.is_some() {
+    if rt.tutor_owed() {
         eprintln!("The tutor's reply is still owed. Type `retry` to try again.");
     }
 }
 
-async fn run_json_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std::error::Error>> {
+/// Newline-delimited JSON on stdin and stdout. Works for study and review sessions alike.
+async fn run_json_loop(rt: &mut impl Driver) -> Result<(), BoxError> {
     print_json_frame(rt);
+    if rt.finished() {
+        return Ok(());
+    }
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let line = line?;
@@ -201,46 +257,63 @@ async fn run_json_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std::error
         // `{"type":"retry"}` re-runs the step a failed LLM call left owed. It is a runtime
         // request, not a domain command, so it is handled before Command deserialization.
         if is_retry_request(trimmed) {
-            match rt.retry_pending().await {
+            match rt.retry().await {
                 Ok(()) => print_json_frame(rt),
-                Err(err) => {
-                    println!("{}", serde_json::to_string(&json!({ "error": err.to_string() }))?);
-                    let _ = io::stdout().flush();
-                }
+                Err(err) => print_json_error(&err),
             }
             continue;
         }
         let cmd: Command = match serde_json::from_str(trimmed) {
             Ok(c) => c,
             Err(err) => {
-                println!("{}", serde_json::to_string(&json!({ "error": err.to_string() }))?);
-                let _ = io::stdout().flush();
+                print_json_error(&err);
                 continue;
             }
         };
-        let is_pause = matches!(cmd, Command::PauseSession);
+        // Pausing and ending a block both park the session, so the loop stops after them.
+        let parks = matches!(cmd, Command::PauseSession | Command::EndBlock);
         match rt.dispatch(cmd).await {
-            Ok(_) => {
+            Ok(()) => {
                 print_json_frame(rt);
-                if is_pause || rt.state().phase == TrackPhase::Completed {
+                if parks || rt.finished() {
                     break;
                 }
             }
-            Err(err) => {
-                println!("{}", serde_json::to_string(&json!({ "error": err.to_string() }))?);
-                let _ = io::stdout().flush();
-            }
+            Err(err) => print_json_error(&err),
         }
     }
     Ok(())
 }
 
-async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std::error::Error>> {
+async fn dispatch_or_report(rt: &mut impl Driver, cmd: Command) -> bool {
+    match rt.dispatch(cmd).await {
+        Ok(()) => true,
+        Err(err) => {
+            report_step_error(&err, rt);
+            false
+        }
+    }
+}
+
+async fn pause_and_report(rt: &mut impl Driver) -> bool {
+    if !dispatch_or_report(rt, Command::PauseSession).await {
+        return false;
+    }
+    println!(
+        "Session paused. Resume with: intersect resume {}",
+        rt.session_id()
+    );
+    true
+}
+
+const COMMAND_HELP: &str = "Commands at any prompt: `show progress`, `return`, `harder`, `easier`, `just tell me`, `pause`, `retry` (re-run a failed tutor step), `quit`";
+
+async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), BoxError> {
     println!("Session ID: {}", rt.session_id());
-    println!("Commands at any prompt: `show progress`, `return`, `harder`, `easier`, `just tell me`, `pause`, `retry` (re-run a failed tutor step), `quit`");
+    println!("{COMMAND_HELP}");
 
     loop {
-        render_interactive_view(rt.active_view());
+        render_interactive_view(rt);
         if rt.state().phase == TrackPhase::Completed {
             break;
         }
@@ -281,14 +354,11 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                     report_step_error(&err, rt);
                 }
             }
-            _ => {
-                if matches!(
-                    rt.active_view().surface,
-                    SemanticSurface::SkillMapSurface {
-                        placement_review: false,
-                        ..
-                    }
-                ) {
+            _ => match rt.active_view().surface.clone() {
+                SemanticSurface::SkillMapSurface {
+                    placement_review: false,
+                    ..
+                } => {
                     let Some(input) = read_line(
                         "Type `return` (or Enter) to resume study, or a subskill slug to focus: ",
                     )?
@@ -296,133 +366,250 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                         break;
                     };
                     if input.is_empty() || input.eq_ignore_ascii_case("return") {
-                        if let Err(err) = rt.dispatch(Command::ReturnToStudy).await {
-                            report_step_error(&err, rt);
-                        }
+                        dispatch_or_report(rt, Command::ReturnToStudy).await;
                     } else if input.eq_ignore_ascii_case("pause") {
-                        if let Err(err) = rt.dispatch(Command::PauseSession).await {
-                            report_step_error(&err, rt);
-                            continue;
+                        if pause_and_report(rt).await {
+                            break;
                         }
-                        println!(
-                            "Session paused. Resume with: intersect resume {}",
-                            rt.session_id()
-                        );
-                        break;
                     } else {
                         match SubskillId::new(input) {
                             Ok(subskill_id) => {
-                                if let Err(err) =
-                                    rt.dispatch(Command::OverrideFocus { subskill_id }).await
-                                {
-                                    report_step_error(&err, rt);
-                                }
+                                dispatch_or_report(rt, Command::OverrideFocus { subskill_id })
+                                    .await;
                             }
                             Err(err) => eprintln!("Invalid subskill slug: {err}"),
                         }
                     }
-                    continue;
                 }
-
-                let Some(reasoning) = read_line("Reasoning scratchpad (or command): ")? else {
-                    break;
-                };
-                match reasoning.to_ascii_lowercase().as_str() {
-                    "quit" | "exit" => break,
-                    "pause" => {
-                        if let Err(err) = rt.dispatch(Command::PauseSession).await {
-                            report_step_error(&err, rt);
-                            continue;
+                SemanticSurface::SessionDebriefSurface {
+                    track_completed: false,
+                    ..
+                } => {
+                    let Some(input) = read_line(
+                        "Type `next` (or Enter) to start the next block, or `end` to stop here: ",
+                    )?
+                    else {
+                        break;
+                    };
+                    match parse_debrief_choice(&input) {
+                        Some(DebriefChoice::NextBlock) => {
+                            dispatch_or_report(rt, Command::StartNextBlock).await;
                         }
-                        println!(
-                            "Session paused. Resume with: intersect resume {}",
-                            rt.session_id()
-                        );
+                        Some(DebriefChoice::EndBlock) => {
+                            if dispatch_or_report(rt, Command::EndBlock).await {
+                                println!(
+                                    "Block ended. Resume with: intersect resume {}",
+                                    rt.session_id()
+                                );
+                                break;
+                            }
+                        }
+                        None => eprintln!("Type `next` or `end`."),
+                    }
+                }
+                SemanticSurface::FlawSpotterSurface { .. } => {
+                    if !flaw_spotter_step(rt).await? {
                         break;
                     }
-                    "retry" => {
-                        match rt.retry_pending().await {
-                            Ok(()) => {}
-                            Err(err) => report_step_error(&err, rt),
-                        }
-                        continue;
-                    }
-                    "show progress" => {
-                        if let Err(err) = rt.dispatch(Command::ShowProgress).await {
-                            report_step_error(&err, rt);
-                        }
-                        continue;
-                    }
-                    "return" => {
-                        if let Err(err) = rt.dispatch(Command::ReturnToStudy).await {
-                            report_step_error(&err, rt);
-                        }
-                        continue;
-                    }
-                    "harder" => {
-                        if let Err(err) = rt
-                            .dispatch(Command::SetDifficulty {
-                                direction: DifficultyDirection::Harder,
-                            })
-                            .await
-                        {
-                            report_step_error(&err, rt);
-                        }
-                        continue;
-                    }
-                    "easier" => {
-                        if let Err(err) = rt
-                            .dispatch(Command::SetDifficulty {
-                                direction: DifficultyDirection::Easier,
-                            })
-                            .await
-                        {
-                            report_step_error(&err, rt);
-                        }
-                        continue;
-                    }
-                    "just tell me" => {
-                        if let Err(err) = rt.dispatch(Command::JustTellMe).await {
-                            report_step_error(&err, rt);
-                        }
-                        continue;
-                    }
-                    _ => {}
                 }
-
-                let Some(final_answer) = read_line("Final answer: ")? else {
-                    break;
-                };
-                let Some(conf_raw) = read_line("Confidence (0-100) [70]: ")? else {
-                    break;
-                };
-                let conf_val: u8 = if conf_raw.is_empty() {
-                    70
-                } else {
-                    conf_raw.parse().unwrap_or(70).min(100)
-                };
-
-                if let Err(err) = rt
-                    .dispatch(Command::SubmitAnswer {
-                        submission: UserSubmission::PromptAndReason {
-                            reasoning_scratchpad: reasoning,
-                            final_answer,
-                            confidence_pct: ConfidencePct::new(conf_val)?,
-                        },
-                    })
-                    .await
-                {
-                    report_step_error(&err, rt);
+                _ => {
+                    if !prompt_step(rt).await? {
+                        break;
+                    }
                 }
-            }
+            },
         }
     }
 
     Ok(())
 }
 
+/// One FlawSpotter turn: the learner marks lines, explains the flaw, and states confidence.
+/// Returns false when the session should stop.
+async fn flaw_spotter_step(rt: &mut SessionRuntime) -> Result<bool, BoxError> {
+    let Some(raw) =
+        read_line("Flawed line(s), e.g. `3` or `3-4,7` (or a command such as `pause`): ")?
+    else {
+        return Ok(false);
+    };
+    if let Some(keep_going) = handle_command_word(rt, &raw).await {
+        return Ok(keep_going);
+    }
+    let selected_spans = match parse_spans(&raw) {
+        Ok(spans) => spans,
+        Err(err) => {
+            eprintln!("{err}");
+            return Ok(true);
+        }
+    };
+    let Some(explanation) = read_line("What is wrong, and why? ")? else {
+        return Ok(false);
+    };
+    let Some(confidence_pct) = read_confidence()? else {
+        return Ok(false);
+    };
+    dispatch_or_report(
+        rt,
+        Command::SubmitAnswer {
+            submission: UserSubmission::FlawSpotter {
+                selected_spans,
+                explanation,
+                confidence_pct,
+            },
+        },
+    )
+    .await;
+    Ok(true)
+}
+
+/// One prompt-and-reason turn. Returns false when the session should stop.
+async fn prompt_step(rt: &mut SessionRuntime) -> Result<bool, BoxError> {
+    let Some(reasoning) = read_line("Reasoning scratchpad (or command): ")? else {
+        return Ok(false);
+    };
+    if let Some(keep_going) = handle_command_word(rt, &reasoning).await {
+        return Ok(keep_going);
+    }
+    let Some(final_answer) = read_line("Final answer: ")? else {
+        return Ok(false);
+    };
+    let Some(confidence_pct) = read_confidence()? else {
+        return Ok(false);
+    };
+    dispatch_or_report(
+        rt,
+        Command::SubmitAnswer {
+            submission: UserSubmission::PromptAndReason {
+                reasoning_scratchpad: reasoning,
+                final_answer,
+                confidence_pct,
+            },
+        },
+    )
+    .await;
+    Ok(true)
+}
+
+/// Runs a slash-free command word typed at an answer prompt. `Some(keep_going)` when `input`
+/// was a command, `None` when it is an ordinary answer.
+async fn handle_command_word(rt: &mut SessionRuntime, input: &str) -> Option<bool> {
+    match input.to_ascii_lowercase().as_str() {
+        "quit" | "exit" => Some(false),
+        "pause" => Some(!pause_and_report(rt).await),
+        "retry" => {
+            if let Err(err) = rt.retry_pending().await {
+                report_step_error(&err, rt);
+            }
+            Some(true)
+        }
+        "show progress" => {
+            dispatch_or_report(rt, Command::ShowProgress).await;
+            Some(true)
+        }
+        "return" => {
+            dispatch_or_report(rt, Command::ReturnToStudy).await;
+            Some(true)
+        }
+        "harder" => {
+            dispatch_or_report(
+                rt,
+                Command::SetDifficulty {
+                    direction: DifficultyDirection::Harder,
+                },
+            )
+            .await;
+            Some(true)
+        }
+        "easier" => {
+            dispatch_or_report(
+                rt,
+                Command::SetDifficulty {
+                    direction: DifficultyDirection::Easier,
+                },
+            )
+            .await;
+            Some(true)
+        }
+        "just tell me" => {
+            dispatch_or_report(rt, Command::JustTellMe).await;
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+async fn run_review_interactive(rt: &mut ReviewRuntime) -> Result<(), BoxError> {
+    println!("Review session: {}", rt.session_id());
+    println!("Commands at any prompt: `retry` (re-run a failed tutor step), `pause`, `quit`");
+    loop {
+        render_interactive_view(rt);
+        if rt.is_complete() {
+            break;
+        }
+        let Some(reasoning) = read_line("Reasoning scratchpad (or command): ")? else {
+            break;
+        };
+        match reasoning.to_ascii_lowercase().as_str() {
+            "quit" | "exit" => break,
+            "pause" => {
+                // A review log is not resumable in M2; pausing records the stop and exits.
+                dispatch_or_report(rt, Command::PauseSession).await;
+                break;
+            }
+            "retry" => {
+                if let Err(err) = rt.retry_pending().await {
+                    report_step_error(&err, rt);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let Some(final_answer) = read_line("Final answer: ")? else {
+            break;
+        };
+        let Some(confidence_pct) = read_confidence()? else {
+            break;
+        };
+        dispatch_or_report(
+            rt,
+            Command::SubmitAnswer {
+                submission: UserSubmission::PromptAndReason {
+                    reasoning_scratchpad: reasoning,
+                    final_answer,
+                    confidence_pct,
+                },
+            },
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Keeps the SQLite index in step with Obsidian edits while an interactive session is open.
+fn spawn_background_watcher(vault_path: &Path) -> Option<WatcherHandle> {
+    match VaultWatcher::spawn(vault_path.to_path_buf()) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("intersect: vault watcher not started: {err}");
+            None
+        }
+    }
+}
+
+/// Runs the input loop for a study session, then drains the belief queue and releases the lock.
+async fn drive_study(mut rt: SessionRuntime, json: bool, vault_path: &Path) -> Result<(), BoxError> {
+    let result = if json {
+        run_json_loop(&mut rt).await
+    } else {
+        let _watcher = spawn_background_watcher(vault_path);
+        run_interactive_loop(&mut rt).await
+    };
+    rt.shutdown().await;
+    result
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), BoxError> {
     let cli = Cli::parse();
     let vault_path = cli.vault.unwrap_or_else(default_vault_path);
     let vault = VaultStore::open(&vault_path)?;
@@ -453,37 +640,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     idx.dag_edge_count()?
                 );
             }
-            return Ok(());
+        }
+        Commands::Vault {
+            action: VaultAction::Watch,
+        } => {
+            let mut watcher = VaultWatcher::spawn(vault_path.clone())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({ "status": "watching", "vault": vault.root().display().to_string() })
+                );
+            } else {
+                println!(
+                    "Watching {} for edits. Press Ctrl-C to stop.",
+                    vault.root().display()
+                );
+            }
+            io::stdout().flush()?;
+            tokio::signal::ctrl_c().await?;
+            watcher.stop();
+        }
+        Commands::Capture { concept, source } => {
+            let mut idx = SqliteIndex::open_or_rebuild(&vault)?;
+            let item = create_capture(
+                &vault,
+                &mut idx,
+                &concept,
+                source.as_deref().map(parse_source),
+                Utc::now(),
+            )?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "status": "captured",
+                        "id": item.id,
+                        "concept": item.concept,
+                    }))?
+                );
+            } else {
+                println!("Captured {}", item.id);
+            }
         }
         Commands::Start {
             topic,
             target,
             ambiguous,
+            capture,
         } => {
+            let capture_id = capture.map(CaptureId::new).transpose()?;
+            let topic_prompt = match (&capture_id, topic) {
+                (Some(id), _) => {
+                    vault
+                        .load_capture(id)
+                        .map_err(|_| format!("no capture `{id}` in this vault"))?
+                        .concept
+                }
+                (None, Some(topic)) => topic,
+                (None, None) => return Err("give a topic or --capture <id>".into()),
+            };
             let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
             let target_level = MasteryLevel::new(target)?;
             let mut rt = SessionRuntime::start_track_with_model(
                 vault,
                 provider,
-                topic,
+                topic_prompt,
                 Some(target_level),
                 ambiguous,
                 cli.model,
             )
             .await?;
-            if cli.json {
-                run_json_loop(&mut rt).await?;
-            } else {
-                run_interactive_loop(&mut rt).await?;
+            if let Some(id) = &capture_id {
+                rt.mark_capture_mapped(id)?;
             }
+            drive_study(rt, cli.json, &vault_path).await?;
         }
         Commands::Study { topic } => {
             let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
-            let filter = topic
-                .as_deref()
-                .map(TopicId::from_title)
-                .transpose()?;
-            let mut rt = match SessionRuntime::find_latest_session(&vault, filter.as_ref()) {
+            let filter = topic.as_deref().map(TopicId::from_title).transpose()?;
+            let rt = match SessionRuntime::find_latest_session(&vault, filter.as_ref()) {
                 Ok(sid) => {
                     SessionRuntime::resume_session_with_model(vault, provider, sid, cli.model)
                         .await?
@@ -491,21 +726,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => {
                     let topic_name = topic.unwrap_or_else(|| "General Study".into());
                     SessionRuntime::start_track_with_model(
-                        vault,
-                        provider,
-                        topic_name,
-                        None,
-                        false,
-                        cli.model,
+                        vault, provider, topic_name, None, false, cli.model,
                     )
                     .await?
                 }
             };
-            if cli.json {
-                run_json_loop(&mut rt).await?;
-            } else {
-                run_interactive_loop(&mut rt).await?;
-            }
+            drive_study(rt, cli.json, &vault_path).await?;
         }
         Commands::Resume { session_id } => {
             let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
@@ -513,13 +739,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(raw) => SessionId::new(raw)?,
                 None => SessionRuntime::find_latest_session(&vault, None)?,
             };
-            let mut rt =
+            let rt =
                 SessionRuntime::resume_session_with_model(vault, provider, sid, cli.model).await?;
-            if cli.json {
-                run_json_loop(&mut rt).await?;
+            drive_study(rt, cli.json, &vault_path).await?;
+        }
+        Commands::Review { quick } => {
+            let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
+            let mut rt = ReviewRuntime::start(vault, provider, quick, cli.model).await?;
+            let result = if cli.json {
+                run_json_loop(&mut rt).await
             } else {
-                run_interactive_loop(&mut rt).await?;
-            }
+                run_review_interactive(&mut rt).await
+            };
+            rt.shutdown().await;
+            result?;
         }
     }
 
