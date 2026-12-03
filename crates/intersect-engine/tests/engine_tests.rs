@@ -131,6 +131,16 @@ fn apply_mutations(dag: &mut SkillDag, effects: &[Effect]) {
                 sub.evidence_at_current_level.push(ev.clone());
             }
         }
+        if let Effect::PersistVaultMutation {
+            mutation:
+                intersect_domain::VaultMutation::ApplyFsrsUpdate {
+                    subskill_id, after, ..
+                },
+        } = eff
+            && let Some(sub) = dag.subskills.get_mut(subskill_id)
+        {
+            sub.fsrs = after.clone();
+        }
     }
 }
 
@@ -837,6 +847,12 @@ fn final_assessment_failure_demotes_only_missed_subskills() {
         dag.subskills[&SubskillId::new("terms-and-clocks").unwrap()].mastery_level,
         MasteryLevel::INDEPENDENT
     );
+    // Every exam answer is an unassisted recall of its targets, so each one is scheduled.
+    for id in &state.topic_subskills {
+        let fsrs = &dag.subskills[id].fsrs;
+        assert!(fsrs.stability > 0.0, "`{id}` was examined but never scheduled");
+        assert_eq!(fsrs.last_reviewed, Some(now));
+    }
 }
 
 #[test]
@@ -933,6 +949,7 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
             now,
         )
         .unwrap();
+        apply_mutations(&mut dag, &out.effects);
         state = out.state;
     }
 
@@ -963,6 +980,14 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
         state.active_subskill,
         Some(SubskillId::new("leader-election").unwrap())
     );
+
+    // Diagnostic answers that show memory seed FSRS, so a placed-out skill still enters review.
+    // An Incorrect answer leaves nothing to schedule.
+    let stability = |id: &str| dag.subskills[&SubskillId::new(id).unwrap()].fsrs.stability;
+    assert!(stability("terms-and-clocks") > 0.0, "placed-out root must be scheduled");
+    assert!(stability("leader-election") > 0.0, "partial recall must be scheduled");
+    assert_eq!(stability("log-replication"), 0.0);
+    assert_eq!(stability("safety-commit-rule"), 0.0);
 }
 
 #[test]

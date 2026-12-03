@@ -733,7 +733,7 @@ fn reduce_active(
                     handle_deep_study_turn(&mut cx, *output)?;
                 }
                 TrackPhase::FinalAssessment => {
-                    handle_final_assessment_turn(state, dag, *output, &mut eb, &mut effects)?;
+                    handle_final_assessment_turn(state, dag, *output, now, &mut eb, &mut effects)?;
                 }
                 _ => {
                     return Err(EngineError::InvalidPhaseForCommand {
@@ -1048,6 +1048,37 @@ fn belief_extraction_effect(state: &SessionState, output: &TutorTurnOutput) -> O
     })
 }
 
+/// Records one explicit FSRS review (and its FIRe fan-out) outside the deep-study pacer.
+/// Diagnostic and final-exam answers are unassisted recalls, so they must seed and refresh FSRS:
+/// otherwise a skill placed at or passed to target keeps stability 0 and never enters review.
+fn record_fsrs_review(
+    state: &SessionState,
+    dag: &SkillDag,
+    id: &SubskillId,
+    rating: FsrsRating,
+    now: DateTime<Utc>,
+    eb: &mut EventBuilder,
+    effects: &mut Vec<Effect>,
+) {
+    for update in schedule_outcome(dag, id, rating, now, &state.scheduler) {
+        let seq = eb.push(DomainEvent::FsrsUpdated {
+            subskill_id: update.subskill_id.clone(),
+            credit: update.credit.clone(),
+            before: update.before.clone(),
+            after: update.after.clone(),
+        });
+        effects.push(Effect::PersistVaultMutation {
+            mutation: VaultMutation::ApplyFsrsUpdate {
+                session_id: state.session_id.clone(),
+                seq,
+                subskill_id: update.subskill_id,
+                before: update.before,
+                after: update.after,
+            },
+        });
+    }
+}
+
 fn handle_diagnostic_turn(
     state: &SessionState,
     dag: &SkillDag,
@@ -1097,6 +1128,14 @@ fn handle_diagnostic_turn(
         _ => MasteryLevel::UNSEEN,
     };
     estimates.insert(sub_id.clone(), est);
+    // Only an answer that shows some memory seeds FSRS; an unknown skill has nothing to schedule.
+    if est > MasteryLevel::UNSEEN
+        && let (Some(verdict), Some(submission)) =
+            (output.verdict.as_ref(), state.pending_submission.as_ref())
+    {
+        let rating = rating_for(verdict.verdict, submission.confidence_pct(), true, false);
+        record_fsrs_review(state, dag, &sub_id, rating, now, eb, effects);
+    }
 
     let completed = state.diagnostic_completed_turns.saturating_add(1);
     let done = completed >= state.diagnostic_target_turns;
@@ -2179,6 +2218,7 @@ fn handle_final_assessment_turn(
     state: &SessionState,
     dag: &SkillDag,
     output: TutorTurnOutput,
+    now: DateTime<Utc>,
     eb: &mut EventBuilder,
     effects: &mut Vec<Effect>,
 ) -> Result<(), EngineError> {
@@ -2202,6 +2242,25 @@ fn handle_final_assessment_turn(
         passed,
         missed_subskills: missed.clone(),
     });
+    // Each exam item is an unassisted recall of every skill it targets.
+    if let (Some(verdict), Some(submission)) =
+        (output.verdict.as_ref(), state.pending_submission.as_ref())
+    {
+        let rating = rating_for(verdict.verdict, submission.confidence_pct(), true, false);
+        let mut work = dag.clone();
+        for target in &item.target_subskills {
+            let before = eb.events.len();
+            record_fsrs_review(state, &work, target, rating, now, eb, effects);
+            // Later targets in the same item must see the reviews just recorded.
+            for env in &eb.events[before..] {
+                if let DomainEvent::FsrsUpdated { subskill_id, after, .. } = &env.event
+                    && let Some(sub) = work.subskills.get_mut(subskill_id)
+                {
+                    sub.fsrs = after.clone();
+                }
+            }
+        }
+    }
 
     let mut all_missed = state.final_exam_missed.clone();
     for s in missed {
