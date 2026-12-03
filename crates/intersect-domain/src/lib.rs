@@ -25,5 +25,5 @@ pub use skill::{
 };
 pub use surface::{
     ActiveWorkspaceView, CodeSpan, DebriefSummary, FlawSpotterArtifact, SemanticSurface, SkillMapEdge, SkillMapNode,
-    TestSpec, UserSubmission, WorkspaceHeader,
+    TestSpec, UserSubmission, WorkspaceHeader, validate_flaw_artifact,
 };

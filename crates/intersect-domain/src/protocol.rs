@@ -233,6 +233,8 @@ pub enum Command {
         target_level: MasteryLevel,
         reveal_threshold: u8,
         ambiguous_intent: bool,
+        #[serde(default)]
+        scheduler: SchedulerConfig,
     },
     ConfirmIntent {
         mastery_track: bool,
@@ -331,6 +333,11 @@ pub enum Effect {
         subskill_id: Option<SubskillId>,
         phase: TrackPhase,
         turn_mode: TurnMode,
+        /// Pacer stage the turn belongs to.
+        stage: SessionStage,
+        /// The multi-skill item during `CompressedSynthesis`, lead skill first. Empty otherwise.
+        #[serde(default)]
+        synthesis_targets: Vec<SubskillId>,
         difficulty: DifficultyBias,
         failed_attempts: u8,
         reveal_threshold: u8,

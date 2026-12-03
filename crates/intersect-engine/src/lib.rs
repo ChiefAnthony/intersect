@@ -1,6 +1,7 @@
 pub mod fire;
 pub mod fsrs;
 pub mod mastery;
+pub mod pacer;
 pub mod reducer;
 pub mod review;
 pub mod scheduling;
@@ -9,7 +10,11 @@ pub mod validation;
 
 pub use fire::implicit_credit;
 pub use fsrs::{interval_days, next_state, retrievability};
-pub use mastery::{MasteryOutcome, demote_subskill, evaluate_mastery_step};
+pub use mastery::{
+    MasteryOutcome, demote_subskill, evaluate_mastery_step, evaluate_single_turn, is_unprompted,
+    within_hint_window,
+};
+pub use pacer::{TutorContext, tutor_context, tutor_effect};
 pub use reducer::{EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, reduce};
 pub use review::{
     PrereqCheck, ReviewItemResult, ReviewReduceOutput, ReviewSessionState, reduce_review,
@@ -21,4 +26,5 @@ pub use state::{
 };
 pub use validation::{
     ValidationError, validate_single_question, validate_suspected_prereq, validate_turn_fields,
+    validate_turn_fields_in_stage,
 };
