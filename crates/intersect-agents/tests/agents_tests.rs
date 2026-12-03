@@ -209,3 +209,25 @@ async fn openai_compatible_requires_a_model() {
     let err = client.complete(&req_with_model("")).await.unwrap_err();
     assert!(err.to_string().contains("no model configured"), "{err}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hung_harness_times_out_with_a_clear_error() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-harness");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 10\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let client = CliHarnessClient::new(HarnessKind::ClaudeCode, script.to_string_lossy())
+        .with_timeout(Duration::from_millis(200));
+    let started = Instant::now();
+    let err = client.complete(&req_with_model("")).await.unwrap_err();
+
+    assert!(started.elapsed() < Duration::from_secs(5), "did not time out promptly");
+    let msg = err.to_string();
+    assert!(msg.contains("timed out"), "{msg}");
+    assert!(msg.contains("fake-harness"), "{msg}");
+}
