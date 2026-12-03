@@ -39,7 +39,8 @@ impl SqliteIndex {
         let mut idx = Self { conn, path };
 
         let version_ok = existed && idx.read_schema_version().ok() == Some(INDEX_SCHEMA_VERSION);
-        if !version_ok {
+        let stale = vault.take_index_stale();
+        if !version_ok || stale {
             idx.rebuild_from_vault(vault)?;
         }
         Ok(idx)
