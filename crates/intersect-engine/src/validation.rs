@@ -244,6 +244,23 @@ pub fn validate_turn_fields_in_stage(
                 });
             }
         }
+        TrackPhase::Review => {
+            if has_scaffold {
+                return Err(ValidationError::ScaffoldNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    scaffolds_used,
+                });
+            }
+            if has_explanation && !submission_pending {
+                return Err(ValidationError::ExplanationNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    failed_attempts,
+                    reveal_threshold,
+                });
+            }
+        }
         _ => {}
     }
 
@@ -251,7 +268,10 @@ pub fn validate_turn_fields_in_stage(
         && turn_mode != TurnMode::JustTellMe
         && matches!(
             phase,
-            TrackPhase::Diagnostic | TrackPhase::DeepStudySession | TrackPhase::FinalAssessment
+            TrackPhase::Diagnostic
+                | TrackPhase::DeepStudySession
+                | TrackPhase::FinalAssessment
+                | TrackPhase::Review
         )
         && output.verdict.is_none()
     {
@@ -262,7 +282,8 @@ pub fn validate_turn_fields_in_stage(
     if matches!(
         phase,
         TrackPhase::Diagnostic | TrackPhase::DeepStudySession | TrackPhase::FinalAssessment
-    ) {
+    ) || (phase == TrackPhase::Review && !submission_pending)
+    {
         validate_single_question(&output.question)?;
     }
 

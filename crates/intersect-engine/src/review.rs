@@ -26,7 +26,9 @@ use crate::fsrs::retrievability;
 use crate::mastery::demote_subskill;
 use crate::reducer::{EngineError, EngineInput, MAX_VALIDATION_RETRIES};
 use crate::scheduling::{FsrsUpdate, nominate_weak_prereq, rating_for, schedule_outcome};
-use crate::validation::{ValidationError, validate_single_question, validate_suspected_prereq};
+use crate::validation::{
+    ValidationError, validate_suspected_prereq, validate_turn_fields_in_stage,
+};
 
 pub const QUICK_REVIEW_CAP: usize = 5;
 pub const FULL_REVIEW_CAP: usize = 20;
@@ -681,10 +683,6 @@ fn reduce_active(
     Ok(em.finish())
 }
 
-fn non_blank(s: Option<&str>) -> bool {
-    s.is_some_and(|s| !s.trim().is_empty())
-}
-
 fn handle_tutor_turn(
     state: &ReviewSessionState,
     dag: &SkillDag,
@@ -703,27 +701,18 @@ fn handle_tutor_turn(
         .cloned()
         .ok_or_else(|| EngineError::Replay("review has no active subskill".into()))?;
 
-    if non_blank(output.scaffold_markdown.as_deref()) {
-        return Err(ValidationError::ScaffoldNotAllowed {
-            phase: TrackPhase::Review,
-            mode: state.turn_mode,
-            scaffolds_used: 0,
-        }
-        .into());
-    }
+    validate_turn_fields_in_stage(
+        &mut output,
+        TrackPhase::Review,
+        SessionStage::ColdRecall,
+        state.turn_mode,
+        0,
+        REVIEW_REVEAL_THRESHOLD,
+        0,
+        state.pending_submission.is_some(),
+    )?;
 
     let Some(submission) = state.pending_submission.clone() else {
-        // Opening question: no verdict, no explanation, one question.
-        if non_blank(output.explanation_markdown.as_deref()) {
-            return Err(ValidationError::ExplanationNotAllowed {
-                phase: TrackPhase::Review,
-                mode: state.turn_mode,
-                failed_attempts: 0,
-                reveal_threshold: REVIEW_REVEAL_THRESHOLD,
-            }
-            .into());
-        }
-        validate_single_question(&output.question)?;
         output.verdict = None;
         let timer = match &output.surface {
             SemanticSurface::PromptAndReasonSurface { timer_seconds, .. } => *timer_seconds,
@@ -744,9 +733,6 @@ fn handle_tutor_turn(
     };
 
     // Graded turn.
-    if output.verdict.is_none() {
-        return Err(ValidationError::MissingVerdict.into());
-    }
     let in_prereq_check = state.prereq_check.is_some();
     if !in_prereq_check && let Some(verdict) = output.verdict.as_mut() {
         validate_suspected_prereq(verdict, dag, &active);
@@ -878,6 +864,7 @@ fn commit_turn(
         scaffolds_used_on_subskill: 0,
         recent_hint_turn: None,
         view,
+        awaiting_opener: false,
     })?;
     Ok(())
 }

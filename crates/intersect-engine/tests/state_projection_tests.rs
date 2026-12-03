@@ -164,7 +164,7 @@ fn block_replay_projects_pacer_surprise_repair_and_debrief() {
     // Check intermediate states by replaying prefixes.
     let after_start = SessionState::replay(&events[..2]).unwrap();
     assert_eq!(after_start.pacer.block, 1);
-    assert_eq!(after_start.pacer.stage, SessionStage::ColdRecall);
+    assert_eq!(after_start.stage, SessionStage::ColdRecall);
     assert_eq!(after_start.pacer.cold_recall_queue, [sub("terms"), sub("votes")]);
     assert_eq!(after_start.pacer.frontier_targets, [sub("leader-election")]);
     assert_eq!(after_start.phase, TrackPhase::DeepStudySession);
@@ -207,7 +207,6 @@ fn block_replay_projects_pacer_surprise_repair_and_debrief() {
     assert!(end.repair_stack.is_empty());
     assert_eq!(end.pacer.synthesis_queue, [vec![sub("leader-election"), sub("terms")]]);
     assert_eq!(end.stage, SessionStage::Debrief);
-    assert_eq!(end.pacer.stage, SessionStage::Debrief);
     assert_eq!(end.last_seq, EventSeq::new(9));
 }
 
