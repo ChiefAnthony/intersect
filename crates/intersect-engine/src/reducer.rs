@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use intersect_domain::{
-    ActiveWorkspaceView, AssessmentVerdict, CheckKind, Command, DebriefSummary, DifficultyDirection,
-    DomainError, DomainEvent, EVENT_SCHEMA_VERSION, Effect, EventEnvelope, EventSeq, EvidenceRecord,
-    FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface, SessionStage, SkillDag, SkillMapEdge,
-    SkillMapNode, Subskill, SubskillId, TopicId, TrackPhase, TurnMode, TurnNumber, TutorTurnOutput,
-    UserSubmission, VaultMutation, VerdictKind, WorkspaceHeader, validate_flaw_artifact,
+    ActiveWorkspaceView, AssessmentVerdict, CheckKind, Command, DebriefSummary,
+    DifficultyDirection, DomainError, DomainEvent, EVENT_SCHEMA_VERSION, Effect, EventEnvelope,
+    EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface,
+    SessionStage, SkillDag, SkillMapEdge, SkillMapNode, Subskill, SubskillId, TopicId, TrackPhase,
+    TurnMode, TurnNumber, TutorTurnOutput, UserSubmission, VaultMutation, VerdictKind,
+    WorkspaceHeader, validate_flaw_artifact,
 };
 use thiserror::Error;
 
@@ -36,7 +37,10 @@ pub enum EngineError {
     #[error("session already initialized")]
     SessionAlreadyStarted,
     #[error("command `{command}` is not allowed in phase {phase:?}")]
-    InvalidPhaseForCommand { command: &'static str, phase: TrackPhase },
+    InvalidPhaseForCommand {
+        command: &'static str,
+        phase: TrackPhase,
+    },
     #[error("command `{command}` is not allowed in stage {stage:?}")]
     InvalidStageForCommand {
         command: &'static str,
@@ -46,7 +50,9 @@ pub enum EngineError {
     CommandUnavailable { command: &'static str },
     #[error("session is paused; resume before submitting answers")]
     SessionPaused,
-    #[error("command `{command}` is not allowed while a tutor turn is owed for the last submission")]
+    #[error(
+        "command `{command}` is not allowed while a tutor turn is owed for the last submission"
+    )]
     TutorTurnPending { command: &'static str },
     #[error("focus is locked: complete the forced retest before changing focus")]
     ForcedRetestLocked,
@@ -324,7 +330,10 @@ pub fn reduce(
                 }
             } else {
                 SemanticSurface::PromptAndReasonSurface {
-                    prompt_markdown: format!("Mapping prerequisite curriculum for \"{}\"...", topic_prompt),
+                    prompt_markdown: format!(
+                        "Mapping prerequisite curriculum for \"{}\"...",
+                        topic_prompt
+                    ),
                     scaffold_card: None,
                     explanation_card: None,
                     timer_seconds: None,
@@ -544,7 +553,11 @@ fn reduce_active(
             header.phase = TrackPhase::DeepStudySession;
             header.visible_focus = Some(focus.clone());
             header.turn_mode = next_mode;
-            let view = prompt_view(header, format!("Entering deep study on `{}`...", focus), false);
+            let view = prompt_view(
+                header,
+                format!("Entering deep study on `{}`...", focus),
+                false,
+            );
 
             eb.push(DomainEvent::PlacementConfirmed {
                 focus_subskill: focus.clone(),
@@ -579,7 +592,9 @@ fn reduce_active(
                     command: "override_focus",
                 });
             }
-            if state.phase == TrackPhase::DeepStudySession && state.stage != SessionStage::FrontierClimb {
+            if state.phase == TrackPhase::DeepStudySession
+                && state.stage != SessionStage::FrontierClimb
+            {
                 return Err(EngineError::InvalidStageForCommand {
                     command: "override_focus",
                     stage: state.stage,
@@ -609,7 +624,11 @@ fn reduce_active(
             header.phase = TrackPhase::DeepStudySession;
             header.visible_focus = Some(subskill_id.clone());
             header.turn_mode = next_mode;
-            let view = prompt_view(header, format!("Shifting focus to `{}`...", subskill_id), false);
+            let view = prompt_view(
+                header,
+                format!("Shifting focus to `{}`...", subskill_id),
+                false,
+            );
             eb.push(DomainEvent::PlacementConfirmed {
                 focus_subskill: subskill_id.clone(),
                 overridden: true,
@@ -618,7 +637,13 @@ fn reduce_active(
                 view: view.clone(),
             });
             if state.phase == TrackPhase::PlacementReview {
-                start_block(&mut eb, &mut effects, &effective_dag, Some(&subskill_id), now)?;
+                start_block(
+                    &mut eb,
+                    &mut effects,
+                    &effective_dag,
+                    Some(&subskill_id),
+                    now,
+                )?;
             } else {
                 effects.push(Effect::UpdateUiSurface { view });
                 effects.push(tutor_effect(&eb.state, None, 0));
@@ -662,7 +687,10 @@ fn reduce_active(
 
         EngineInput::Runtime(RuntimeEvent::TutorValidationFailed { reason, attempt }) => {
             if attempt >= MAX_VALIDATION_RETRIES {
-                return Err(EngineError::ValidationRetriesExhausted { attempts: attempt, reason });
+                return Err(EngineError::ValidationRetriesExhausted {
+                    attempts: attempt,
+                    reason,
+                });
             }
             effects.push(tutor_effect(state, Some(reason), attempt.saturating_add(1)));
         }
@@ -1338,10 +1366,7 @@ fn scaffold_state(
     (scaffolds, hint_turn, mode)
 }
 
-fn handle_deep_study_turn(
-    cx: &mut TurnCx<'_>,
-    output: TutorTurnOutput,
-) -> Result<(), EngineError> {
+fn handle_deep_study_turn(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), EngineError> {
     let state = cx.state;
     if state.stage == SessionStage::Debrief {
         return Err(EngineError::InvalidStageForCommand {
@@ -1571,10 +1596,14 @@ fn frontier_turn(
         } else {
             cx.fsrs(&focus, FsrsRating::Again);
             failed_prereq_check = true;
-            if let Some(origin) = state.prereq_origin.clone()
-                && state.repair_stack.len() < MAX_REPAIR_DEPTH
-            {
-                push_repair = Some((origin, outcome.before_level));
+            if let Some(origin) = state.prereq_origin.clone() {
+                if state.repair_stack.len() < MAX_REPAIR_DEPTH {
+                    push_repair = Some((origin, outcome.before_level));
+                } else {
+                    // The stack is full: the demotion stands but no frame is pushed, and focus
+                    // stays with the skill the detour started from.
+                    returned_origin = Some(origin);
+                }
             }
         }
     } else {
@@ -1611,11 +1640,13 @@ fn frontier_turn(
 
         // A held Devil's Advocate defers the rating until the confirmation turn resolves it.
         if outcome.hold_devils_advocate.is_none() {
-            let assisted = matches!(state.turn_mode, TurnMode::MicroScaffold | TurnMode::JustTellMe)
-                || output
-                    .scaffold_markdown
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
+            let assisted = matches!(
+                state.turn_mode,
+                TurnMode::MicroScaffold | TurnMode::JustTellMe
+            ) || output
+                .scaffold_markdown
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
                 || state.scaffolds_used_on_subskill > 0
                 || within_hint_window(state.recent_hint_turn, state.turn);
             let unprompted = if outcome.devils_advocate_resolved == Some(true) {
@@ -1731,7 +1762,10 @@ fn frontier_turn(
         && stack_after == 0
         && matches!(
             next_mode,
-            TurnMode::Normal | TurnMode::MicroScaffold | TurnMode::EdgeCaseProbe | TurnMode::TeachBack
+            TurnMode::Normal
+                | TurnMode::MicroScaffold
+                | TurnMode::EdgeCaseProbe
+                | TurnMode::TeachBack
         );
     let budget_spent =
         state.pacer.frontier_turns_used.saturating_add(1) >= state.scheduler.frontier_turn_budget;
@@ -1742,7 +1776,9 @@ fn frontier_turn(
             .iter()
             .all(|t| pacer::at_target(&cx.work, t));
     let end_climb = settled && (budget_spent || targets_done);
-    let worked = returned_origin.or_else(|| pop_origin.clone()).unwrap_or(focus.clone());
+    let worked = returned_origin
+        .or_else(|| pop_origin.clone())
+        .unwrap_or(focus.clone());
 
     let surface = if end_climb {
         CommitSurface::Transition("Frontier climb done. Time to connect the pieces.".into())
@@ -1897,7 +1933,8 @@ fn surprise_verdict(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), 
         }
     }
 
-    let repair_level = restore_level.filter(|_| !passed && state.repair_stack.len() < MAX_REPAIR_DEPTH);
+    let repair_level =
+        restore_level.filter(|_| !passed && state.repair_stack.len() < MAX_REPAIR_DEPTH);
     if let Some(restore_level) = repair_level {
         // The banner moves to the target: the stealth ends.
         cx.commit(
@@ -1940,7 +1977,8 @@ fn surprise_verdict(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), 
                 surface: CommitSurface::Resume(surprise.resume_view.surface.clone()),
             },
         );
-        cx.eb.push(DomainEvent::SurpriseReviewResolved { target, passed });
+        cx.eb
+            .push(DomainEvent::SurpriseReviewResolved { target, passed });
     }
     Ok(())
 }
@@ -2008,16 +2046,20 @@ fn synthesis_turn(
                 failed_attempts: 0,
                 scaffolds_used: 0,
                 hint_turn: state.recent_hint_turn,
-                surface: CommitSurface::Transition(format!(
-                    "Checking a prerequisite: `{prereq}`."
-                )),
+                surface: CommitSurface::Transition(format!("Checking a prerequisite: `{prereq}`.")),
             },
         );
         cx.ask_tutor();
         return Ok(());
     }
 
-    match state.pacer.synthesis_queue.get(1).and_then(|g| g.first()).cloned() {
+    match state
+        .pacer
+        .synthesis_queue
+        .get(1)
+        .and_then(|g| g.first())
+        .cloned()
+    {
         Some(next_lead) => {
             cx.commit(
                 state.turn,
@@ -2030,7 +2072,9 @@ fn synthesis_turn(
                     failed_attempts: 0,
                     scaffolds_used: 0,
                     hint_turn: state.recent_hint_turn,
-                    surface: CommitSurface::Transition(format!("Next synthesis item: `{next_lead}`.")),
+                    surface: CommitSurface::Transition(format!(
+                        "Next synthesis item: `{next_lead}`."
+                    )),
                 },
             );
             cx.ask_tutor();
@@ -2083,7 +2127,10 @@ fn begin_synthesis(cx: &mut TurnCx<'_>, worked: Option<SubskillId>) {
     header.turn_mode = TurnMode::Normal;
     let view = prompt_view(
         header,
-        format!("Synthesis: connect {} item(s) from this block.", groups.len()),
+        format!(
+            "Synthesis: connect {} item(s) from this block.",
+            groups.len()
+        ),
         true,
     );
     cx.eb.push(DomainEvent::StageAdvanced {

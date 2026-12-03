@@ -21,8 +21,7 @@ pub const MAX_FRONTIER_TARGETS: usize = 2;
 
 /// A skill is due when it has been reviewed and its retrievability fell below the retention goal.
 pub fn is_due(subskill: &Subskill, now: DateTime<Utc>, cfg: &SchedulerConfig) -> bool {
-    subskill.fsrs.stability > 0.0
-        && retrievability(&subskill.fsrs, now) < cfg.desired_retention
+    subskill.fsrs.stability > 0.0 && retrievability(&subskill.fsrs, now) < cfg.desired_retention
 }
 
 fn lowest_retrievability_first(
@@ -79,7 +78,11 @@ pub fn frontier_targets(
             .topic_subskills(topic)
             .into_iter()
             .filter(|s| s.mastery_level < s.target_level)
-            .min_by(|a, b| a.mastery_level.cmp(&b.mastery_level).then_with(|| a.id.cmp(&b.id)))
+            .min_by(|a, b| {
+                a.mastery_level
+                    .cmp(&b.mastery_level)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
     {
         targets.push(weakest.id.clone());
     }
@@ -177,7 +180,8 @@ pub fn synthesis_groups(
         }
     }
     if groups.len() < max_items
-        && let Some(other) = other_target.filter(|o| known(o) && !groups.iter().flatten().any(|g| g == *o))
+        && let Some(other) =
+            other_target.filter(|o| known(o) && !groups.iter().flatten().any(|g| g == *o))
     {
         groups.push(lead_group(other));
     }
@@ -236,7 +240,9 @@ pub fn surprise_candidate(
                 && active != Some(&s.id)
         })
         .map(|s| s.id.clone());
-    lowest_retrievability_first(dag, now, eligible).into_iter().next()
+    lowest_retrievability_first(dag, now, eligible)
+        .into_iter()
+        .next()
 }
 
 /// A FlawSpotter is scheduled once the focus reached Guided and enough turns have passed.
