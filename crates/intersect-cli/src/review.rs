@@ -40,10 +40,8 @@ impl ReviewRuntime {
         if let Some(model) = model_override {
             Core::override_models(&mut config, &model);
         }
-        let session_id = SessionId::new(format!(
-            "rev-{}",
-            &Uuid::new_v4().simple().to_string()[..8]
-        ))?;
+        let session_id =
+            SessionId::new(format!("rev-{}", &Uuid::new_v4().simple().to_string()[..8]))?;
         let lock = vault.acquire_session_lock(&session_id)?;
         let dag = vault.load_dag()?;
         let out = reduce_review(

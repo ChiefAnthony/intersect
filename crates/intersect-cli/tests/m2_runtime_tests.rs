@@ -89,9 +89,16 @@ fn signature(prompt: &str) -> String {
     prompt
         .lines()
         .filter(|l| {
-            ["PHASE=", "STAGE=", "MODE=", "SUBSKILL=", "SYNTHESIS_TARGETS=", "HAS_SUBMISSION="]
-                .iter()
-                .any(|p| l.starts_with(p))
+            [
+                "PHASE=",
+                "STAGE=",
+                "MODE=",
+                "SUBSKILL=",
+                "SYNTHESIS_TARGETS=",
+                "HAS_SUBMISSION=",
+            ]
+            .iter()
+            .any(|p| l.starts_with(p))
                 || l.starts_with("FLAW_KEY=")
         })
         .map(|l| {
@@ -183,7 +190,8 @@ fn view_sig(view: &ActiveWorkspaceView) -> String {
         "{:?}/{:?}/{}/{:?}/{}",
         view.header.phase,
         view.header.stage,
-        view.header.visible_focus
+        view.header
+            .visible_focus
             .as_ref()
             .map_or("-", |f| f.as_str()),
         view.header.turn_mode,
@@ -225,7 +233,10 @@ async fn flush_beliefs_waits_for_the_worker_and_beliefs_reload() {
     rt.dispatch(good_answer()).await.unwrap();
     rt.flush_beliefs().await;
     let files = std::fs::read_dir(rt.vault().beliefs_dir()).unwrap().count();
-    assert_eq!(files, 2, "a second skill adds a file; the same proposition does not");
+    assert_eq!(
+        files, 2,
+        "a second skill adds a file; the same proposition does not"
+    );
 }
 
 #[tokio::test]
@@ -234,7 +245,10 @@ async fn shutdown_drains_queued_extractions() {
     let probe = Probe::new();
     let mut rt = start(&tmp, &probe).await;
     rt.dispatch(good_answer()).await.unwrap();
-    assert!(rt.shutdown().await, "a healthy queue drains inside the timeout");
+    assert!(
+        rt.shutdown().await,
+        "a healthy queue drains inside the timeout"
+    );
     assert_eq!(rt.vault().load_beliefs().unwrap().len(), 1);
 }
 
@@ -301,10 +315,14 @@ async fn extractor_resolves_close_an_earlier_misconception() {
     rt.shutdown().await;
     drop(rt);
 
-    let mut review =
-        ReviewRuntime::start(VaultStore::open(tmp.path()).unwrap(), provider(&probe), true, None)
-            .await
-            .unwrap();
+    let mut review = ReviewRuntime::start(
+        VaultStore::open(tmp.path()).unwrap(),
+        provider(&probe),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
     review.dispatch(good_answer()).await.unwrap();
     review.flush_beliefs().await;
     let after = review.vault().load_beliefs().unwrap();
@@ -337,10 +355,16 @@ async fn author_failures_retry_a_bounded_number_of_times_and_keep_the_tutor_view
 
     // Every time the engine asked for an artifact it got exactly 1 + MAX_VALIDATION_RETRIES tries.
     let calls = probe.author_calls.load(Ordering::SeqCst);
-    assert!(calls >= 3 && calls.is_multiple_of(1 + MAX_VALIDATION_RETRIES as usize), "{calls}");
+    assert!(
+        calls >= 3 && calls.is_multiple_of(1 + MAX_VALIDATION_RETRIES as usize),
+        "{calls}"
+    );
     assert_eq!(flaw_presented(&rt), 0);
     assert!(sigs.iter().all(|s| !s.ends_with("flaw_spotter")));
-    assert!(is_block_debrief(rt.active_view()), "the block still finishes");
+    assert!(
+        is_block_debrief(rt.active_view()),
+        "the block still finishes"
+    );
 }
 
 #[tokio::test]
@@ -396,7 +420,13 @@ async fn tutor_prompts_carry_stage_synthesis_targets_and_the_flaw_key_only_when_
         assert!(p.contains("FLAW_KEY=spans 3; explanation:"));
     }
     // Per-turn data stays out of the cacheable static prefix.
-    for r in probe.requests.lock().unwrap().iter().filter(|r| r.dynamic_prompt.contains("ROLE=tutor")) {
+    for r in probe
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.dynamic_prompt.contains("ROLE=tutor"))
+    {
         assert!(!r.static_system_prefix.contains("FLAW_KEY="));
         assert!(!r.static_system_prefix.contains("SYNTHESIS_TARGETS="));
         assert!(!r.static_system_prefix.contains("STAGE=cold_recall"));
@@ -416,8 +446,14 @@ async fn surprise_reviews_never_leak_into_the_banner_but_reach_the_tutor() {
     }
     assert!(sigs.iter().all(|s| !s.contains("SurpriseReview")));
     let prompts = probe.tutor_prompts();
-    let surprise: Vec<_> = prompts.iter().filter(|p| p.contains("MODE=surprise_review")).collect();
-    assert!(!surprise.is_empty(), "three blocks should schedule a surprise review");
+    let surprise: Vec<_> = prompts
+        .iter()
+        .filter(|p| p.contains("MODE=surprise_review"))
+        .collect();
+    assert!(
+        !surprise.is_empty(),
+        "three blocks should schedule a surprise review"
+    );
     for p in surprise {
         assert!(p.contains("STAGE_RULE: Ask naturally about SUBSKILL"));
     }
@@ -492,7 +528,12 @@ async fn resume_recovers_the_exact_tutor_turn_owed_at_every_kind_of_stage() {
     let reference = run_flow(None).await;
     assert!(reference.failed.is_none());
     assert!(reference.views.iter().any(|v| v.contains("ColdRecall")));
-    assert!(reference.views.iter().any(|v| v.contains("CompressedSynthesis")));
+    assert!(
+        reference
+            .views
+            .iter()
+            .any(|v| v.contains("CompressedSynthesis"))
+    );
 
     // One representative call per distinct kind of turn (stage, mode, synthesis, flaw key).
     let mut seen = BTreeSet::new();
@@ -501,20 +542,38 @@ async fn resume_recovers_the_exact_tutor_turn_owed_at_every_kind_of_stage() {
         let kind = sig
             .split(" | ")
             .filter(|l| {
-                ["STAGE=", "MODE=", "SYNTHESIS_TARGETS=", "FLAW_KEY=", "PHASE="]
-                    .iter()
-                    .any(|p| l.starts_with(p))
+                [
+                    "STAGE=",
+                    "MODE=",
+                    "SYNTHESIS_TARGETS=",
+                    "FLAW_KEY=",
+                    "PHASE=",
+                ]
+                .iter()
+                .any(|p| l.starts_with(p))
             })
-            .map(|l| if l.starts_with("SYNTHESIS_TARGETS=") { "SYNTHESIS" } else { l })
+            .map(|l| {
+                if l.starts_with("SYNTHESIS_TARGETS=") {
+                    "SYNTHESIS"
+                } else {
+                    l
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
         if seen.insert(kind) {
             picks.push(i);
         }
     }
-    let kinds: Vec<_> = picks.iter().map(|&i| reference.answered[i].clone()).collect();
+    let kinds: Vec<_> = picks
+        .iter()
+        .map(|&i| reference.answered[i].clone())
+        .collect();
     let has = |needle: &str| kinds.iter().any(|k| k.contains(needle));
-    assert!(has("STAGE=cold_recall") && has("STAGE=compressed_synthesis") && has("FLAW_KEY="), "{kinds:#?}");
+    assert!(
+        has("STAGE=cold_recall") && has("STAGE=compressed_synthesis") && has("FLAW_KEY="),
+        "{kinds:#?}"
+    );
     assert!(has("MODE=surprise_review"), "{kinds:#?}");
 
     for n in picks {
@@ -522,9 +581,18 @@ async fn resume_recovers_the_exact_tutor_turn_owed_at_every_kind_of_stage() {
         let (failed_at, failed_sig) = run.failed.clone().expect("the injected failure fired");
         assert_eq!(failed_at, n);
         // The resumed run asks the same questions in the same order, so it looks identical.
-        assert_eq!(run.answered, reference.answered, "tutor calls diverged after failing call {n}");
-        assert_eq!(failed_sig, reference.answered[n], "the owed turn changed after a crash at {n}");
-        assert_eq!(run.views, reference.views, "views diverged after failing call {n}");
+        assert_eq!(
+            run.answered, reference.answered,
+            "tutor calls diverged after failing call {n}"
+        );
+        assert_eq!(
+            failed_sig, reference.answered[n],
+            "the owed turn changed after a crash at {n}"
+        );
+        assert_eq!(
+            run.views, reference.views,
+            "views diverged after failing call {n}"
+        );
     }
 }
 
@@ -542,7 +610,9 @@ async fn review_runtime_runs_the_due_queue_and_extracts_beliefs() {
     backdate_fsrs(&vault, 45);
     let beliefs_before = vault.load_beliefs().unwrap().len();
 
-    let mut review = ReviewRuntime::start(vault, provider(&probe), true, None).await.unwrap();
+    let mut review = ReviewRuntime::start(vault, provider(&probe), true, None)
+        .await
+        .unwrap();
     assert!(review.session_id().as_str().starts_with("rev-"));
     let mut steps = 0;
     while !review.is_complete() {
@@ -562,7 +632,11 @@ async fn review_runtime_runs_the_due_queue_and_extracts_beliefs() {
         .filter(|p| p.contains("PHASE=review"))
         .collect();
     assert!(!review_prompts.is_empty());
-    assert!(review_prompts.iter().all(|p| p.contains("STAGE=cold_recall\n")));
+    assert!(
+        review_prompts
+            .iter()
+            .all(|p| p.contains("STAGE=cold_recall\n"))
+    );
     review.shutdown().await;
 }
 

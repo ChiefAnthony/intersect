@@ -8,8 +8,8 @@ use std::time::Duration;
 use intersect_agents::{AgentError, LiveSocraticTutor, LlmProvider, TutorPromptParams};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect, FlawSpotterArtifact,
-    MasteryLevel, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase,
-    TurnExchange, TurnMode, TutorTurnOutput, UserSubmission, VaultMutation,
+    MasteryLevel, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase, TurnExchange,
+    TurnMode, TutorTurnOutput, UserSubmission, VaultMutation,
 };
 use intersect_memory::{SqliteIndex, VaultConfig, VaultStore};
 
@@ -157,7 +157,9 @@ impl Core {
                 continue;
             };
             if let Some(conflict) = self.vault.apply_vault_mutation(mutation, target_level)? {
-                eprintln!("intersect: vault changed under a session, kept the vault value: {conflict:?}");
+                eprintln!(
+                    "intersect: vault changed under a session, kept the vault value: {conflict:?}"
+                );
             }
             match mutation {
                 VaultMutation::MergeCurriculum(curr) => {
@@ -221,8 +223,8 @@ impl Core {
     ) -> Result<TutorTurnOutput, AgentError> {
         let beliefs = self.vault.load_beliefs().unwrap_or_default();
         // The answer key only goes out while a FlawSpotter submission is being graded.
-        let flaw_key = flaw_key
-            .filter(|_| matches!(submission, Some(UserSubmission::FlawSpotter { .. })));
+        let flaw_key =
+            flaw_key.filter(|_| matches!(submission, Some(UserSubmission::FlawSpotter { .. })));
         LiveSocraticTutor::new(self.provider.as_ref(), &self.config.models.tutor)
             .next_turn(
                 dag,
@@ -248,11 +250,7 @@ impl Core {
     }
 
     /// Hands every `ExtractBeliefs` among `effects` to the belief worker and returns the rest.
-    pub(crate) fn dispatch_extractions(
-        &self,
-        effects: Vec<Effect>,
-        question: &str,
-    ) -> Vec<Effect> {
+    pub(crate) fn dispatch_extractions(&self, effects: Vec<Effect>, question: &str) -> Vec<Effect> {
         let mut rest = Vec::with_capacity(effects.len());
         for effect in effects {
             match effect {

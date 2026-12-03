@@ -128,5 +128,9 @@ pub fn render_surface(view: &ActiveWorkspaceView, pending_captures: &[CaptureIte
 }
 
 pub fn render_view(view: &ActiveWorkspaceView, pending_captures: &[CaptureItem]) -> String {
-    format!("{}{}", render_header(view), render_surface(view, pending_captures))
+    format!(
+        "{}{}",
+        render_header(view),
+        render_surface(view, pending_captures)
+    )
 }

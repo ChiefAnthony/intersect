@@ -18,7 +18,10 @@ fn span(a: u32, b: u32) -> CodeSpan {
 fn spans_parse_singles_ranges_and_lists() {
     assert_eq!(parse_spans("3").unwrap(), vec![span(3, 3)]);
     assert_eq!(parse_spans("3-4,7").unwrap(), vec![span(3, 4), span(7, 7)]);
-    assert_eq!(parse_spans(" 2 , 5 - 6 ").unwrap(), vec![span(2, 2), span(5, 6)]);
+    assert_eq!(
+        parse_spans(" 2 , 5 - 6 ").unwrap(),
+        vec![span(2, 2), span(5, 6)]
+    );
     assert_eq!(parse_spans("4,").unwrap(), vec![span(4, 4)]);
 }
 
@@ -40,11 +43,17 @@ fn debrief_choices() {
 #[test]
 fn source_refs_split_path_and_line() {
     let with_line = parse_source("notes/raft.md:12");
-    assert_eq!((with_line.path.as_str(), with_line.line), ("notes/raft.md", Some(12)));
+    assert_eq!(
+        (with_line.path.as_str(), with_line.line),
+        ("notes/raft.md", Some(12))
+    );
     let bare = parse_source("notes/raft.md");
     assert_eq!((bare.path.as_str(), bare.line), ("notes/raft.md", None));
     let odd = parse_source("https://example.com/page");
-    assert_eq!((odd.path.as_str(), odd.line), ("https://example.com/page", None));
+    assert_eq!(
+        (odd.path.as_str(), odd.line),
+        ("https://example.com/page", None)
+    );
 }
 
 fn view(stage: SessionStage, mode: TurnMode, surface: SemanticSurface) -> ActiveWorkspaceView {
