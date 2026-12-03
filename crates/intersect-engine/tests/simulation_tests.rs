@@ -828,3 +828,895 @@ fn fire_diagnostic_good_ratings() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// 2a. Attribution over weeks, in review mode
+// ---------------------------------------------------------------------------------------------
+
+/// A learner driven by a closure, for scripted scenarios.
+struct Scripted<F: FnMut(&Ask) -> VerdictKind>(F);
+
+impl<F: FnMut(&Ask) -> VerdictKind> Learner for Scripted<F> {
+    fn answer(&mut self, ask: &Ask) -> VerdictKind {
+        (self.0)(ask)
+    }
+}
+
+fn seeded_fsrs(stability: f64, difficulty: f64, reviewed: DateTime<Utc>) -> FsrsState {
+    with_schedule(stability, difficulty, reviewed, &SchedulerConfig::default())
+}
+
+/// The index of the first event in `log` matching `pred`.
+fn position(log: &SessionLog, pred: impl Fn(&DomainEvent) -> bool) -> Option<usize> {
+    log.domain_events().position(pred)
+}
+
+/// `percent-change` is reviewed every few days and stays fresh. Its prerequisite `decimals` is
+/// left alone, with FIRe off so nothing refreshes it, until it has decayed. When the dependent
+/// finally fails, the engine nominates the decayed prerequisite (not the fresh `ratios`), the
+/// PrereqCheck fails, and `decimals` is demoted. `percent-change` itself is never demoted.
+#[test]
+fn review_failure_over_weeks_attributes_to_the_decayed_prereq_and_never_demotes_the_reviewed_skill()
+{
+    let mut dag = build_dag(
+        "fractions",
+        3,
+        &[
+            ("decimals", &[]),
+            ("ratios", &[]),
+            ("percent-change", &[("decimals", 0.7), ("ratios", 0.7)]),
+        ],
+    );
+    // decimals comes due on day 21 with R just under 0.9. ratios is far from due. percent-change
+    // was last reviewed on day 0 and is on a short Hard-rated cycle, due again on days 2, 6, 12, 21.
+    let seed_state = |dag: &mut SkillDag, name: &str, s: f64| {
+        dag.subskills.get_mut(&sid(name)).unwrap().fsrs = seeded_fsrs(s, 5.0, t0());
+    };
+    seed_state(&mut dag, "decimals", 20.6);
+    seed_state(&mut dag, "ratios", 60.0);
+    seed_state(&mut dag, "percent-change", 2.0);
+    let cfg = SchedulerConfig {
+        fire_min_credit: 1.01,
+        ..SchedulerConfig::default()
+    };
+    let top = sid("percent-change");
+    let decimals = sid("decimals");
+
+    // percent-change answers Partial (Hard) while its prerequisite is intact and fails once the
+    // engine's own estimate of decimals has fallen under the retention goal. A PrereqCheck on
+    // decimals fails too, since the memory has really decayed.
+    let mut learner = Scripted(|ask: &Ask| {
+        if ask.prereq_check {
+            return VerdictKind::Incorrect;
+        }
+        if *ask.skill != top {
+            return VerdictKind::Correct;
+        }
+        let r = retrievability(&ask.dag.subskills[&decimals].fsrs, ask.now);
+        if r < 0.9 {
+            VerdictKind::Incorrect
+        } else {
+            VerdictKind::Partial
+        }
+    });
+
+    let mut logs: Vec<(i64, SessionLog)> = Vec::new();
+    for day in 1..=28 {
+        let mut now = day_start(day);
+        let log = run_review_session(
+            &mut dag,
+            &mut now,
+            &cfg,
+            &format!("review-{day}"),
+            CONFIDENCE,
+            &mut learner,
+        );
+        assert_replays(&log);
+        logs.push((day, log));
+    }
+
+    let failing = |log: &SessionLog| {
+        log.domain_events().any(|e| {
+            matches!(e, DomainEvent::ReviewItemScored { subskill_id, passed: false } if *subskill_id == top)
+        })
+    };
+    let (fail_day, fail_log) = logs
+        .iter()
+        .find(|(_, l)| failing(l))
+        .expect("percent-change eventually fails once decimals has decayed");
+
+    // Before the failure the dependent was reviewed several times and the prerequisite never.
+    let explicit_before = |who: &SubskillId| {
+        logs.iter()
+            .filter(|(d, _)| d < fail_day)
+            .flat_map(|(_, l)| fsrs_events(l))
+            .filter(|(id, c)| id == who && matches!(c, ReviewCredit::Explicit { .. }))
+            .count()
+    };
+    assert!(
+        explicit_before(&top) >= 3,
+        "the dependent stays fresh through repeated reviews"
+    );
+    assert_eq!(
+        explicit_before(&decimals),
+        0,
+        "the prerequisite is left to decay"
+    );
+    assert!(
+        *fail_day >= 7,
+        "the failure comes weeks into the run, day {fail_day}"
+    );
+
+    // The failing session: Again on the dependent, then a PrereqCheck on the decayed prerequisite
+    // (nominated by the engine, since the tutor named none), then Again and a demotion of it.
+    let again_top = position(fail_log, |e| {
+        matches!(e, DomainEvent::FsrsUpdated { subskill_id, credit: ReviewCredit::Explicit { rating: FsrsRating::Again }, .. } if *subskill_id == top)
+    })
+    .expect("the dependent is rated Again");
+    let check = position(fail_log, |e| {
+        matches!(e, DomainEvent::TutorTurnCommitted { next_mode: TurnMode::PrereqCheck, subskill_id: Some(s), .. } if *s == decimals)
+    })
+    .expect("a PrereqCheck lands on the decayed prerequisite, not on fresh ratios");
+    let again_prereq = position(fail_log, |e| {
+        matches!(e, DomainEvent::FsrsUpdated { subskill_id, credit: ReviewCredit::Explicit { rating: FsrsRating::Again }, .. } if *subskill_id == decimals)
+    })
+    .expect("the failed check rates the prerequisite Again");
+    let demotion = position(fail_log, |e| {
+        matches!(e, DomainEvent::MasteryUpdated { subskill_id, before_level, after_level, .. }
+            if *subskill_id == decimals
+                && *before_level == MasteryLevel::new(3).unwrap()
+                && *after_level == MasteryLevel::new(2).unwrap())
+    })
+    .expect("the failed check demotes the prerequisite by one level");
+    assert!(again_top < check && check < again_prereq && again_prereq < demotion);
+
+    // Decision 16: across every session, only the prerequisite was ever demoted.
+    let demoted: Vec<SubskillId> = logs
+        .iter()
+        .flat_map(|(_, l)| l.domain_events())
+        .filter_map(|e| match e {
+            DomainEvent::MasteryUpdated { subskill_id, .. } => Some(subskill_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(demoted, vec![decimals.clone()]);
+    // The prerequisite is then re-learned by an explicit review in a later session.
+    assert!(
+        logs.iter()
+            .filter(|(d, _)| d > fail_day)
+            .flat_map(|(_, l)| fsrs_events(l))
+            .any(|(id, c)| id == decimals
+                && matches!(c, ReviewCredit::Explicit { rating } if rating != FsrsRating::Again)),
+        "the demoted prerequisite is restored by a later review"
+    );
+    assert_eq!(
+        dag.subskills[&top].mastery_level,
+        MasteryLevel::new(3).unwrap()
+    );
+    assert_eq!(
+        dag.subskills[&decimals].mastery_level,
+        MasteryLevel::new(2).unwrap()
+    );
+    assert_eq!(
+        dag.subskills[&sid("ratios")].mastery_level,
+        MasteryLevel::new(3).unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deep-study driver
+// ---------------------------------------------------------------------------------------------
+
+const TERMS: &str = "terms-and-clocks";
+const ELECTION: &str = "leader-election";
+const REPLICATION: &str = "log-replication";
+const SAFETY: &str = "safety-commit-rule";
+
+fn raft_curriculum() -> MappedCurriculum {
+    let w = PrerequisiteWeight::new(0.7).unwrap();
+    let node = |id: &str, title: &str, prereq: Option<&str>| ProposedSubskill {
+        id: sid(id),
+        title: title.into(),
+        prerequisites: prereq.map(sid).into_iter().collect(),
+        prerequisite_weights: prereq.map(|p| (sid(p), w)).into_iter().collect(),
+        initial_notes: String::new(),
+    };
+    MappedCurriculum {
+        topic_id: TopicId::new("raft-consensus").unwrap(),
+        title: "Raft Consensus".into(),
+        subskills: vec![
+            node(TERMS, "Terms and Logical Clocks", None),
+            node(ELECTION, "Leader Election", Some(TERMS)),
+            node(REPLICATION, "Log Replication", Some(ELECTION)),
+            node(SAFETY, "Safety Commit Rule", Some(REPLICATION)),
+        ],
+        overview_markdown: "Raft consensus overview".into(),
+    }
+}
+
+fn raft_dag() -> SkillDag {
+    build_dag(
+        "raft-consensus",
+        0,
+        &[
+            (TERMS, &[]),
+            (ELECTION, &[(TERMS, 0.7)]),
+            (REPLICATION, &[(ELECTION, 0.7)]),
+            (SAFETY, &[(REPLICATION, 0.7)]),
+        ],
+    )
+}
+
+fn seed_skill(dag: &mut SkillDag, id: &str, level: u8, review: Option<(f64, i64)>) {
+    let sub = dag.subskills.get_mut(&sid(id)).unwrap();
+    sub.mastery_level = MasteryLevel::new(level).unwrap();
+    if let Some((stability, days_ago)) = review {
+        sub.fsrs = seeded_fsrs(stability, 5.0, t0() - Duration::days(days_ago));
+    }
+}
+
+fn artifact() -> FlawSpotterArtifact {
+    FlawSpotterArtifact {
+        numbered_artifact: "1: fn vote(term: u64, current: &mut u64) {\n2:     *current = term;\n3:     grant();\n4: }".into(),
+        language_or_domain: "rust".into(),
+        prompt_question: "Which lines let a stale candidate win a vote?".into(),
+        flaw_spans: vec![CodeSpan { start_line: 2, end_line: 3 }],
+        answer_explanation: "The term is overwritten before comparing it to the current term.".into(),
+    }
+}
+
+fn flaw_submission() -> UserSubmission {
+    UserSubmission::FlawSpotter {
+        selected_spans: vec![CodeSpan {
+            start_line: 2,
+            end_line: 2,
+        }],
+        explanation: "the term is accepted without comparison".into(),
+        confidence_pct: ConfidencePct::new(85).unwrap(),
+    }
+}
+
+/// What the learner sees when it must produce a verdict.
+struct StepCtx {
+    /// `SurpriseReview` when the tutor was told to quiz a past skill under the old banner.
+    mode: TurnMode,
+}
+
+/// The simulated person for deep-study play.
+trait DeepLearner {
+    fn decide(&mut self, ctx: &StepCtx) -> (VerdictKind, u8);
+    /// Whole days between a block's debrief and the next block.
+    fn gap_days(&mut self) -> i64;
+}
+
+/// One surprise review as the learner's screen showed it.
+#[derive(Debug, Clone)]
+struct SurpriseWindow {
+    banner: SubskillId,
+    target: SubskillId,
+    /// `(visible_focus, turn_mode)` of every view committed while the surprise was open.
+    committed_views: Vec<(Option<SubskillId>, TurnMode)>,
+    passed: Option<bool>,
+}
+
+/// Drives `reduce` like the runtime: keeps the log, mirrors vault mutations into the DAG,
+/// moves the clock, records every surprise review, and checks after each step that replaying the
+/// log reproduces the reducer's state.
+struct DeepSim {
+    state: SessionState,
+    dag: SkillDag,
+    log: Vec<EventEnvelope>,
+    now: DateTime<Utc>,
+    last: ReduceOutput,
+    windows: Vec<SurpriseWindow>,
+    open_window: Option<usize>,
+    /// The verdict and confidence the learner chose for the answer awaiting its tutor turn.
+    pick: Option<(VerdictKind, u8)>,
+}
+
+impl DeepSim {
+    /// Runs the session through the diagnostic and stops in PlacementReview.
+    fn start(scheduler: SchedulerConfig, seed_dag: impl FnOnce(&mut SkillDag)) -> Self {
+        let curr = raft_curriculum();
+        let empty = SkillDag::new();
+        let out = reduce(
+            None,
+            &empty,
+            EngineInput::Command(Command::StartTrack {
+                session_id: SessionId::new("sim-session").unwrap(),
+                topic_prompt: "Raft Consensus".into(),
+                target_level: MasteryLevel::INDEPENDENT,
+                reveal_threshold: 2,
+                ambiguous_intent: false,
+                scheduler,
+            }),
+            t0(),
+        )
+        .unwrap();
+        let mut dag = raft_dag();
+        seed_dag(&mut dag);
+        let mut sim = DeepSim {
+            state: out.state.clone(),
+            dag: empty,
+            log: out.events.clone(),
+            now: t0(),
+            last: out,
+            windows: Vec::new(),
+            open_window: None,
+            pick: None,
+        };
+        sim.run(EngineInput::Runtime(RuntimeEvent::CurriculumMapped {
+            curriculum: curr,
+        }));
+        sim.dag = dag;
+        sim.tutor(tutor_turn(None, "What does a Raft term number represent?"));
+        for _ in 0..sim.state.diagnostic_target_turns {
+            sim.submit(30);
+            sim.tutor(tutor_turn(
+                Some(verdict_of(VerdictKind::Incorrect)),
+                "Next diagnostic question?",
+            ));
+        }
+        assert_eq!(sim.state.phase, TrackPhase::PlacementReview);
+        sim
+    }
+
+    fn run(&mut self, input: EngineInput) -> ReduceOutput {
+        self.now += Duration::minutes(1);
+        let out = reduce(Some(&self.state), &self.dag, input, self.now)
+            .expect("reduce must accept the input");
+        self.log.extend(out.events.clone());
+        self.state = out.state.clone();
+        apply_mutations(&mut self.dag, &out.effects);
+        self.record_surprises(&out);
+        self.last = out.clone();
+
+        let replayed = SessionState::replay(&self.log).expect("log must replay");
+        assert_eq!(replayed, self.state, "replay must equal the reducer state");
+        out
+    }
+
+    /// Tracks each surprise review from `SurpriseReviewStarted` to `SurpriseReviewResolved` and
+    /// checks the live header at every step in between.
+    fn record_surprises(&mut self, out: &ReduceOutput) {
+        for env in &out.events {
+            match &env.event {
+                DomainEvent::SurpriseReviewStarted { target, .. } => {
+                    self.windows.push(SurpriseWindow {
+                        banner: self
+                            .state
+                            .active_subskill
+                            .clone()
+                            .expect("a surprise starts under a banner"),
+                        target: target.clone(),
+                        committed_views: Vec::new(),
+                        passed: None,
+                    });
+                    self.open_window = Some(self.windows.len() - 1);
+                }
+                DomainEvent::TutorTurnCommitted { view, .. } => {
+                    if let Some(i) = self.open_window {
+                        self.windows[i]
+                            .committed_views
+                            .push((view.header.visible_focus.clone(), view.header.turn_mode));
+                    }
+                }
+                DomainEvent::SurpriseReviewResolved { passed, .. } => {
+                    if let Some(i) = self.open_window.take() {
+                        self.windows[i].passed = Some(*passed);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Some(_), Some(i)) = (&self.state.surprise, self.open_window) {
+            let header = &self.state.active_view.header;
+            assert_eq!(
+                header.visible_focus.as_ref(),
+                Some(&self.windows[i].banner),
+                "the banner never moves during a surprise"
+            );
+            assert_ne!(header.turn_mode, TurnMode::SurpriseReview);
+        }
+    }
+
+    fn later(&mut self, days: i64) {
+        self.now += Duration::days(days);
+    }
+
+    fn submit(&mut self, confidence: u8) -> ReduceOutput {
+        self.run(EngineInput::Command(Command::SubmitAnswer {
+            submission: submission(confidence),
+        }))
+    }
+
+    fn tutor(&mut self, output: TutorTurnOutput) -> ReduceOutput {
+        self.run(EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(output),
+        }))
+    }
+
+    fn opener(&mut self) -> ReduceOutput {
+        self.tutor(tutor_turn(None, "Here is your next question?"))
+    }
+
+    fn confirm(&mut self) -> ReduceOutput {
+        self.run(EngineInput::Command(Command::ConfirmPlacement {
+            override_focus: None,
+        }))
+    }
+
+    /// A learner answer then the tutor's verdict. Returns the verdict turn's output.
+    fn answer(&mut self, kind: VerdictKind, confidence: u8) -> ReduceOutput {
+        self.answer_with(verdict_of(kind), confidence)
+    }
+
+    fn answer_with(&mut self, v: AssessmentVerdict, confidence: u8) -> ReduceOutput {
+        self.submit(confidence);
+        self.tutor(tutor_turn(Some(v), "And the follow-up question?"))
+    }
+
+    fn tutor_asked(&self) -> Option<(TurnMode, SessionStage, Option<SubskillId>)> {
+        self.last.effects.iter().find_map(|e| match e {
+            Effect::InvokeTutorAgent {
+                turn_mode,
+                stage,
+                subskill_id,
+                ..
+            } => Some((*turn_mode, *stage, subskill_id.clone())),
+            _ => None,
+        })
+    }
+
+    /// Plays whatever the engine expects next. Returns false once the pacer hands off to the
+    /// final exam, which is out of scope here.
+    fn play_step(&mut self, learner: &mut dyn DeepLearner) -> bool {
+        match self.state.phase {
+            TrackPhase::PlacementReview => {
+                self.confirm();
+                return true;
+            }
+            TrackPhase::DeepStudySession => {}
+            _ => return false,
+        }
+        if self
+            .last
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GenerateFinalExam { .. }))
+        {
+            return false;
+        }
+        if self.state.stage == SessionStage::Debrief {
+            self.later(learner.gap_days());
+            self.run(EngineInput::Command(Command::StartNextBlock));
+            return true;
+        }
+        if self
+            .last
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::AuthorArtifact { .. }))
+        {
+            self.run(EngineInput::Runtime(RuntimeEvent::ArtifactAuthored {
+                artifact: artifact(),
+            }));
+            return true;
+        }
+        let asked = self.tutor_asked();
+        if asked.is_some() && self.state.pending_submission.is_some() {
+            // A FlawSpotter submission has no pick: the tutor grades its explanation.
+            let kind = self.pick.take().map_or(VerdictKind::Correct, |(k, _)| k);
+            self.tutor(tutor_turn(Some(verdict_of(kind)), "A follow-up question?"));
+        } else if asked.is_some() {
+            self.opener();
+        } else if self.state.pending_flaw_key.is_some() {
+            self.run(EngineInput::Command(Command::SubmitAnswer {
+                submission: flaw_submission(),
+            }));
+        } else {
+            // The learner decides the verdict and confidence together when it answers.
+            let ctx = intersect_engine::tutor_context(&self.state);
+            let pick = learner.decide(&StepCtx {
+                mode: ctx.turn_mode,
+            });
+            self.pick = Some(pick);
+            self.submit(pick.1);
+        }
+        true
+    }
+
+    /// Replay from the events as emitted and after a JSON round trip.
+    fn assert_replays(&self) {
+        let replayed = SessionState::replay(&self.log).expect("log must replay");
+        assert_eq!(replayed, self.state);
+        let json = serde_json::to_string(&self.log).unwrap();
+        let decoded: Vec<EventEnvelope> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, self.log, "events survive a JSON round trip");
+        let replayed = SessionState::replay(&decoded).expect("decoded log must replay");
+        assert_eq!(
+            replayed, self.state,
+            "replay after a JSON round trip must equal the reducer state"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Stealth over weeks
+// ---------------------------------------------------------------------------------------------
+
+/// Answers drawn from a seeded stream. The first surprise review passes and the second fails,
+/// so a run always covers both outcomes. Every later surprise passes 60% of the time.
+struct SeededLearner {
+    rng: SplitMix64,
+    surprises_answered: usize,
+}
+
+impl SeededLearner {
+    fn new(seed: u64) -> Self {
+        Self {
+            rng: SplitMix64(seed),
+            surprises_answered: 0,
+        }
+    }
+}
+
+impl DeepLearner for SeededLearner {
+    fn decide(&mut self, ctx: &StepCtx) -> (VerdictKind, u8) {
+        let confidence = 60 + (self.rng.next_unit() * 40.0) as u8;
+        let roll = self.rng.next_unit();
+        let kind = if ctx.mode == TurnMode::SurpriseReview {
+            self.surprises_answered += 1;
+            let pass = match self.surprises_answered {
+                1 => true,
+                2 => false,
+                _ => roll < 0.6,
+            };
+            if pass {
+                VerdictKind::Correct
+            } else {
+                VerdictKind::Incorrect
+            }
+        } else if roll < 0.7 {
+            VerdictKind::Correct
+        } else if roll < 0.85 {
+            VerdictKind::Partial
+        } else {
+            VerdictKind::Incorrect
+        };
+        (kind, confidence)
+    }
+
+    fn gap_days(&mut self) -> i64 {
+        2 + (self.rng.next_unit() * 5.0) as i64
+    }
+}
+
+/// A block-heavy schedule: surprises come every one to three turns.
+fn stealth_scheduler() -> SchedulerConfig {
+    SchedulerConfig {
+        frontier_turn_budget: 6,
+        surprise_interval_min: 1,
+        surprise_interval_max: 3,
+        ..SchedulerConfig::default()
+    }
+}
+
+/// Terms and election are known and a few days old, so they are surprise candidates while
+/// replication and safety are the frontier.
+fn stealth_vault(dag: &mut SkillDag) {
+    seed_skill(dag, TERMS, 4, Some((2.0, 10)));
+    seed_skill(dag, ELECTION, 3, Some((1.0, 6)));
+    seed_skill(dag, REPLICATION, 2, None);
+}
+
+/// Plays blocks until `blocks` have started or the pacer hands off to the final exam.
+fn play_blocks(sim: &mut DeepSim, learner: &mut SeededLearner, blocks: u32) {
+    for _ in 0..4_000 {
+        if sim.state.pacer.block >= blocks && sim.state.stage == SessionStage::Debrief {
+            return;
+        }
+        if !sim.play_step(learner) {
+            return;
+        }
+    }
+    panic!("the simulation did not settle");
+}
+
+#[test]
+fn surprise_reviews_across_weeks_never_leak_into_the_banner() {
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut windows_seen = 0;
+    let mut blocks_played = 0;
+    let mut span_days = 0;
+    for seed in 1..=4u64 {
+        let mut sim = DeepSim::start(stealth_scheduler(), stealth_vault);
+        let mut learner = SeededLearner::new(seed);
+        play_blocks(&mut sim, &mut learner, 8);
+        sim.assert_replays();
+
+        blocks_played += sim.state.pacer.block;
+        span_days += (sim.now - t0()).num_days();
+        println!(
+            "  seed {seed}: {} blocks, {} days, {} surprises",
+            sim.state.pacer.block,
+            (sim.now - t0()).num_days(),
+            sim.windows.len()
+        );
+
+        // Every view committed anywhere in the log hides the surprise mode.
+        for env in &sim.log {
+            if let DomainEvent::TutorTurnCommitted { view, .. } = &env.event {
+                assert_ne!(view.header.turn_mode, TurnMode::SurpriseReview);
+            }
+        }
+        for w in &sim.windows {
+            windows_seen += 1;
+            assert_ne!(
+                w.banner, w.target,
+                "a surprise never quizzes the banner skill"
+            );
+            let resolved = w
+                .passed
+                .expect("every surprise resolves before the log ends or is open at its end");
+            // Views committed while a surprise is open keep the banner. A failure ends the
+            // stealth on purpose: its last view moves the banner onto the target as a repair.
+            let (stealthy, ending) = if resolved {
+                (&w.committed_views[..], None)
+            } else {
+                match w.committed_views.split_last() {
+                    Some((last, rest)) => (rest, Some(last)),
+                    None => (&w.committed_views[..], None),
+                }
+            };
+            for (focus, mode) in stealthy {
+                assert_eq!(focus.as_ref(), Some(&w.banner));
+                assert_ne!(*mode, TurnMode::SurpriseReview);
+            }
+            if let Some((focus, mode)) = ending {
+                assert_ne!(*mode, TurnMode::SurpriseReview);
+                assert!(
+                    focus.as_ref() == Some(&w.banner) || focus.as_ref() == Some(&w.target),
+                    "a failed surprise either stays put (full repair stack) or moves to its target"
+                );
+            }
+            if resolved {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+        }
+    }
+    println!(
+        "stealth: {blocks_played} blocks over {span_days} simulated days, {windows_seen} surprises ({passed} passed, {failed} failed)"
+    );
+    assert!(passed >= 1, "at least one surprise review passed");
+    assert!(failed >= 1, "at least one surprise review failed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2b. Attribution over weeks, in a deep-study block
+// ---------------------------------------------------------------------------------------------
+
+fn has_event(events: &[EventEnvelope], pred: impl Fn(&DomainEvent) -> bool) -> bool {
+    events.iter().any(|e| pred(&e.event))
+}
+
+fn explicit_ratings(events: &[EventEnvelope]) -> Vec<(SubskillId, FsrsRating)> {
+    events
+        .iter()
+        .filter_map(|e| match &e.event {
+            DomainEvent::FsrsUpdated {
+                subskill_id,
+                credit: ReviewCredit::Explicit { rating },
+                ..
+            } => Some((subskill_id.clone(), *rating)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Block 1 goes well and refreshes `terms-and-clocks`. Five weeks later, with FIRe off so
+/// nothing kept the root alive, block 2's synthesis item fails. The engine routes through a
+/// PrereqCheck on the decayed root, demotes it when the check fails, holds focus on the repair
+/// until the root regains its level, and then returns to the origin item.
+#[test]
+fn synthesis_failure_weeks_later_repairs_the_decayed_prereq_and_returns_to_the_origin() {
+    let mut sim = DeepSim::start(
+        SchedulerConfig {
+            cold_recall_max: 0,
+            frontier_turn_budget: 1,
+            fire_min_credit: 1.01,
+            surprise_interval_min: 50,
+            surprise_interval_max: 50,
+            ..SchedulerConfig::default()
+        },
+        |dag| {
+            seed_skill(dag, TERMS, 4, Some((2.0, 10)));
+            seed_skill(dag, ELECTION, 2, None);
+        },
+    );
+    sim.confirm();
+
+    // Block 1, day 0: a clean climb and synthesis. The synthesis item credits the decayed root.
+    sim.opener();
+    sim.answer(VerdictKind::Correct, 85);
+    assert_eq!(sim.state.stage, SessionStage::CompressedSynthesis);
+    sim.opener();
+    let out = sim.answer(VerdictKind::Correct, 85);
+    assert_eq!(sim.state.stage, SessionStage::Debrief);
+    assert!(
+        explicit_ratings(&out.events)
+            .iter()
+            .any(|(id, r)| *id == sid(TERMS) && *r == FsrsRating::Good),
+        "block 1's synthesis refreshes the root"
+    );
+    let refreshed = sim.dag.subskills[&sid(TERMS)].fsrs.clone();
+    assert!(refreshed.stability > 2.0);
+
+    // Five weeks pass. Block 2 starts on the next frontier skill with the root long past due.
+    sim.later(35);
+    let now = sim.now;
+    assert!(
+        retrievability(&refreshed, now) < 0.9,
+        "the root has decayed"
+    );
+    sim.run(EngineInput::Command(Command::StartNextBlock));
+    assert_eq!(sim.state.pacer.block, 2);
+    assert_eq!(sim.state.stage, SessionStage::FrontierClimb);
+    let origin = sim.state.active_subskill.clone().expect("a frontier focus");
+    assert_eq!(origin, sid(ELECTION), "election is still the frontier");
+    sim.opener();
+    let out = sim.answer(VerdictKind::Correct, 85);
+    assert!(
+        has_event(&out.events, |e| matches!(
+            e,
+            DomainEvent::StageAdvanced { next_stage: SessionStage::CompressedSynthesis, synthesis_items, .. }
+                if synthesis_items.first().is_some_and(|g| g.contains(&sid(TERMS)))
+        )),
+        "synthesis folds in the decayed root"
+    );
+    sim.opener();
+
+    // The synthesis answer fails and blames the root. The next day, so the Again is recorded.
+    sim.later(1);
+    let mut miss = verdict_of(VerdictKind::Incorrect);
+    miss.suspected_weak_prereq = Some(sid(TERMS));
+    let out = sim.answer_with(miss, 85);
+    assert_eq!(
+        explicit_ratings(&out.events),
+        vec![(origin.clone(), FsrsRating::Again)]
+    );
+    assert_eq!(sim.state.turn_mode, TurnMode::PrereqCheck);
+    assert_eq!(sim.state.active_subskill, Some(sid(TERMS)));
+    sim.opener();
+
+    // The check fails: demote the root, rate it Again, push a repair frame, never nest deeper.
+    let out = sim.answer(VerdictKind::Incorrect, 85);
+    assert!(has_event(&out.events, |e| matches!(
+        e,
+        DomainEvent::MasteryUpdated { subskill_id, before_level, after_level, .. }
+            if *subskill_id == sid(TERMS)
+                && *before_level == MasteryLevel::INDEPENDENT
+                && *after_level == MasteryLevel::DEVELOPING
+    )));
+    assert_eq!(
+        explicit_ratings(&out.events),
+        vec![(sid(TERMS), FsrsRating::Again)]
+    );
+    assert!(has_event(&out.events, |e| matches!(
+        e,
+        DomainEvent::RepairPushed { origin: o, repair, restore_level }
+            if *o == origin && *repair == sid(TERMS) && *restore_level == MasteryLevel::INDEPENDENT
+    )));
+    assert_eq!(sim.state.repair_stack.len(), 1);
+    assert_eq!(sim.state.active_subskill, Some(sid(TERMS)));
+
+    // Focus stays on the root until it regains the level it had. Then the frame pops.
+    let mut popped = None;
+    for _ in 0..4 {
+        let out = sim.answer(VerdictKind::Correct, 85);
+        if has_event(&out.events, |e| {
+            matches!(e, DomainEvent::RepairPopped { .. })
+        }) {
+            popped = Some(out);
+            break;
+        }
+        assert_eq!(sim.state.active_subskill, Some(sid(TERMS)));
+    }
+    let out = popped.expect("the repair pops once the root is restored");
+    assert!(has_event(&out.events, |e| matches!(
+        e,
+        DomainEvent::RepairPopped { origin: o } if *o == origin
+    )));
+    assert!(sim.state.repair_stack.is_empty());
+    assert_eq!(
+        sim.dag.subskills[&sid(TERMS)].mastery_level,
+        MasteryLevel::INDEPENDENT,
+        "the root is restored"
+    );
+
+    // Back on the origin's synthesis item, which is asked again and closes the block.
+    assert_eq!(sim.state.active_subskill, Some(origin.clone()));
+    assert_eq!(sim.state.stage, SessionStage::CompressedSynthesis);
+    sim.opener();
+    sim.answer(VerdictKind::Correct, 85);
+    assert_eq!(sim.state.stage, SessionStage::Debrief);
+    sim.assert_replays();
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Replay
+// ---------------------------------------------------------------------------------------------
+
+fn event_name(env: &EventEnvelope) -> String {
+    let text = format!("{:?}", env.event);
+    text.split([' ', '{']).next().unwrap_or_default().to_owned()
+}
+
+/// Every simulated session log replays to the state the reducer ended in, both from the events
+/// as emitted and after a `serde_json` round trip. `DeepSim::run` additionally compares replay
+/// with the live state after every single step.
+#[test]
+fn every_simulated_log_replays_to_the_final_state_even_through_json() {
+    use std::collections::BTreeSet;
+
+    // Deep-study logs under four schedules: stealth-heavy, FIRe off, a long climb that lets
+    // FlawSpotters fire, and the default config.
+    let schedules: [fn() -> SchedulerConfig; 4] = [
+        stealth_scheduler,
+        || SchedulerConfig {
+            fire_min_credit: 1.01,
+            ..stealth_scheduler()
+        },
+        || SchedulerConfig {
+            frontier_turn_budget: 10,
+            surprise_interval_min: 40,
+            surprise_interval_max: 40,
+            ..SchedulerConfig::default()
+        },
+        SchedulerConfig::default,
+    ];
+    let mut kinds: BTreeSet<String> = BTreeSet::new();
+    let mut deep_logs = 0;
+    for (i, schedule) in schedules.iter().enumerate() {
+        for seed in 1..=3u64 {
+            let mut sim = DeepSim::start(schedule(), stealth_vault);
+            let mut learner = SeededLearner::new(seed * 7 + i as u64);
+            play_blocks(&mut sim, &mut learner, 6);
+            sim.assert_replays();
+            kinds.extend(sim.log.iter().map(event_name));
+            deep_logs += 1;
+        }
+    }
+    for required in [
+        "StudyBlockStarted",
+        "StageAdvanced",
+        "BlockDebriefed",
+        "FsrsUpdated",
+        "MasteryUpdated",
+        "SurpriseReviewStarted",
+        "SurpriseReviewResolved",
+        "RepairPushed",
+        "RepairPopped",
+        "FlawSpotterPresented",
+    ] {
+        assert!(
+            kinds.contains(required),
+            "no simulated log contained {required}"
+        );
+    }
+
+    // Review logs: every daily session of two FIRe-on and two FIRe-off learners.
+    let scenario = Scenario {
+        study: Study::Staggered,
+        confidence: CONFIDENCE,
+    };
+    let mut review_logs = 0;
+    for (seed, fire_on) in [(11, true), (11, false), (66, true), (66, false)] {
+        review_logs += simulate_fire(seed, fire_on, scenario).logs_replayed;
+    }
+    println!("replayed {deep_logs} deep-study logs and {review_logs} review session logs");
+    assert!(review_logs >= 4 * 50);
+    assert_eq!(deep_logs, 12);
+}
