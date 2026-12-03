@@ -698,3 +698,46 @@ fn failed_non_contiguous_append_writes_nothing() {
 
     assert!(vault.load_session_events(&sid).unwrap().is_empty());
 }
+
+#[test]
+fn lock_free_load_never_modifies_a_torn_log_and_locked_append_repairs_it() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let sid = SessionId::new("sess-torn-reader").unwrap();
+
+    let lock = vault.acquire_session_lock(&sid).unwrap();
+    vault
+        .append_events(&lock, &[difficulty_env(1), difficulty_env(2)])
+        .unwrap();
+
+    // Another process is mid-append: half a line is on disk.
+    let path = vault.session_events_path(&sid);
+    {
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"schema_version\":1,\"seq\":3,\"partial").unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+
+    // A lock-free reader sees the valid prefix and must not touch the writer's bytes.
+    let loaded = vault.load_session_events(&sid).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "lock-free load modified the event log"
+    );
+
+    // The lock holder repairs the torn tail before appending.
+    vault.append_events(&lock, &[difficulty_env(3)]).unwrap();
+    drop(lock);
+
+    let seqs: Vec<u64> = vault
+        .load_session_events(&sid)
+        .unwrap()
+        .iter()
+        .map(|e| e.seq.as_u64())
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("partial"));
+    assert!(raw.ends_with('\n'));
+}
