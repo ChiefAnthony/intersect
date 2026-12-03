@@ -180,3 +180,13 @@ fn static_prefix_is_identical_across_stages_and_free_of_per_turn_data() {
     assert!(!base.contains("Off by one"));
     assert!(!base.contains("SYNTHESIS_TARGETS="));
 }
+
+#[test]
+fn compressed_synthesis_detour_omits_synthesis_rule_when_targets_empty() {
+    let (_, dy) = prompt(plain(SessionStage::CompressedSynthesis, TurnMode::PrereqCheck));
+    assert!(dy.contains("Prerequisite check"));
+    assert!(!dy.contains("Compressed synthesis:"));
+
+    let (_, repair_dy) = prompt(plain(SessionStage::CompressedSynthesis, TurnMode::Normal));
+    assert!(!repair_dy.contains("Compressed synthesis:"));
+}

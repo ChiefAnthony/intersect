@@ -685,3 +685,51 @@ fn unreviewed_prereq_has_zero_retrievability_and_is_nominated() {
         Some(id("a"))
     );
 }
+
+#[test]
+fn fsrs_sanitizes_extreme_retention_and_non_finite_inputs() {
+    let zero_ret = SchedulerConfig {
+        desired_retention: 0.0,
+        ..cfg()
+    };
+    let nan_ret = SchedulerConfig {
+        desired_retention: f64::NAN,
+        ..cfg()
+    };
+    let bad_state = FsrsState {
+        stability: f64::NAN,
+        difficulty: -2.5,
+        last_reviewed: Some(t0() - Duration::days(3)),
+        due: None,
+    };
+    let neg_diff_state = FsrsState {
+        stability: 5.0,
+        difficulty: -1.0,
+        last_reviewed: Some(t0() - Duration::days(3)),
+        due: None,
+    };
+
+    for (st, c) in [
+        (&bad_state, &zero_ret),
+        (&neg_diff_state, &zero_ret),
+        (&neg_diff_state, &nan_ret),
+    ] {
+        for rating in [
+            FsrsRating::Again,
+            FsrsRating::Hard,
+            FsrsRating::Good,
+            FsrsRating::Easy,
+        ] {
+            let out = next_state(st, rating, t0(), c);
+            assert!(out.stability.is_finite());
+            assert!(out.difficulty.is_finite());
+            assert!(out.due.is_some());
+            assert!(
+                serde_json::to_string(&out)
+                    .unwrap()
+                    .contains(&out.stability.to_string())
+            );
+        }
+    }
+    assert!(interval_days(f64::INFINITY, 0.0) <= intersect_engine::fsrs::MAX_INTERVAL_DAYS);
+}
