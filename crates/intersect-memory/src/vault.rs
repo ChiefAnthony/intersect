@@ -79,6 +79,19 @@ impl Drop for SessionLock {
     }
 }
 
+/// Vault-wide write lock guarding read-modify-write of shared subskill and topic files.
+/// Lock order: a session lock may be held when taking this, never the reverse, and nothing
+/// holding it may take a session lock or re-take this lock.
+struct VaultWriteLock {
+    _file: File,
+}
+
+impl Drop for VaultWriteLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SubskillFrontmatter {
     id: SubskillId,
@@ -267,6 +280,10 @@ impl VaultStore {
         self.sessions_dir().join(format!("{}.md", id.as_str()))
     }
 
+    pub fn vault_write_lock_path(&self) -> PathBuf {
+        self.root.join(".vault-write.lock")
+    }
+
     pub fn session_lock_path(&self, id: &SessionId) -> PathBuf {
         self.sessions_dir().join(format!("{}.lock", id.as_str()))
     }
@@ -326,6 +343,23 @@ impl VaultStore {
             session_id: session_id.clone(),
             _file: file,
         })
+    }
+
+    fn acquire_vault_write_lock(&self) -> Result<VaultWriteLock, VaultError> {
+        let path = self.vault_write_lock_path();
+        let io_err = |e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_err)?;
+        FileExt::lock_exclusive(&file).map_err(io_err)?;
+        Ok(VaultWriteLock { _file: file })
     }
 
     pub fn append_events(
@@ -705,6 +739,9 @@ impl VaultStore {
             proposed_edges.insert(s.id.clone(), s.prerequisites.clone());
         }
 
+        // Held to the end of the function: every load-modify-save below must be one critical
+        // section. The helpers it calls (load_*/save_*) do not take the lock.
+        let _write_guard = self.acquire_vault_write_lock()?;
         let existing = self.load_dag()?;
         existing.validate_acyclic_union(&proposed_edges)?;
 
@@ -826,6 +863,7 @@ impl VaultStore {
         evidence_added: Option<&EvidenceRecord>,
         evidence_cleared: bool,
     ) -> Result<Option<ReconcileConflict>, VaultError> {
+        let _write_guard = self.acquire_vault_write_lock()?;
         if !self.subskill_path(subskill_id).exists() {
             return Err(VaultError::SubskillNotFound(subskill_id.clone()));
         }
