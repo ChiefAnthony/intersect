@@ -525,6 +525,66 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
     assert_eq!(replayed.turn_mode, TurnMode::ForcedRetest);
 }
 
+#[test]
+fn conflicting_event_is_consumed_so_stale_promotion_never_resurrects() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open_without_reconcile(tmp.path()).unwrap();
+
+    let sub_id = SubskillId::new("shared-skill").unwrap();
+    let sub = Subskill {
+        id: sub_id.clone(),
+        title: "Shared Skill".into(),
+        topics: vec![TopicId::new("topic-1").unwrap()],
+        mastery_level: MasteryLevel::INDEPENDENT, // Session B promoted 2 -> 4.
+        target_level: MasteryLevel::INDEPENDENT,
+        prerequisites: vec![],
+        prerequisite_weights: BTreeMap::new(),
+        fsrs: FsrsState::default(),
+        evidence_at_current_level: Vec::new(),
+        last_applied_events: BTreeMap::new(),
+        notes_markdown: String::new(),
+    };
+    vault.save_subskill(&sub).unwrap();
+
+    // Session A logged 2 -> 3 and crashed before applying it.
+    let sid_a = SessionId::new("sess-a").unwrap();
+    let lock_a = vault.acquire_session_lock(&sid_a).unwrap();
+    vault
+        .append_events(
+            &lock_a,
+            &[EventEnvelope {
+                schema_version: EVENT_SCHEMA_VERSION,
+                seq: EventSeq::new(1),
+                at: fixed_time(),
+                event: DomainEvent::MasteryUpdated {
+                    subskill_id: sub_id.clone(),
+                    before_level: MasteryLevel::GUIDED,
+                    after_level: MasteryLevel::DEVELOPING,
+                    evidence_added: None,
+                    evidence_cleared: true,
+                },
+            }],
+        )
+        .unwrap();
+    drop(lock_a);
+
+    assert_eq!(vault.reconcile_all_sessions().unwrap().conflicts.len(), 1);
+    // The conflict is consumed: it is not reported again on the next open.
+    assert!(vault.reconcile_all_sessions().unwrap().conflicts.is_empty());
+
+    // Session B later demotes the subskill back to the stale event's before_level.
+    let mut demoted = vault.load_subskill(&sub_id).unwrap();
+    demoted.mastery_level = MasteryLevel::GUIDED;
+    vault.save_subskill(&demoted).unwrap();
+
+    let report = vault.reconcile_all_sessions().unwrap();
+    assert_eq!(report.reapplied, 0);
+    assert_eq!(
+        vault.load_subskill(&sub_id).unwrap().mastery_level,
+        MasteryLevel::GUIDED
+    );
+}
+
 fn difficulty_env(seq: u64) -> EventEnvelope {
     EventEnvelope {
         schema_version: EVENT_SCHEMA_VERSION,
