@@ -1,10 +1,16 @@
+pub mod fire;
+pub mod fsrs;
 pub mod mastery;
 pub mod reducer;
+pub mod scheduling;
 pub mod state;
 pub mod validation;
 
+pub use fire::implicit_credit;
+pub use fsrs::{interval_days, next_state, retrievability};
 pub use mastery::{MasteryOutcome, demote_subskill, evaluate_mastery_step};
 pub use reducer::{EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, reduce};
+pub use scheduling::{FsrsUpdate, nominate_weak_prereq, rating_for, schedule_outcome};
 pub use state::{
     MAX_REPAIR_DEPTH, PacerState, RepairFrame, SessionState, SurpriseState,
 };
