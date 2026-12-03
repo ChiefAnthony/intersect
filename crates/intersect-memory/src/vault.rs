@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use fs4::fs_std::FileExt;
@@ -339,6 +339,15 @@ impl VaultStore {
             })?;
         let mut writer = BufWriter::new(&file);
 
+        // A crash can leave the last line complete but without its '\n'; terminate it so the
+        // next event does not get glued onto it.
+        if !ends_with_newline_or_empty(&path)? {
+            writer.write_all(b"\n").map_err(|e| VaultError::Io {
+                path: path.clone(),
+                source: e,
+            })?;
+        }
+
         for env in envelopes {
             if env.seq != expected_seq {
                 return Err(VaultError::CorruptEventLog {
@@ -349,8 +358,9 @@ impl VaultStore {
                     ),
                 });
             }
-            let line = serde_json::to_string(env)?;
-            writeln!(writer, "{line}").map_err(|e| VaultError::Io {
+            let mut line = serde_json::to_string(env)?;
+            line.push('\n');
+            writer.write_all(line.as_bytes()).map_err(|e| VaultError::Io {
                 path: path.clone(),
                 source: e,
             })?;
@@ -926,4 +936,19 @@ impl VaultStore {
         }
         Ok(report)
     }
+}
+
+fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {
+    let io_err = |e| VaultError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    };
+    let mut file = File::open(path).map_err(io_err)?;
+    if file.metadata().map_err(io_err)?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1)).map_err(io_err)?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last).map_err(io_err)?;
+    Ok(last[0] == b'\n')
 }
