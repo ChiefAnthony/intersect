@@ -179,24 +179,50 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
         Uuid::new_v4()
     );
     let tmp_path = parent.join(tmp_name);
-    {
-        let mut f = File::create(&tmp_path).map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
-        f.write_all(bytes).map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
-        f.sync_all().map_err(|e| VaultError::Io {
-            path: tmp_path.clone(),
-            source: e,
-        })?;
+    let result = write_temp_and_rename(&tmp_path, path, bytes);
+    if result.is_err() {
+        // Best effort: the temp file may not exist if creation itself failed.
+        let _ = fs::remove_file(&tmp_path);
+        return result;
     }
-    fs::rename(&tmp_path, path).map_err(|e| VaultError::Io {
-        path: path.to_path_buf(),
+    // The rename is only durable once the directory entry itself reaches disk.
+    sync_dir(parent)
+}
+
+fn write_temp_and_rename(tmp_path: &Path, path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let mut f = File::create(tmp_path).map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
         source: e,
     })?;
+    f.write_all(bytes).map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
+        source: e,
+    })?;
+    f.sync_all().map_err(|e| VaultError::Io {
+        path: tmp_path.to_path_buf(),
+        source: e,
+    })?;
+    drop(f);
+    fs::rename(tmp_path, path).map_err(|e| VaultError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })
+}
+
+/// Flushes a directory's entries (new files, renames) to disk. Directories cannot be opened for
+/// syncing on non-unix platforms, so this is a no-op there.
+fn sync_dir(dir: &Path) -> Result<(), VaultError> {
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| VaultError::Io {
+                path: dir.to_path_buf(),
+                source: e,
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
@@ -400,6 +426,7 @@ impl VaultStore {
             path: path.clone(),
             source: e,
         };
+        let newly_created = !path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -417,6 +444,9 @@ impl VaultStore {
         }
         file.write_all(&buf).map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
+        if newly_created && let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
         Ok(())
     }
 
