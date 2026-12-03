@@ -258,6 +258,70 @@ impl Core {
             .await
     }
 
+    /// Persists appended events to the session log, SQLite index, and vault mutations.
+    pub(crate) fn commit_events(
+        &mut self,
+        lock: &intersect_memory::SessionLock,
+        session_id: &intersect_domain::SessionId,
+        events: &[intersect_domain::EventEnvelope],
+        effects: &[Effect],
+        target_level: MasteryLevel,
+    ) -> Result<(), RuntimeError> {
+        if !events.is_empty() {
+            self.vault.append_events(lock, events)?;
+            self.index.upsert_events(session_id, events)?;
+        }
+        self.persist(effects, target_level)
+    }
+
+    /// Runs one tutor turn and reduces either the generated reply or a parse/validation failure.
+    pub(crate) async fn run_tutor_step<O, F>(
+        &self,
+        inv: &TutorInvocation,
+        window: &VecDeque<TurnExchange>,
+        submission: Option<&UserSubmission>,
+        flaw_key: Option<&FlawSpotterArtifact>,
+        active_view: &ActiveWorkspaceView,
+        mut step: F,
+    ) -> Result<(O, String), RuntimeError>
+    where
+        F: FnMut(&intersect_domain::SkillDag, intersect_engine::EngineInput) -> Result<O, intersect_engine::EngineError>,
+    {
+        let dag = self.vault.load_dag()?;
+        let answered_question = self.answered_question(active_view);
+        let generated = self
+            .tutor_turn(&dag, inv, window, submission, flaw_key)
+            .await;
+
+        let failure_reason = match generated {
+            Ok(output) => match step(
+                &dag,
+                intersect_engine::EngineInput::Runtime(
+                    intersect_domain::RuntimeEvent::TutorTurnGenerated {
+                        output: Box::new(output),
+                    },
+                ),
+            ) {
+                Ok(out) => return Ok((out, answered_question)),
+                Err(intersect_engine::EngineError::Validation(val_err)) => val_err.to_string(),
+                Err(err) => return Err(err.into()),
+            },
+            Err(intersect_agents::AgentError::Parse(reason)) => reason,
+            Err(err) => return Err(err.into()),
+        };
+
+        let retry_out = step(
+            &dag,
+            intersect_engine::EngineInput::Runtime(
+                intersect_domain::RuntimeEvent::TutorValidationFailed {
+                    reason: failure_reason,
+                    attempt: inv.attempt,
+                },
+            ),
+        )?;
+        Ok((retry_out, answered_question))
+    }
+
     /// Hands every `ExtractBeliefs` among `effects` to the belief worker and returns the rest.
     pub(crate) fn dispatch_extractions(&self, effects: Vec<Effect>, question: &str) -> Vec<Effect> {
         let mut rest = Vec::with_capacity(effects.len());

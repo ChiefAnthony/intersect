@@ -291,18 +291,14 @@ impl SessionRuntime {
         events: &[EventEnvelope],
         effects: &[Effect],
     ) -> Result<(), RuntimeError> {
-        // Strict commit order: append and fsync events.jsonl FIRST, then apply idempotent
-        // Markdown mutations and incremental SQLite upserts.
-        if !events.is_empty() {
-            self.core.vault.append_events(&self.lock, events)?;
-        }
         self.state = next_state;
-        if !events.is_empty() {
-            self.core
-                .index
-                .upsert_events(&self.state.session_id, events)?;
-        }
-        self.core.persist(effects, self.state.target_level)
+        self.core.commit_events(
+            &self.lock,
+            &self.state.session_id,
+            events,
+            effects,
+            self.state.target_level,
+        )
     }
 
     /// Commits a reducer output and returns the effects still to run. Belief extractions are
@@ -421,53 +417,21 @@ impl SessionRuntime {
     /// Runs one tutor turn and commits it. A reply that is not parseable JSON is retried
     /// exactly like one that fails structural validation; both go through `TutorValidationFailed`.
     async fn invoke_tutor(&mut self, inv: TutorInvocation) -> Result<Vec<Effect>, RuntimeError> {
-        let dag = self.core.vault.load_dag()?;
-        let answered_question = self.core.answered_question(&self.state.active_view);
-        let generated = self
+        let state = &self.state;
+        let (out, answered_question) = self
             .core
-            .tutor_turn(
-                &dag,
+            .run_tutor_step(
                 &inv,
-                &self.state.exchange_window,
-                self.state.pending_submission.as_ref(),
-                self.state.pending_flaw_key.as_ref(),
+                &state.exchange_window,
+                state.pending_submission.as_ref(),
+                state.pending_flaw_key.as_ref(),
+                &state.active_view,
+                |dag, input| reduce(Some(state), dag, input, Utc::now()),
             )
-            .await;
-
-        let attempt = inv.attempt;
-        let failure_reason = match generated {
-            Ok(output) => {
-                match reduce(
-                    Some(&self.state),
-                    &dag,
-                    EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                        output: Box::new(output),
-                    }),
-                    Utc::now(),
-                ) {
-                    Ok(out) => {
-                        let rest = self.commit_output(out, &answered_question)?;
-                        self.core.note_view_question(&self.state.active_view);
-                        return Ok(rest);
-                    }
-                    Err(EngineError::Validation(val_err)) => val_err.to_string(),
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Err(AgentError::Parse(reason)) => reason,
-            Err(err) => return Err(err.into()),
-        };
-
-        let retry_out = reduce(
-            Some(&self.state),
-            &dag,
-            EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
-                reason: failure_reason,
-                attempt,
-            }),
-            Utc::now(),
-        )?;
-        self.commit_output(retry_out, &answered_question)
+            .await?;
+        let rest = self.commit_output(out, &answered_question)?;
+        self.core.note_view_question(&self.state.active_view);
+        Ok(rest)
     }
 
     /// Authors and presents a FlawSpotter artifact. Returns the effects of the commit, or

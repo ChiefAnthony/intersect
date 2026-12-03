@@ -854,173 +854,6 @@ impl VaultStore {
         Ok(DagLoad { dag, skipped })
     }
 
-    /// Loads every belief in `beliefs/`. Reads both the single-belief files written by
-    /// `upsert_belief` and the M1 multi-belief files (`beliefs:` list in frontmatter).
-    /// Single-belief files win over a multi-belief entry with the same id.
-    pub fn load_beliefs(&self) -> Result<Vec<BeliefRecord>, VaultError> {
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(self.beliefs_dir()).map_err(|e| VaultError::Io {
-            path: self.beliefs_dir(),
-            source: e,
-        })? {
-            let path = entry
-                .map_err(|e| VaultError::Io {
-                    path: self.beliefs_dir(),
-                    source: e,
-                })?
-                .path();
-            if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        let mut by_id: BTreeMap<BeliefId, (bool, BeliefRecord)> = BTreeMap::new();
-        for path in paths {
-            let Ok(parsed) = Self::parse_belief_file(&path) else {
-                continue;
-            };
-            for (single, rec) in parsed {
-                match by_id.get(&rec.id) {
-                    Some((true, _)) if !single => {}
-                    _ => {
-                        by_id.insert(rec.id.clone(), (single, rec));
-                    }
-                }
-            }
-        }
-        Ok(by_id.into_values().map(|(_, r)| r).collect())
-    }
-
-    /// Parses one belief file into `(is_single_belief_file, record)` pairs.
-    pub fn parse_belief_file(path: &Path) -> Result<Vec<(bool, BeliefRecord)>, VaultError> {
-        let raw = fs::read_to_string(path).map_err(|e| VaultError::Io {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-        let Ok((yaml, _)) = split_frontmatter(&raw, path) else {
-            return Ok(Vec::new());
-        };
-        let yaml_err = |e| VaultError::Yaml {
-            path: path.to_path_buf(),
-            source: e,
-        };
-        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).map_err(yaml_err)?;
-        if value.get("beliefs").is_some() {
-            let fm: BeliefsFrontmatter = serde_yaml_ng::from_value(value).map_err(yaml_err)?;
-            Ok(fm.beliefs.into_iter().map(|b| (false, b)).collect())
-        } else {
-            let rec: BeliefRecord = serde_yaml_ng::from_value(value).map_err(yaml_err)?;
-            Ok(vec![(true, rec)])
-        }
-    }
-
-    /// Writes `beliefs/<id>.md` atomically. Re-upserting the same id rewrites the same file.
-    pub fn upsert_belief(&self, belief: &BeliefRecord) -> Result<(), VaultError> {
-        let path = self.belief_path(&belief.id);
-        let yaml = serde_yaml_ng::to_string(belief).map_err(|e| VaultError::Yaml {
-            path: path.clone(),
-            source: e,
-        })?;
-        let status = match belief.status {
-            BeliefStatus::ActiveMisconception => "active misconception",
-            BeliefStatus::VerifiedMentalModel => "verified mental model",
-            BeliefStatus::Resolved => "resolved",
-        };
-        let mut doc = format!("---\n{yaml}");
-        if !yaml.ends_with('\n') {
-            doc.push('\n');
-        }
-        doc.push_str(&format!(
-            "---\n# Belief\n\n{}\n\n## Reasoning pattern\n\n{}\n\n## Status\n\n{status}\n",
-            belief.proposition, belief.reasoning_pattern
-        ));
-        atomic_write(&path, doc.as_bytes())
-    }
-
-    pub fn set_belief_status(
-        &self,
-        id: &BeliefId,
-        status: BeliefStatus,
-        at: DateTime<Utc>,
-    ) -> Result<BeliefRecord, VaultError> {
-        let direct = self.belief_path(id);
-        let mut belief = if direct.exists() {
-            Self::parse_belief_file(&direct)?
-                .into_iter()
-                .map(|(_, b)| b)
-                .find(|b| &b.id == id)
-        } else {
-            None
-        };
-        if belief.is_none() {
-            belief = self.load_beliefs()?.into_iter().find(|b| &b.id == id);
-        }
-        let mut belief = belief.ok_or_else(|| VaultError::BeliefNotFound(id.clone()))?;
-        belief.status = status;
-        belief.updated_at = at;
-        self.upsert_belief(&belief)?;
-        Ok(belief)
-    }
-
-    pub fn parse_capture_file(path: &Path) -> Result<CaptureItem, VaultError> {
-        let raw = fs::read_to_string(path).map_err(|e| VaultError::Io {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-        let (yaml, _) = split_frontmatter(&raw, path)?;
-        serde_yaml_ng::from_str(yaml).map_err(|e| VaultError::Yaml {
-            path: path.to_path_buf(),
-            source: e,
-        })
-    }
-
-    pub fn save_capture(&self, capture: &CaptureItem) -> Result<(), VaultError> {
-        let path = self.capture_path(&capture.id);
-        let yaml = serde_yaml_ng::to_string(capture).map_err(|e| VaultError::Yaml {
-            path: path.clone(),
-            source: e,
-        })?;
-        let mut doc = format!("---\n{yaml}");
-        if !yaml.ends_with('\n') {
-            doc.push('\n');
-        }
-        doc.push_str(&format!("---\n# {}\n", capture.concept));
-        if let Some(src) = &capture.source {
-            match src.line {
-                Some(line) => doc.push_str(&format!("\nSource: {}:{line}\n", src.path)),
-                None => doc.push_str(&format!("\nSource: {}\n", src.path)),
-            }
-        }
-        atomic_write(&path, doc.as_bytes())
-    }
-
-    pub fn load_capture(&self, id: &CaptureId) -> Result<CaptureItem, VaultError> {
-        Self::parse_capture_file(&self.capture_path(id))
-    }
-
-    /// All captures, oldest first (ties broken by id).
-    pub fn list_captures(&self) -> Result<Vec<CaptureItem>, VaultError> {
-        let mut out = Vec::new();
-        for entry in fs::read_dir(self.captures_dir()).map_err(|e| VaultError::Io {
-            path: self.captures_dir(),
-            source: e,
-        })? {
-            let path = entry
-                .map_err(|e| VaultError::Io {
-                    path: self.captures_dir(),
-                    source: e,
-                })?
-                .path();
-            if path.extension().and_then(|e| e.to_str()) == Some("md")
-                && let Ok(item) = Self::parse_capture_file(&path)
-            {
-                out.push(item);
-            }
-        }
-        out.sort_by(|a, b| (a.captured_at, &a.id).cmp(&(b.captured_at, &b.id)));
-        Ok(out)
-    }
-
     /// Non-destructively merges a newly mapped curriculum into the vault.
     /// Existing subskills preserve mastery, FSRS state, evidence, and body notes.
     pub fn merge_mapped_dag(
@@ -1157,6 +990,36 @@ impl VaultStore {
         }
     }
 
+    fn update_subskill_idempotent(
+        &self,
+        session_id: &SessionId,
+        seq: EventSeq,
+        subskill_id: &SubskillId,
+        apply: impl FnOnce(&mut Subskill) -> Option<ConflictKind>,
+    ) -> Result<Option<ReconcileConflict>, VaultError> {
+        let _write_guard = self.acquire_vault_write_lock()?;
+        if !self.subskill_path(subskill_id).exists() {
+            return Err(VaultError::SubskillNotFound(subskill_id.clone()));
+        }
+        let mut sub = self.load_subskill(subskill_id)?;
+        if sub
+            .last_applied_events
+            .get(session_id)
+            .is_some_and(|applied| *applied >= seq)
+        {
+            return Ok(None);
+        }
+        let conflict = apply(&mut sub).map(|kind| ReconcileConflict {
+            session_id: session_id.clone(),
+            seq,
+            subskill_id: subskill_id.clone(),
+            kind,
+        });
+        sub.last_applied_events.insert(session_id.clone(), seq);
+        self.save_subskill(&sub)?;
+        Ok(conflict)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn apply_mastery_update_idempotent(
         &self,
@@ -1168,50 +1031,23 @@ impl VaultStore {
         evidence_added: Option<&EvidenceRecord>,
         evidence_cleared: bool,
     ) -> Result<Option<ReconcileConflict>, VaultError> {
-        let _write_guard = self.acquire_vault_write_lock()?;
-        if !self.subskill_path(subskill_id).exists() {
-            return Err(VaultError::SubskillNotFound(subskill_id.clone()));
-        }
-        let mut sub = self.load_subskill(subskill_id)?;
-
-        // Already applied for this session: idempotent no-op.
-        if sub
-            .last_applied_events
-            .get(session_id)
-            .is_some_and(|applied| *applied >= seq)
-        {
-            return Ok(None);
-        }
-
-        // Guard against overwriting another session's newer promotion or manual Obsidian edit.
-        // The event is consumed either way, so a stale event cannot be applied later if the
-        // subskill happens to return to `before_level`.
-        if sub.mastery_level != before_level {
-            let conflict = ReconcileConflict {
-                session_id: session_id.clone(),
-                seq,
-                subskill_id: subskill_id.clone(),
-                kind: ConflictKind::Mastery {
+        self.update_subskill_idempotent(session_id, seq, subskill_id, |sub| {
+            if sub.mastery_level != before_level {
+                return Some(ConflictKind::Mastery {
                     expected_before: before_level,
                     actual_level: sub.mastery_level,
-                },
-            };
-            sub.last_applied_events.insert(session_id.clone(), seq);
-            self.save_subskill(&sub)?;
-            return Ok(Some(conflict));
-        }
-
-        sub.mastery_level = after_level;
-        if evidence_cleared {
-            sub.evidence_at_current_level.clear();
-        } else if let Some(ev) = evidence_added
-            && !sub.evidence_at_current_level.contains(ev)
-        {
-            sub.evidence_at_current_level.push(ev.clone());
-        }
-        sub.last_applied_events.insert(session_id.clone(), seq);
-        self.save_subskill(&sub)?;
-        Ok(None)
+                });
+            }
+            sub.mastery_level = after_level;
+            if evidence_cleared {
+                sub.evidence_at_current_level.clear();
+            } else if let Some(ev) = evidence_added
+                && !sub.evidence_at_current_level.contains(ev)
+            {
+                sub.evidence_at_current_level.push(ev.clone());
+            }
+            None
+        })
     }
 
     pub fn apply_fsrs_update_idempotent(
@@ -1222,37 +1058,16 @@ impl VaultStore {
         before: &FsrsState,
         after: &FsrsState,
     ) -> Result<Option<ReconcileConflict>, VaultError> {
-        let _write_guard = self.acquire_vault_write_lock()?;
-        if !self.subskill_path(subskill_id).exists() {
-            return Err(VaultError::SubskillNotFound(subskill_id.clone()));
-        }
-        let mut sub = self.load_subskill(subskill_id)?;
-        if sub
-            .last_applied_events
-            .get(session_id)
-            .is_some_and(|applied| *applied >= seq)
-        {
-            return Ok(None);
-        }
-        // Consume a conflicting event so it can never apply later, as mastery updates do.
-        if sub.fsrs.last_reviewed != before.last_reviewed {
-            let conflict = ReconcileConflict {
-                session_id: session_id.clone(),
-                seq,
-                subskill_id: subskill_id.clone(),
-                kind: ConflictKind::Fsrs {
+        self.update_subskill_idempotent(session_id, seq, subskill_id, |sub| {
+            if sub.fsrs.last_reviewed != before.last_reviewed {
+                return Some(ConflictKind::Fsrs {
                     expected_last_reviewed: before.last_reviewed,
                     actual_last_reviewed: sub.fsrs.last_reviewed,
-                },
-            };
-            sub.last_applied_events.insert(session_id.clone(), seq);
-            self.save_subskill(&sub)?;
-            return Ok(Some(conflict));
-        }
-        sub.fsrs = after.clone();
-        sub.last_applied_events.insert(session_id.clone(), seq);
-        self.save_subskill(&sub)?;
-        Ok(None)
+                });
+            }
+            sub.fsrs = after.clone();
+            None
+        })
     }
 
     pub fn write_session_debrief(
@@ -1276,65 +1091,6 @@ impl VaultStore {
         atomic_write(&self.session_debrief_path(session_id), md.as_bytes())
     }
 
-    /// Reconciles all session logs against subskill Markdown files on vault open,
-    /// healing any crash between `.events.jsonl` fsync and `.md` atomic write.
-    pub fn reconcile_all_sessions(&self) -> Result<ReconcileReport, VaultError> {
-        let mut report = ReconcileReport::default();
-        for session_id in self.list_session_ids()? {
-            let sub_report = self.reconcile_session(&session_id)?;
-            report.reapplied += sub_report.reapplied;
-            report.conflicts.extend(sub_report.conflicts);
-        }
-        Ok(report)
-    }
-
-    pub fn reconcile_session(&self, session_id: &SessionId) -> Result<ReconcileReport, VaultError> {
-        let mut report = ReconcileReport::default();
-        let events = self.load_session_events(session_id)?;
-        for env in &events {
-            let subskill_id = match &env.event {
-                DomainEvent::MasteryUpdated { subskill_id, .. }
-                | DomainEvent::FsrsUpdated { subskill_id, .. } => subskill_id,
-                _ => continue,
-            };
-            if !self.subskill_path(subskill_id).exists() {
-                continue;
-            }
-            let sub = self.load_subskill(subskill_id)?;
-            if sub
-                .last_applied_events
-                .get(session_id)
-                .is_some_and(|applied| *applied >= env.seq)
-            {
-                continue;
-            }
-            let outcome = match &env.event {
-                DomainEvent::MasteryUpdated {
-                    before_level,
-                    after_level,
-                    evidence_added,
-                    evidence_cleared,
-                    ..
-                } => self.apply_mastery_update_idempotent(
-                    session_id,
-                    env.seq,
-                    subskill_id,
-                    *before_level,
-                    *after_level,
-                    evidence_added.as_ref(),
-                    *evidence_cleared,
-                )?,
-                DomainEvent::FsrsUpdated { before, after, .. } => self
-                    .apply_fsrs_update_idempotent(session_id, env.seq, subskill_id, before, after)?,
-                _ => continue,
-            };
-            match outcome {
-                Some(conflict) => report.conflicts.push(conflict),
-                None => report.reapplied += 1,
-            }
-        }
-        Ok(report)
-    }
 }
 
 fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {
@@ -1351,3 +1107,7 @@ fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {
     file.read_exact(&mut last).map_err(io_err)?;
     Ok(last[0] == b'\n')
 }
+
+mod beliefs;
+mod captures;
+mod reconcile;

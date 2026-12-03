@@ -6,14 +6,11 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use chrono::Utc;
-use intersect_agents::AgentError;
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, Command, Effect, EventEnvelope, MasteryLevel, RuntimeEvent,
     SchedulerConfig, SessionId,
 };
-use intersect_engine::{
-    EngineError, EngineInput, ReviewReduceOutput, ReviewSessionState, reduce_review,
-};
+use intersect_engine::{EngineInput, ReviewReduceOutput, ReviewSessionState, reduce_review};
 use intersect_memory::VaultStore;
 use uuid::Uuid;
 
@@ -161,17 +158,15 @@ impl ReviewRuntime {
         events: &[EventEnvelope],
         effects: &[Effect],
     ) -> Result<(), RuntimeError> {
-        if !events.is_empty() {
-            self.core.vault.append_events(&self.lock, events)?;
-        }
         self.state = next_state;
-        if !events.is_empty() {
-            self.core
-                .index
-                .upsert_events(&self.state.session_id, events)?;
-        }
         // A review has no track of its own, so the target level only matters for `MergeCurriculum`.
-        self.core.persist(effects, MasteryLevel::INDEPENDENT)
+        self.core.commit_events(
+            &self.lock,
+            &self.state.session_id,
+            events,
+            effects,
+            MasteryLevel::INDEPENDENT,
+        )
     }
 
     async fn drain_effects(&mut self, initial: Vec<Effect>) -> Result<(), RuntimeError> {
@@ -195,53 +190,21 @@ impl ReviewRuntime {
     }
 
     async fn invoke_tutor(&mut self, inv: TutorInvocation) -> Result<Vec<Effect>, RuntimeError> {
-        let dag = self.core.vault.load_dag()?;
-        let answered_question = self.core.answered_question(&self.state.active_view);
-        let generated = self
+        let state = &self.state;
+        let empty = VecDeque::new();
+        let (out, answered_question) = self
             .core
-            .tutor_turn(
-                &dag,
+            .run_tutor_step(
                 &inv,
-                &VecDeque::new(),
-                self.state.pending_submission.as_ref(),
+                &empty,
+                state.pending_submission.as_ref(),
                 None,
+                &state.active_view,
+                |dag, input| reduce_review(Some(state), dag, input, Utc::now()),
             )
-            .await;
-
-        let attempt = inv.attempt;
-        let failure_reason = match generated {
-            Ok(output) => {
-                let asked = output.question.clone();
-                match reduce_review(
-                    Some(&self.state),
-                    &dag,
-                    EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                        output: Box::new(output),
-                    }),
-                    Utc::now(),
-                ) {
-                    Ok(out) => {
-                        let rest = self.commit_output(out, &answered_question)?;
-                        self.core.note_question(&asked);
-                        return Ok(rest);
-                    }
-                    Err(EngineError::Validation(val_err)) => val_err.to_string(),
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Err(AgentError::Parse(reason)) => reason,
-            Err(err) => return Err(err.into()),
-        };
-
-        let retry = reduce_review(
-            Some(&self.state),
-            &dag,
-            EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
-                reason: failure_reason,
-                attempt,
-            }),
-            Utc::now(),
-        )?;
-        self.commit_output(retry, &answered_question)
+            .await?;
+        let rest = self.commit_output(out, &answered_question)?;
+        self.core.note_view_question(&self.state.active_view);
+        Ok(rest)
     }
 }
