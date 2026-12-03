@@ -876,7 +876,10 @@ impl VaultStore {
         paths.sort();
         let mut by_id: BTreeMap<BeliefId, (bool, BeliefRecord)> = BTreeMap::new();
         for path in paths {
-            for (single, rec) in Self::parse_belief_file(&path)? {
+            let Ok(parsed) = Self::parse_belief_file(&path) else {
+                continue;
+            };
+            for (single, rec) in parsed {
                 match by_id.get(&rec.id) {
                     Some((true, _)) if !single => {}
                     _ => {
@@ -939,15 +942,24 @@ impl VaultStore {
         id: &BeliefId,
         status: BeliefStatus,
         at: DateTime<Utc>,
-    ) -> Result<(), VaultError> {
-        let mut belief = self
-            .load_beliefs()?
-            .into_iter()
-            .find(|b| &b.id == id)
-            .ok_or_else(|| VaultError::BeliefNotFound(id.clone()))?;
+    ) -> Result<BeliefRecord, VaultError> {
+        let direct = self.belief_path(id);
+        let mut belief = if direct.exists() {
+            Self::parse_belief_file(&direct)?
+                .into_iter()
+                .map(|(_, b)| b)
+                .find(|b| &b.id == id)
+        } else {
+            None
+        };
+        if belief.is_none() {
+            belief = self.load_beliefs()?.into_iter().find(|b| &b.id == id);
+        }
+        let mut belief = belief.ok_or_else(|| VaultError::BeliefNotFound(id.clone()))?;
         belief.status = status;
         belief.updated_at = at;
-        self.upsert_belief(&belief)
+        self.upsert_belief(&belief)?;
+        Ok(belief)
     }
 
     pub fn parse_capture_file(path: &Path) -> Result<CaptureItem, VaultError> {
@@ -999,8 +1011,10 @@ impl VaultStore {
                     source: e,
                 })?
                 .path();
-            if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                out.push(Self::parse_capture_file(&path)?);
+            if path.extension().and_then(|e| e.to_str()) == Some("md")
+                && let Ok(item) = Self::parse_capture_file(&path)
+            {
+                out.push(item);
             }
         }
         out.sort_by(|a, b| (a.captured_at, &a.id).cmp(&(b.captured_at, &b.id)));

@@ -49,9 +49,18 @@ pub struct FtsHit {
     pub title: String,
 }
 
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn is_busy_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 /// Puts the index in WAL mode so the watcher's connection can read and write alongside the session's.
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
     Ok(())
 }
@@ -64,13 +73,15 @@ pub struct SqliteIndex {
 impl SqliteIndex {
     pub fn open_or_rebuild(vault: &VaultStore) -> Result<Self, IndexError> {
         let path = vault.index_path();
-        // Open without pragmas first: a corrupt file must reach the discard path below.
-        let mut idx = Self {
-            conn: Connection::open(&path)?,
-            path,
-        };
+        let conn = Connection::open(&path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let mut idx = Self { conn, path };
 
-        let version_ok = idx.read_schema_version().ok() == Some(INDEX_SCHEMA_VERSION);
+        let version_ok = match idx.read_schema_version() {
+            Ok(v) => v == INDEX_SCHEMA_VERSION,
+            Err(err) if is_busy_error(&err) => return Err(err.into()),
+            Err(_) => false,
+        };
         let stale = vault.take_index_stale();
         if !version_ok || stale {
             if !version_ok {
@@ -101,6 +112,7 @@ impl SqliteIndex {
             }
         }
         self.conn = Connection::open(&self.path)?;
+        self.conn.busy_timeout(BUSY_TIMEOUT)?;
         Ok(())
     }
 
@@ -550,8 +562,8 @@ impl SqliteIndex {
         Ok(())
     }
 
-    /// Removes the subskill row, its topic membership, its inbound prerequisite edges
-    /// (edges where it is the dependent), and its FTS entry.
+    /// Removes the subskill row, its topic membership, all incident DAG edges
+    /// (both as dependent and as prerequisite), and its FTS entry.
     pub fn delete_subskill(&mut self, id: &SubskillId) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM subskills WHERE id = ?1", params![id.as_str()])?;
@@ -560,7 +572,7 @@ impl SqliteIndex {
             params![id.as_str()],
         )?;
         tx.execute(
-            "DELETE FROM dag_edges WHERE dependent_id = ?1",
+            "DELETE FROM dag_edges WHERE dependent_id = ?1 OR prereq_id = ?1",
             params![id.as_str()],
         )?;
         tx.execute(

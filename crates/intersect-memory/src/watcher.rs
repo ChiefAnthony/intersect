@@ -46,26 +46,40 @@ pub enum SyncOutcome {
     Ignored,
 }
 
-fn classify(vault: &VaultStore, path: &Path) -> Option<(SyncKind, String)> {
-    if path.extension().and_then(|e| e.to_str()) != Some("md") {
-        return None;
+struct WatchedDirs {
+    entries: Vec<(PathBuf, SyncKind)>,
+}
+
+impl WatchedDirs {
+    fn new(vault: &VaultStore) -> Self {
+        let entries = [
+            (vault.subskills_dir(), SyncKind::Subskill),
+            (vault.topics_dir(), SyncKind::Topic),
+            (vault.beliefs_dir(), SyncKind::Belief),
+            (vault.captures_dir(), SyncKind::Capture),
+        ]
+        .into_iter()
+        .filter_map(|(dir, kind)| fs::canonicalize(dir).ok().map(|canon| (canon, kind)))
+        .collect();
+        Self { entries }
     }
-    let stem = path.file_stem()?.to_str()?;
-    if stem.starts_with('.') {
-        return None;
+
+    fn classify(&self, path: &Path) -> Option<(SyncKind, String)> {
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            return None;
+        }
+        let stem = path.file_stem()?.to_str()?;
+        if stem.starts_with('.') {
+            return None;
+        }
+        let parent = fs::canonicalize(path.parent()?).ok()?;
+        let kind = self
+            .entries
+            .iter()
+            .find(|(dir, _)| *dir == parent)
+            .map(|(_, k)| *k)?;
+        Some((kind, stem.to_owned()))
     }
-    // Compare canonical parents so /var vs /private/var style differences do not matter.
-    let parent = fs::canonicalize(path.parent()?).ok()?;
-    let kind = [
-        (vault.subskills_dir(), SyncKind::Subskill),
-        (vault.topics_dir(), SyncKind::Topic),
-        (vault.beliefs_dir(), SyncKind::Belief),
-        (vault.captures_dir(), SyncKind::Capture),
-    ]
-    .into_iter()
-    .find(|(dir, _)| fs::canonicalize(dir).is_ok_and(|d| d == parent))
-    .map(|(_, k)| k)?;
-    Some((kind, stem.to_owned()))
 }
 
 /// Syncs one changed path into the index: upsert if the file exists, delete the row if not.
@@ -75,7 +89,17 @@ pub fn sync_path(
     index: &mut SqliteIndex,
     path: &Path,
 ) -> Result<SyncOutcome, WatcherError> {
-    let Some((kind, stem)) = classify(vault, path) else {
+    let dirs = WatchedDirs::new(vault);
+    sync_path_with_dirs(vault, index, &dirs, path)
+}
+
+fn sync_path_with_dirs(
+    vault: &VaultStore,
+    index: &mut SqliteIndex,
+    dirs: &WatchedDirs,
+    path: &Path,
+) -> Result<SyncOutcome, WatcherError> {
+    let Some((kind, stem)) = dirs.classify(path) else {
         return Ok(SyncOutcome::Ignored);
     };
     let exists = path.exists();
@@ -149,6 +173,7 @@ impl VaultWatcher {
         })?;
         watcher.watch(vault.root(), RecursiveMode::Recursive)?;
 
+        let dirs = WatchedDirs::new(&vault);
         let thread = thread::Builder::new()
             .name("intersect-vault-watcher".into())
             .spawn(move || {
@@ -185,7 +210,7 @@ impl VaultWatcher {
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                     for path in std::mem::take(&mut pending) {
-                        if let Err(err) = sync_path(&vault, &mut index, &path) {
+                        if let Err(err) = sync_path_with_dirs(&vault, &mut index, &dirs, &path) {
                             eprintln!("intersect watcher: skipping {}: {err}", path.display());
                         }
                     }
