@@ -37,6 +37,46 @@ pub struct FlawSpotterArtifact {
     pub answer_explanation: String,
 }
 
+/// Pure structural check of a [`FlawSpotterArtifact`].
+///
+/// `numbered_artifact` format: one line per source line, written `"{n}: code"` with `n`
+/// counting from 1 and no gaps (a blank source line is `"{n}:"`), joined by `\n`. A single
+/// trailing newline is tolerated. Flaw spans are inclusive 1-based ranges within `1..=n`.
+pub fn validate_flaw_artifact(artifact: &FlawSpotterArtifact) -> Result<(), String> {
+    let lines: Vec<&str> = artifact.numbered_artifact.lines().collect();
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return Err("numbered_artifact is empty".into());
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        let n = idx + 1;
+        let ok = line
+            .strip_prefix(&format!("{n}:"))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        if !ok {
+            return Err(format!("line {n} must start with `{n}: `, got `{line}`"));
+        }
+    }
+    let total = lines.len() as u32;
+    if artifact.flaw_spans.is_empty() {
+        return Err("flaw_spans is empty".into());
+    }
+    for span in &artifact.flaw_spans {
+        if span.start_line < 1 || span.end_line > total || span.start_line > span.end_line {
+            return Err(format!(
+                "flaw span {}..={} is invalid for an artifact of {total} lines",
+                span.start_line, span.end_line
+            ));
+        }
+    }
+    if artifact.prompt_question.trim().is_empty() {
+        return Err("prompt_question is empty".into());
+    }
+    if artifact.answer_explanation.trim().is_empty() {
+        return Err("answer_explanation is empty".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestSpec {
     pub name: String,
