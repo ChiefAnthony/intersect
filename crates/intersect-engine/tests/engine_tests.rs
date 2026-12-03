@@ -1152,3 +1152,118 @@ proptest! {
         prop_assert_eq!(replayed, state);
     }
 }
+
+#[test]
+fn curriculum_topic_id_is_owned_by_engine_not_llm() {
+    let now = fixed_time();
+    let dag = SkillDag::new();
+    let mut curr = sample_curriculum();
+    curr.topic_id = TopicId::new("raft").unwrap();
+
+    let out = reduce(
+        None,
+        &dag,
+        EngineInput::Command(Command::StartTrack {
+            session_id: SessionId::new("sess-topic").unwrap(),
+            topic_prompt: "Raft Consensus".into(),
+            target_level: MasteryLevel::INDEPENDENT,
+            reveal_threshold: 2,
+            ambiguous_intent: false,
+        }),
+        now,
+    )
+    .unwrap();
+    let state = out.state;
+    assert_ne!(state.topic_id, curr.topic_id);
+
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum: curr }),
+        now,
+    )
+    .unwrap();
+
+    let merged = out
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistVaultMutation {
+                mutation: intersect_domain::VaultMutation::MergeCurriculum(c),
+            } => Some(c.clone()),
+            _ => None,
+        })
+        .expect("merge mutation");
+    assert_eq!(merged.topic_id, state.topic_id);
+    assert!(out.events.iter().any(|e| matches!(
+        &e.event,
+        intersect_domain::DomainEvent::CurriculumMapped { topic_id, .. } if *topic_id == state.topic_id
+    )));
+    assert!(
+        !dag_from_curriculum(&merged, MasteryLevel::INDEPENDENT)
+            .knowledge_frontier(&state.topic_id)
+            .is_empty()
+    );
+}
+
+#[test]
+fn missing_verdict_with_pending_submission_is_a_validation_error() {
+    let now = fixed_time();
+    let no_verdict = || {
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(TutorTurnOutput {
+                verdict: None,
+                scaffold_markdown: None,
+                explanation_markdown: None,
+                question: "Next question?".into(),
+                surface: prompt_surface("Next question?"),
+            }),
+        })
+    };
+    let submit = |state: &SessionState, dag: &SkillDag| {
+        reduce(
+            Some(state),
+            dag,
+            EngineInput::Command(Command::SubmitAnswer {
+                submission: submission("my answer", 85),
+            }),
+            now,
+        )
+        .unwrap()
+        .state
+    };
+
+    // Deep study: an unscored answer must not be silently dropped.
+    let (state, dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
+    let pending = submit(&state, &dag);
+    assert!(matches!(
+        reduce(Some(&pending), &dag, no_verdict(), now),
+        Err(EngineError::Validation(_))
+    ));
+
+    // Final assessment: a missing verdict must not count as a missed item.
+    let items: Vec<FinalExamItem> = state
+        .topic_subskills
+        .iter()
+        .map(|s| FinalExamItem {
+            target_subskills: vec![s.clone()],
+            prompt: format!("Verify {}", s),
+            integrative: true,
+        })
+        .collect();
+    let exam = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::FinalExamGenerated {
+            plan: FinalExamPlan { items },
+        }),
+        now,
+    )
+    .unwrap()
+    .state;
+    let pending = submit(&exam, &dag);
+    assert!(matches!(
+        reduce(Some(&pending), &dag, no_verdict(), now),
+        Err(EngineError::Validation(_))
+    ));
+}
