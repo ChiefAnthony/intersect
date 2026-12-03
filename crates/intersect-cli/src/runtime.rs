@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::fs;
+use std::future::Future;
 
 use chrono::Utc;
 use intersect_agents::{
@@ -9,7 +10,9 @@ use intersect_domain::{
     ActiveWorkspaceView, Command, DomainError, Effect, EventEnvelope, MasteryLevel, RuntimeEvent,
     SessionId, SkillDag, TopicId, TrackPhase, VaultMutation,
 };
-use intersect_engine::{EngineError, EngineInput, MAX_VALIDATION_RETRIES, SessionState, reduce};
+use intersect_engine::{
+    EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, SessionState, reduce,
+};
 use intersect_memory::{SqliteIndex, VaultConfig, VaultError, VaultStore};
 use thiserror::Error;
 use uuid::Uuid;
@@ -319,56 +322,20 @@ impl SessionRuntime {
                     let architect =
                         CurriculumArchitect::new(self.provider.as_ref(), &self.config.models.architect);
                     let dag = self.vault.load_dag()?;
-                    let mut feedback: Option<String> = None;
-                    let mut mapped_out = None;
-                    let mut last_err: Option<RuntimeError> = None;
-
-                    for attempt in 0..=MAX_VALIDATION_RETRIES {
-                        match architect
-                            .map_curriculum(
-                                &topic_id,
-                                &topic_prompt,
-                                target_level,
-                                feedback.as_deref(),
-                            )
-                            .await
-                        {
-                            Ok(curriculum) => {
-                                match reduce(
-                                    Some(&self.state),
-                                    &dag,
-                                    EngineInput::Runtime(RuntimeEvent::CurriculumMapped {
-                                        curriculum,
-                                    }),
-                                    Utc::now(),
-                                ) {
-                                    Ok(out) => {
-                                        mapped_out = Some(out);
-                                        break;
-                                    }
-                                    Err(err @ EngineError::Domain(_))
-                                        if attempt < MAX_VALIDATION_RETRIES =>
-                                    {
-                                        feedback = Some(err.to_string());
-                                        last_err = Some(err.into());
-                                    }
-                                    Err(err) => return Err(err.into()),
-                                }
-                            }
-                            Err(err @ AgentError::Parse(_))
-                                if attempt < MAX_VALIDATION_RETRIES =>
-                            {
-                                feedback = Some(err.to_string());
-                                last_err = Some(err.into());
-                            }
-                            Err(err) => return Err(err.into()),
-                        }
-                    }
-
-                    let out = match mapped_out {
-                        Some(o) => o,
-                        None => return Err(last_err.unwrap()),
-                    };
+                    let state = &self.state;
+                    let (dag, topic_id, topic_prompt, architect) = (&dag, &topic_id, &topic_prompt, &architect);
+                    let out = retry_bounded(|feedback| async move {
+                        let curriculum = architect
+                            .map_curriculum(topic_id, topic_prompt, target_level, feedback.as_deref())
+                            .await?;
+                        Ok(reduce(
+                            Some(state),
+                            dag,
+                            EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
+                            Utc::now(),
+                        )?)
+                    })
+                    .await?;
                     self.commit_step(out.state, &out.events, &out.effects)?;
                     queue.extend(out.effects);
                 }
@@ -378,14 +345,18 @@ impl SessionRuntime {
                 } => {
                     let architect =
                         CurriculumArchitect::new(self.provider.as_ref(), &self.config.models.architect);
-                    let plan = architect.generate_final_exam(&topic_id, &subskills).await?;
                     let dag = self.vault.load_dag()?;
-                    let out = reduce(
-                        Some(&self.state),
-                        &dag,
-                        EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
-                        Utc::now(),
-                    )?;
+                    let state = &self.state;
+                    let out = retry_bounded(|_feedback| async {
+                        let plan = architect.generate_final_exam(&topic_id, &subskills).await?;
+                        Ok(reduce(
+                            Some(state),
+                            &dag,
+                            EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
+                            Utc::now(),
+                        )?)
+                    })
+                    .await?;
                     self.commit_step(out.state, &out.events, &out.effects)?;
                     queue.extend(out.effects);
                 }
@@ -405,7 +376,7 @@ impl SessionRuntime {
                     let beliefs = self.vault.load_beliefs()?;
                     let tutor =
                         LiveSocraticTutor::new(self.provider.as_ref(), &self.config.models.tutor);
-                    let output = tutor
+                    let generated = tutor
                         .next_turn(
                             &dag,
                             &beliefs,
@@ -423,38 +394,43 @@ impl SessionRuntime {
                                 validation_feedback: validation_feedback.as_deref(),
                             },
                         )
-                        .await?;
+                        .await;
 
-                    match reduce(
-                        Some(&self.state),
-                        &dag,
-                        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                            output: Box::new(output),
-                        }),
-                        Utc::now(),
-                    ) {
-                        Ok(out) => {
-                            self.commit_step(out.state, &out.events, &out.effects)?;
-                            queue.extend(out.effects);
-                        }
-                        Err(EngineError::Validation(val_err)) => {
-                            let retry_out = reduce(
-                                Some(&self.state),
-                                &dag,
-                                EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
-                                    reason: val_err.to_string(),
-                                    attempt,
-                                }),
-                                Utc::now(),
-                            )?;
-                            self.commit_step(
-                                retry_out.state,
-                                &retry_out.events,
-                                &retry_out.effects,
-                            )?;
-                            queue.extend(retry_out.effects);
-                        }
+                    // A reply that is not parseable JSON is retried exactly like one that fails
+                    // structural validation; both go through TutorValidationFailed.
+                    let failure_reason = match generated {
+                        Ok(output) => match reduce(
+                            Some(&self.state),
+                            &dag,
+                            EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+                                output: Box::new(output),
+                            }),
+                            Utc::now(),
+                        ) {
+                            Ok(out) => {
+                                self.commit_step(out.state, &out.events, &out.effects)?;
+                                queue.extend(out.effects);
+                                None
+                            }
+                            Err(EngineError::Validation(val_err)) => Some(val_err.to_string()),
+                            Err(err) => return Err(err.into()),
+                        },
+                        Err(AgentError::Parse(reason)) => Some(reason),
                         Err(err) => return Err(err.into()),
+                    };
+
+                    if let Some(reason) = failure_reason {
+                        let retry_out = reduce(
+                            Some(&self.state),
+                            &dag,
+                            EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
+                                reason,
+                                attempt,
+                            }),
+                            Utc::now(),
+                        )?;
+                        self.commit_step(retry_out.state, &retry_out.events, &retry_out.effects)?;
+                        queue.extend(retry_out.effects);
                     }
                 }
             }
@@ -462,4 +438,24 @@ impl SessionRuntime {
 
         Ok(())
     }
+}
+
+/// Runs `attempt` up to `MAX_VALIDATION_RETRIES + 1` times, retrying on unparseable agent
+/// output or a domain-rule rejection. The previous error is passed back as feedback.
+async fn retry_bounded<F, Fut>(mut attempt: F) -> Result<ReduceOutput, RuntimeError>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: Future<Output = Result<ReduceOutput, RuntimeError>>,
+{
+    let mut feedback = None;
+    for tries in 0..=MAX_VALIDATION_RETRIES {
+        match attempt(feedback.take()).await {
+            Err(
+                err @ (RuntimeError::Agent(AgentError::Parse(_))
+                | RuntimeError::Engine(EngineError::Domain(_) | EngineError::InvalidFinalExam(_))),
+            ) if tries < MAX_VALIDATION_RETRIES => feedback = Some(err.to_string()),
+            result => return result,
+        }
+    }
+    unreachable!("the final attempt always returns")
 }
