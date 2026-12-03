@@ -33,25 +33,14 @@ pub struct ProviderConfig {
     pub binary: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Model id per role. An empty string means "use the provider's default model".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleModels {
     pub tutor: String,
     pub architect: String,
     pub extractor: String,
     pub ingestion: String,
     pub author: String,
-}
-
-impl Default for RoleModels {
-    fn default() -> Self {
-        Self {
-            tutor: "opencode/deepseek-v4.1-flash-free".into(),
-            architect: "opencode/deepseek-v4.1-flash-free".into(),
-            extractor: "opencode/deepseek-v4.1-flash-free".into(),
-            ingestion: "opencode/deepseek-v4.1-flash-free".into(),
-            author: "opencode/deepseek-v4.1-flash-free".into(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
