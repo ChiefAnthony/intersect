@@ -485,6 +485,8 @@ fn tutor_effect(
         scaffolds_used: 0,
         validation_feedback,
         attempt,
+        stage: SessionStage::ColdRecall,
+        synthesis_targets: Vec::new(),
     })
 }
 

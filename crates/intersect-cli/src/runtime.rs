@@ -8,7 +8,7 @@ use intersect_agents::{
 };
 use intersect_domain::{
     ActiveWorkspaceView, Command, DomainError, Effect, EventEnvelope, MasteryLevel, RuntimeEvent,
-    SessionId, SkillDag, TopicId, TrackPhase, VaultMutation,
+    SchedulerConfig, SessionId, SkillDag, TopicId, TrackPhase, VaultMutation,
 };
 use intersect_engine::{
     EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, SessionState, reduce,
@@ -76,6 +76,10 @@ impl SessionRuntime {
                 target_level: target,
                 reveal_threshold: config.reveal_threshold,
                 ambiguous_intent,
+                scheduler: SchedulerConfig {
+                    desired_retention: config.desired_retention,
+                    ..Default::default()
+                },
             }),
             Utc::now(),
         )?;
@@ -232,18 +236,7 @@ impl SessionRuntime {
     }
 
     fn tutor_effect_from_state(&self, validation_feedback: Option<String>, attempt: u8) -> Effect {
-        Effect::InvokeTutorAgent {
-            topic_id: self.state.topic_id.clone(),
-            subskill_id: self.state.active_subskill.clone(),
-            phase: self.state.phase,
-            turn_mode: self.state.turn_mode,
-            difficulty: self.state.difficulty,
-            failed_attempts: self.state.failed_attempts,
-            reveal_threshold: self.state.reveal_threshold,
-            scaffolds_used: self.state.scaffolds_used_on_subskill,
-            validation_feedback,
-            attempt,
-        }
+        intersect_engine::tutor_effect(&self.state, validation_feedback, attempt)
     }
 
     pub async fn dispatch(
@@ -375,6 +368,8 @@ impl SessionRuntime {
                     scaffolds_used,
                     validation_feedback,
                     attempt,
+                    // Stage and synthesis wiring into the tutor prompt belongs to the CLI/prompt slice.
+                    ..
                 } => {
                     let dag = self.vault.load_dag()?;
                     let beliefs = self.vault.load_beliefs()?;
