@@ -1,0 +1,929 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use fs4::fs_std::FileExt;
+use intersect_domain::{
+    BeliefRecord, DebriefSummary, DomainError, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope,
+    EventSeq, EvidenceRecord, FsrsState, MappedCurriculum, MasteryLevel, PrerequisiteWeight,
+    SessionId, SkillDag, Subskill, SubskillId, Topic, TopicId, VaultMutation,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::config::VaultConfig;
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error("io error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+    #[error("yaml error in {path}: {source}")]
+    Yaml {
+        path: PathBuf,
+        #[source]
+        source: serde_yaml_ng::Error,
+    },
+    #[error("toml error in {path}: {source}")]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("toml serialize error: {0}")]
+    TomlSer(#[from] toml::ser::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("missing YAML frontmatter in {0}")]
+    MissingFrontmatter(PathBuf),
+    #[error("corrupt event log {path}: {reason}")]
+    CorruptEventLog { path: PathBuf, reason: String },
+    #[error("session `{0}` is locked by another process")]
+    SessionLocked(SessionId),
+    #[error("subskill `{0}` not found in vault")]
+    SubskillNotFound(SubskillId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileConflict {
+    pub session_id: SessionId,
+    pub seq: EventSeq,
+    pub subskill_id: SubskillId,
+    pub expected_before: MasteryLevel,
+    pub actual_level: MasteryLevel,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub reapplied: usize,
+    pub conflicts: Vec<ReconcileConflict>,
+}
+
+pub struct SessionLock {
+    pub session_id: SessionId,
+    _file: File,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SubskillFrontmatter {
+    id: SubskillId,
+    title: String,
+    #[serde(default)]
+    topics: Vec<TopicId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topic: Option<TopicId>,
+    mastery_level: MasteryLevel,
+    target_level: MasteryLevel,
+    #[serde(default)]
+    prerequisites: Vec<String>,
+    #[serde(default)]
+    prerequisite_weights: BTreeMap<SubskillId, PrerequisiteWeight>,
+    #[serde(default)]
+    fsrs: FsrsState,
+    #[serde(default)]
+    evidence_at_current_level: Vec<EvidenceRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_applied_events: BTreeMap<SessionId, EventSeq>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TopicFrontmatter {
+    id: TopicId,
+    title: String,
+    target_level: MasteryLevel,
+    #[serde(default)]
+    subskills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_topic: Option<TopicId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BeliefsFrontmatter {
+    #[serde(default)]
+    beliefs: Vec<BeliefRecord>,
+}
+
+fn parse_wikilink_slug(raw: &str) -> Result<SubskillId, DomainError> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .unwrap_or(trimmed);
+    SubskillId::new(inner.trim())
+}
+
+fn format_wikilink(id: &SubskillId) -> String {
+    format!("[[{}]]", id.as_str())
+}
+
+fn split_frontmatter<'a>(content: &'a str, path: &Path) -> Result<(&'a str, &'a str), VaultError> {
+    let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let rest = normalized
+        .strip_prefix("---\n")
+        .or_else(|| normalized.strip_prefix("---\r\n"))
+        .ok_or_else(|| VaultError::MissingFrontmatter(path.to_path_buf()))?;
+
+    let end_idx = rest
+        .find("\n---\n")
+        .map(|i| (i, i + 5))
+        .or_else(|| rest.find("\r\n---\r\n").map(|i| (i, i + 7)))
+        .or_else(|| {
+            rest.strip_suffix("\n---")
+                .map(|prefix| (prefix.len(), rest.len()))
+        })
+        .ok_or_else(|| VaultError::MissingFrontmatter(path.to_path_buf()))?;
+
+    Ok((&rest[..end_idx.0], &rest[end_idx.1..]))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| VaultError::Io {
+        path: parent.to_path_buf(),
+        source: e,
+    })?;
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file"),
+        std::process::id(),
+        Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| VaultError::Io {
+            path: tmp_path.clone(),
+            source: e,
+        })?;
+        f.write_all(bytes).map_err(|e| VaultError::Io {
+            path: tmp_path.clone(),
+            source: e,
+        })?;
+        f.sync_all().map_err(|e| VaultError::Io {
+            path: tmp_path.clone(),
+            source: e,
+        })?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| VaultError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultStore {
+    root: PathBuf,
+}
+
+impl VaultStore {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
+        let store = Self { root: root.into() };
+        store.ensure_layout()?;
+        store.reconcile_all_sessions()?;
+        Ok(store)
+    }
+
+    pub fn open_without_reconcile(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
+        let store = Self { root: root.into() };
+        store.ensure_layout()?;
+        Ok(store)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn index_path(&self) -> PathBuf {
+        self.root.join(".intersect-index.sqlite")
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.root.join("config.toml")
+    }
+
+    pub fn topics_dir(&self) -> PathBuf {
+        self.root.join("topics")
+    }
+
+    pub fn subskills_dir(&self) -> PathBuf {
+        self.root.join("subskills")
+    }
+
+    pub fn beliefs_dir(&self) -> PathBuf {
+        self.root.join("beliefs")
+    }
+
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.root.join("sessions")
+    }
+
+    pub fn sources_dir(&self) -> PathBuf {
+        self.root.join("sources")
+    }
+
+    pub fn subskill_path(&self, id: &SubskillId) -> PathBuf {
+        self.subskills_dir().join(format!("{}.md", id.as_str()))
+    }
+
+    pub fn topic_path(&self, id: &TopicId) -> PathBuf {
+        self.topics_dir().join(format!("{}.md", id.as_str()))
+    }
+
+    pub fn session_events_path(&self, id: &SessionId) -> PathBuf {
+        self.sessions_dir()
+            .join(format!("{}.events.jsonl", id.as_str()))
+    }
+
+    pub fn session_debrief_path(&self, id: &SessionId) -> PathBuf {
+        self.sessions_dir().join(format!("{}.md", id.as_str()))
+    }
+
+    pub fn session_lock_path(&self, id: &SessionId) -> PathBuf {
+        self.sessions_dir().join(format!("{}.lock", id.as_str()))
+    }
+
+    fn ensure_layout(&self) -> Result<(), VaultError> {
+        for dir in [
+            self.root.clone(),
+            self.topics_dir(),
+            self.subskills_dir(),
+            self.beliefs_dir(),
+            self.sessions_dir(),
+            self.sources_dir(),
+        ] {
+            fs::create_dir_all(&dir).map_err(|e| VaultError::Io { path: dir, source: e })?;
+        }
+        let cfg_path = self.config_path();
+        if !cfg_path.exists() {
+            let serialized = toml::to_string_pretty(&VaultConfig::default())?;
+            atomic_write(&cfg_path, serialized.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn load_config(&self) -> Result<VaultConfig, VaultError> {
+        let path = self.config_path();
+        let raw = fs::read_to_string(&path).map_err(|e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+        toml::from_str(&raw).map_err(|e| VaultError::Toml { path, source: e })
+    }
+
+    pub fn save_config(&self, config: &VaultConfig) -> Result<(), VaultError> {
+        let serialized = toml::to_string_pretty(config)?;
+        atomic_write(&self.config_path(), serialized.as_bytes())
+    }
+
+    pub fn acquire_session_lock(&self, session_id: &SessionId) -> Result<SessionLock, VaultError> {
+        let path = self.session_lock_path(session_id);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| VaultError::Io {
+                path: path.clone(),
+                source: e,
+            })?;
+        if !FileExt::try_lock_exclusive(&file).map_err(|e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        })? {
+            return Err(VaultError::SessionLocked(session_id.clone()));
+        }
+        Ok(SessionLock {
+            session_id: session_id.clone(),
+            _file: file,
+        })
+    }
+
+    pub fn append_events(
+        &self,
+        lock: &SessionLock,
+        envelopes: &[EventEnvelope],
+    ) -> Result<(), VaultError> {
+        if envelopes.is_empty() {
+            return Ok(());
+        }
+        let existing = self.load_session_events(&lock.session_id)?;
+        let mut expected_seq = existing
+            .last()
+            .map(|e| e.seq.next())
+            .unwrap_or_else(|| EventSeq::new(1));
+
+        let path = self.session_events_path(&lock.session_id);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| VaultError::Io {
+                path: path.clone(),
+                source: e,
+            })?;
+        let mut writer = BufWriter::new(&file);
+
+        for env in envelopes {
+            if env.seq != expected_seq {
+                return Err(VaultError::CorruptEventLog {
+                    path,
+                    reason: format!(
+                        "attempted non-contiguous append: expected seq {}, got {}",
+                        expected_seq, env.seq
+                    ),
+                });
+            }
+            let line = serde_json::to_string(env)?;
+            writeln!(writer, "{line}").map_err(|e| VaultError::Io {
+                path: path.clone(),
+                source: e,
+            })?;
+            expected_seq = expected_seq.next();
+        }
+        writer.flush().map_err(|e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+        file.sync_all().map_err(|e| VaultError::Io {
+            path,
+            source: e,
+        })?;
+        Ok(())
+    }
+
+    /// Loads session events. Tolerates and truncates a single torn trailing line after a crash;
+    /// fails hard on mid-file corruption or non-contiguous sequence numbers.
+    pub fn load_session_events(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<EventEnvelope>, VaultError> {
+        let path = self.session_events_path(session_id);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Split by '\n' preserving byte offsets so a torn trailing line can be truncated cleanly.
+        let mut events = Vec::new();
+        let mut offset = 0usize;
+        let mut truncate_to: Option<usize> = None;
+        let mut expected_seq = EventSeq::new(1);
+
+        while offset < bytes.len() {
+            let line_start = offset;
+            let rel_nl = bytes[offset..].iter().position(|&b| b == b'\n');
+            let (line_bytes, next_offset, is_last) = match rel_nl {
+                Some(pos) => {
+                    let end = offset + pos;
+                    let after = end + 1;
+                    (&bytes[offset..end], after, after >= bytes.len())
+                }
+                None => (&bytes[offset..], bytes.len(), true),
+            };
+            offset = next_offset;
+
+            let trimmed = line_bytes
+                .strip_suffix(b"\r")
+                .unwrap_or(line_bytes);
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let parsed: Result<EventEnvelope, String> = std::str::from_utf8(trimmed)
+                .map_err(|e| e.to_string())
+                .and_then(|s| serde_json::from_str::<EventEnvelope>(s).map_err(|e| e.to_string()));
+
+            match parsed {
+                Ok(env) => {
+                    if env.schema_version != EVENT_SCHEMA_VERSION {
+                        return Err(VaultError::CorruptEventLog {
+                            path,
+                            reason: format!("unsupported schema_version {}", env.schema_version),
+                        });
+                    }
+                    if env.seq != expected_seq {
+                        return Err(VaultError::CorruptEventLog {
+                            path,
+                            reason: format!(
+                                "sequence gap: expected {}, found {}",
+                                expected_seq, env.seq
+                            ),
+                        });
+                    }
+                    expected_seq = expected_seq.next();
+                    events.push(env);
+                }
+                Err(_err) if is_last => {
+                    // Single torn trailing line from a crash mid-append: truncate safely.
+                    truncate_to = Some(line_start);
+                    break;
+                }
+                Err(err) => {
+                    return Err(VaultError::CorruptEventLog {
+                        path,
+                        reason: format!("mid-file parse error at byte {line_start}: {err}"),
+                    });
+                }
+            }
+        }
+
+        if let Some(len) = truncate_to {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|e| VaultError::Io {
+                    path: path.clone(),
+                    source: e,
+                })?;
+            file.set_len(len as u64).map_err(|e| VaultError::Io {
+                path: path.clone(),
+                source: e,
+            })?;
+            file.sync_all().map_err(|e| VaultError::Io {
+                path,
+                source: e,
+            })?;
+        }
+
+        Ok(events)
+    }
+
+    pub fn list_session_ids(&self) -> Result<Vec<SessionId>, VaultError> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(self.sessions_dir()).map_err(|e| VaultError::Io {
+            path: self.sessions_dir(),
+            source: e,
+        })? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: self.sessions_dir(),
+                source: e,
+            })?;
+            let name = entry.file_name();
+            if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".events.jsonl"))
+                && let Ok(id) = SessionId::new(stem)
+            {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub fn load_subskill(&self, id: &SubskillId) -> Result<Subskill, VaultError> {
+        let path = self.subskill_path(id);
+        let content = fs::read_to_string(&path).map_err(|e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+        let (yaml_str, body) = split_frontmatter(&content, &path)?;
+        let fm: SubskillFrontmatter =
+            serde_yaml_ng::from_str(yaml_str).map_err(|e| VaultError::Yaml {
+                path: path.clone(),
+                source: e,
+            })?;
+
+        let mut topics = fm.topics;
+        if let Some(single) = fm.topic
+            && !topics.contains(&single)
+        {
+            topics.push(single);
+        }
+        let mut prerequisites = Vec::with_capacity(fm.prerequisites.len());
+        for raw in &fm.prerequisites {
+            prerequisites.push(parse_wikilink_slug(raw)?);
+        }
+
+        Ok(Subskill {
+            id: fm.id,
+            title: fm.title,
+            topics,
+            mastery_level: fm.mastery_level,
+            target_level: fm.target_level,
+            prerequisites,
+            prerequisite_weights: fm.prerequisite_weights,
+            fsrs: fm.fsrs,
+            evidence_at_current_level: fm.evidence_at_current_level,
+            last_applied_events: fm.last_applied_events,
+            notes_markdown: body.to_owned(),
+        })
+    }
+
+    pub fn save_subskill(&self, subskill: &Subskill) -> Result<(), VaultError> {
+        let fm = SubskillFrontmatter {
+            id: subskill.id.clone(),
+            title: subskill.title.clone(),
+            topics: subskill.topics.clone(),
+            topic: None,
+            mastery_level: subskill.mastery_level,
+            target_level: subskill.target_level,
+            prerequisites: subskill.prerequisites.iter().map(format_wikilink).collect(),
+            prerequisite_weights: subskill.prerequisite_weights.clone(),
+            fsrs: subskill.fsrs.clone(),
+            evidence_at_current_level: subskill.evidence_at_current_level.clone(),
+            last_applied_events: subskill.last_applied_events.clone(),
+        };
+        let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
+            path: self.subskill_path(&subskill.id),
+            source: e,
+        })?;
+        let mut doc = String::new();
+        doc.push_str("---\n");
+        doc.push_str(&yaml);
+        if !yaml.ends_with('\n') {
+            doc.push('\n');
+        }
+        doc.push_str("---\n");
+        doc.push_str(&subskill.notes_markdown);
+        atomic_write(&self.subskill_path(&subskill.id), doc.as_bytes())
+    }
+
+    pub fn load_topic(&self, id: &TopicId) -> Result<Topic, VaultError> {
+        let path = self.topic_path(id);
+        let content = fs::read_to_string(&path).map_err(|e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+        let (yaml_str, body) = split_frontmatter(&content, &path)?;
+        let fm: TopicFrontmatter =
+            serde_yaml_ng::from_str(yaml_str).map_err(|e| VaultError::Yaml {
+                path: path.clone(),
+                source: e,
+            })?;
+        let mut subskills = Vec::with_capacity(fm.subskills.len());
+        for raw in &fm.subskills {
+            subskills.push(parse_wikilink_slug(raw)?);
+        }
+        Ok(Topic {
+            id: fm.id,
+            title: fm.title,
+            target_level: fm.target_level,
+            subskills,
+            parent_topic: fm.parent_topic,
+            overview_markdown: body.to_owned(),
+        })
+    }
+
+    pub fn save_topic(&self, topic: &Topic) -> Result<(), VaultError> {
+        let fm = TopicFrontmatter {
+            id: topic.id.clone(),
+            title: topic.title.clone(),
+            target_level: topic.target_level,
+            subskills: topic.subskills.iter().map(format_wikilink).collect(),
+            parent_topic: topic.parent_topic.clone(),
+        };
+        let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
+            path: self.topic_path(&topic.id),
+            source: e,
+        })?;
+        let mut doc = String::new();
+        doc.push_str("---\n");
+        doc.push_str(&yaml);
+        if !yaml.ends_with('\n') {
+            doc.push('\n');
+        }
+        doc.push_str("---\n");
+        doc.push_str(&topic.overview_markdown);
+        atomic_write(&self.topic_path(&topic.id), doc.as_bytes())
+    }
+
+    pub fn load_dag(&self) -> Result<SkillDag, VaultError> {
+        let mut dag = SkillDag::new();
+
+        for entry in fs::read_dir(self.topics_dir()).map_err(|e| VaultError::Io {
+            path: self.topics_dir(),
+            source: e,
+        })? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: self.topics_dir(),
+                source: e,
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(id) = TopicId::new(stem)
+            {
+                let topic = self.load_topic(&id)?;
+                dag.topics.insert(topic.id.clone(), topic);
+            }
+        }
+
+        for entry in fs::read_dir(self.subskills_dir()).map_err(|e| VaultError::Io {
+            path: self.subskills_dir(),
+            source: e,
+        })? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: self.subskills_dir(),
+                source: e,
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(id) = SubskillId::new(stem)
+            {
+                let sub = self.load_subskill(&id)?;
+                dag.subskills.insert(sub.id.clone(), sub);
+            }
+        }
+
+        Ok(dag)
+    }
+
+    pub fn load_beliefs(&self) -> Result<Vec<BeliefRecord>, VaultError> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.beliefs_dir()).map_err(|e| VaultError::Io {
+            path: self.beliefs_dir(),
+            source: e,
+        })? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: self.beliefs_dir(),
+                source: e,
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                let raw = fs::read_to_string(&path).map_err(|e| VaultError::Io {
+                    path: path.clone(),
+                    source: e,
+                })?;
+                if let Ok((yaml, _)) = split_frontmatter(&raw, &path) {
+                    let fm: BeliefsFrontmatter =
+                        serde_yaml_ng::from_str(yaml).map_err(|e| VaultError::Yaml {
+                            path: path.clone(),
+                            source: e,
+                        })?;
+                    out.extend(fm.beliefs);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Non-destructively merges a newly mapped curriculum into the vault.
+    /// Existing subskills preserve mastery, FSRS state, evidence, and body notes.
+    pub fn merge_mapped_dag(
+        &self,
+        curriculum: &MappedCurriculum,
+        target_level: MasteryLevel,
+    ) -> Result<(), VaultError> {
+        let mut seen = BTreeSet::new();
+        let mut proposed_edges: BTreeMap<SubskillId, Vec<SubskillId>> = BTreeMap::new();
+        for s in &curriculum.subskills {
+            if !seen.insert(s.id.clone()) {
+                return Err(DomainError::DuplicateSubskill(s.id.to_string()).into());
+            }
+            proposed_edges.insert(s.id.clone(), s.prerequisites.clone());
+        }
+
+        let existing = self.load_dag()?;
+        existing.validate_acyclic_union(&proposed_edges)?;
+
+        let topic_path = self.topic_path(&curriculum.topic_id);
+        let topic = if topic_path.exists() {
+            let mut existing_topic = self.load_topic(&curriculum.topic_id)?;
+            for s in &curriculum.subskills {
+                if !existing_topic.subskills.contains(&s.id) {
+                    existing_topic.subskills.push(s.id.clone());
+                }
+            }
+            existing_topic
+        } else {
+            Topic {
+                id: curriculum.topic_id.clone(),
+                title: curriculum.title.clone(),
+                target_level,
+                subskills: curriculum.subskills.iter().map(|s| s.id.clone()).collect(),
+                parent_topic: None,
+                overview_markdown: if curriculum.overview_markdown.is_empty() {
+                    format!("# {}\n", curriculum.title)
+                } else {
+                    curriculum.overview_markdown.clone()
+                },
+            }
+        };
+        self.save_topic(&topic)?;
+
+        for proposed in &curriculum.subskills {
+            let path = self.subskill_path(&proposed.id);
+            if path.exists() {
+                let mut existing_sub = self.load_subskill(&proposed.id)?;
+                if !existing_sub.topics.contains(&curriculum.topic_id) {
+                    existing_sub.topics.push(curriculum.topic_id.clone());
+                }
+                for prereq in &proposed.prerequisites {
+                    if !existing_sub.prerequisites.contains(prereq) {
+                        existing_sub.prerequisites.push(prereq.clone());
+                    }
+                    if let Some(w) = proposed.prerequisite_weights.get(prereq) {
+                        existing_sub
+                            .prerequisite_weights
+                            .entry(prereq.clone())
+                            .or_insert(*w);
+                    }
+                }
+                self.save_subskill(&existing_sub)?;
+            } else {
+                let notes = if proposed.initial_notes.is_empty() {
+                    format!("# {}\n", proposed.title)
+                } else {
+                    proposed.initial_notes.clone()
+                };
+                let sub = Subskill {
+                    id: proposed.id.clone(),
+                    title: proposed.title.clone(),
+                    topics: vec![curriculum.topic_id.clone()],
+                    mastery_level: MasteryLevel::UNSEEN,
+                    target_level,
+                    prerequisites: proposed.prerequisites.clone(),
+                    prerequisite_weights: proposed.prerequisite_weights.clone(),
+                    fsrs: FsrsState::default(),
+                    evidence_at_current_level: Vec::new(),
+                    last_applied_events: BTreeMap::new(),
+                    notes_markdown: notes,
+                };
+                self.save_subskill(&sub)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn apply_vault_mutation(
+        &self,
+        mutation: &VaultMutation,
+        target_level: MasteryLevel,
+    ) -> Result<Option<ReconcileConflict>, VaultError> {
+        match mutation {
+            VaultMutation::MergeCurriculum(curr) => {
+                self.merge_mapped_dag(curr, target_level)?;
+                Ok(None)
+            }
+            VaultMutation::ApplyMasteryUpdate {
+                session_id,
+                seq,
+                subskill_id,
+                before_level,
+                after_level,
+                evidence_added,
+                evidence_cleared,
+            } => self.apply_mastery_update_idempotent(
+                session_id,
+                *seq,
+                subskill_id,
+                *before_level,
+                *after_level,
+                evidence_added.as_ref(),
+                *evidence_cleared,
+            ),
+            VaultMutation::WriteSessionDebrief {
+                session_id,
+                debrief,
+            } => {
+                self.write_session_debrief(session_id, debrief)?;
+                Ok(None)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_mastery_update_idempotent(
+        &self,
+        session_id: &SessionId,
+        seq: EventSeq,
+        subskill_id: &SubskillId,
+        before_level: MasteryLevel,
+        after_level: MasteryLevel,
+        evidence_added: Option<&EvidenceRecord>,
+        evidence_cleared: bool,
+    ) -> Result<Option<ReconcileConflict>, VaultError> {
+        if !self.subskill_path(subskill_id).exists() {
+            return Err(VaultError::SubskillNotFound(subskill_id.clone()));
+        }
+        let mut sub = self.load_subskill(subskill_id)?;
+
+        // Already applied for this session: idempotent no-op.
+        if sub
+            .last_applied_events
+            .get(session_id)
+            .is_some_and(|applied| *applied >= seq)
+        {
+            return Ok(None);
+        }
+
+        // Guard against overwriting another session's newer promotion or manual Obsidian edit.
+        if sub.mastery_level != before_level {
+            return Ok(Some(ReconcileConflict {
+                session_id: session_id.clone(),
+                seq,
+                subskill_id: subskill_id.clone(),
+                expected_before: before_level,
+                actual_level: sub.mastery_level,
+            }));
+        }
+
+        sub.mastery_level = after_level;
+        if evidence_cleared {
+            sub.evidence_at_current_level.clear();
+        } else if let Some(ev) = evidence_added
+            && !sub.evidence_at_current_level.contains(ev)
+        {
+            sub.evidence_at_current_level.push(ev.clone());
+        }
+        sub.last_applied_events.insert(session_id.clone(), seq);
+        self.save_subskill(&sub)?;
+        Ok(None)
+    }
+
+    pub fn write_session_debrief(
+        &self,
+        session_id: &SessionId,
+        debrief: &DebriefSummary,
+    ) -> Result<(), VaultError> {
+        let mut md = format!("# Session {}\n\n{}\n", session_id.as_str(), debrief.summary_markdown);
+        if !debrief.frontier_gains.is_empty() {
+            md.push_str("\n## Frontier gains\n");
+            for g in &debrief.frontier_gains {
+                md.push_str(&format!("- {g}\n"));
+            }
+        }
+        if !debrief.newly_recorded_misconceptions.is_empty() {
+            md.push_str("\n## Recorded misconceptions\n");
+            for m in &debrief.newly_recorded_misconceptions {
+                md.push_str(&format!("- {m}\n"));
+            }
+        }
+        atomic_write(&self.session_debrief_path(session_id), md.as_bytes())
+    }
+
+    /// Reconciles all session logs against subskill Markdown files on vault open,
+    /// healing any crash between `.events.jsonl` fsync and `.md` atomic write.
+    pub fn reconcile_all_sessions(&self) -> Result<ReconcileReport, VaultError> {
+        let mut report = ReconcileReport::default();
+        for session_id in self.list_session_ids()? {
+            let sub_report = self.reconcile_session(&session_id)?;
+            report.reapplied += sub_report.reapplied;
+            report.conflicts.extend(sub_report.conflicts);
+        }
+        Ok(report)
+    }
+
+    pub fn reconcile_session(&self, session_id: &SessionId) -> Result<ReconcileReport, VaultError> {
+        let mut report = ReconcileReport::default();
+        let events = self.load_session_events(session_id)?;
+        for env in &events {
+            if let DomainEvent::MasteryUpdated {
+                subskill_id,
+                before_level,
+                after_level,
+                evidence_added,
+                evidence_cleared,
+            } = &env.event
+            {
+                if !self.subskill_path(subskill_id).exists() {
+                    continue;
+                }
+                let sub = self.load_subskill(subskill_id)?;
+                if sub
+                    .last_applied_events
+                    .get(session_id)
+                    .is_some_and(|applied| *applied >= env.seq)
+                {
+                    continue;
+                }
+                match self.apply_mastery_update_idempotent(
+                    session_id,
+                    env.seq,
+                    subskill_id,
+                    *before_level,
+                    *after_level,
+                    evidence_added.as_ref(),
+                    *evidence_cleared,
+                )? {
+                    Some(conflict) => report.conflicts.push(conflict),
+                    None => report.reapplied += 1,
+                }
+            }
+        }
+        Ok(report)
+    }
+}

@@ -1,0 +1,239 @@
+use intersect_domain::{AssessmentVerdict, SkillDag, SubskillId, TrackPhase, TurnMode, TutorTurnOutput};
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ValidationError {
+    #[error("question must not be empty")]
+    EmptyQuestion,
+    #[error("question contains {0} question marks outside code and quotes; ask one question per turn")]
+    MultipleQuestions(usize),
+    #[error("question appears to contain a multi-part numbered or bulleted question list")]
+    MultiPartList,
+    #[error("scaffold_markdown is forbidden in phase {phase:?} mode {mode:?} (scaffolds_used={scaffolds_used})")]
+    ScaffoldNotAllowed {
+        phase: TrackPhase,
+        mode: TurnMode,
+        scaffolds_used: u8,
+    },
+    #[error("explanation_markdown is forbidden in phase {phase:?} mode {mode:?} before reveal threshold ({failed_attempts}/{reveal_threshold})")]
+    ExplanationNotAllowed {
+        phase: TrackPhase,
+        mode: TurnMode,
+        failed_attempts: u8,
+        reveal_threshold: u8,
+    },
+}
+
+/// Removes fenced code blocks, inline code spans, and double-quoted literals
+/// so `?` characters in code (Rust `?`, SQL placeholders) or quotes do not count as questions.
+fn strip_code_and_quotes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+
+    while i < n {
+        // Fenced code block ```...```
+        if i + 2 < n && chars[i] == '`' && chars[i + 1] == '`' && chars[i + 2] == '`' {
+            i += 3;
+            while i + 2 < n
+                && !(chars[i] == '`' && chars[i + 1] == '`' && chars[i + 2] == '`')
+            {
+                i += 1;
+            }
+            if i + 2 < n {
+                i += 3;
+            } else {
+                break;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        // Inline code span `...`
+        if chars[i] == '`' {
+            i += 1;
+            while i < n && chars[i] != '`' {
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        // Double-quoted literal "..."
+        if chars[i] == '"' {
+            i += 1;
+            while i < n && chars[i] != '"' {
+                if chars[i] == '\\' && i + 1 < n {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < n {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn is_list_item_prefix(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("• ") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    // Match `1. `, `2) `, `a) `, `b. `
+    if bytes.len() >= 3
+        && (bytes[0].is_ascii_digit() || bytes[0].is_ascii_lowercase())
+        && (bytes[1] == b'.' || bytes[1] == b')')
+        && bytes[2] == b' '
+    {
+        return true;
+    }
+    false
+}
+
+pub fn validate_single_question(question: &str) -> Result<(), ValidationError> {
+    let trimmed = question.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::EmptyQuestion);
+    }
+
+    let cleaned = strip_code_and_quotes(trimmed);
+    let qmarks = cleaned.chars().filter(|&c| c == '?').count();
+    if qmarks > 1 {
+        return Err(ValidationError::MultipleQuestions(qmarks));
+    }
+
+    // Detect multi-part lists asking multiple prompts (2+ numbered/bulleted prompt lines).
+    let list_prompt_lines = cleaned
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            is_list_item_prefix(t) && t.len() > 4
+        })
+        .count();
+    if list_prompt_lines >= 2 {
+        return Err(ValidationError::MultiPartList);
+    }
+
+    Ok(())
+}
+
+pub fn validate_turn_fields(
+    output: &mut TutorTurnOutput,
+    phase: TrackPhase,
+    turn_mode: TurnMode,
+    failed_attempts: u8,
+    reveal_threshold: u8,
+    scaffolds_used: u8,
+) -> Result<(), ValidationError> {
+    let has_scaffold = output
+        .scaffold_markdown
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_explanation = output
+        .explanation_markdown
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    match phase {
+        TrackPhase::Diagnostic => {
+            if has_scaffold {
+                return Err(ValidationError::ScaffoldNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    scaffolds_used,
+                });
+            }
+            if has_explanation {
+                return Err(ValidationError::ExplanationNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    failed_attempts,
+                    reveal_threshold,
+                });
+            }
+            // Suppress any explanatory feedback during diagnostic calibration.
+            if let Some(verdict) = output.verdict.as_mut() {
+                verdict.explanation_of_gap = None;
+            }
+        }
+        TrackPhase::FinalAssessment => {
+            if has_scaffold {
+                return Err(ValidationError::ScaffoldNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    scaffolds_used,
+                });
+            }
+            if has_explanation {
+                return Err(ValidationError::ExplanationNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    failed_attempts,
+                    reveal_threshold,
+                });
+            }
+        }
+        TrackPhase::DeepStudySession => {
+            let scaffold_allowed = turn_mode == TurnMode::MicroScaffold && scaffolds_used == 0;
+            if has_scaffold && !scaffold_allowed {
+                return Err(ValidationError::ScaffoldNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    scaffolds_used,
+                });
+            }
+
+            let explanation_allowed =
+                turn_mode == TurnMode::JustTellMe || failed_attempts >= reveal_threshold;
+            if has_explanation && !explanation_allowed {
+                return Err(ValidationError::ExplanationNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    failed_attempts,
+                    reveal_threshold,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    // Validate the active prompt question whenever the phase expects a learner response.
+    if matches!(
+        phase,
+        TrackPhase::Diagnostic | TrackPhase::DeepStudySession | TrackPhase::FinalAssessment
+    ) {
+        validate_single_question(&output.question)?;
+    }
+
+    Ok(())
+}
+
+pub fn validate_suspected_prereq(
+    verdict: &mut AssessmentVerdict,
+    dag: &SkillDag,
+    current_subskill: &SubskillId,
+) {
+    if let Some(ref suspected) = verdict.suspected_weak_prereq {
+        let valid = dag
+            .subskills
+            .get(current_subskill)
+            .is_some_and(|s| s.prerequisites.contains(suspected));
+        if !valid {
+            verdict.suspected_weak_prereq = None;
+        }
+    }
+}
