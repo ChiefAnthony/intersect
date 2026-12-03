@@ -3,7 +3,10 @@ use std::io::Write;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{Arc, Mutex};
 
-use intersect_agents::MockLlmProvider;
+use intersect_agents::{
+    AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider,
+};
+use intersect_agents::provider::BoxFuture;
 use intersect_cli::{RuntimeError, SessionRuntime};
 use intersect_domain::{
     Command, ConfidencePct, MasteryLevel, SemanticSurface, TrackPhase, TurnMode, TutorTurnOutput,
@@ -136,6 +139,179 @@ async fn runtime_exhausts_validation_retries_and_session_remains_replayable() {
         .unwrap();
     assert!(recovered.state().pending_submission.is_none());
     assert_eq!(recovered.state().diagnostic_completed_turns, 1);
+}
+
+fn submit_answer() -> Command {
+    Command::SubmitAnswer {
+        submission: UserSubmission::PromptAndReason {
+            reasoning_scratchpad: "quorum invariant and term monotonicity".into(),
+            final_answer: "consistent quorum commit rule".into(),
+            confidence_pct: ConfidencePct::new(85).unwrap(),
+        },
+    }
+}
+
+/// Starts a session, pauses it, and returns the vault dir plus session id so a test can
+/// resume it with a scripted provider.
+async fn paused_diagnostic_session() -> (TempDir, intersect_domain::SessionId) {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let mut rt = SessionRuntime::start_track(
+        vault,
+        Box::new(MockLlmProvider::new()),
+        "Raft Consensus".into(),
+        Some(MasteryLevel::INDEPENDENT),
+        false,
+    )
+    .await
+    .unwrap();
+    let sid = rt.session_id().clone();
+    rt.dispatch(Command::PauseSession).await.unwrap();
+    (tmp, sid)
+}
+
+#[tokio::test]
+async fn runtime_retries_tutor_non_json_reply_and_recovers() {
+    let (tmp, sid) = paused_diagnostic_session().await;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mock = MockLlmProvider::with_recorder(Arc::clone(&recorded));
+    mock.push_response("Great question! Let me think about that for a moment.");
+    // Second call falls through to the valid default MockLlmProvider response.
+
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let mut resumed = SessionRuntime::resume_session(vault, Box::new(mock), sid)
+        .await
+        .unwrap();
+    let view = resumed.dispatch(submit_answer()).await.unwrap();
+    assert_eq!(view.header.phase, TrackPhase::Diagnostic);
+    assert_eq!(resumed.state().diagnostic_completed_turns, 1);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "expected initial attempt + 1 parse retry");
+    assert!(
+        reqs[1].dynamic_prompt.contains("VALIDATION_RETRY_FEEDBACK"),
+        "retry prompt must carry the parse failure as feedback"
+    );
+}
+
+#[tokio::test]
+async fn runtime_exhausts_tutor_parse_retries_and_session_remains_replayable() {
+    let (tmp, sid) = paused_diagnostic_session().await;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mock = MockLlmProvider::with_recorder(Arc::clone(&recorded));
+    for _ in 0..4 {
+        mock.push_response("I'm sorry, I can only reply in prose.");
+    }
+
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let mut resumed = SessionRuntime::resume_session(vault, Box::new(mock), sid.clone())
+        .await
+        .unwrap();
+    let err = resumed.dispatch(submit_answer()).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RuntimeError::Engine(EngineError::ValidationRetriesExhausted { attempts: 2, .. })
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 3, "initial attempt + 2 retries only");
+    drop(resumed);
+
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let events = vault.load_session_events(&sid).unwrap();
+    let replayed = SessionState::replay(&events).unwrap();
+    assert!(replayed.pending_submission.is_some());
+}
+
+/// Delegates to the mock provider, except that the first `bad_exam_replies` final-exam
+/// calls get prose instead of JSON. Records how many final-exam calls were made.
+struct FlakyFinalExam {
+    inner: MockLlmProvider,
+    bad_exam_replies: Mutex<usize>,
+    exam_calls: Arc<Mutex<usize>>,
+}
+
+impl LlmProvider for FlakyFinalExam {
+    fn complete<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
+        if req.dynamic_prompt.contains("ROLE=final_exam") {
+            *self.exam_calls.lock().unwrap() += 1;
+            let mut remaining = self.bad_exam_replies.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Box::pin(async {
+                    Ok(CompletionResponse {
+                        content: "Here is your exam, good luck!".into(),
+                    })
+                });
+            }
+        }
+        self.inner.complete(req)
+    }
+}
+
+/// Submits answers until the runtime either reaches FinalAssessment or errors.
+async fn drive_until_final_exam(
+    rt: &mut SessionRuntime,
+) -> Result<(), RuntimeError> {
+    for _ in 0..60 {
+        if rt.state().phase == TrackPhase::PlacementReview {
+            rt.dispatch(Command::ConfirmPlacement {
+                override_focus: None,
+            })
+            .await?;
+            continue;
+        }
+        rt.dispatch(submit_answer()).await?;
+        if rt.state().phase == TrackPhase::FinalAssessment {
+            return Ok(());
+        }
+    }
+    panic!("never reached final assessment");
+}
+
+async fn start_with_flaky_exam(bad: usize) -> (SessionRuntime, Arc<Mutex<usize>>, TempDir) {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let exam_calls = Arc::new(Mutex::new(0));
+    let provider = FlakyFinalExam {
+        inner: MockLlmProvider::new(),
+        bad_exam_replies: Mutex::new(bad),
+        exam_calls: Arc::clone(&exam_calls),
+    };
+    let rt = SessionRuntime::start_track(
+        vault,
+        Box::new(provider),
+        "Raft Consensus".into(),
+        Some(MasteryLevel::INDEPENDENT),
+        false,
+    )
+    .await
+    .unwrap();
+    (rt, exam_calls, tmp)
+}
+
+#[tokio::test]
+async fn runtime_retries_final_exam_non_json_reply_and_recovers() {
+    let (mut rt, exam_calls, _tmp) = start_with_flaky_exam(1).await;
+    drive_until_final_exam(&mut rt).await.unwrap();
+    assert_eq!(*exam_calls.lock().unwrap(), 2, "initial attempt + 1 retry");
+}
+
+#[tokio::test]
+async fn runtime_exhausts_final_exam_retries_with_clean_error() {
+    let (mut rt, exam_calls, _tmp) = start_with_flaky_exam(usize::MAX).await;
+    let err = drive_until_final_exam(&mut rt).await.unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::Agent(AgentError::Parse(_))),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(*exam_calls.lock().unwrap(), 3, "initial attempt + 2 retries only");
 }
 
 #[tokio::test]
