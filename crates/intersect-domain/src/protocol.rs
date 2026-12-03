@@ -224,7 +224,7 @@ pub enum DomainEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     StartTrack {
@@ -256,6 +256,12 @@ pub enum Command {
     ResumeSession,
     StartNextBlock,
     EndBlock,
+    /// Starts a standalone vault-wide review session.
+    StartReview {
+        session_id: SessionId,
+        quick: bool,
+        scheduler: SchedulerConfig,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
