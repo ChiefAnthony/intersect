@@ -524,3 +524,38 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
     assert!(replayed.paused);
     assert_eq!(replayed.turn_mode, TurnMode::ForcedRetest);
 }
+
+fn difficulty_env(seq: u64) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        seq: EventSeq::new(seq),
+        at: fixed_time(),
+        event: DomainEvent::DifficultyChanged {
+            difficulty: intersect_domain::DifficultyBias::Harder,
+        },
+    }
+}
+
+#[test]
+fn append_after_newline_less_last_line_keeps_every_event() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let sid = SessionId::new("sess-no-newline").unwrap();
+
+    let lock = vault.acquire_session_lock(&sid).unwrap();
+    vault
+        .append_events(&lock, &[difficulty_env(1), difficulty_env(2)])
+        .unwrap();
+
+    // Crash left the final line complete but without its '\n'.
+    let path = vault.session_events_path(&sid);
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    fs::write(&path, bytes).unwrap();
+
+    vault.append_events(&lock, &[difficulty_env(3)]).unwrap();
+    drop(lock);
+
+    let loaded = vault.load_session_events(&sid).unwrap();
+    assert_eq!(loaded.len(), 3);
+}
