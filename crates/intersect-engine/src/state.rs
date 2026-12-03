@@ -606,6 +606,7 @@ impl SessionState {
             }
             DomainEvent::ReviewSessionStarted { .. }
             | DomainEvent::ReviewItemScored { .. }
+            | DomainEvent::ReviewItemSkipped { .. }
             | DomainEvent::ReviewSessionCompleted { .. } => {
                 return Err(EngineError::Replay(
                     "review events belong to a standalone review log, not a deep-study session"
