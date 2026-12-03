@@ -249,6 +249,26 @@ fn bootstrap_deep_study(target: MasteryLevel) -> (SessionState, SkillDag, Vec<Ev
     log.extend(out.events);
     state = out.state;
     assert_eq!(state.phase, TrackPhase::DeepStudySession);
+
+    // Opening deep-study question: the learner may only answer once it has been shown.
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(TutorTurnOutput {
+                verdict: None,
+                scaffold_markdown: None,
+                explanation_markdown: None,
+                question: "Why does a candidate bump its term?".into(),
+                surface: prompt_surface("Why does a candidate bump its term?"),
+            }),
+        }),
+        now,
+    )
+    .unwrap();
+    log.extend(out.events);
+    state = out.state;
+    assert!(!state.awaiting_tutor_turn);
     (state, dag, log)
 }
 
@@ -953,6 +973,24 @@ fn forced_retest_ignores_suspected_prereq_and_just_tell_me_clears_devils_advocat
         &dag,
         EngineInput::Command(Command::OverrideFocus {
             subskill_id: SubskillId::new("leader-election").unwrap(),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
+
+    // The refocused question must be shown before the learner can answer it.
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(TutorTurnOutput {
+                verdict: None,
+                scaffold_markdown: None,
+                explanation_markdown: None,
+                question: "Why must a leader win a majority?".into(),
+                surface: prompt_surface("Why must a leader win a majority?"),
+            }),
         }),
         now,
     )
