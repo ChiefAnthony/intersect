@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -426,22 +426,9 @@ fn cli_json_mock_end_to_end_with_pause_sqlite_delete_resume_and_final_assessment
     fs::remove_file(&sqlite_path).unwrap();
     assert!(!sqlite_path.exists());
 
-    // Submit enough confident correct answers to promote all 4 subskills to Level 4
-    // and pass all 5 Final Assessment items (4 individual + 1 integrative).
-    let mut cmds_phase2 = Vec::new();
-    for _ in 0..45 {
-        cmds_phase2.push(
-            serde_json::to_string(&Command::SubmitAnswer {
-                submission: UserSubmission::PromptAndReason {
-                    reasoning_scratchpad: "quorum invariant and term monotonicity".into(),
-                    final_answer: "consistent quorum commit rule".into(),
-                    confidence_pct: ConfidencePct::new(85).unwrap(),
-                },
-            })
-            .unwrap(),
-        );
-    }
-
+    // Drive the resumed session interactively: answer every question confidently and start the
+    // next block whenever a block debrief surfaces, until the track completes. A bounded number
+    // of steps keeps a regression from hanging the test.
     let mut child2 = ProcessCommand::new(bin)
         .args([
             "--vault",
@@ -457,13 +444,43 @@ fn cli_json_mock_end_to_end_with_pause_sqlite_delete_resume_and_final_assessment
         .spawn()
         .unwrap();
 
-    {
-        let stdin = child2.stdin.as_mut().unwrap();
-        for line in &cmds_phase2 {
-            writeln!(stdin, "{line}").unwrap();
+    let mut stdin2 = child2.stdin.take().unwrap();
+    let mut reader = BufReader::new(child2.stdout.take().unwrap());
+    let mut frames2: Vec<Value> = Vec::new();
+    let mut blocks_started = 0;
+    let read_frame = |reader: &mut BufReader<_>| -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim()).unwrap()
+    };
+    frames2.push(read_frame(&mut reader));
+    for _ in 0..400 {
+        let last = frames2.last().unwrap();
+        let phase: TrackPhase =
+            serde_json::from_value(last["view"]["header"]["phase"].clone()).unwrap();
+        if phase == TrackPhase::Completed {
+            break;
         }
+        let at_debrief = last["view"]["surface"]["type"] == "session_debrief_surface";
+        let cmd = if at_debrief {
+            blocks_started += 1;
+            Command::StartNextBlock
+        } else {
+            Command::SubmitAnswer {
+                submission: UserSubmission::PromptAndReason {
+                    reasoning_scratchpad: "quorum invariant and term monotonicity".into(),
+                    final_answer: "consistent quorum commit rule".into(),
+                    confidence_pct: ConfidencePct::new(85).unwrap(),
+                },
+            }
+        };
+        writeln!(stdin2, "{}", serde_json::to_string(&cmd).unwrap()).unwrap();
+        stdin2.flush().unwrap();
+        let frame = read_frame(&mut reader);
+        assert!(frame.get("error").is_none(), "engine error: {frame}");
+        frames2.push(frame);
     }
-
+    drop(stdin2);
     let output2 = child2.wait_with_output().unwrap();
     assert!(
         output2.status.success(),
@@ -471,12 +488,10 @@ fn cli_json_mock_end_to_end_with_pause_sqlite_delete_resume_and_final_assessment
         String::from_utf8_lossy(&output2.stderr)
     );
     assert!(sqlite_path.exists(), "SQLite index must be rebuilt on resume");
-
-    let stdout2 = String::from_utf8(output2.stdout).unwrap();
-    let frames2: Vec<Value> = stdout2
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    assert!(
+        blocks_started >= 1,
+        "pacer must pause for a block debrief between blocks"
+    );
 
     // First frame after resume must still be in ForcedRetest!
     assert_eq!(
