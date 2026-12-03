@@ -178,7 +178,11 @@ fn block_replay_projects_pacer_surprise_repair_and_debrief() {
     let surprised = SessionState::replay(&events[..4]).unwrap();
     assert_eq!(
         surprised.surprise,
-        Some(SurpriseState { target: sub("terms"), return_mode: TurnMode::Normal })
+        Some(SurpriseState {
+            target: sub("terms"),
+            return_mode: TurnMode::Normal,
+            resume_view: banner.clone(),
+        })
     );
     assert_eq!(surprised.turn_mode, TurnMode::SurpriseReview);
     // Stealth: the learner-visible view is unchanged by the surprise.
