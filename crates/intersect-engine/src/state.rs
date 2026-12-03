@@ -2,13 +2,58 @@ use std::collections::{BTreeMap, VecDeque};
 
 use intersect_domain::{
     ActiveWorkspaceView, DifficultyBias, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope,
-    EventSeq, EvidenceRecord, FinalExamItem, MasteryLevel, SessionId, SessionStage, SubskillId,
-    TopicId, TrackPhase, TurnExchange, TurnMode, TurnNumber, UserSubmission,
+    EventSeq, EvidenceRecord, FinalExamItem, FlawSpotterArtifact, MasteryLevel, SchedulerConfig,
+    SessionId, SessionStage, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, TurnNumber,
+    UserSubmission,
 };
 
 use crate::reducer::EngineError;
 
 pub const MAX_EXCHANGE_WINDOW: usize = 6;
+
+/// Block pacer projection (4-stage cycle). Inert (`block == 0`) until `StudyBlockStarted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacerState {
+    pub block: u32,
+    pub stage: SessionStage,
+    pub cold_recall_queue: VecDeque<SubskillId>,
+    /// 1..=2 targets worked in FrontierClimb.
+    pub frontier_targets: Vec<SubskillId>,
+    pub frontier_turns_used: u8,
+    pub synthesis_queue: VecDeque<Vec<SubskillId>>,
+    pub turns_since_surprise: u8,
+}
+
+impl Default for PacerState {
+    fn default() -> Self {
+        Self {
+            block: 0,
+            stage: SessionStage::FrontierClimb,
+            cold_recall_queue: VecDeque::new(),
+            frontier_targets: Vec::new(),
+            frontier_turns_used: 0,
+            synthesis_queue: VecDeque::new(),
+            turns_since_surprise: 0,
+        }
+    }
+}
+
+/// An in-flight stealth surprise review. The real target and mode never reach the header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurpriseState {
+    pub target: SubskillId,
+    pub return_mode: TurnMode,
+}
+
+/// A repair detour pushed after an upward-attribution failure. Stack depth is at most 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairFrame {
+    pub origin: SubskillId,
+    pub repair: SubskillId,
+    pub restore_level: MasteryLevel,
+}
+
+pub const MAX_REPAIR_DEPTH: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionState {
@@ -17,6 +62,7 @@ pub struct SessionState {
     pub topic_title: String,
     pub target_level: MasteryLevel,
     pub reveal_threshold: u8,
+    pub scheduler: SchedulerConfig,
     pub phase: TrackPhase,
     pub stage: SessionStage,
     pub turn_mode: TurnMode,
@@ -41,6 +87,10 @@ pub struct SessionState {
     pub last_seq: EventSeq,
     pub active_view: ActiveWorkspaceView,
     pub previous_study_view: Option<ActiveWorkspaceView>,
+    pub pacer: PacerState,
+    pub surprise: Option<SurpriseState>,
+    pub repair_stack: Vec<RepairFrame>,
+    pub pending_flaw_key: Option<FlawSpotterArtifact>,
 }
 
 impl SessionState {
@@ -58,6 +108,13 @@ impl SessionState {
             });
         }
 
+        if matches!(first.event, DomainEvent::ReviewSessionStarted { .. }) {
+            return Err(EngineError::Replay(
+                "review_session_started begins a standalone review log, not a deep-study session"
+                    .into(),
+            ));
+        }
+
         let DomainEvent::SessionStarted {
             session_id,
             topic_id,
@@ -65,6 +122,7 @@ impl SessionState {
             target_level,
             reveal_threshold,
             ambiguous_intent,
+            scheduler,
             view,
             ..
         } = &first.event
@@ -80,6 +138,7 @@ impl SessionState {
             topic_title: topic_title.clone(),
             target_level: *target_level,
             reveal_threshold: *reveal_threshold,
+            scheduler: scheduler.clone(),
             phase: if *ambiguous_intent {
                 TrackPhase::IntentGuard
             } else {
@@ -108,6 +167,10 @@ impl SessionState {
             last_seq: first.seq,
             active_view: view.clone(),
             previous_study_view: None,
+            pacer: PacerState::default(),
+            surprise: None,
+            repair_stack: Vec::new(),
+            pending_flaw_key: None,
         };
 
         for env in &events[1..] {
@@ -211,6 +274,7 @@ impl SessionState {
                 view,
             } => {
                 let prev_subskill = self.active_subskill.clone();
+                let assessed_turn = self.pending_submission.is_some();
                 if let Some(sub) = self.pending_submission.take() {
                     let (reasoning, answer) = sub.reasoning_and_answer();
                     if self.exchange_window.len() == MAX_EXCHANGE_WINDOW {
@@ -238,6 +302,13 @@ impl SessionState {
                 self.awaiting_tutor_turn = false;
                 self.active_view = view.clone();
                 self.previous_study_view = None;
+                self.pending_flaw_key = None;
+                if self.pacer.block > 0 {
+                    if assessed_turn {
+                        self.tick_pacer();
+                    }
+                    self.pacer.stage = *next_stage;
+                }
             }
             DomainEvent::DevilsAdvocateHeld {
                 held_evidence,
@@ -322,9 +393,161 @@ impl SessionState {
                 self.stage = SessionStage::Debrief;
                 self.active_view = view.clone();
             }
+            DomainEvent::FsrsUpdated { .. } => {
+                // Durable FSRS state lives in vault/subskills/*.md via ApplyFsrsUpdate.
+            }
+            DomainEvent::StudyBlockStarted {
+                block,
+                cold_recall_queue,
+                frontier_targets,
+                view,
+            } => {
+                self.pacer = PacerState {
+                    block: *block,
+                    stage: view.header.stage,
+                    cold_recall_queue: cold_recall_queue.iter().cloned().collect(),
+                    frontier_targets: frontier_targets.clone(),
+                    ..PacerState::default()
+                };
+                self.phase = TrackPhase::DeepStudySession;
+                self.stage = view.header.stage;
+                self.turn_mode = TurnMode::Normal;
+                self.active_subskill = cold_recall_queue
+                    .first()
+                    .or_else(|| frontier_targets.first())
+                    .cloned();
+                self.failed_attempts = 0;
+                self.scaffolds_used_on_subskill = 0;
+                self.held_devils_advocate = None;
+                self.surprise = None;
+                self.pending_flaw_key = None;
+                self.awaiting_tutor_turn = true;
+                self.active_view = view.clone();
+            }
+            DomainEvent::StageAdvanced {
+                next_stage,
+                synthesis_items,
+                view,
+            } => {
+                self.pacer.stage = *next_stage;
+                self.stage = *next_stage;
+                match next_stage {
+                    SessionStage::FrontierClimb => {
+                        self.pacer.cold_recall_queue.clear();
+                        self.active_subskill = self.pacer.frontier_targets.first().cloned();
+                    }
+                    SessionStage::CompressedSynthesis => {
+                        self.pacer.synthesis_queue = synthesis_items.iter().cloned().collect();
+                        if let Some(first) = synthesis_items.first().and_then(|g| g.first()) {
+                            self.active_subskill = Some(first.clone());
+                        }
+                    }
+                    SessionStage::ColdRecall | SessionStage::Debrief => {}
+                }
+                self.active_view = view.clone();
+            }
+            DomainEvent::SurpriseReviewStarted {
+                target,
+                return_mode,
+            } => {
+                if self.surprise.is_some() {
+                    return Err(EngineError::Replay(
+                        "surprise_review_started while a surprise review is active".into(),
+                    ));
+                }
+                // Stealth: active_view is untouched; only the engine-side mode changes.
+                self.surprise = Some(SurpriseState {
+                    target: target.clone(),
+                    return_mode: *return_mode,
+                });
+                self.turn_mode = TurnMode::SurpriseReview;
+            }
+            DomainEvent::SurpriseReviewResolved { target, .. } => {
+                let Some(active) = self.surprise.take() else {
+                    return Err(EngineError::Replay(
+                        "surprise_review_resolved without an active surprise review".into(),
+                    ));
+                };
+                if &active.target != target {
+                    return Err(EngineError::Replay(format!(
+                        "surprise_review_resolved target `{target}` does not match active `{}`",
+                        active.target
+                    )));
+                }
+                self.turn_mode = active.return_mode;
+                self.pacer.turns_since_surprise = 0;
+            }
+            DomainEvent::RepairPushed {
+                origin,
+                repair,
+                restore_level,
+            } => {
+                if self.repair_stack.len() >= MAX_REPAIR_DEPTH {
+                    return Err(EngineError::Replay(format!(
+                        "repair stack depth would exceed {MAX_REPAIR_DEPTH}"
+                    )));
+                }
+                self.repair_stack.push(RepairFrame {
+                    origin: origin.clone(),
+                    repair: repair.clone(),
+                    restore_level: *restore_level,
+                });
+            }
+            DomainEvent::RepairPopped { origin } => match self.repair_stack.pop() {
+                Some(frame) if &frame.origin == origin => {}
+                Some(frame) => {
+                    return Err(EngineError::Replay(format!(
+                        "repair_popped origin `{origin}` does not match top frame `{}`",
+                        frame.origin
+                    )));
+                }
+                None => {
+                    return Err(EngineError::Replay(
+                        "repair_popped with an empty repair stack".into(),
+                    ));
+                }
+            },
+            DomainEvent::FlawSpotterPresented { artifact, view } => {
+                self.pending_flaw_key = Some(artifact.clone());
+                self.active_view = view.clone();
+            }
+            DomainEvent::BlockDebriefed { view, .. } => {
+                self.pacer.stage = SessionStage::Debrief;
+                self.stage = SessionStage::Debrief;
+                self.awaiting_tutor_turn = false;
+                self.active_view = view.clone();
+            }
+            DomainEvent::ReviewSessionStarted { .. }
+            | DomainEvent::ReviewItemScored { .. }
+            | DomainEvent::ReviewSessionCompleted { .. } => {
+                return Err(EngineError::Replay(
+                    "review events belong to a standalone review log, not a deep-study session"
+                        .into(),
+                ));
+            }
         }
 
         self.last_seq = env.seq;
         Ok(())
+    }
+
+    /// Advance the block pacer after an assessed tutor turn.
+    fn tick_pacer(&mut self) {
+        if self.surprise.is_some() {
+            return;
+        }
+        match self.pacer.stage {
+            SessionStage::ColdRecall => {
+                self.pacer.cold_recall_queue.pop_front();
+            }
+            SessionStage::FrontierClimb => {
+                self.pacer.frontier_turns_used = self.pacer.frontier_turns_used.saturating_add(1);
+                self.pacer.turns_since_surprise = self.pacer.turns_since_surprise.saturating_add(1);
+            }
+            SessionStage::CompressedSynthesis => {
+                self.pacer.synthesis_queue.pop_front();
+            }
+            SessionStage::Debrief => {}
+        }
     }
 }

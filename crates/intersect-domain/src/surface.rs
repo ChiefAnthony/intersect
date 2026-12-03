@@ -27,6 +27,16 @@ pub struct CodeSpan {
     pub end_line: u32,
 }
 
+/// Engine-held FlawSpotter exercise including the answer key. The key lives only in events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlawSpotterArtifact {
+    pub numbered_artifact: String,
+    pub language_or_domain: String,
+    pub prompt_question: String,
+    pub flaw_spans: Vec<CodeSpan>,
+    pub answer_explanation: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestSpec {
     pub name: String,
