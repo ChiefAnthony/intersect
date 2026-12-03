@@ -175,10 +175,8 @@ async fn process(
         index.upsert_belief(&record)?;
     }
     for id in extraction.resolves {
-        vault.set_belief_status(&id, BeliefStatus::Resolved, now)?;
-        if let Some(record) = vault.load_beliefs()?.into_iter().find(|b| b.id == id) {
-            index.upsert_belief(&record)?;
-        }
+        let record = vault.set_belief_status(&id, BeliefStatus::Resolved, now)?;
+        index.upsert_belief(&record)?;
     }
     Ok(())
 }

@@ -514,3 +514,93 @@ fn watcher_syncs_external_edits_survives_garbage_and_stops() {
     assert!(!handle.is_running());
     handle.stop();
 }
+
+#[test]
+fn open_or_rebuild_waits_for_lock_without_unlinking_live_db() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    vault.save_subskill(&sub("raft", None)).unwrap();
+    let reader = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(reader.subskill_mastery(&sid("raft")).unwrap(), Some(2));
+
+    let db_path = vault.index_path();
+    let locker = rusqlite::Connection::open(&db_path).unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let vault_root = tmp.path().to_path_buf();
+    let handle = std::thread::spawn(move || {
+        let v = VaultStore::open_without_reconcile(&vault_root).unwrap();
+        let res = SqliteIndex::open_or_rebuild(&v);
+        tx.send(res.is_ok()).unwrap();
+    });
+
+    std::thread::sleep(Duration::from_millis(150));
+    locker.execute_batch("COMMIT;").unwrap();
+
+    assert!(rx.recv().unwrap(), "open_or_rebuild should wait on busy_timeout");
+    handle.join().unwrap();
+
+    // Update through a fresh connection and verify the original reader still sees the same DB file.
+    let mut writer = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    let mut updated = sub("raft", None);
+    updated.mastery_level = MasteryLevel::new(4).unwrap();
+    writer.upsert_subskill(&updated).unwrap();
+    assert_eq!(reader.subskill_mastery(&sid("raft")).unwrap(), Some(4));
+}
+
+#[test]
+fn delete_subskill_removes_edges_where_subskill_is_prereq() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let prereq = sub("base", None);
+    let mut dep = sub("advanced", None);
+    dep.prerequisites = vec![sid("base")];
+    vault.save_subskill(&prereq).unwrap();
+    vault.save_subskill(&dep).unwrap();
+
+    let mut idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(idx.dag_edge_count().unwrap(), 1);
+
+    idx.delete_subskill(&sid("base")).unwrap();
+    assert_eq!(idx.dag_edge_count().unwrap(), 0);
+}
+
+#[test]
+fn malformed_belief_and_capture_notes_do_not_hide_valid_entries() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+
+    let valid_belief = BeliefRecord {
+        id: belief_id_for(&sid("raft"), "Leaders append entries"),
+        subskills: vec![sid("raft")],
+        proposition: "Leaders append entries".into(),
+        reasoning_pattern: "replication".into(),
+        status: BeliefStatus::VerifiedMentalModel,
+        updated_at: t(4, 0),
+    };
+    vault.upsert_belief(&valid_belief).unwrap();
+    fs::write(vault.beliefs_dir().join("corrupt.md"), "---\nid: [\n---\n").unwrap();
+
+    let valid_capture = CaptureItem {
+        id: intersect_domain::CaptureId::new("cap-valid").unwrap(),
+        concept: "WAL checkpointing".into(),
+        source: None,
+        captured_at: t(4, 1),
+        status: CaptureStatus::Pending,
+    };
+    vault.save_capture(&valid_capture).unwrap();
+    fs::write(vault.captures_dir().join("corrupt.md"), "not frontmatter").unwrap();
+
+    let beliefs = vault.load_beliefs().unwrap();
+    assert_eq!(beliefs.len(), 1);
+    assert_eq!(beliefs[0].id, valid_belief.id);
+
+    let captures = vault.list_captures().unwrap();
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0].id, valid_capture.id);
+
+    let mut idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    idx.rebuild_from_vault(&vault).unwrap();
+    assert_eq!(idx.search_fts("WAL").unwrap().len(), 1);
+}
