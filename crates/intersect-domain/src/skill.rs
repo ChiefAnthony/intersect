@@ -140,6 +140,75 @@ impl Default for FsrsState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FsrsRating {
+    Again = 1,
+    Hard = 2,
+    Good = 3,
+    Easy = 4,
+}
+
+/// FSRS-5 default weights (open-spaced-repetition, 19 parameters).
+pub const FSRS5_DEFAULT_WEIGHTS: [f64; 19] = [
+    0.40255, 1.18385, 3.173, 15.69105, 7.1949, 0.5345, 1.4604, 0.0046, 1.54575, 0.1192, 1.01925,
+    1.9395, 0.11, 0.29605, 2.2698, 0.2315, 2.9898, 0.51655, 0.6621,
+];
+
+/// Scheduler knobs pinned per session in `SessionStarted`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchedulerConfig {
+    pub desired_retention: f64,
+    pub fsrs_weights: [f64; 19],
+    /// Path credit cutoff for FIRe propagation.
+    pub fire_min_credit: f64,
+    pub fire_max_depth: u8,
+    pub frontier_turn_budget: u8,
+    pub cold_recall_max: u8,
+    /// 1..=2.
+    pub synthesis_items: u8,
+    /// Adaptive surprise-review interval in turns, inclusive bounds.
+    pub surprise_interval_min: u8,
+    pub surprise_interval_max: u8,
+}
+
+impl SchedulerConfig {
+    /// Lets logs omit an all-default config, so M1-era `SessionStarted` lines round-trip byte for byte.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            desired_retention: 0.9,
+            fsrs_weights: FSRS5_DEFAULT_WEIGHTS,
+            fire_min_credit: 0.1,
+            fire_max_depth: 4,
+            frontier_turn_budget: 12,
+            cold_recall_max: 3,
+            synthesis_items: 2,
+            surprise_interval_min: 3,
+            surprise_interval_max: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewCredit {
+    Explicit {
+        rating: FsrsRating,
+    },
+    /// FIRe implicit credit propagated from a reviewed descendant.
+    Implicit {
+        source: SubskillId,
+        fraction: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CheckKind {
     Prediction,
     CausalExplanation,

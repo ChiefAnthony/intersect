@@ -1,4 +1,6 @@
-use intersect_domain::{AssessmentVerdict, SkillDag, SubskillId, TrackPhase, TurnMode, TutorTurnOutput};
+use intersect_domain::{
+    AssessmentVerdict, SessionStage, SkillDag, SubskillId, TrackPhase, TurnMode, TutorTurnOutput,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -24,6 +26,10 @@ pub enum ValidationError {
         failed_attempts: u8,
         reveal_threshold: u8,
     },
+    #[error("scaffold_markdown is forbidden in {stage:?}: this turn is a single hint-locked assessment")]
+    ScaffoldNotAllowedInStage { stage: SessionStage },
+    #[error("explanation_markdown is forbidden in {stage:?}: this turn is a single hint-locked assessment")]
+    ExplanationNotAllowedInStage { stage: SessionStage },
 }
 
 /// Index just past the closer of a literal whose opener ended before `from`, or
@@ -123,9 +129,35 @@ pub fn validate_single_question(question: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Field allow-list for FrontierClimb-style turns. See [`validate_turn_fields_in_stage`].
 pub fn validate_turn_fields(
     output: &mut TutorTurnOutput,
     phase: TrackPhase,
+    turn_mode: TurnMode,
+    failed_attempts: u8,
+    reveal_threshold: u8,
+    scaffolds_used: u8,
+    submission_pending: bool,
+) -> Result<(), ValidationError> {
+    validate_turn_fields_in_stage(
+        output,
+        phase,
+        SessionStage::FrontierClimb,
+        turn_mode,
+        failed_attempts,
+        reveal_threshold,
+        scaffolds_used,
+        submission_pending,
+    )
+}
+
+/// Stage-aware field allow-list. ColdRecall, CompressedSynthesis, and surprise-review turns are
+/// single hint-locked assessments: neither a scaffold nor an explanation is ever allowed.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_turn_fields_in_stage(
+    output: &mut TutorTurnOutput,
+    phase: TrackPhase,
+    stage: SessionStage,
     turn_mode: TurnMode,
     failed_attempts: u8,
     reveal_threshold: u8,
@@ -181,6 +213,17 @@ pub fn validate_turn_fields(
             }
         }
         TrackPhase::DeepStudySession => {
+            let hint_locked = turn_mode == TurnMode::SurpriseReview
+                || (matches!(stage, SessionStage::ColdRecall | SessionStage::CompressedSynthesis)
+                    && turn_mode != TurnMode::PrereqCheck);
+            if hint_locked {
+                if has_scaffold {
+                    return Err(ValidationError::ScaffoldNotAllowedInStage { stage });
+                }
+                if has_explanation {
+                    return Err(ValidationError::ExplanationNotAllowedInStage { stage });
+                }
+            }
             let scaffold_allowed = turn_mode == TurnMode::MicroScaffold && scaffolds_used == 0;
             if has_scaffold && !scaffold_allowed {
                 return Err(ValidationError::ScaffoldNotAllowed {
@@ -201,6 +244,23 @@ pub fn validate_turn_fields(
                 });
             }
         }
+        TrackPhase::Review => {
+            if has_scaffold {
+                return Err(ValidationError::ScaffoldNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    scaffolds_used,
+                });
+            }
+            if has_explanation && !submission_pending {
+                return Err(ValidationError::ExplanationNotAllowed {
+                    phase,
+                    mode: turn_mode,
+                    failed_attempts,
+                    reveal_threshold,
+                });
+            }
+        }
         _ => {}
     }
 
@@ -208,7 +268,10 @@ pub fn validate_turn_fields(
         && turn_mode != TurnMode::JustTellMe
         && matches!(
             phase,
-            TrackPhase::Diagnostic | TrackPhase::DeepStudySession | TrackPhase::FinalAssessment
+            TrackPhase::Diagnostic
+                | TrackPhase::DeepStudySession
+                | TrackPhase::FinalAssessment
+                | TrackPhase::Review
         )
         && output.verdict.is_none()
     {
@@ -219,7 +282,8 @@ pub fn validate_turn_fields(
     if matches!(
         phase,
         TrackPhase::Diagnostic | TrackPhase::DeepStudySession | TrackPhase::FinalAssessment
-    ) {
+    ) || (phase == TrackPhase::Review && !submission_pending)
+    {
         validate_single_question(&output.question)?;
     }
 

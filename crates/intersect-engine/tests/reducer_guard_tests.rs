@@ -147,6 +147,7 @@ fn bootstrap_placement_confirmed() -> (SessionState, SkillDag) {
             target_level: target,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            scheduler: Default::default(),
         }),
         now,
     )

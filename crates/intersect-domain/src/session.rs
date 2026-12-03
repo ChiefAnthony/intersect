@@ -15,6 +15,8 @@ pub enum TrackPhase {
     DeepStudySession,
     FinalAssessment,
     Completed,
+    /// Standalone vault-wide review session.
+    Review,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

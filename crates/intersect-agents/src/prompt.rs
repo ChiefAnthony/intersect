@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use intersect_domain::{
-    BeliefRecord, DifficultyBias, MasteryLevel, SkillDag, SubskillId, TopicId, TrackPhase,
-    TurnExchange, TurnMode, UserSubmission,
+    BeliefRecord, CodeSpan, DifficultyBias, FlawSpotterArtifact, MasteryLevel, SessionStage,
+    SkillDag, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, UserSubmission,
 };
 
 const SOCRATIC_RULES_PREFIX: &str = "\
@@ -34,7 +34,10 @@ You are Intersect's Live Socratic Tutor. Follow these hard rules:
     \"hint_locked\": false
   }
 }
-Set verdict to null when HAS_SUBMISSION=false.";
+Set verdict to null when HAS_SUBMISSION=false.
+8. Obey every STAGE_RULE line in the dynamic tail. When FLAW_KEY is present, it is the answer key \
+for the learner's FlawSpotter submission: grade the explanation against it and never reveal it \
+before the verdict.";
 
 #[derive(Debug, Clone)]
 pub struct TutorPromptParams<'a> {
@@ -48,6 +51,57 @@ pub struct TutorPromptParams<'a> {
     pub scaffolds_used: u8,
     pub latest_submission: Option<&'a UserSubmission>,
     pub validation_feedback: Option<&'a str>,
+    /// Pacer stage the turn belongs to. Rendered in the dynamic tail, never the static prefix.
+    pub stage: SessionStage,
+    /// The multi-skill item during `CompressedSynthesis`, lead skill first. Empty otherwise.
+    pub synthesis_targets: &'a [SubskillId],
+    /// The FlawSpotter answer key. Only rendered while a FlawSpotter submission is being graded.
+    pub flaw_key: Option<&'a FlawSpotterArtifact>,
+}
+
+/// Per-turn rules for the stage and the special turn modes. They live in the dynamic tail
+/// because they change every turn; the static prefix stays byte-identical and cacheable.
+fn stage_rules(params: &TutorPromptParams<'_>) -> Vec<&'static str> {
+    let mut rules = Vec::new();
+    match params.stage {
+        SessionStage::ColdRecall => rules.push(
+            "Cold recall: ask one unassisted recall question about the target from memory. \
+Give no hints, no scaffold, and no explanation; set scaffold_markdown and explanation_markdown to null.",
+        ),
+        SessionStage::CompressedSynthesis if !params.synthesis_targets.is_empty() => rules.push(
+            "Compressed synthesis: ask one integrative problem that needs every skill in \
+SYNTHESIS_TARGETS together, not each skill in isolation. Still one question.",
+        ),
+        SessionStage::CompressedSynthesis
+        | SessionStage::FrontierClimb
+        | SessionStage::Debrief => {}
+    }
+    match params.turn_mode {
+        TurnMode::SurpriseReview => rules.push(
+            "Ask naturally about SUBSKILL as if it were a normal follow-up. Never say or imply \
+that this is a review, a recap, a check-in, or a surprise. Do not mention that the topic changed.",
+        ),
+        TurnMode::PrereqCheck => rules.push(
+            "Prerequisite check: ask one targeted question that checks only SUBSKILL, the \
+prerequisite of the skill the learner just struggled with. Do not mention the original skill.",
+        ),
+        _ => {}
+    }
+    rules
+}
+
+fn format_spans(spans: &[CodeSpan]) -> String {
+    spans
+        .iter()
+        .map(|s| {
+            if s.start_line == s.end_line {
+                s.start_line.to_string()
+            } else {
+                format!("{}-{}", s.start_line, s.end_line)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 pub fn assemble_tutor_prompt(
@@ -98,6 +152,19 @@ pub fn assemble_tutor_prompt(
     if let Some(sub_id) = params.subskill_id {
         dynamic.push_str(&format!("SUBSKILL={}\n", sub_id));
     }
+    dynamic.push_str(&format!("STAGE={}\n", enum_snake(&params.stage)));
+    for rule in stage_rules(params) {
+        dynamic.push_str(&format!("STAGE_RULE: {rule}\n"));
+    }
+    if !params.synthesis_targets.is_empty() {
+        let joined = params
+            .synthesis_targets
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        dynamic.push_str(&format!("SYNTHESIS_TARGETS={joined}\n"));
+    }
 
     if !exchanges.is_empty() {
         dynamic.push_str("\n## Recent Exchange Window\n");
@@ -118,9 +185,23 @@ pub fn assemble_tutor_prompt(
         dynamic.push_str("\nHAS_SUBMISSION=true\n");
         dynamic.push_str(&format!("REASONING={}\n", reasoning.replace('\n', " ")));
         dynamic.push_str(&format!("FINAL_ANSWER={}\n", answer.replace('\n', " ")));
-        dynamic.push_str(&format!("CONFIDENCE_PCT={}\n", sub.confidence_pct().as_u8()));
+        dynamic.push_str(&format!(
+            "CONFIDENCE_PCT={}\n",
+            sub.confidence_pct().as_u8()
+        ));
     } else {
         dynamic.push_str("\nHAS_SUBMISSION=false\n");
+    }
+
+    // The answer key goes out only while a FlawSpotter submission is being graded.
+    if let (Some(key), Some(UserSubmission::FlawSpotter { .. })) =
+        (params.flaw_key, params.latest_submission)
+    {
+        dynamic.push_str(&format!(
+            "FLAW_KEY=spans {}; explanation: {}\n",
+            format_spans(&key.flaw_spans),
+            one_line(&key.answer_explanation)
+        ));
     }
 
     if let Some(feedback) = params.validation_feedback {
@@ -194,13 +275,16 @@ Return ONLY raw JSON matching this exact schema:
     }
   ]
 }"
-        .to_owned();
+    .to_owned();
     let joined = subskills
         .iter()
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(",");
-    let dynamic = format!("ROLE=final_exam\nTOPIC_ID={}\nSUBSKILLS={}\n", topic_id, joined);
+    let dynamic = format!(
+        "ROLE=final_exam\nTOPIC_ID={}\nSUBSKILLS={}\n",
+        topic_id, joined
+    );
     (static_prefix, dynamic)
 }
 
@@ -209,4 +293,111 @@ fn enum_snake<T: serde::Serialize>(val: &T) -> String {
         .unwrap_or_default()
         .trim_matches('"')
         .to_owned()
+}
+
+const EXTRACTOR_PREFIX: &str = "\
+You are Intersect's Memory & Belief Extractor. After a learner answers, infer the beliefs they \
+actually hold about the subskill. Hard rules:
+1. Output concrete, self-contained propositions the learner actually holds (e.g. \"A borrowed value \
+can outlive its owner\"), never vague summaries like \"the learner is confused\".
+2. Mark a belief status as \"active_misconception\" when the proposition is wrong, and \
+\"verified_mental_model\" when the answer demonstrates a correct, well-reasoned model.
+3. Always include a belief for each VERDICT_MISCONCEPTION line, as an active_misconception.
+4. reasoning_pattern is one short sentence describing how the learner reasoned to the proposition.
+5. In `resolves`, list ONLY ids copied verbatim from EXISTING_BELIEF lines whose misconception this \
+answer shows is now resolved. Never invent ids. Use [] when none apply.
+6. Output at most 3 beliefs. Do not assign ids; the system assigns them.
+Return ONLY raw JSON with no surrounding commentary, matching this exact schema:
+{
+  \"beliefs\": [
+    {
+      \"proposition\": \"concrete claim the learner holds\",
+      \"reasoning_pattern\": \"one short sentence\",
+      \"status\": \"active_misconception\" | \"verified_mental_model\"
+    }
+  ],
+  \"resolves\": [\"existing-belief-id\"]
+}";
+
+/// Builds the (static prefix, dynamic prompt) pair for the Memory & Belief Extractor.
+pub fn assemble_extractor_prompt(
+    subskill_id: &SubskillId,
+    question: &str,
+    scratchpad: &str,
+    final_answer: &str,
+    verdict_misconceptions: &[String],
+    existing_beliefs: &[BeliefRecord],
+) -> (String, String) {
+    let mut dynamic = String::from("ROLE=extractor\n");
+    dynamic.push_str(&format!("SUBSKILL={subskill_id}\n"));
+    dynamic.push_str(&format!("QUESTION={}\n", one_line(question)));
+    dynamic.push_str(&format!("SCRATCHPAD={}\n", one_line(scratchpad)));
+    dynamic.push_str(&format!("FINAL_ANSWER={}\n", one_line(final_answer)));
+    for m in verdict_misconceptions {
+        dynamic.push_str(&format!("VERDICT_MISCONCEPTION={}\n", one_line(m)));
+    }
+    for b in existing_beliefs {
+        dynamic.push_str(&format!(
+            "EXISTING_BELIEF={} [{}] {}\n",
+            b.id,
+            enum_snake(&b.status),
+            one_line(&b.proposition)
+        ));
+    }
+    (EXTRACTOR_PREFIX.to_owned(), dynamic)
+}
+
+/// Format of `FlawSpotterArtifact::numbered_artifact`: one line per source line, each written
+/// `"{n}: code"` with `n` counting from 1 (a blank source line is `"{n}:"`), joined by `\n`.
+const AUTHOR_PREFIX: &str = "\
+You are Intersect's Exercise & Artifact Author, writing a FlawSpotter exercise: a short artifact \
+(code or a worked argument) containing a deliberate, subtle flaw the learner must locate. Hard rules:
+1. The artifact must be 5 to 25 lines and realistic, with 1 to 2 genuine flaws tied to the SUBSKILL.
+2. numbered_artifact has exactly one line per source line, formatted `N: code` with N counting \
+from 1 with no gaps (a blank source line is `N:`), joined by newline characters.
+3. flaw_spans lists every flawed region as inclusive 1-based line ranges within the artifact.
+4. prompt_question must NEVER hint at where the flaw is or what kind of flaw it is: no line \
+numbers, no names of the faulty construct, no phrases like \"look closely at\". Use a neutral \
+question such as \"What is wrong with this code, and where?\".
+5. answer_explanation names the flaw, its line(s), and why it is wrong. It is shown only after the attempt.
+6. Match DIFFICULTY: easier = obvious flaw; standard = subtle flaw; harder = flaw needing careful tracing.
+Return ONLY raw JSON with no surrounding commentary, matching this exact schema:
+{
+  \"numbered_artifact\": \"1: first line\\n2: second line\",
+  \"language_or_domain\": \"rust\",
+  \"prompt_question\": \"neutral question without hints\",
+  \"flaw_spans\": [{\"start_line\": 3, \"end_line\": 3}],
+  \"answer_explanation\": \"what is wrong and why\"
+}";
+
+/// Builds the (static prefix, dynamic prompt) pair for the Exercise & Artifact Author.
+pub fn assemble_author_prompt(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+) -> (String, String) {
+    assemble_author_prompt_with_feedback(dag, subskill_id, difficulty, None)
+}
+
+pub fn assemble_author_prompt_with_feedback(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    validation_feedback: Option<&str>,
+) -> (String, String) {
+    let mut dynamic = format!("ROLE=author\nSUBSKILL={subskill_id}\n");
+    if let Some(sub) = dag.subskills.get(subskill_id) {
+        dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
+        let prereqs: Vec<&str> = sub.prerequisites.iter().map(|p| p.as_str()).collect();
+        dynamic.push_str(&format!("PREREQUISITES={}\n", prereqs.join(",")));
+    }
+    dynamic.push_str(&format!("DIFFICULTY={}\n", enum_snake(&difficulty)));
+    if let Some(feedback) = validation_feedback {
+        dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
+    }
+    (AUTHOR_PREFIX.to_owned(), dynamic)
+}
+
+fn one_line(s: &str) -> String {
+    s.replace(['\n', '\r'], " ")
 }

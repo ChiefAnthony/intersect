@@ -131,6 +131,16 @@ fn apply_mutations(dag: &mut SkillDag, effects: &[Effect]) {
                 sub.evidence_at_current_level.push(ev.clone());
             }
         }
+        if let Effect::PersistVaultMutation {
+            mutation:
+                intersect_domain::VaultMutation::ApplyFsrsUpdate {
+                    subskill_id, after, ..
+                },
+        } = eff
+            && let Some(sub) = dag.subskills.get_mut(subskill_id)
+        {
+            sub.fsrs = after.clone();
+        }
     }
 }
 
@@ -157,6 +167,7 @@ fn bootstrap_deep_study(target: MasteryLevel) -> (SessionState, SkillDag, Vec<Ev
             target_level: target,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            scheduler: Default::default(),
         }),
         now,
     )
@@ -318,6 +329,7 @@ fn intent_guard_handles_quick_answer_exit_and_mastery_track_entry() {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: true,
+            scheduler: Default::default(),
         }),
         now,
     )
@@ -835,6 +847,12 @@ fn final_assessment_failure_demotes_only_missed_subskills() {
         dag.subskills[&SubskillId::new("terms-and-clocks").unwrap()].mastery_level,
         MasteryLevel::INDEPENDENT
     );
+    // Every exam answer is an unassisted recall of its targets, so each one is scheduled.
+    for id in &state.topic_subskills {
+        let fsrs = &dag.subskills[id].fsrs;
+        assert!(fsrs.stability > 0.0, "`{id}` was examined but never scheduled");
+        assert_eq!(fsrs.last_reviewed, Some(now));
+    }
 }
 
 #[test]
@@ -852,6 +870,7 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            scheduler: Default::default(),
         }),
         now,
     )
@@ -930,6 +949,7 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
             now,
         )
         .unwrap();
+        apply_mutations(&mut dag, &out.effects);
         state = out.state;
     }
 
@@ -960,6 +980,14 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
         state.active_subskill,
         Some(SubskillId::new("leader-election").unwrap())
     );
+
+    // Diagnostic answers that show memory seed FSRS, so a placed-out skill still enters review.
+    // An Incorrect answer leaves nothing to schedule.
+    let stability = |id: &str| dag.subskills[&SubskillId::new(id).unwrap()].fsrs.stability;
+    assert!(stability("terms-and-clocks") > 0.0, "placed-out root must be scheduled");
+    assert!(stability("leader-election") > 0.0, "partial recall must be scheduled");
+    assert_eq!(stability("log-replication"), 0.0);
+    assert_eq!(stability("safety-commit-rule"), 0.0);
 }
 
 #[test]
@@ -1138,6 +1166,9 @@ enum PropAction {
     },
     /// Delivers the owed tutor turn, if any.
     Reply(ReplySpec),
+    /// M2 block controls: legal only in the Debrief stage.
+    StartNextBlock,
+    EndBlock,
     ValidationFailed(u8),
 }
 
@@ -1186,6 +1217,8 @@ fn action_strategy() -> impl Strategy<Value = PropAction> {
         1 => Just(PropAction::JustTellMe),
         1 => (0usize..4).prop_map(PropAction::OverrideFocus),
         1 => Just(PropAction::ConfirmPlacement),
+        2 => Just(PropAction::StartNextBlock),
+        1 => Just(PropAction::EndBlock),
         10 => (0u8..4, confidence, prop::option::weighted(0.8, reply_strategy()))
             .prop_map(|(kind, confidence, reply)| PropAction::Submit { kind, confidence, reply }),
         4 => reply_strategy().prop_map(PropAction::Reply),
@@ -1294,7 +1327,13 @@ impl Harness {
 
     fn tutor_output(&self, spec: &ReplySpec) -> TutorTurnOutput {
         let st = &self.state;
-        let deep = st.phase == TrackPhase::DeepStudySession;
+        // M2: surprise reviews and ColdRecall/Synthesis assessments (other than a PrereqCheck)
+        // are single hint-locked turns that allow neither a scaffold nor an explanation.
+        use intersect_domain::SessionStage;
+        let hint_locked = st.turn_mode == TurnMode::SurpriseReview
+            || (matches!(st.stage, SessionStage::ColdRecall | SessionStage::CompressedSynthesis)
+                && st.turn_mode != TurnMode::PrereqCheck);
+        let deep = st.phase == TrackPhase::DeepStudySession && !hint_locked;
         let verdict = (st.pending_submission.is_some() && st.turn_mode != TurnMode::JustTellMe)
             .then(|| AssessmentVerdict {
                 verdict: spec.verdict,
@@ -1410,6 +1449,20 @@ impl Harness {
                 *self.rejected.entry("invalid_phase").or_default() += 1;
                 Ok(false)
             }
+            Err(EngineError::InvalidStageForCommand { stage, .. }) => {
+                if stage != before.stage {
+                    return Err("InvalidStageForCommand reports the wrong stage".into());
+                }
+                *self.rejected.entry("invalid_stage").or_default() += 1;
+                Ok(false)
+            }
+            Err(EngineError::CommandUnavailable { .. }) => {
+                if before.surprise.is_none() {
+                    return Err("CommandUnavailable outside a surprise review".into());
+                }
+                *self.rejected.entry("command_unavailable").or_default() += 1;
+                Ok(false)
+            }
             Err(other) => Err(format!("unexpected engine error for `{name}`: {other}")),
         }
     }
@@ -1435,6 +1488,8 @@ impl Harness {
             PropAction::ConfirmPlacement => self
                 .command(Command::ConfirmPlacement { override_focus: None })
                 .map(drop),
+            PropAction::StartNextBlock => self.command(Command::StartNextBlock).map(drop),
+            PropAction::EndBlock => self.command(Command::EndBlock).map(drop),
             PropAction::Submit { kind, confidence, reply } => {
                 let accepted = self.command(Command::SubmitAnswer {
                     submission: varied_submission(*kind, *confidence),
@@ -1594,6 +1649,7 @@ fn curriculum_topic_id_is_owned_by_engine_not_llm() {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            scheduler: Default::default(),
         }),
         now,
     )

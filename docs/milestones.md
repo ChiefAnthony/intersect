@@ -13,7 +13,7 @@ Use this checklist to resume work cleanly in a new session. Read [roadmap.md](ro
    ```sh
    cargo run -p intersect-cli -- --vault /tmp/intersect-smoke start "Binary search invariants"
    ```
-3. Pick up at **Milestone 2** below. Keep all M1 tests and the golden fixture `crates/intersect-memory/tests/fixtures/m1_session.events.jsonl` green.
+3. Pick up at **Milestone 3** below. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M2 plan and its settled decisions live in [m2-plan.md](m2-plan.md).
 
 ---
 
@@ -31,18 +31,25 @@ Use this checklist to resume work cleanly in a new session. Read [roadmap.md](ro
 
 ---
 
-## Milestone 2: FIRe, FSRS, session pacer, and belief memory (NEXT)
+## Milestone 2: FIRe, FSRS, session pacer, and belief memory (DONE)
 
-- [ ] Pure-Rust FSRS-5 scheduler in `intersect-engine` (stability, difficulty, retrievability, due timestamps, rating updates).
-- [ ] Weighted DAG FIRe downward implicit credit propagation (attenuated by `prerequisite_weights` across ancestor paths with decay cutoff).
-- [ ] Upward failure attribution wired into review and synthesis turns (confirming suspected weak prerequisites via `PrereqCheck` before demoting and repairing).
-- [ ] Full 4-stage `DeepStudySession` pacer (`ColdRecall` -> `FrontierClimb` -> `CompressedSynthesis` -> `Debrief`).
-- [ ] Unannounced intra-session `SurpriseReview` (preserves top-level focus banner; failure demotes by 1 level and interrupts for repair).
-- [ ] Standalone `intersect review [--quick]` across due vault subskills and `intersect capture "concept" [--source file:line]`.
-- [ ] Async background `Memory & Belief Extractor` worker patching `vault/beliefs/` propositions and misconceptions.
-- [ ] `Exercise & Artifact Author` agent role generating `FlawSpotterSurface` artifacts.
-- [ ] `notify` file watcher in `intersect-memory` incrementally syncing external Obsidian Markdown edits into SQLite.
-- [ ] Verification: simulated multi-week replay tests proving FIRe implicit credit extends prerequisite intervals, failures verify and demote weak prerequisites, surprise reviews keep focus banners stealthy, Obsidian edits sync cleanly, and beliefs persist to Markdown.
+- [x] Pure-Rust FSRS-5 scheduler in `intersect-engine` (`fsrs.rs`), checked against hand-derived reference values. One explicit review per subskill per UTC day.
+- [x] Weighted DAG FIRe downward implicit credit (`fire.rs`): max path product of `prerequisite_weights`, cutoff `fire_min_credit`, depth `fire_max_depth`, crossing topics, never crediting unseen skills.
+- [x] Upward failure attribution in Cold Recall, surprise reviews, Compressed Synthesis, and `review`. The verdict's nomination or the lowest-retrievability prerequisite gets a `PrereqCheck` before any demotion, and repair frames (depth 2) return focus to the origin once the prerequisite regains its level.
+- [x] 4-stage `DeepStudySession` pacer (`pacer.rs`) with turn budgets pinned in `SchedulerConfig`, `StartNextBlock` and `EndBlock`.
+- [x] Stealth `SurpriseReview`: the banner focus and turn mode stay masked. A failure demotes by 1 and opens a repair.
+- [x] `intersect review [--quick]` as its own state machine (`review.rs`), and `intersect capture "concept" [--source file:line]` plus `intersect start --capture <id>`.
+- [x] Background Memory & Belief Extractor writing one file per belief in `vault/beliefs/` (deterministic ids, single writer, 10 s drain on exit).
+- [x] Exercise & Artifact Author producing `FlawSpotterSurface` artifacts. The engine schedules them and hard-gates span overlap with an answer key kept out of the view.
+- [x] `notify` watcher (`intersect vault watch`, and in the background during interactive study) syncing external Obsidian edits into SQLite (WAL mode).
+- [x] Verification: 261 workspace tests, 0 clippy warnings. Measured, 8-seed simulation over 8 weeks: FIRe cuts explicit reviews 48% (7.1 vs 13.8) with staggered study and 39% of total load (10.1 vs 16.5) with synchronized due dates, with true retention within 1 pp or better. The simulated learner assumes practice really exercises prerequisites, which is FIRe's own premise.
+
+Not yet proven, carried forward:
+- A live provider run reached deep study (curriculum, diagnostic, placement, 4 study turns) and wrote real beliefs, but at about 12 s per turn it did not reach a block debrief. Live FlawSpotter authoring is unexercised.
+- Attribution and repair are covered by engine and simulation tests, not by a CLI end-to-end run.
+- A standalone `review` session cannot be resumed after it is paused.
+- The repo is not `cargo fmt` clean. New files are formatted, older files were left alone to keep merges small.
+- During a surprise review, `just_tell_me` and `override_focus` are refused with a generic "not available right now" error, which slightly undercuts the stealth.
 
 ---
 

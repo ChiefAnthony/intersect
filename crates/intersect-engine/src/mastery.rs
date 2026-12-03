@@ -20,6 +20,22 @@ pub struct MasteryOutcome {
     pub prereq_check_target: Option<SubskillId>,
 }
 
+/// True while a hint (scaffold or JustTellMe) is recent enough to taint a correct answer.
+pub fn within_hint_window(recent_hint_turn: Option<TurnNumber>, turn: TurnNumber) -> bool {
+    recent_hint_turn
+        .is_some_and(|h| turn.as_u32().saturating_sub(h.as_u32()) <= UNPROMPTED_WINDOW_TURNS)
+}
+
+/// Whether a correct answer in `turn_mode` at `turn` counts as unprompted evidence.
+pub fn is_unprompted(
+    turn_mode: TurnMode,
+    recent_hint_turn: Option<TurnNumber>,
+    turn: TurnNumber,
+) -> bool {
+    !matches!(turn_mode, TurnMode::MicroScaffold | TurnMode::JustTellMe)
+        && !within_hint_window(recent_hint_turn, turn)
+}
+
 fn meets_promotion_gate(
     current_level: MasteryLevel,
     existing: &[EvidenceRecord],
@@ -147,10 +163,7 @@ pub fn evaluate_mastery_step(
     }
 
     if verdict.verdict == VerdictKind::Correct {
-        let within_hint_window = recent_hint_turn
-            .is_some_and(|h| turn.as_u32().saturating_sub(h.as_u32()) <= UNPROMPTED_WINDOW_TURNS);
-        let unprompted = !matches!(turn_mode, TurnMode::MicroScaffold | TurnMode::JustTellMe)
-            && !within_hint_window;
+        let unprompted = is_unprompted(turn_mode, recent_hint_turn, turn);
 
         let candidate = EvidenceRecord {
             level: before_level,
@@ -250,6 +263,38 @@ pub fn evaluate_mastery_step(
         next_mode,
         prereq_check_target: prereq_target,
     }
+}
+
+/// Mastery step for a turn that gets exactly one assessment (PrereqCheck, surprise review).
+///
+/// There is no second turn to defend a low-confidence answer, so a Devil's Advocate hold is
+/// dropped: the answer still counts as a pass for scheduling, but earns no evidence.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_single_turn(
+    subskill: &Subskill,
+    verdict: &AssessmentVerdict,
+    turn_mode: TurnMode,
+    turn: TurnNumber,
+    confidence_pct: ConfidencePct,
+    failed_attempts: u8,
+    recent_hint_turn: Option<TurnNumber>,
+    now: DateTime<Utc>,
+) -> MasteryOutcome {
+    let mut outcome = evaluate_mastery_step(
+        subskill,
+        verdict,
+        turn_mode,
+        turn,
+        confidence_pct,
+        failed_attempts,
+        recent_hint_turn,
+        None,
+        now,
+    );
+    if outcome.hold_devils_advocate.take().is_some() {
+        outcome.next_mode = TurnMode::Normal;
+    }
+    outcome
 }
 
 pub fn demote_subskill(subskill: &Subskill) -> (MasteryLevel, MasteryLevel, bool) {

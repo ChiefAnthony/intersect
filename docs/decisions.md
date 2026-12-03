@@ -41,3 +41,15 @@ This document records the settled design decisions that refine [prd.md](prd.md) 
 - Rust enforces structural single-question checks (allowing zero-`?` imperatives and ignoring fenced/inline code and quoted literals) and per-`(phase, turn_mode)` field allow-lists (`scaffold_markdown`, `explanation_markdown`, `verdict.explanation_of_gap`) with up to 2 retries. Free-text answer leakage inside `question` is mitigated by prompt rules in M1.
 - FIRe upward failure routing requires a targeted `PrereqCheck` turn before demoting a prerequisite nominated by a verdict. Wrong answers during `ForcedRetest` never route away to `PrereqCheck`.
 - PRD Milestone 5 is split into M5 (`intersect-exec` sandboxed evaluators + `intersect-daemon --mcp`) and M6 (`sqlite-vec` source ingestion + `ExcerptInterrogationSurface`) so each milestone stays compact and independently verifiable.
+
+## Milestone 2 scheduling and memory
+
+These were settled before implementation. [m2-plan.md](m2-plan.md) section 7 has the full list.
+
+- `SchedulerConfig` (retention, FSRS-5 weights, FIRe cutoff and depth, pacer budgets) is pinned in `SessionStarted` and `StartTrack`, so replay stays config-free. An all-default config is omitted on write so M1 log lines round-trip byte for byte.
+- `serde_json` runs with `float_roundtrip`, because computed FSRS floats in `.events.jsonl` must replay bit-exact.
+- FSRS records one explicit review per subskill per UTC day. Diagnostic answers that show memory, every final-exam answer, and every assessed deep-study or review turn count as reviews.
+- FIRe implicit credit moves stability `f` of the way toward a Good review (`S' = S + f*(S_good - S)`), keeps difficulty, and resets `last_reviewed`.
+- Blocks are measured in turns, never wall-clock time. Cold Recall failures demote and fold into synthesis rather than interrupting. Standalone `review` never demotes the reviewed skill, only a prerequisite that fails its `PrereqCheck`.
+- A standalone review skips queued items that the session already refreshed (`ReviewItemSkipped`). Without the skip, synchronized due dates wasted about 6 of 16 reviews per simulated run.
+- Beliefs and captures are one file each, so the background extractor, the watcher, and Obsidian never contend for a shared file. The index runs in WAL mode so the watcher holds its own connection.
