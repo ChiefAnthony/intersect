@@ -118,7 +118,10 @@ pub fn assemble_tutor_prompt(
         dynamic.push_str("\nHAS_SUBMISSION=true\n");
         dynamic.push_str(&format!("REASONING={}\n", reasoning.replace('\n', " ")));
         dynamic.push_str(&format!("FINAL_ANSWER={}\n", answer.replace('\n', " ")));
-        dynamic.push_str(&format!("CONFIDENCE_PCT={}\n", sub.confidence_pct().as_u8()));
+        dynamic.push_str(&format!(
+            "CONFIDENCE_PCT={}\n",
+            sub.confidence_pct().as_u8()
+        ));
     } else {
         dynamic.push_str("\nHAS_SUBMISSION=false\n");
     }
@@ -194,13 +197,16 @@ Return ONLY raw JSON matching this exact schema:
     }
   ]
 }"
-        .to_owned();
+    .to_owned();
     let joined = subskills
         .iter()
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(",");
-    let dynamic = format!("ROLE=final_exam\nTOPIC_ID={}\nSUBSKILLS={}\n", topic_id, joined);
+    let dynamic = format!(
+        "ROLE=final_exam\nTOPIC_ID={}\nSUBSKILLS={}\n",
+        topic_id, joined
+    );
     (static_prefix, dynamic)
 }
 
@@ -209,4 +215,99 @@ fn enum_snake<T: serde::Serialize>(val: &T) -> String {
         .unwrap_or_default()
         .trim_matches('"')
         .to_owned()
+}
+
+const EXTRACTOR_PREFIX: &str = "\
+You are Intersect's Memory & Belief Extractor. After a learner answers, infer the beliefs they \
+actually hold about the subskill. Hard rules:
+1. Output concrete, self-contained propositions the learner actually holds (e.g. \"A borrowed value \
+can outlive its owner\"), never vague summaries like \"the learner is confused\".
+2. Mark a belief status as \"active_misconception\" when the proposition is wrong, and \
+\"verified_mental_model\" when the answer demonstrates a correct, well-reasoned model.
+3. Always include a belief for each VERDICT_MISCONCEPTION line, as an active_misconception.
+4. reasoning_pattern is one short sentence describing how the learner reasoned to the proposition.
+5. In `resolves`, list ONLY ids copied verbatim from EXISTING_BELIEF lines whose misconception this \
+answer shows is now resolved. Never invent ids. Use [] when none apply.
+6. Output at most 3 beliefs. Do not assign ids; the system assigns them.
+Return ONLY raw JSON with no surrounding commentary, matching this exact schema:
+{
+  \"beliefs\": [
+    {
+      \"proposition\": \"concrete claim the learner holds\",
+      \"reasoning_pattern\": \"one short sentence\",
+      \"status\": \"active_misconception\" | \"verified_mental_model\"
+    }
+  ],
+  \"resolves\": [\"existing-belief-id\"]
+}";
+
+/// Builds the (static prefix, dynamic prompt) pair for the Memory & Belief Extractor.
+pub fn assemble_extractor_prompt(
+    subskill_id: &SubskillId,
+    question: &str,
+    scratchpad: &str,
+    final_answer: &str,
+    verdict_misconceptions: &[String],
+    existing_beliefs: &[BeliefRecord],
+) -> (String, String) {
+    let mut dynamic = String::from("ROLE=extractor\n");
+    dynamic.push_str(&format!("SUBSKILL={subskill_id}\n"));
+    dynamic.push_str(&format!("QUESTION={}\n", one_line(question)));
+    dynamic.push_str(&format!("SCRATCHPAD={}\n", one_line(scratchpad)));
+    dynamic.push_str(&format!("FINAL_ANSWER={}\n", one_line(final_answer)));
+    for m in verdict_misconceptions {
+        dynamic.push_str(&format!("VERDICT_MISCONCEPTION={}\n", one_line(m)));
+    }
+    for b in existing_beliefs {
+        dynamic.push_str(&format!(
+            "EXISTING_BELIEF={} [{}] {}\n",
+            b.id,
+            enum_snake(&b.status),
+            one_line(&b.proposition)
+        ));
+    }
+    (EXTRACTOR_PREFIX.to_owned(), dynamic)
+}
+
+/// Format of `FlawSpotterArtifact::numbered_artifact`: one line per source line, each written
+/// `"{n}: code"` with `n` counting from 1 (a blank source line is `"{n}:"`), joined by `\n`.
+const AUTHOR_PREFIX: &str = "\
+You are Intersect's Exercise & Artifact Author, writing a FlawSpotter exercise: a short artifact \
+(code or a worked argument) containing a deliberate, subtle flaw the learner must locate. Hard rules:
+1. The artifact must be 5 to 25 lines and realistic, with 1 to 2 genuine flaws tied to the SUBSKILL.
+2. numbered_artifact has exactly one line per source line, formatted `N: code` with N counting \
+from 1 with no gaps (a blank source line is `N:`), joined by newline characters.
+3. flaw_spans lists every flawed region as inclusive 1-based line ranges within the artifact.
+4. prompt_question must NEVER hint at where the flaw is or what kind of flaw it is: no line \
+numbers, no names of the faulty construct, no phrases like \"look closely at\". Use a neutral \
+question such as \"What is wrong with this code, and where?\".
+5. answer_explanation names the flaw, its line(s), and why it is wrong. It is shown only after the attempt.
+6. Match DIFFICULTY: easier = obvious flaw; standard = subtle flaw; harder = flaw needing careful tracing.
+Return ONLY raw JSON with no surrounding commentary, matching this exact schema:
+{
+  \"numbered_artifact\": \"1: first line\\n2: second line\",
+  \"language_or_domain\": \"rust\",
+  \"prompt_question\": \"neutral question without hints\",
+  \"flaw_spans\": [{\"start_line\": 3, \"end_line\": 3}],
+  \"answer_explanation\": \"what is wrong and why\"
+}";
+
+/// Builds the (static prefix, dynamic prompt) pair for the Exercise & Artifact Author.
+pub fn assemble_author_prompt(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+) -> (String, String) {
+    let mut dynamic = format!("ROLE=author\nSUBSKILL={subskill_id}\n");
+    if let Some(sub) = dag.subskills.get(subskill_id) {
+        dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
+        let prereqs: Vec<&str> = sub.prerequisites.iter().map(|p| p.as_str()).collect();
+        dynamic.push_str(&format!("PREREQUISITES={}\n", prereqs.join(",")));
+    }
+    dynamic.push_str(&format!("DIFFICULTY={}\n", enum_snake(&difficulty)));
+    (AUTHOR_PREFIX.to_owned(), dynamic)
+}
+
+fn one_line(s: &str) -> String {
+    s.replace(['\n', '\r'], " ")
 }
