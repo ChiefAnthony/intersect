@@ -5,6 +5,8 @@ use thiserror::Error;
 pub enum ValidationError {
     #[error("question must not be empty")]
     EmptyQuestion,
+    #[error("verdict is required when responding to a learner submission")]
+    MissingVerdict,
     #[error("question contains {0} question marks outside code and quotes; ask one question per turn")]
     MultipleQuestions(usize),
     #[error("question appears to contain a multi-part numbered or bulleted question list")]
@@ -138,6 +140,7 @@ pub fn validate_turn_fields(
     failed_attempts: u8,
     reveal_threshold: u8,
     scaffolds_used: u8,
+    submission_pending: bool,
 ) -> Result<(), ValidationError> {
     let has_scaffold = output
         .scaffold_markdown
@@ -209,6 +212,17 @@ pub fn validate_turn_fields(
             }
         }
         _ => {}
+    }
+
+    if submission_pending
+        && turn_mode != TurnMode::JustTellMe
+        && matches!(
+            phase,
+            TrackPhase::Diagnostic | TrackPhase::DeepStudySession | TrackPhase::FinalAssessment
+        )
+        && output.verdict.is_none()
+    {
+        return Err(ValidationError::MissingVerdict);
     }
 
     // Validate the active prompt question whenever the phase expects a learner response.

@@ -381,13 +381,14 @@ fn reduce_active(
             }
         }
 
-        EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }) => {
+        EngineInput::Runtime(RuntimeEvent::CurriculumMapped { mut curriculum }) => {
             if state.phase != TrackPhase::CurriculumMapping {
                 return Err(EngineError::InvalidPhaseForCommand {
                     command: "curriculum_mapped",
                     phase: state.phase,
                 });
             }
+            curriculum.topic_id = state.topic_id.clone();
             if !(4..=10).contains(&curriculum.subskills.len()) {
                 return Err(DomainError::InvalidCurriculumSize(curriculum.subskills.len()).into());
             }
@@ -643,6 +644,7 @@ fn reduce_active(
                 state.failed_attempts,
                 state.reveal_threshold,
                 state.scaffolds_used_on_subskill,
+                state.pending_submission.is_some(),
             )?;
 
             if let (Some(verdict), Some(sub_id)) =
