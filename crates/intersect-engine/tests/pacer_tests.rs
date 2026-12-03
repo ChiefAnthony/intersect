@@ -2053,6 +2053,106 @@ fn random_play_reaches_every_pacer_feature_and_always_replays() {
     );
 }
 
+#[test]
+fn synthesis_prereq_check_return_to_novice_origin_stays_normal() {
+    let mut h = Harness::start(
+        MasteryLevel::INDEPENDENT,
+        sched(|c| {
+            c.cold_recall_max = 0;
+            c.frontier_turn_budget = 1;
+            c.surprise_interval_min = 40;
+            c.surprise_interval_max = 40;
+        }),
+        |dag| {
+            // TERMS is mastered and decayed; ELECTION is at NOVICE (worked in frontier).
+            // CompressedSynthesis will pair lead ELECTION (NOVICE) with decayed prereq TERMS.
+            seed(dag, TERMS, 4, Some((2.0, 10)));
+            seed(dag, ELECTION, 1, None);
+            seed(dag, REPLICATION, 0, None);
+        },
+    );
+    h.confirm(None);
+    assert_eq!(h.state.stage, SessionStage::FrontierClimb);
+    h.opener();
+    h.answer(VerdictKind::Partial, 50);
+    assert_eq!(h.state.stage, SessionStage::CompressedSynthesis);
+    assert_eq!(h.state.active_subskill, Some(sid(ELECTION)));
+
+    // Fail synthesis naming TERMS -> PrereqCheck on TERMS.
+    h.opener();
+    let mut v = verdict(VerdictKind::Incorrect);
+    v.suspected_weak_prereq = Some(sid(TERMS));
+    h.answer_with(v, 40);
+    assert_eq!(h.state.turn_mode, TurnMode::PrereqCheck);
+
+    // Pass the prereq check: returning to NOVICE origin ELECTION in CompressedSynthesis must stay Normal.
+    h.opener();
+    h.answer(VerdictKind::Correct, 80);
+    assert_eq!(h.state.stage, SessionStage::CompressedSynthesis);
+    assert_eq!(h.state.active_subskill, Some(sid(ELECTION)));
+    assert_eq!(h.state.turn_mode, TurnMode::Normal);
+}
+
+#[test]
+fn failed_final_assessment_resets_pacer_block_for_missed_skills() {
+    let mut h = Harness::start(
+        MasteryLevel::GUIDED,
+        sched(|c| {
+            c.cold_recall_max = 0;
+            c.frontier_turn_budget = 6;
+            c.surprise_interval_min = 40;
+            c.surprise_interval_max = 40;
+        }),
+        |dag| {
+            seed(dag, TERMS, 2, None);
+            seed(dag, ELECTION, 2, None);
+            seed(dag, REPLICATION, 2, None);
+            seed(dag, "safety-commit-rule", 1, None);
+        },
+    );
+    h.confirm(None);
+    h.opener();
+    h.answer(VerdictKind::Correct, 85);
+    let out = h.answer(VerdictKind::Correct, 85);
+    assert!(
+        out.effects
+            .iter()
+            .any(|e| matches!(e, Effect::GenerateFinalExam { .. })),
+        "expected GenerateFinalExam once all skills reached GUIDED"
+    );
+
+    let plan = intersect_domain::FinalExamPlan {
+        items: vec![
+            intersect_domain::FinalExamItem {
+                target_subskills: vec![sid(REPLICATION), sid(ELECTION), sid(TERMS)],
+                prompt: "Explain terms, election, and replication together.".into(),
+                integrative: true,
+            },
+            intersect_domain::FinalExamItem {
+                target_subskills: vec![sid("safety-commit-rule")],
+                prompt: "Explain the safety commit rule.".into(),
+                integrative: false,
+            },
+        ],
+    };
+    h.run(EngineInput::Runtime(RuntimeEvent::FinalExamGenerated {
+        plan,
+    }));
+    assert_eq!(h.state.phase, TrackPhase::FinalAssessment);
+
+    // Pass item 0, fail item 1 -> returns to DeepStudySession with a fresh pacer block.
+    h.answer(VerdictKind::Correct, 85);
+    h.answer(VerdictKind::Incorrect, 50);
+    assert_eq!(h.state.phase, TrackPhase::DeepStudySession);
+    assert_eq!(h.state.stage, SessionStage::FrontierClimb);
+    assert!(h.state.awaiting_tutor_turn);
+    assert_eq!(
+        h.state.pacer.frontier_targets,
+        vec![sid("safety-commit-rule")]
+    );
+    assert_eq!(h.state.pacer.frontier_turns_used, 0);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 

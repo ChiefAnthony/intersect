@@ -10,11 +10,16 @@ pub const MIN_STABILITY: f64 = 0.01;
 pub const MAX_STABILITY: f64 = 36_500.0;
 pub const MIN_DIFFICULTY: f64 = 1.0;
 pub const MAX_DIFFICULTY: f64 = 10.0;
+pub const MIN_RETENTION: f64 = 0.5;
+pub const MAX_RETENTION: f64 = 0.99;
+pub const MAX_INTERVAL_DAYS: u32 = 36_500;
 
+const DEFAULT_RETENTION: f64 = 0.9;
+const DEFAULT_DIFFICULTY: f64 = 5.0;
 const MILLIS_PER_DAY: f64 = 86_400_000.0;
 
 fn is_unreviewed(state: &FsrsState) -> bool {
-    state.stability <= 0.0 || state.last_reviewed.is_none()
+    !state.stability.is_finite() || state.stability <= 0.0 || state.last_reviewed.is_none()
 }
 
 /// Probability of recall at `now`. Unreviewed state is 0.0.
@@ -22,18 +27,34 @@ pub fn retrievability(state: &FsrsState, now: DateTime<Utc>) -> f64 {
     let Some(last) = state.last_reviewed else {
         return 0.0;
     };
-    if state.stability <= 0.0 {
+    if !state.stability.is_finite() || state.stability <= 0.0 {
         return 0.0;
     }
     let elapsed_days = ((now - last).num_milliseconds() as f64 / MILLIS_PER_DAY).max(0.0);
     (1.0 + FACTOR * elapsed_days / state.stability).powf(DECAY)
 }
 
-/// Days until retrievability decays to `desired_retention`, rounded, at least 1.
+fn clamp_retention(r: f64) -> f64 {
+    if r.is_finite() {
+        r.clamp(MIN_RETENTION, MAX_RETENTION)
+    } else {
+        DEFAULT_RETENTION
+    }
+}
+
+/// Days until retrievability decays to `desired_retention`, rounded, in `1..=MAX_INTERVAL_DAYS`.
 pub fn interval_days(stability: f64, desired_retention: f64) -> u32 {
-    let days = stability / FACTOR * (desired_retention.powf(1.0 / DECAY) - 1.0);
-    // Float-to-int `as` saturates, so absurd stabilities clamp rather than wrap.
-    (days.round() as u32).max(1)
+    let s = if stability.is_finite() {
+        stability.max(0.0)
+    } else {
+        MIN_STABILITY
+    };
+    let ret = clamp_retention(desired_retention);
+    let days = s / FACTOR * (ret.powf(1.0 / DECAY) - 1.0);
+    if !days.is_finite() {
+        return MAX_INTERVAL_DAYS;
+    }
+    (days.round() as u32).clamp(1, MAX_INTERVAL_DAYS)
 }
 
 fn initial_difficulty(w: &[f64; 19], grade: f64) -> f64 {
@@ -41,11 +62,19 @@ fn initial_difficulty(w: &[f64; 19], grade: f64) -> f64 {
 }
 
 fn clamp_difficulty(d: f64) -> f64 {
-    d.clamp(MIN_DIFFICULTY, MAX_DIFFICULTY)
+    if d.is_finite() {
+        d.clamp(MIN_DIFFICULTY, MAX_DIFFICULTY)
+    } else {
+        DEFAULT_DIFFICULTY
+    }
 }
 
 fn clamp_stability(s: f64) -> f64 {
-    s.clamp(MIN_STABILITY, MAX_STABILITY)
+    if s.is_finite() {
+        s.clamp(MIN_STABILITY, MAX_STABILITY)
+    } else {
+        MIN_STABILITY
+    }
 }
 
 /// Stamp `last_reviewed`/`due` onto a stability and difficulty pair.
@@ -55,6 +84,8 @@ pub fn with_schedule(
     now: DateTime<Utc>,
     cfg: &SchedulerConfig,
 ) -> FsrsState {
+    let stability = clamp_stability(stability);
+    let difficulty = clamp_difficulty(difficulty);
     let days = interval_days(stability, cfg.desired_retention);
     FsrsState {
         stability,
@@ -80,8 +111,8 @@ pub fn next_state(
         return with_schedule(stability, difficulty, now, cfg);
     }
 
-    let s = state.stability;
-    let d = state.difficulty;
+    let s = clamp_stability(state.stability);
+    let d = clamp_difficulty(state.difficulty);
     let r = retrievability(state, now);
 
     let damped = d + (-w[6] * (grade - 3.0)) * (10.0 - d) / 9.0;

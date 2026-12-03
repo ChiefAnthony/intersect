@@ -68,11 +68,13 @@ fn stage_rules(params: &TutorPromptParams<'_>) -> Vec<&'static str> {
             "Cold recall: ask one unassisted recall question about the target from memory. \
 Give no hints, no scaffold, and no explanation; set scaffold_markdown and explanation_markdown to null.",
         ),
-        SessionStage::CompressedSynthesis => rules.push(
+        SessionStage::CompressedSynthesis if !params.synthesis_targets.is_empty() => rules.push(
             "Compressed synthesis: ask one integrative problem that needs every skill in \
 SYNTHESIS_TARGETS together, not each skill in isolation. Still one question.",
         ),
-        SessionStage::FrontierClimb | SessionStage::Debrief => {}
+        SessionStage::CompressedSynthesis
+        | SessionStage::FrontierClimb
+        | SessionStage::Debrief => {}
     }
     match params.turn_mode {
         TurnMode::SurpriseReview => rules.push(

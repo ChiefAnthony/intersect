@@ -696,10 +696,15 @@ fn reduce_active(
         }
 
         EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated { mut output }) => {
+            let validation_stage = if state.repair_stack.is_empty() {
+                state.stage
+            } else {
+                SessionStage::FrontierClimb
+            };
             validate_turn_fields_in_stage(
                 &mut output,
                 state.phase,
-                state.stage,
+                validation_stage,
                 state.turn_mode,
                 state.failed_attempts,
                 state.reveal_threshold,
@@ -1748,8 +1753,15 @@ fn frontier_turn(
     }
 
     let paced = state.pacer.block > 0;
+    let mode_for_origin = |origin: &SubskillId| {
+        if state.stage == SessionStage::CompressedSynthesis {
+            TurnMode::Normal
+        } else {
+            initial_mode_for_subskill(cx.work.subskills.get(origin), state.target_level)
+        }
+    };
     if let Some(origin) = returned_origin.clone() {
-        next_mode = initial_mode_for_subskill(cx.work.subskills.get(&origin), state.target_level);
+        next_mode = mode_for_origin(&origin);
         next_failed = 0;
         next_scaffolds = 0;
         transition = Some(format!("Back to `{origin}`."));
@@ -1766,8 +1778,7 @@ fn frontier_turn(
             .filter(|f| f.repair == focus && level_after >= f.restore_level);
         if let Some(frame) = regained {
             let origin = frame.origin.clone();
-            next_mode =
-                initial_mode_for_subskill(cx.work.subskills.get(&origin), state.target_level);
+            next_mode = mode_for_origin(&origin);
             next_failed = 0;
             next_scaffolds = 0;
             transition = Some(format!("Repair complete. Back to `{origin}`."));
@@ -2248,9 +2259,9 @@ fn handle_final_assessment_turn(
     {
         let rating = rating_for(verdict.verdict, submission.confidence_pct(), true, false);
         let mut work = dag.clone();
-        for target in &item.target_subskills {
+        for target in pacer::schedule_order(&work, &item.target_subskills) {
             let before = eb.events.len();
-            record_fsrs_review(state, &work, target, rating, now, eb, effects);
+            record_fsrs_review(state, &work, &target, rating, now, eb, effects);
             // Later targets in the same item must see the reviews just recorded.
             for env in &eb.events[before..] {
                 if let DomainEvent::FsrsUpdated { subskill_id, after, .. } = &env.event
@@ -2355,6 +2366,7 @@ fn handle_final_assessment_turn(
         let repair_focus = all_missed[0].clone();
         let mut header = header_from(state);
         header.phase = TrackPhase::DeepStudySession;
+        header.stage = SessionStage::FrontierClimb;
         header.visible_focus = Some(repair_focus.clone());
         header.turn_mode = TurnMode::Normal;
         let view = prompt_view(
@@ -2370,10 +2382,12 @@ fn handle_final_assessment_turn(
             ),
             false,
         );
+        let mut commit_output = output;
+        commit_output.question.clear();
         eb.push(DomainEvent::TutorTurnCommitted {
             turn: state.turn,
             subskill_id: Some(repair_focus),
-            output: Box::new(output),
+            output: Box::new(commit_output),
             next_phase: TrackPhase::DeepStudySession,
             next_stage: SessionStage::FrontierClimb,
             next_mode: TurnMode::Normal,
@@ -2382,6 +2396,14 @@ fn handle_final_assessment_turn(
             recent_hint_turn: state.recent_hint_turn,
             view: view.clone(),
         });
+        if state.pacer.block > 0 {
+            eb.push(DomainEvent::StudyBlockStarted {
+                block: state.pacer.block.saturating_add(1),
+                cold_recall_queue: Vec::new(),
+                frontier_targets: all_missed,
+                view: view.clone(),
+            });
+        }
         effects.push(Effect::UpdateUiSurface { view });
         effects.push(tutor_effect(&eb.state, None, 0));
     }
