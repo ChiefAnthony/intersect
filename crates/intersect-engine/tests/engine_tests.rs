@@ -1242,15 +1242,20 @@ fn missing_verdict_with_pending_submission_is_a_validation_error() {
     ));
 
     // Final assessment: a missing verdict must not count as a missed item.
-    let items: Vec<FinalExamItem> = state
+    let mut items: Vec<FinalExamItem> = state
         .topic_subskills
         .iter()
         .map(|s| FinalExamItem {
             target_subskills: vec![s.clone()],
             prompt: format!("Verify {}", s),
-            integrative: true,
+            integrative: false,
         })
         .collect();
+    items.push(FinalExamItem {
+        target_subskills: state.topic_subskills[..2].to_vec(),
+        prompt: "Connect them".into(),
+        integrative: true,
+    });
     let exam = reduce(
         Some(&state),
         &dag,
