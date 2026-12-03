@@ -53,6 +53,17 @@ fn meets_promotion_gate(
     true
 }
 
+/// The engine, not the LLM, decides whether a turn counts as gated evidence.
+/// EdgeCase/TeachBack are only credited from their dedicated turn modes.
+fn evidence_kind(turn_mode: TurnMode, claimed: CheckKind) -> CheckKind {
+    match (turn_mode, claimed) {
+        (TurnMode::EdgeCaseProbe, _) => CheckKind::EdgeCase,
+        (TurnMode::TeachBack, _) => CheckKind::TeachBack,
+        (_, CheckKind::EdgeCase | CheckKind::TeachBack) => CheckKind::CausalExplanation,
+        (_, kind) => kind,
+    }
+}
+
 fn next_mode_for_level(level: MasteryLevel, target: MasteryLevel, evidence: &[EvidenceRecord]) -> TurnMode {
     if level == MasteryLevel::INDEPENDENT && target == MasteryLevel::CAN_TEACH {
         let has_edge = evidence
@@ -86,7 +97,7 @@ pub fn evaluate_mastery_step(
             let committed = held_devils_advocate.cloned().unwrap_or(EvidenceRecord {
                 level: before_level,
                 turn,
-                kind: verdict.check_kind,
+                kind: evidence_kind(turn_mode, verdict.check_kind),
                 unprompted: true,
                 confidence_pct,
                 recorded_at: now,
@@ -144,7 +155,7 @@ pub fn evaluate_mastery_step(
         let candidate = EvidenceRecord {
             level: before_level,
             turn,
-            kind: verdict.check_kind,
+            kind: evidence_kind(turn_mode, verdict.check_kind),
             unprompted,
             confidence_pct,
             recorded_at: now,
