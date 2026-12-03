@@ -831,14 +831,19 @@ impl VaultStore {
         }
 
         // Guard against overwriting another session's newer promotion or manual Obsidian edit.
+        // The event is consumed either way, so a stale event cannot be applied later if the
+        // subskill happens to return to `before_level`.
         if sub.mastery_level != before_level {
-            return Ok(Some(ReconcileConflict {
+            let conflict = ReconcileConflict {
                 session_id: session_id.clone(),
                 seq,
                 subskill_id: subskill_id.clone(),
                 expected_before: before_level,
                 actual_level: sub.mastery_level,
-            }));
+            };
+            sub.last_applied_events.insert(session_id.clone(), seq);
+            self.save_subskill(&sub)?;
+            return Ok(Some(conflict));
         }
 
         sub.mastery_level = after_level;
