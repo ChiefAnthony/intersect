@@ -543,7 +543,7 @@ fn reduce_active(
             if state.turn_mode == TurnMode::ForcedRetest {
                 return Err(EngineError::ForcedRetestLocked);
             }
-            if state.pending_submission.is_some() {
+            if state.pending_submission.is_some() || state.awaiting_tutor_turn {
                 return Err(EngineError::TutorTurnPending {
                     command: "override_focus",
                 });
@@ -612,7 +612,7 @@ fn reduce_active(
                 });
             }
 
-            if state.pending_submission.is_some() {
+            if state.pending_submission.is_some() || state.awaiting_tutor_turn {
                 return Err(EngineError::TutorTurnPending {
                     command: "submit_answer",
                 });
