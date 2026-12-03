@@ -79,6 +79,19 @@ impl Drop for SessionLock {
     }
 }
 
+/// Vault-wide write lock guarding read-modify-write of shared subskill and topic files.
+/// Lock order: a session lock may be held when taking this, never the reverse, and nothing
+/// holding it may take a session lock or re-take this lock.
+struct VaultWriteLock {
+    _file: File,
+}
+
+impl Drop for VaultWriteLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SubskillFrontmatter {
     id: SubskillId,
@@ -267,6 +280,10 @@ impl VaultStore {
         self.sessions_dir().join(format!("{}.md", id.as_str()))
     }
 
+    pub fn vault_write_lock_path(&self) -> PathBuf {
+        self.root.join(".vault-write.lock")
+    }
+
     pub fn session_lock_path(&self, id: &SessionId) -> PathBuf {
         self.sessions_dir().join(format!("{}.lock", id.as_str()))
     }
@@ -328,6 +345,23 @@ impl VaultStore {
         })
     }
 
+    fn acquire_vault_write_lock(&self) -> Result<VaultWriteLock, VaultError> {
+        let path = self.vault_write_lock_path();
+        let io_err = |e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_err)?;
+        FileExt::lock_exclusive(&file).map_err(io_err)?;
+        Ok(VaultWriteLock { _file: file })
+    }
+
     pub fn append_events(
         &self,
         lock: &SessionLock,
@@ -336,7 +370,7 @@ impl VaultStore {
         if envelopes.is_empty() {
             return Ok(());
         }
-        let existing = self.load_session_events(&lock.session_id)?;
+        let (existing, valid_len) = self.read_session_events(&lock.session_id)?;
         let mut expected_seq = existing
             .last()
             .map(|e| e.seq.next())
@@ -371,6 +405,11 @@ impl VaultStore {
             .append(true)
             .open(&path)
             .map_err(io_err)?;
+        // Only the lock holder may repair a torn trailing line: lock-free readers never write.
+        if file.metadata().map_err(io_err)?.len() > valid_len as u64 {
+            file.set_len(valid_len as u64).map_err(io_err)?;
+            file.sync_all().map_err(io_err)?;
+        }
         // A crash can leave the last line complete but without its '\n'; terminate it so the
         // next event does not get glued onto it.
         if !ends_with_newline_or_empty(&path)? {
@@ -381,28 +420,37 @@ impl VaultStore {
         Ok(())
     }
 
-    /// Loads session events. Tolerates and truncates a single torn trailing line after a crash;
-    /// fails hard on mid-file corruption or non-contiguous sequence numbers.
+    /// Loads session events. Read-only: a single torn trailing line (a crash, or a live writer
+    /// mid-append) is ignored but left on disk for the lock holder to repair in `append_events`.
+    /// Fails hard on mid-file corruption or non-contiguous sequence numbers.
     pub fn load_session_events(
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<EventEnvelope>, VaultError> {
+        Ok(self.read_session_events(session_id)?.0)
+    }
+
+    /// Returns the valid events plus the byte length of the valid prefix of the log.
+    fn read_session_events(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(Vec<EventEnvelope>, usize), VaultError> {
         let path = self.session_events_path(session_id);
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let bytes = fs::read(&path).map_err(|e| VaultError::Io {
             path: path.clone(),
             source: e,
         })?;
         if bytes.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
-        // Split by '\n' preserving byte offsets so a torn trailing line can be truncated cleanly.
+        // Split by '\n' preserving byte offsets so the valid prefix length is known exactly.
         let mut events = Vec::new();
         let mut offset = 0usize;
-        let mut truncate_to: Option<usize> = None;
+        let mut valid_len = bytes.len();
         let mut expected_seq = EventSeq::new(1);
 
         while offset < bytes.len() {
@@ -450,8 +498,8 @@ impl VaultStore {
                     events.push(env);
                 }
                 Err(_err) if is_last => {
-                    // Single torn trailing line from a crash mid-append: truncate safely.
-                    truncate_to = Some(line_start);
+                    // Single torn trailing line: not part of the valid prefix.
+                    valid_len = line_start;
                     break;
                 }
                 Err(err) => {
@@ -463,25 +511,7 @@ impl VaultStore {
             }
         }
 
-        if let Some(len) = truncate_to {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(|e| VaultError::Io {
-                    path: path.clone(),
-                    source: e,
-                })?;
-            file.set_len(len as u64).map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
-            file.sync_all().map_err(|e| VaultError::Io {
-                path,
-                source: e,
-            })?;
-        }
-
-        Ok(events)
+        Ok((events, valid_len))
     }
 
     pub fn list_session_ids(&self) -> Result<Vec<SessionId>, VaultError> {
@@ -709,6 +739,9 @@ impl VaultStore {
             proposed_edges.insert(s.id.clone(), s.prerequisites.clone());
         }
 
+        // Held to the end of the function: every load-modify-save below must be one critical
+        // section. The helpers it calls (load_*/save_*) do not take the lock.
+        let _write_guard = self.acquire_vault_write_lock()?;
         let existing = self.load_dag()?;
         existing.validate_acyclic_union(&proposed_edges)?;
 
@@ -830,6 +863,7 @@ impl VaultStore {
         evidence_added: Option<&EvidenceRecord>,
         evidence_cleared: bool,
     ) -> Result<Option<ReconcileConflict>, VaultError> {
+        let _write_guard = self.acquire_vault_write_lock()?;
         if !self.subskill_path(subskill_id).exists() {
             return Err(VaultError::SubskillNotFound(subskill_id.clone()));
         }
