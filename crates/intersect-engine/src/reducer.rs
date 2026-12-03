@@ -11,7 +11,9 @@ use thiserror::Error;
 
 use crate::mastery::{demote_subskill, evaluate_mastery_step};
 use crate::state::SessionState;
-use crate::validation::{ValidationError, validate_suspected_prereq, validate_turn_fields};
+use crate::validation::{
+    ValidationError, validate_single_question, validate_suspected_prereq, validate_turn_fields,
+};
 
 pub const MAX_VALIDATION_RETRIES: u8 = 2;
 
@@ -29,6 +31,10 @@ pub enum EngineError {
     InvalidPhaseForCommand { command: &'static str, phase: TrackPhase },
     #[error("session is paused; resume before submitting answers")]
     SessionPaused,
+    #[error("command `{command}` is not allowed while a tutor turn is owed for the last submission")]
+    TutorTurnPending { command: &'static str },
+    #[error("focus is locked: complete the forced retest before changing focus")]
+    ForcedRetestLocked,
     #[error("subskill `{0}` not found in active topic")]
     UnknownSubskill(SubskillId),
     #[error("unsupported event schema version {0}")]
@@ -534,6 +540,14 @@ fn reduce_active(
                     phase: state.phase,
                 });
             }
+            if state.turn_mode == TurnMode::ForcedRetest {
+                return Err(EngineError::ForcedRetestLocked);
+            }
+            if state.pending_submission.is_some() {
+                return Err(EngineError::TutorTurnPending {
+                    command: "override_focus",
+                });
+            }
             let effective_dag = if state.phase == TrackPhase::PlacementReview {
                 emit_diagnostic_placement_updates(state, dag, &mut eb, &mut effects)
             } else {
@@ -595,6 +609,12 @@ fn reduce_active(
                 return Err(EngineError::InvalidPhaseForCommand {
                     command: "submit_answer",
                     phase: state.phase,
+                });
+            }
+
+            if state.pending_submission.is_some() {
+                return Err(EngineError::TutorTurnPending {
+                    command: "submit_answer",
                 });
             }
 
@@ -696,6 +716,24 @@ fn reduce_active(
                 return Err(EngineError::InvalidFinalExam(
                     "final exam must include at least one multi-subskill integrative item".into(),
                 ));
+            }
+            for item in &plan.items {
+                if let Some(bad) = item
+                    .target_subskills
+                    .iter()
+                    .find(|t| !state.topic_subskills.contains(t))
+                {
+                    return Err(EngineError::InvalidFinalExam(format!(
+                        "item targets unknown subskill `{bad}`"
+                    )));
+                }
+                if item.integrative && item.target_subskills.len() < 2 {
+                    return Err(EngineError::InvalidFinalExam(
+                        "integrative item must target at least two subskills".into(),
+                    ));
+                }
+                validate_single_question(&item.prompt)
+                    .map_err(|e| EngineError::InvalidFinalExam(format!("item prompt: {e}")))?;
             }
 
             let first_prompt = plan.items[0].prompt.clone();
@@ -1206,7 +1244,7 @@ fn handle_final_assessment_turn(
         let view = ActiveWorkspaceView {
             header,
             surface: SemanticSurface::PromptAndReasonSurface {
-                prompt_markdown: next_item.prompt.clone(),
+                prompt_markdown: output.question.clone(),
                 scaffold_card: None,
                 explanation_card: None,
                 timer_seconds: None,
