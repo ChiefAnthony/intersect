@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fs4::fs_std::FileExt;
 use intersect_domain::{
@@ -188,20 +190,32 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
 #[derive(Debug, Clone)]
 pub struct VaultStore {
     root: PathBuf,
+    /// Set when reconcile at open changed vault state the SQLite index has not seen.
+    index_stale: Arc<AtomicBool>,
 }
 
 impl VaultStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
-        let store = Self { root: root.into() };
-        store.ensure_layout()?;
-        store.reconcile_all_sessions()?;
+        let store = Self::open_without_reconcile(root)?;
+        let report = store.reconcile_all_sessions()?;
+        if report.reapplied > 0 || !report.conflicts.is_empty() {
+            store.index_stale.store(true, Ordering::SeqCst);
+        }
         Ok(store)
     }
 
     pub fn open_without_reconcile(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
-        let store = Self { root: root.into() };
+        let store = Self {
+            root: root.into(),
+            index_stale: Arc::new(AtomicBool::new(false)),
+        };
         store.ensure_layout()?;
         Ok(store)
+    }
+
+    /// Returns whether reconcile at open changed vault state, clearing the flag.
+    pub fn take_index_stale(&self) -> bool {
+        self.index_stale.swap(false, Ordering::SeqCst)
     }
 
     pub fn root(&self) -> &Path {
@@ -329,16 +343,10 @@ impl VaultStore {
             .unwrap_or_else(|| EventSeq::new(1));
 
         let path = self.session_events_path(&lock.session_id);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
-        let mut writer = BufWriter::new(&file);
 
+        // Validate and serialize the whole batch before touching the file so a rejected batch
+        // persists nothing.
+        let mut buf = Vec::new();
         for env in envelopes {
             if env.seq != expected_seq {
                 return Err(VaultError::CorruptEventLog {
@@ -349,21 +357,27 @@ impl VaultStore {
                     ),
                 });
             }
-            let line = serde_json::to_string(env)?;
-            writeln!(writer, "{line}").map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
+            serde_json::to_writer(&mut buf, env)?;
+            buf.push(b'\n');
             expected_seq = expected_seq.next();
         }
-        writer.flush().map_err(|e| VaultError::Io {
+
+        let io_err = |e| VaultError::Io {
             path: path.clone(),
             source: e,
-        })?;
-        file.sync_all().map_err(|e| VaultError::Io {
-            path,
-            source: e,
-        })?;
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(io_err)?;
+        // A crash can leave the last line complete but without its '\n'; terminate it so the
+        // next event does not get glued onto it.
+        if !ends_with_newline_or_empty(&path)? {
+            buf.insert(0, b'\n');
+        }
+        file.write_all(&buf).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
         Ok(())
     }
 
@@ -831,14 +845,19 @@ impl VaultStore {
         }
 
         // Guard against overwriting another session's newer promotion or manual Obsidian edit.
+        // The event is consumed either way, so a stale event cannot be applied later if the
+        // subskill happens to return to `before_level`.
         if sub.mastery_level != before_level {
-            return Ok(Some(ReconcileConflict {
+            let conflict = ReconcileConflict {
                 session_id: session_id.clone(),
                 seq,
                 subskill_id: subskill_id.clone(),
                 expected_before: before_level,
                 actual_level: sub.mastery_level,
-            }));
+            };
+            sub.last_applied_events.insert(session_id.clone(), seq);
+            self.save_subskill(&sub)?;
+            return Ok(Some(conflict));
         }
 
         sub.mastery_level = after_level;
@@ -926,4 +945,19 @@ impl VaultStore {
         }
         Ok(report)
     }
+}
+
+fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {
+    let io_err = |e| VaultError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    };
+    let mut file = File::open(path).map_err(io_err)?;
+    if file.metadata().map_err(io_err)?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1)).map_err(io_err)?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last).map_err(io_err)?;
+    Ok(last[0] == b'\n')
 }

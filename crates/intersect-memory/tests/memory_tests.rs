@@ -524,3 +524,177 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
     assert!(replayed.paused);
     assert_eq!(replayed.turn_mode, TurnMode::ForcedRetest);
 }
+
+#[test]
+fn conflicting_event_is_consumed_so_stale_promotion_never_resurrects() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open_without_reconcile(tmp.path()).unwrap();
+
+    let sub_id = SubskillId::new("shared-skill").unwrap();
+    let sub = Subskill {
+        id: sub_id.clone(),
+        title: "Shared Skill".into(),
+        topics: vec![TopicId::new("topic-1").unwrap()],
+        mastery_level: MasteryLevel::INDEPENDENT, // Session B promoted 2 -> 4.
+        target_level: MasteryLevel::INDEPENDENT,
+        prerequisites: vec![],
+        prerequisite_weights: BTreeMap::new(),
+        fsrs: FsrsState::default(),
+        evidence_at_current_level: Vec::new(),
+        last_applied_events: BTreeMap::new(),
+        notes_markdown: String::new(),
+    };
+    vault.save_subskill(&sub).unwrap();
+
+    // Session A logged 2 -> 3 and crashed before applying it.
+    let sid_a = SessionId::new("sess-a").unwrap();
+    let lock_a = vault.acquire_session_lock(&sid_a).unwrap();
+    vault
+        .append_events(
+            &lock_a,
+            &[EventEnvelope {
+                schema_version: EVENT_SCHEMA_VERSION,
+                seq: EventSeq::new(1),
+                at: fixed_time(),
+                event: DomainEvent::MasteryUpdated {
+                    subskill_id: sub_id.clone(),
+                    before_level: MasteryLevel::GUIDED,
+                    after_level: MasteryLevel::DEVELOPING,
+                    evidence_added: None,
+                    evidence_cleared: true,
+                },
+            }],
+        )
+        .unwrap();
+    drop(lock_a);
+
+    assert_eq!(vault.reconcile_all_sessions().unwrap().conflicts.len(), 1);
+    // The conflict is consumed: it is not reported again on the next open.
+    assert!(vault.reconcile_all_sessions().unwrap().conflicts.is_empty());
+
+    // Session B later demotes the subskill back to the stale event's before_level.
+    let mut demoted = vault.load_subskill(&sub_id).unwrap();
+    demoted.mastery_level = MasteryLevel::GUIDED;
+    vault.save_subskill(&demoted).unwrap();
+
+    let report = vault.reconcile_all_sessions().unwrap();
+    assert_eq!(report.reapplied, 0);
+    assert_eq!(
+        vault.load_subskill(&sub_id).unwrap().mastery_level,
+        MasteryLevel::GUIDED
+    );
+}
+
+#[test]
+fn index_reflects_mastery_healed_by_reconcile_at_open() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open_without_reconcile(tmp.path()).unwrap();
+
+    let sub_id = SubskillId::new("shared-skill").unwrap();
+    let sub = Subskill {
+        id: sub_id.clone(),
+        title: "Shared Skill".into(),
+        topics: vec![TopicId::new("topic-a").unwrap()],
+        mastery_level: MasteryLevel::GUIDED,
+        target_level: MasteryLevel::INDEPENDENT,
+        prerequisites: vec![],
+        prerequisite_weights: BTreeMap::new(),
+        fsrs: FsrsState::default(),
+        evidence_at_current_level: Vec::new(),
+        last_applied_events: BTreeMap::new(),
+        notes_markdown: String::new(),
+    };
+    vault.save_subskill(&sub).unwrap();
+    let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(idx.subskill_mastery(&sub_id).unwrap(), Some(2));
+    drop(idx);
+
+    // Events were fsynced (level 2 -> 3) but the process died before Markdown was written.
+    let sid = SessionId::new("sess-crash").unwrap();
+    let lock = vault.acquire_session_lock(&sid).unwrap();
+    vault
+        .append_events(
+            &lock,
+            &[EventEnvelope {
+                schema_version: EVENT_SCHEMA_VERSION,
+                seq: EventSeq::new(1),
+                at: fixed_time(),
+                event: DomainEvent::MasteryUpdated {
+                    subskill_id: sub_id.clone(),
+                    before_level: MasteryLevel::GUIDED,
+                    after_level: MasteryLevel::DEVELOPING,
+                    evidence_added: None,
+                    evidence_cleared: true,
+                },
+            }],
+        )
+        .unwrap();
+    drop(lock);
+
+    let reopened = VaultStore::open(tmp.path()).unwrap();
+    assert_eq!(
+        reopened.load_subskill(&sub_id).unwrap().mastery_level,
+        MasteryLevel::DEVELOPING
+    );
+    let idx = SqliteIndex::open_or_rebuild(&reopened).unwrap();
+    assert_eq!(idx.subskill_mastery(&sub_id).unwrap(), Some(3));
+}
+
+#[test]
+fn corrupt_sqlite_index_is_discarded_and_rebuilt() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    fs::write(vault.index_path(), b"this is not a sqlite database, just garbage bytes").unwrap();
+
+    let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(idx.dag_edge_count().unwrap(), 0);
+}
+
+fn difficulty_env(seq: u64) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        seq: EventSeq::new(seq),
+        at: fixed_time(),
+        event: DomainEvent::DifficultyChanged {
+            difficulty: intersect_domain::DifficultyBias::Harder,
+        },
+    }
+}
+
+#[test]
+fn append_after_newline_less_last_line_keeps_every_event() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let sid = SessionId::new("sess-no-newline").unwrap();
+
+    let lock = vault.acquire_session_lock(&sid).unwrap();
+    vault
+        .append_events(&lock, &[difficulty_env(1), difficulty_env(2)])
+        .unwrap();
+
+    // Crash left the final line complete but without its '\n'.
+    let path = vault.session_events_path(&sid);
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    fs::write(&path, bytes).unwrap();
+
+    vault.append_events(&lock, &[difficulty_env(3)]).unwrap();
+    drop(lock);
+
+    let loaded = vault.load_session_events(&sid).unwrap();
+    assert_eq!(loaded.len(), 3);
+}
+
+#[test]
+fn failed_non_contiguous_append_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let sid = SessionId::new("sess-partial").unwrap();
+
+    let lock = vault.acquire_session_lock(&sid).unwrap();
+    let result = vault.append_events(&lock, &[difficulty_env(1), difficulty_env(3)]);
+    assert!(matches!(result, Err(VaultError::CorruptEventLog { .. })));
+    drop(lock);
+
+    assert!(vault.load_session_events(&sid).unwrap().is_empty());
+}
