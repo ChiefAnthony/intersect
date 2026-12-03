@@ -148,6 +148,11 @@ impl SessionRuntime {
         Self::resume_session_with_model(vault, provider, session_id, None).await
     }
 
+    /// Placeholder so the retry tests compile; replaced by the real recovery path next.
+    pub async fn retry_pending(&mut self) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     pub fn find_latest_session(
         vault: &VaultStore,
         topic_filter: Option<&TopicId>,
