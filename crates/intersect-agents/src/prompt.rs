@@ -376,6 +376,15 @@ pub fn assemble_author_prompt(
     subskill_id: &SubskillId,
     difficulty: DifficultyBias,
 ) -> (String, String) {
+    assemble_author_prompt_with_feedback(dag, subskill_id, difficulty, None)
+}
+
+pub fn assemble_author_prompt_with_feedback(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    validation_feedback: Option<&str>,
+) -> (String, String) {
     let mut dynamic = format!("ROLE=author\nSUBSKILL={subskill_id}\n");
     if let Some(sub) = dag.subskills.get(subskill_id) {
         dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
@@ -383,6 +392,9 @@ pub fn assemble_author_prompt(
         dynamic.push_str(&format!("PREREQUISITES={}\n", prereqs.join(",")));
     }
     dynamic.push_str(&format!("DIFFICULTY={}\n", enum_snake(&difficulty)));
+    if let Some(feedback) = validation_feedback {
+        dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
+    }
     (AUTHOR_PREFIX.to_owned(), dynamic)
 }
 

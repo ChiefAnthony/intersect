@@ -8,7 +8,7 @@ use intersect_domain::{
 };
 
 use crate::prompt::{
-    TutorPromptParams, assemble_architect_prompt, assemble_author_prompt,
+    TutorPromptParams, assemble_architect_prompt, assemble_author_prompt_with_feedback,
     assemble_extractor_prompt, assemble_final_exam_prompt, assemble_tutor_prompt,
 };
 use crate::provider::{AgentError, CompletionRequest, LlmProvider};
@@ -218,8 +218,23 @@ impl<'a> ExerciseAuthor<'a> {
         subskill_id: &SubskillId,
         difficulty: DifficultyBias,
     ) -> Result<FlawSpotterArtifact, AgentError> {
-        let (static_system_prefix, dynamic_prompt) =
-            assemble_author_prompt(dag, subskill_id, difficulty);
+        self.author_flaw_spotter_with_feedback(dag, subskill_id, difficulty, None)
+            .await
+    }
+
+    pub async fn author_flaw_spotter_with_feedback(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+        validation_feedback: Option<&str>,
+    ) -> Result<FlawSpotterArtifact, AgentError> {
+        let (static_system_prefix, dynamic_prompt) = assemble_author_prompt_with_feedback(
+            dag,
+            subskill_id,
+            difficulty,
+            validation_feedback,
+        );
         let resp = self
             .provider
             .complete(&CompletionRequest {

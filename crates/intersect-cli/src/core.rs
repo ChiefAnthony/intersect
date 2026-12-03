@@ -212,6 +212,15 @@ impl Core {
         self.last_question = Some(question.to_owned());
     }
 
+    pub(crate) fn note_view_question(&mut self, view: &ActiveWorkspaceView) {
+        let question = Self::view_question(view);
+        if !question.is_empty() {
+            self.last_question = Some(question);
+        } else {
+            self.last_question = None;
+        }
+    }
+
     /// Calls the tutor for the owed turn.
     pub(crate) async fn tutor_turn(
         &self,
