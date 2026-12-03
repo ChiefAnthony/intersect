@@ -17,6 +17,17 @@ use intersect_memory::VaultStore;
 use serde_json::Value;
 use tempfile::TempDir;
 
+/// Requests addressed to the tutor role, in call order.
+fn tutor_requests(recorded: &Arc<Mutex<Vec<CompletionRequest>>>) -> Vec<CompletionRequest> {
+    recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.dynamic_prompt.contains("ROLE=tutor"))
+        .cloned()
+        .collect()
+}
+
 fn bad_multi_question_json() -> String {
     let bad_output = TutorTurnOutput {
         verdict: None,
@@ -76,7 +87,8 @@ async fn runtime_retries_validation_failure_with_feedback_and_recovers() {
         .unwrap();
     assert_eq!(view.header.phase, TrackPhase::Diagnostic);
 
-    let reqs = recorded.lock().unwrap();
+    // The belief worker also records its extractor calls; only tutor calls count here.
+    let reqs = tutor_requests(&recorded);
     assert_eq!(reqs.len(), 2, "expected initial attempt + 1 validation retry");
     assert!(
         reqs[1].dynamic_prompt.contains("VALIDATION_RETRY_FEEDBACK"),
@@ -125,7 +137,7 @@ async fn runtime_exhausts_validation_retries_and_session_remains_replayable() {
         err,
         RuntimeError::Engine(EngineError::ValidationRetriesExhausted { attempts: 2, .. })
     ));
-    assert_eq!(recorded.lock().unwrap().len(), 3);
+    assert_eq!(tutor_requests(&recorded).len(), 3);
     drop(resumed);
 
     // Event log remains intact and replayable; resuming with a healthy provider finishes the pending turn.
@@ -187,7 +199,7 @@ async fn runtime_retries_tutor_non_json_reply_and_recovers() {
     assert_eq!(view.header.phase, TrackPhase::Diagnostic);
     assert_eq!(resumed.state().diagnostic_completed_turns, 1);
 
-    let reqs = recorded.lock().unwrap();
+    let reqs = tutor_requests(&recorded);
     assert_eq!(reqs.len(), 2, "expected initial attempt + 1 parse retry");
     assert!(
         reqs[1].dynamic_prompt.contains("VALIDATION_RETRY_FEEDBACK"),
@@ -217,7 +229,7 @@ async fn runtime_exhausts_tutor_parse_retries_and_session_remains_replayable() {
         ),
         "unexpected error: {err:?}"
     );
-    assert_eq!(recorded.lock().unwrap().len(), 3, "initial attempt + 2 retries only");
+    assert_eq!(tutor_requests(&recorded).len(), 3, "initial attempt + 2 retries only");
     drop(resumed);
 
     let vault = VaultStore::open(tmp.path()).unwrap();

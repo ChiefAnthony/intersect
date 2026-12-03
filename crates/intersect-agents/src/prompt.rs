@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use intersect_domain::{
-    BeliefRecord, DifficultyBias, MasteryLevel, SkillDag, SubskillId, TopicId, TrackPhase,
-    TurnExchange, TurnMode, UserSubmission,
+    BeliefRecord, CodeSpan, DifficultyBias, FlawSpotterArtifact, MasteryLevel, SessionStage,
+    SkillDag, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, UserSubmission,
 };
 
 const SOCRATIC_RULES_PREFIX: &str = "\
@@ -34,7 +34,10 @@ You are Intersect's Live Socratic Tutor. Follow these hard rules:
     \"hint_locked\": false
   }
 }
-Set verdict to null when HAS_SUBMISSION=false.";
+Set verdict to null when HAS_SUBMISSION=false.
+8. Obey every STAGE_RULE line in the dynamic tail. When FLAW_KEY is present, it is the answer key \
+for the learner's FlawSpotter submission: grade the explanation against it and never reveal it \
+before the verdict.";
 
 #[derive(Debug, Clone)]
 pub struct TutorPromptParams<'a> {
@@ -48,6 +51,55 @@ pub struct TutorPromptParams<'a> {
     pub scaffolds_used: u8,
     pub latest_submission: Option<&'a UserSubmission>,
     pub validation_feedback: Option<&'a str>,
+    /// Pacer stage the turn belongs to. Rendered in the dynamic tail, never the static prefix.
+    pub stage: SessionStage,
+    /// The multi-skill item during `CompressedSynthesis`, lead skill first. Empty otherwise.
+    pub synthesis_targets: &'a [SubskillId],
+    /// The FlawSpotter answer key. Only rendered while a FlawSpotter submission is being graded.
+    pub flaw_key: Option<&'a FlawSpotterArtifact>,
+}
+
+/// Per-turn rules for the stage and the special turn modes. They live in the dynamic tail
+/// because they change every turn; the static prefix stays byte-identical and cacheable.
+fn stage_rules(params: &TutorPromptParams<'_>) -> Vec<&'static str> {
+    let mut rules = Vec::new();
+    match params.stage {
+        SessionStage::ColdRecall => rules.push(
+            "Cold recall: ask one unassisted recall question about the target from memory. \
+Give no hints, no scaffold, and no explanation; set scaffold_markdown and explanation_markdown to null.",
+        ),
+        SessionStage::CompressedSynthesis => rules.push(
+            "Compressed synthesis: ask one integrative problem that needs every skill in \
+SYNTHESIS_TARGETS together, not each skill in isolation. Still one question.",
+        ),
+        SessionStage::FrontierClimb | SessionStage::Debrief => {}
+    }
+    match params.turn_mode {
+        TurnMode::SurpriseReview => rules.push(
+            "Ask naturally about SUBSKILL as if it were a normal follow-up. Never say or imply \
+that this is a review, a recap, a check-in, or a surprise. Do not mention that the topic changed.",
+        ),
+        TurnMode::PrereqCheck => rules.push(
+            "Prerequisite check: ask one targeted question that checks only SUBSKILL, the \
+prerequisite of the skill the learner just struggled with. Do not mention the original skill.",
+        ),
+        _ => {}
+    }
+    rules
+}
+
+fn format_spans(spans: &[CodeSpan]) -> String {
+    spans
+        .iter()
+        .map(|s| {
+            if s.start_line == s.end_line {
+                s.start_line.to_string()
+            } else {
+                format!("{}-{}", s.start_line, s.end_line)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 pub fn assemble_tutor_prompt(
@@ -98,6 +150,19 @@ pub fn assemble_tutor_prompt(
     if let Some(sub_id) = params.subskill_id {
         dynamic.push_str(&format!("SUBSKILL={}\n", sub_id));
     }
+    dynamic.push_str(&format!("STAGE={}\n", enum_snake(&params.stage)));
+    for rule in stage_rules(params) {
+        dynamic.push_str(&format!("STAGE_RULE: {rule}\n"));
+    }
+    if !params.synthesis_targets.is_empty() {
+        let joined = params
+            .synthesis_targets
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        dynamic.push_str(&format!("SYNTHESIS_TARGETS={joined}\n"));
+    }
 
     if !exchanges.is_empty() {
         dynamic.push_str("\n## Recent Exchange Window\n");
@@ -124,6 +189,17 @@ pub fn assemble_tutor_prompt(
         ));
     } else {
         dynamic.push_str("\nHAS_SUBMISSION=false\n");
+    }
+
+    // The answer key goes out only while a FlawSpotter submission is being graded.
+    if let (Some(key), Some(UserSubmission::FlawSpotter { .. })) =
+        (params.flaw_key, params.latest_submission)
+    {
+        dynamic.push_str(&format!(
+            "FLAW_KEY=spans {}; explanation: {}\n",
+            format_spans(&key.flaw_spans),
+            one_line(&key.answer_explanation)
+        ));
     }
 
     if let Some(feedback) = params.validation_feedback {
