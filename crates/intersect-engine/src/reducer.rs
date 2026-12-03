@@ -852,6 +852,13 @@ fn reduce_active(
                 phase: state.phase,
             });
         }
+        // Standalone review sessions run through `reduce_review`.
+        EngineInput::Command(Command::StartReview { .. }) => {
+            return Err(EngineError::InvalidPhaseForCommand {
+                command: "start_review",
+                phase: state.phase,
+            });
+        }
         EngineInput::Runtime(RuntimeEvent::ArtifactAuthored { .. }) => {
             return Err(EngineError::InvalidPhaseForCommand {
                 command: "artifact_authored",
