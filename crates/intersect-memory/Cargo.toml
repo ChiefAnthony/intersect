@@ -8,6 +8,7 @@ license.workspace = true
 chrono.workspace = true
 fs4.workspace = true
 intersect-domain = { path = "../intersect-domain" }
+notify.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
