@@ -11,7 +11,9 @@ use thiserror::Error;
 
 use crate::mastery::{demote_subskill, evaluate_mastery_step};
 use crate::state::SessionState;
-use crate::validation::{ValidationError, validate_suspected_prereq, validate_turn_fields};
+use crate::validation::{
+    ValidationError, validate_single_question, validate_suspected_prereq, validate_turn_fields,
+};
 
 pub const MAX_VALIDATION_RETRIES: u8 = 2;
 
@@ -697,6 +699,24 @@ fn reduce_active(
                     "final exam must include at least one multi-subskill integrative item".into(),
                 ));
             }
+            for item in &plan.items {
+                if let Some(bad) = item
+                    .target_subskills
+                    .iter()
+                    .find(|t| !state.topic_subskills.contains(t))
+                {
+                    return Err(EngineError::InvalidFinalExam(format!(
+                        "item targets unknown subskill `{bad}`"
+                    )));
+                }
+                if item.integrative && item.target_subskills.len() < 2 {
+                    return Err(EngineError::InvalidFinalExam(
+                        "integrative item must target at least two subskills".into(),
+                    ));
+                }
+                validate_single_question(&item.prompt)
+                    .map_err(|e| EngineError::InvalidFinalExam(format!("item prompt: {e}")))?;
+            }
 
             let first_prompt = plan.items[0].prompt.clone();
             let first_sub = plan.items[0].target_subskills.first().cloned();
@@ -1206,7 +1226,7 @@ fn handle_final_assessment_turn(
         let view = ActiveWorkspaceView {
             header,
             surface: SemanticSurface::PromptAndReasonSurface {
-                prompt_markdown: next_item.prompt.clone(),
+                prompt_markdown: output.question.clone(),
                 scaffold_card: None,
                 explanation_card: None,
                 timer_seconds: None,
