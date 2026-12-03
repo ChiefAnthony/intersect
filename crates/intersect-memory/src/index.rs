@@ -49,6 +49,14 @@ pub struct FtsHit {
     pub title: String,
 }
 
+/// Opens the index file in WAL mode so the watcher's connection can read and write alongside the session's.
+fn open_connection(path: &std::path::Path) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    Ok(conn)
+}
+
 pub struct SqliteIndex {
     conn: Connection,
     path: PathBuf,
@@ -57,17 +65,40 @@ pub struct SqliteIndex {
 impl SqliteIndex {
     pub fn open_or_rebuild(vault: &VaultStore) -> Result<Self, IndexError> {
         let path = vault.index_path();
-        let existed = path.exists();
-        let conn = Connection::open(&path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        let conn = open_connection(&path)?;
         let mut idx = Self { conn, path };
 
-        let version_ok = existed && idx.read_schema_version().ok() == Some(INDEX_SCHEMA_VERSION);
-        if !version_ok {
+        let version_ok = idx.read_schema_version().ok() == Some(INDEX_SCHEMA_VERSION);
+        let stale = vault.take_index_stale();
+        if !version_ok || stale {
+            if !version_ok {
+                // The index is always rebuildable: discard an unreadable or outdated file.
+                idx.discard_files()?;
+            }
             idx.rebuild_from_vault(vault)?;
         }
         Ok(idx)
+    }
+
+    fn discard_files(&mut self) -> Result<(), IndexError> {
+        // Swap in an in-memory connection to close the file before deleting it.
+        self.conn = Connection::open_in_memory()?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = self.path.clone().into_os_string();
+            file.push(suffix);
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(IndexError::Vault(VaultError::Io {
+                        path: file.into(),
+                        source: e,
+                    }));
+                }
+            }
+        }
+        self.conn = open_connection(&self.path)?;
+        Ok(())
     }
 
     pub fn path(&self) -> &PathBuf {

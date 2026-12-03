@@ -135,12 +135,7 @@ impl SessionRuntime {
         if rt.state.paused {
             rt.dispatch(Command::ResumeSession).await?;
         }
-        // Re-derive and drain any pending effect interrupted by an earlier crash or failed agent call.
-        let dag = rt.vault.load_dag()?;
-        let recovery = rt.pending_recovery_effects(&dag);
-        if !recovery.is_empty() {
-            rt.drain_effects(recovery).await?;
-        }
+        rt.retry_pending().await?;
         Ok(rt)
     }
 
@@ -150,6 +145,18 @@ impl SessionRuntime {
         session_id: SessionId,
     ) -> Result<Self, RuntimeError> {
         Self::resume_session_with_model(vault, provider, session_id, None).await
+    }
+
+    /// Re-derives and runs any step owed by the session (curriculum, tutor turn or final exam)
+    /// that an earlier crash or failed agent call left unfinished. A no-op when nothing is owed.
+    /// Used on resume and by a learner whose retries ran out mid-session.
+    pub async fn retry_pending(&mut self) -> Result<(), RuntimeError> {
+        let dag = self.vault.load_dag()?;
+        let recovery = self.pending_recovery_effects(&dag);
+        if !recovery.is_empty() {
+            self.drain_effects(recovery).await?;
+        }
+        Ok(())
     }
 
     pub fn find_latest_session(
