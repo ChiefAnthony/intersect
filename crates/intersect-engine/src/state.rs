@@ -12,10 +12,9 @@ use crate::reducer::EngineError;
 pub const MAX_EXCHANGE_WINDOW: usize = 6;
 
 /// Block pacer projection (4-stage cycle). Inert (`block == 0`) until `StudyBlockStarted`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PacerState {
     pub block: u32,
-    pub stage: SessionStage,
     pub cold_recall_queue: VecDeque<SubskillId>,
     /// 1..=2 targets worked in FrontierClimb.
     pub frontier_targets: Vec<SubskillId>,
@@ -34,26 +33,6 @@ pub struct PacerState {
     pub implicit_refreshes: Vec<SubskillId>,
     /// Misconceptions named by verdicts this block, deduplicated in first-seen order.
     pub misconceptions: Vec<String>,
-}
-
-impl Default for PacerState {
-    fn default() -> Self {
-        Self {
-            block: 0,
-            stage: SessionStage::FrontierClimb,
-            cold_recall_queue: VecDeque::new(),
-            frontier_targets: Vec::new(),
-            frontier_turns_used: 0,
-            synthesis_queue: VecDeque::new(),
-            turns_since_surprise: 0,
-            turns_since_flaw_spotter: 0,
-            cold_failures: Vec::new(),
-            synthesis_retry: false,
-            block_mastery: BTreeMap::new(),
-            implicit_refreshes: Vec::new(),
-            misconceptions: Vec::new(),
-        }
-    }
 }
 
 /// An in-flight stealth surprise review. The real target and mode never reach the header.
@@ -296,6 +275,7 @@ impl SessionState {
                 scaffolds_used_on_subskill,
                 recent_hint_turn,
                 view,
+                awaiting_opener,
             } => {
                 // A surprise exchange is about the target, not the banner focus.
                 let prev_subskill = self
@@ -335,7 +315,7 @@ impl SessionState {
                 if *next_mode == TurnMode::PrereqCheck {
                     if mode_before != TurnMode::PrereqCheck {
                         self.prereq_origin = self.active_subskill.clone();
-                        if in_block && self.pacer.stage == SessionStage::CompressedSynthesis {
+                        if in_block && self.stage == SessionStage::CompressedSynthesis {
                             // The head synthesis item is re-asked once the detour ends.
                             self.pacer.synthesis_retry = true;
                         }
@@ -351,16 +331,12 @@ impl SessionState {
                 self.failed_attempts = *failed_attempts;
                 self.scaffolds_used_on_subskill = *scaffolds_used_on_subskill;
                 self.recent_hint_turn = *recent_hint_turn;
-                // An empty question marks a transition: the verdict was applied but the
-                // tutor still owes the opening question for the new focus or stage.
-                self.awaiting_tutor_turn =
-                    *next_phase == TrackPhase::DeepStudySession && output.question.trim().is_empty();
+                self.awaiting_tutor_turn = *awaiting_opener
+                    || (*next_phase == TrackPhase::DeepStudySession
+                        && output.question.trim().is_empty());
                 self.active_view = view.clone();
                 self.previous_study_view = None;
                 self.pending_flaw_key = None;
-                if self.pacer.block > 0 {
-                    self.pacer.stage = *next_stage;
-                }
             }
             DomainEvent::DevilsAdvocateHeld {
                 held_evidence,
@@ -478,7 +454,6 @@ impl SessionState {
             } => {
                 self.pacer = PacerState {
                     block: *block,
-                    stage: view.header.stage,
                     cold_recall_queue: cold_recall_queue.iter().cloned().collect(),
                     frontier_targets: frontier_targets.clone(),
                     ..PacerState::default()
@@ -504,7 +479,6 @@ impl SessionState {
                 synthesis_items,
                 view,
             } => {
-                self.pacer.stage = *next_stage;
                 self.stage = *next_stage;
                 match next_stage {
                     SessionStage::FrontierClimb => {
@@ -599,7 +573,6 @@ impl SessionState {
                 self.active_view = view.clone();
             }
             DomainEvent::BlockDebriefed { view, .. } => {
-                self.pacer.stage = SessionStage::Debrief;
                 self.stage = SessionStage::Debrief;
                 self.awaiting_tutor_turn = false;
                 self.active_view = view.clone();
@@ -625,7 +598,7 @@ impl SessionState {
         if self.surprise.is_some() {
             return;
         }
-        match self.pacer.stage {
+        match self.stage {
             SessionStage::ColdRecall => {
                 if let Some(item) = self.pacer.cold_recall_queue.pop_front()
                     && verdict != Some(VerdictKind::Correct)

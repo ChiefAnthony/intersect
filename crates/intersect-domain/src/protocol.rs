@@ -112,6 +112,8 @@ pub enum DomainEvent {
         scaffolds_used_on_subskill: u8,
         recent_hint_turn: Option<TurnNumber>,
         view: ActiveWorkspaceView,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        awaiting_opener: bool,
     },
     DevilsAdvocateHeld {
         subskill_id: SubskillId,
