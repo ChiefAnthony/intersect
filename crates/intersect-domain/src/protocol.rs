@@ -64,7 +64,7 @@ pub enum DomainEvent {
         reveal_threshold: u8,
         initial_prompt: String,
         ambiguous_intent: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "SchedulerConfig::is_default")]
         scheduler: SchedulerConfig,
         view: ActiveWorkspaceView,
     },
@@ -233,7 +233,7 @@ pub enum Command {
         target_level: MasteryLevel,
         reveal_threshold: u8,
         ambiguous_intent: bool,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "SchedulerConfig::is_default")]
         scheduler: SchedulerConfig,
     },
     ConfirmIntent {

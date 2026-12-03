@@ -1302,7 +1302,13 @@ impl Harness {
 
     fn tutor_output(&self, spec: &ReplySpec) -> TutorTurnOutput {
         let st = &self.state;
-        let deep = st.phase == TrackPhase::DeepStudySession;
+        // M2: surprise reviews and ColdRecall/Synthesis assessments (other than a PrereqCheck)
+        // are single hint-locked turns that allow neither a scaffold nor an explanation.
+        use intersect_domain::SessionStage;
+        let hint_locked = st.turn_mode == TurnMode::SurpriseReview
+            || (matches!(st.stage, SessionStage::ColdRecall | SessionStage::CompressedSynthesis)
+                && st.turn_mode != TurnMode::PrereqCheck);
+        let deep = st.phase == TrackPhase::DeepStudySession && !hint_locked;
         let verdict = (st.pending_submission.is_some() && st.turn_mode != TurnMode::JustTellMe)
             .then(|| AssessmentVerdict {
                 verdict: spec.verdict,
@@ -1423,6 +1429,13 @@ impl Harness {
                     return Err("InvalidStageForCommand reports the wrong stage".into());
                 }
                 *self.rejected.entry("invalid_stage").or_default() += 1;
+                Ok(false)
+            }
+            Err(EngineError::CommandUnavailable { .. }) => {
+                if before.surprise.is_none() {
+                    return Err("CommandUnavailable outside a surprise review".into());
+                }
+                *self.rejected.entry("command_unavailable").or_default() += 1;
                 Ok(false)
             }
             Err(other) => Err(format!("unexpected engine error for `{name}`: {other}")),

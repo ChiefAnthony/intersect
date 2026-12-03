@@ -49,12 +49,11 @@ pub struct FtsHit {
     pub title: String,
 }
 
-/// Opens the index file in WAL mode so the watcher's connection can read and write alongside the session's.
-fn open_connection(path: &std::path::Path) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open(path)?;
+/// Puts the index in WAL mode so the watcher's connection can read and write alongside the session's.
+fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
-    Ok(conn)
+    Ok(())
 }
 
 pub struct SqliteIndex {
@@ -65,8 +64,11 @@ pub struct SqliteIndex {
 impl SqliteIndex {
     pub fn open_or_rebuild(vault: &VaultStore) -> Result<Self, IndexError> {
         let path = vault.index_path();
-        let conn = open_connection(&path)?;
-        let mut idx = Self { conn, path };
+        // Open without pragmas first: a corrupt file must reach the discard path below.
+        let mut idx = Self {
+            conn: Connection::open(&path)?,
+            path,
+        };
 
         let version_ok = idx.read_schema_version().ok() == Some(INDEX_SCHEMA_VERSION);
         let stale = vault.take_index_stale();
@@ -77,6 +79,7 @@ impl SqliteIndex {
             }
             idx.rebuild_from_vault(vault)?;
         }
+        configure_connection(&idx.conn)?;
         Ok(idx)
     }
 
@@ -97,7 +100,7 @@ impl SqliteIndex {
                 }
             }
         }
-        self.conn = open_connection(&self.path)?;
+        self.conn = Connection::open(&self.path)?;
         Ok(())
     }
 
