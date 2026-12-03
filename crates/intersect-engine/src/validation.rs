@@ -26,8 +26,25 @@ pub enum ValidationError {
     },
 }
 
-/// Removes fenced code blocks, inline code spans, and double-quoted literals
-/// so `?` characters in code (Rust `?`, SQL placeholders) or quotes do not count as questions.
+/// Index just past the closer of a literal whose opener ended before `from`, or
+/// `None` when it is never closed (the opener is then plain text).
+fn find_closer(chars: &[char], from: usize, closer: &[char], escapes: bool) -> Option<usize> {
+    let mut i = from;
+    while i + closer.len() <= chars.len() {
+        if escapes && chars[i] == '\\' {
+            i += 2;
+        } else if chars[i..i + closer.len()] == *closer {
+            return Some(i + closer.len());
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Removes fenced code blocks, inline code spans, and quoted literals ("..." and
+/// curly quotes) so `?` characters in code (Rust `?`, SQL placeholders) or quotes do not
+/// count as questions. An opener with no closer is kept as plain text so it cannot hide later `?`.
 fn strip_code_and_quotes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
@@ -35,55 +52,28 @@ fn strip_code_and_quotes(input: &str) -> String {
     let mut i = 0;
 
     while i < n {
-        // Fenced code block ```...```
-        if i + 2 < n && chars[i] == '`' && chars[i + 1] == '`' && chars[i + 2] == '`' {
-            i += 3;
-            while i + 2 < n
-                && !(chars[i] == '`' && chars[i + 1] == '`' && chars[i + 2] == '`')
-            {
+        let (opener_len, closer, escapes): (usize, &[char], bool) = match chars[i] {
+            '`' if chars[i..].starts_with(&['`', '`', '`']) => (3, &['`', '`', '`'], false),
+            '`' => (1, &['`'], false),
+            '"' => (1, &['"'], true),
+            '\u{201c}' => (1, &['\u{201d}'], false),
+            _ => {
+                out.push(chars[i]);
                 i += 1;
+                continue;
             }
-            if i + 2 < n {
-                i += 3;
-            } else {
-                break;
-            }
-            out.push(' ');
-            continue;
-        }
+        };
 
-        // Inline code span `...`
-        if chars[i] == '`' {
-            i += 1;
-            while i < n && chars[i] != '`' {
-                i += 1;
+        match find_closer(&chars, i + opener_len, closer, escapes) {
+            Some(next) => {
+                out.push(' ');
+                i = next;
             }
-            if i < n {
-                i += 1;
+            None => {
+                out.extend(&chars[i..i + opener_len]);
+                i += opener_len;
             }
-            out.push(' ');
-            continue;
         }
-
-        // Double-quoted literal "..."
-        if chars[i] == '"' {
-            i += 1;
-            while i < n && chars[i] != '"' {
-                if chars[i] == '\\' && i + 1 < n {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if i < n {
-                i += 1;
-            }
-            out.push(' ');
-            continue;
-        }
-
-        out.push(chars[i]);
-        i += 1;
     }
 
     out
