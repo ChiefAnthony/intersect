@@ -350,20 +350,20 @@ fn diagnostic_blocks_scaffolds_explanations_and_strips_gap_feedback() {
     };
 
     assert!(matches!(
-        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0),
+        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0, false),
         Err(ValidationError::ScaffoldNotAllowed { .. })
     ));
 
     output.scaffold_markdown = None;
     output.explanation_markdown = Some("Direct answer".into());
     assert!(matches!(
-        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0),
+        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0, false),
         Err(ValidationError::ExplanationNotAllowed { .. })
     ));
 
     output.explanation_markdown = None;
     assert!(
-        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0).is_ok()
+        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0, false).is_ok()
     );
     assert_eq!(output.verdict.unwrap().explanation_of_gap, None);
 }
@@ -381,13 +381,13 @@ fn field_allow_list_blocks_premature_explanation_and_retries_bounded() {
         surface: prompt_surface("What is a term?"),
     };
     assert!(matches!(
-        validate_turn_fields(&mut bad, TrackPhase::DeepStudySession, TurnMode::Normal, 1, 2, 0),
+        validate_turn_fields(&mut bad, TrackPhase::DeepStudySession, TurnMode::Normal, 1, 2, 0, false),
         Err(ValidationError::ExplanationNotAllowed { .. })
     ));
 
     // At threshold (failed_attempts == reveal_threshold), explanation_markdown is permitted.
     assert!(
-        validate_turn_fields(&mut bad, TrackPhase::DeepStudySession, TurnMode::Normal, 2, 2, 0)
+        validate_turn_fields(&mut bad, TrackPhase::DeepStudySession, TurnMode::Normal, 2, 2, 0, false)
             .is_ok()
     );
 
