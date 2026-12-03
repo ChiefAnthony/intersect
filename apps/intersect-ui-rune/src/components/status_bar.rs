@@ -1,0 +1,65 @@
+use rune::{El, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+
+use crate::app::UiAppState;
+use crate::theme;
+use crate::transport::ConnectionStatus;
+
+/// Persistent bottom status bar showing connection state, in-flight indicator,
+/// validation/transport errors, and keyboard shortcut hint trigger.
+pub fn status_bar(state: &UiAppState, k: &Kit) -> El {
+    let conn_color = match &state.connection {
+        ConnectionStatus::Connected | ConnectionStatus::Fixture => theme::success_color(),
+        ConnectionStatus::Connecting => theme::warning_color(),
+        ConnectionStatus::Disconnected { .. } => theme::danger_color(),
+    };
+
+    let mut bar = row()
+        .key("status-bar")
+        .w_full()
+        .h(theme::layout::STATUS_BAR_HEIGHT)
+        .px(20.0)
+        .gap(12.0)
+        .center_y()
+        .fill(theme::panel_bg())
+        .child(
+            text(state.connection.label())
+                .key("status-connection")
+                .font(theme::caption_style(k))
+                .color(conn_color),
+        );
+
+    if state.awaiting_response {
+        bar = bar.child(
+            text("Evaluating…")
+                .key("status-awaiting")
+                .font(theme::caption_style(k))
+                .color(theme::accent_color()),
+        );
+    }
+
+    if let Some(err) = state.validation_error.as_deref().or(state.last_error.as_deref()) {
+        bar = bar.child(
+            text(err)
+                .key("status-error")
+                .font(theme::caption_style(k))
+                .color(theme::danger_color()),
+        );
+    }
+
+    bar.child(spacer())
+        .child(
+            text("Cmd+Enter Submit · Cmd+M Skill Map · Cmd+[ / ] Difficulty")
+                .font(theme::caption_style(k))
+                .color(theme::text_muted()),
+        )
+        .child(
+            Button::new("Shortcuts")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Mini)
+                .shortcut("cmd+/")
+                .on_press(|s: &mut UiAppState| s.show_shortcut_help = !s.show_shortcut_help)
+                .build(k)
+                .key("btn-shortcuts"),
+        )
+}

@@ -1,0 +1,116 @@
+pub mod debrief;
+pub mod excerpt_interrogation;
+pub mod flaw_spotter;
+pub mod prompt_reason;
+pub mod sandbox_exercise;
+pub mod skill_map;
+pub mod teach_back;
+
+use intersect_domain::SemanticSurface;
+use rune::{Cx, El, col, text};
+use rune_kit::Kit;
+
+use crate::app::UiAppState;
+use crate::theme;
+
+/// Exhaustive single-surface projection (never a scrolling chat log).
+pub fn view_surface(s: &UiAppState, k: &Kit, cx: &mut Cx<UiAppState>) -> El {
+    let Some(view) = &s.active_view else {
+        return col()
+            .key("surface-empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .child(
+                text("Waiting for active workspace view…")
+                    .font(theme::body_style(k))
+                    .color(theme::text_muted()),
+            );
+    };
+
+    match &view.surface {
+        SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown,
+            scaffold_card,
+            explanation_card,
+            timer_seconds,
+            hint_locked,
+        } => prompt_reason::view_prompt_reason(
+            s,
+            k,
+            cx,
+            prompt_markdown,
+            scaffold_card.as_deref(),
+            explanation_card.as_deref(),
+            *timer_seconds,
+            *hint_locked,
+        ),
+        SemanticSurface::FlawSpotterSurface {
+            numbered_artifact,
+            language_or_domain,
+            prompt_question,
+        } => flaw_spotter::view_flaw_spotter(
+            s,
+            k,
+            cx,
+            numbered_artifact,
+            language_or_domain,
+            prompt_question,
+        ),
+        SemanticSurface::TeachBackSurface {
+            target_concept,
+            evaluation_criteria,
+        } => teach_back::view_teach_back(s, k, cx, target_concept, evaluation_criteria),
+        SemanticSurface::SkillMapSurface {
+            nodes,
+            edges,
+            proposed_focus,
+            placement_review,
+        } => skill_map::view_skill_map(
+            s,
+            k,
+            cx,
+            nodes,
+            edges,
+            proposed_focus.as_ref(),
+            *placement_review,
+        ),
+        SemanticSurface::SessionDebriefSurface {
+            debrief,
+            track_completed,
+        } => debrief::view_debrief(s, k, cx, debrief, *track_completed),
+        SemanticSurface::SandboxExerciseSurface {
+            starter_artifact,
+            language,
+            exercise_prompt,
+            test_specs,
+            last_runner_output,
+        } => sandbox_exercise::view_sandbox_exercise(
+            s,
+            k,
+            cx,
+            starter_artifact,
+            language,
+            exercise_prompt,
+            test_specs,
+            last_runner_output.as_deref(),
+        ),
+        SemanticSurface::ExcerptInterrogationSurface {
+            source_id,
+            citation,
+            excerpt_markdown,
+            highlighted_anchor,
+            question,
+        } => excerpt_interrogation::view_excerpt_interrogation(
+            s,
+            k,
+            cx,
+            source_id,
+            citation,
+            excerpt_markdown,
+            highlighted_anchor,
+            question,
+        ),
+    }
+}
