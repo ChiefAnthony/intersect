@@ -171,6 +171,13 @@ pub struct SchedulerConfig {
     pub surprise_interval_max: u8,
 }
 
+impl SchedulerConfig {
+    /// Lets logs omit an all-default config, so M1-era `SessionStarted` lines round-trip byte for byte.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
