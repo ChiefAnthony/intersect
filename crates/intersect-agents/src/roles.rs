@@ -13,20 +13,14 @@ use crate::provider::{AgentError, CompletionRequest, LlmProvider};
 
 pub fn strip_json_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```json")
-        && let Some(inner) = rest.strip_suffix("```")
-    {
-        return inner.trim();
-    }
-    if let Some(rest) = trimmed.strip_prefix("```")
-        && let Some(inner) = rest.strip_suffix("```")
-    {
-        return inner.trim();
-    }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && start < end
-    {
-        return &trimmed[start..=end];
+    // Take the first complete JSON object that starts at any `{`, ignoring fences and
+    // any prose (including stray braces) before or after it.
+    for (start, _) in trimmed.match_indices('{') {
+        let mut stream =
+            serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(_)) = stream.next() {
+            return &trimmed[start..start + stream.byte_offset()];
+        }
     }
     trimmed
 }
