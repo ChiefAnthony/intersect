@@ -336,7 +336,7 @@ impl VaultStore {
         if envelopes.is_empty() {
             return Ok(());
         }
-        let existing = self.load_session_events(&lock.session_id)?;
+        let (existing, valid_len) = self.read_session_events(&lock.session_id)?;
         let mut expected_seq = existing
             .last()
             .map(|e| e.seq.next())
@@ -371,6 +371,11 @@ impl VaultStore {
             .append(true)
             .open(&path)
             .map_err(io_err)?;
+        // Only the lock holder may repair a torn trailing line: lock-free readers never write.
+        if file.metadata().map_err(io_err)?.len() > valid_len as u64 {
+            file.set_len(valid_len as u64).map_err(io_err)?;
+            file.sync_all().map_err(io_err)?;
+        }
         // A crash can leave the last line complete but without its '\n'; terminate it so the
         // next event does not get glued onto it.
         if !ends_with_newline_or_empty(&path)? {
@@ -381,28 +386,37 @@ impl VaultStore {
         Ok(())
     }
 
-    /// Loads session events. Tolerates and truncates a single torn trailing line after a crash;
-    /// fails hard on mid-file corruption or non-contiguous sequence numbers.
+    /// Loads session events. Read-only: a single torn trailing line (a crash, or a live writer
+    /// mid-append) is ignored but left on disk for the lock holder to repair in `append_events`.
+    /// Fails hard on mid-file corruption or non-contiguous sequence numbers.
     pub fn load_session_events(
         &self,
         session_id: &SessionId,
     ) -> Result<Vec<EventEnvelope>, VaultError> {
+        Ok(self.read_session_events(session_id)?.0)
+    }
+
+    /// Returns the valid events plus the byte length of the valid prefix of the log.
+    fn read_session_events(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(Vec<EventEnvelope>, usize), VaultError> {
         let path = self.session_events_path(session_id);
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let bytes = fs::read(&path).map_err(|e| VaultError::Io {
             path: path.clone(),
             source: e,
         })?;
         if bytes.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
-        // Split by '\n' preserving byte offsets so a torn trailing line can be truncated cleanly.
+        // Split by '\n' preserving byte offsets so the valid prefix length is known exactly.
         let mut events = Vec::new();
         let mut offset = 0usize;
-        let mut truncate_to: Option<usize> = None;
+        let mut valid_len = bytes.len();
         let mut expected_seq = EventSeq::new(1);
 
         while offset < bytes.len() {
@@ -450,8 +464,8 @@ impl VaultStore {
                     events.push(env);
                 }
                 Err(_err) if is_last => {
-                    // Single torn trailing line from a crash mid-append: truncate safely.
-                    truncate_to = Some(line_start);
+                    // Single torn trailing line: not part of the valid prefix.
+                    valid_len = line_start;
                     break;
                 }
                 Err(err) => {
@@ -463,25 +477,7 @@ impl VaultStore {
             }
         }
 
-        if let Some(len) = truncate_to {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(|e| VaultError::Io {
-                    path: path.clone(),
-                    source: e,
-                })?;
-            file.set_len(len as u64).map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
-            file.sync_all().map_err(|e| VaultError::Io {
-                path,
-                source: e,
-            })?;
-        }
-
-        Ok(events)
+        Ok((events, valid_len))
     }
 
     pub fn list_session_ids(&self) -> Result<Vec<SessionId>, VaultError> {

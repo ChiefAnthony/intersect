@@ -391,6 +391,15 @@ fn torn_trailing_jsonl_line_recovers_seq_gaps_fail_and_lockfile_blocks_concurren
     let loaded = vault.load_session_events(&sid).unwrap();
     assert_eq!(loaded.len(), 1);
 
+    // Loading is read-only; drop the torn bytes by hand, as a locked append would.
+    {
+        let path = vault.session_events_path(&sid);
+        let mut bytes = fs::read(&path).unwrap();
+        let torn_start = bytes.iter().rposition(|&b| b == b'\n').unwrap() + 1;
+        bytes.truncate(torn_start);
+        fs::write(&path, bytes).unwrap();
+    }
+
     // Introduce a sequence gap (seq 1 followed by seq 3) and verify hard failure.
     {
         let mut f = OpenOptions::new()
