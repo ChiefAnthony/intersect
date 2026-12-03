@@ -640,6 +640,16 @@ fn index_reflects_mastery_healed_by_reconcile_at_open() {
     assert_eq!(idx.subskill_mastery(&sub_id).unwrap(), Some(3));
 }
 
+#[test]
+fn corrupt_sqlite_index_is_discarded_and_rebuilt() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    fs::write(vault.index_path(), b"this is not a sqlite database, just garbage bytes").unwrap();
+
+    let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(idx.dag_edge_count().unwrap(), 0);
+}
+
 fn difficulty_env(seq: u64) -> EventEnvelope {
     EventEnvelope {
         schema_version: EVENT_SCHEMA_VERSION,
