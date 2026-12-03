@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use intersect_agents::{
     AnthropicClient, CliHarnessClient, CompletionRequest, CurriculumArchitect, LiveSocraticTutor,
-    MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, TutorPromptParams, strip_json_fence,
+    LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, TutorPromptParams, strip_json_fence,
 };
 use intersect_domain::{
     DifficultyBias, MasteryLevel, SkillDag, TopicId, TrackPhase, TurnMode,
@@ -156,4 +156,56 @@ async fn mock_architect_and_tutor_produce_valid_domain_payloads() {
     assert!(turn.scaffold_markdown.is_none());
     assert!(turn.explanation_markdown.is_none());
     assert!(!turn.question.is_empty());
+}
+
+fn req_with_model(model: &str) -> CompletionRequest {
+    CompletionRequest {
+        model: model.into(),
+        static_system_prefix: "System".into(),
+        dynamic_prompt: "Prompt".into(),
+        max_tokens: 512,
+    }
+}
+
+#[test]
+fn default_config_leaves_models_to_the_provider() {
+    let cfg = VaultConfig::default();
+    assert!(cfg.models.tutor.is_empty());
+    assert!(cfg.models.architect.is_empty());
+    assert!(cfg.models.extractor.is_empty());
+    assert!(cfg.models.ingestion.is_empty());
+    assert!(cfg.models.author.is_empty());
+}
+
+#[test]
+fn default_model_is_resolved_per_provider() {
+    let cfg = VaultConfig::default();
+    let req = req_with_model(&cfg.models.tutor);
+
+    let oc = CliHarnessClient::build_command_args(HarnessKind::Opencode, &req);
+    assert_eq!(&oc[4..6], &["-m", "opencode/deepseek-v4.1-flash-free"]);
+
+    for harness in [HarnessKind::ClaudeCode, HarnessKind::Codex, HarnessKind::Agy] {
+        let args = CliHarnessClient::build_command_args(harness, &req);
+        assert!(
+            !args.iter().any(|a| a == "-m" || a == "--model"),
+            "{harness:?} must not receive a model flag by default: {args:?}"
+        );
+    }
+
+    let body = AnthropicClient::build_request_body(&req);
+    assert_eq!(body["model"], "claude-sonnet-5-5");
+
+    // An explicit model still wins everywhere.
+    let explicit = req_with_model("custom-model");
+    let args = CliHarnessClient::build_command_args(HarnessKind::ClaudeCode, &explicit);
+    assert!(args.windows(2).any(|w| w == ["--model", "custom-model"]));
+    assert_eq!(AnthropicClient::build_request_body(&explicit)["model"], "custom-model");
+}
+
+#[tokio::test]
+async fn openai_compatible_requires_a_model() {
+    let client = OpenAiCompatibleClient::new("http://127.0.0.1:1", "key");
+    let err = client.complete(&req_with_model("")).await.unwrap_err();
+    assert!(err.to_string().contains("no model configured"), "{err}");
 }
