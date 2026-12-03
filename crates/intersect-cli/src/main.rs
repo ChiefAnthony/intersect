@@ -176,6 +176,19 @@ fn read_line(prompt: &str) -> io::Result<Option<String>> {
     Ok(Some(line.trim().to_owned()))
 }
 
+fn is_retry_request(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("retry"))
+}
+
+/// Printed after a failed step so the learner knows how to continue without restarting.
+fn report_step_error(err: &dyn std::fmt::Display, rt: &SessionRuntime) {
+    eprintln!("Error: {err}");
+    if rt.state().awaiting_tutor_turn || rt.state().pending_submission.is_some() {
+        eprintln!("The tutor's reply is still owed. Type `retry` to try again.");
+    }
+}
+
 async fn run_json_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std::error::Error>> {
     print_json_frame(rt);
     let stdin = io::stdin();
@@ -183,6 +196,18 @@ async fn run_json_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std::error
         let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // `{"type":"retry"}` re-runs the step a failed LLM call left owed. It is a runtime
+        // request, not a domain command, so it is handled before Command deserialization.
+        if is_retry_request(trimmed) {
+            match rt.retry_pending().await {
+                Ok(()) => print_json_frame(rt),
+                Err(err) => {
+                    println!("{}", serde_json::to_string(&json!({ "error": err.to_string() }))?);
+                    let _ = io::stdout().flush();
+                }
+            }
             continue;
         }
         let cmd: Command = match serde_json::from_str(trimmed) {
@@ -212,7 +237,7 @@ async fn run_json_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std::error
 
 async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std::error::Error>> {
     println!("Session ID: {}", rt.session_id());
-    println!("Commands at any prompt: `show progress`, `return`, `harder`, `easier`, `just tell me`, `pause`, `quit`");
+    println!("Commands at any prompt: `show progress`, `return`, `harder`, `easier`, `just tell me`, `pause`, `retry` (re-run a failed tutor step), `quit`");
 
     loop {
         render_interactive_view(rt.active_view());
@@ -228,7 +253,7 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                 let mastery_track =
                     !matches!(input.to_ascii_lowercase().as_str(), "n" | "no" | "quick");
                 if let Err(err) = rt.dispatch(Command::ConfirmIntent { mastery_track }).await {
-                    eprintln!("Error: {err}");
+                    report_step_error(&err, rt);
                 }
             }
             TrackPhase::PlacementReview => {
@@ -253,7 +278,7 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                     .dispatch(Command::ConfirmPlacement { override_focus })
                     .await
                 {
-                    eprintln!("Error: {err}");
+                    report_step_error(&err, rt);
                 }
             }
             _ => {
@@ -272,11 +297,11 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                     };
                     if input.is_empty() || input.eq_ignore_ascii_case("return") {
                         if let Err(err) = rt.dispatch(Command::ReturnToStudy).await {
-                            eprintln!("Error: {err}");
+                            report_step_error(&err, rt);
                         }
                     } else if input.eq_ignore_ascii_case("pause") {
                         if let Err(err) = rt.dispatch(Command::PauseSession).await {
-                            eprintln!("Error: {err}");
+                            report_step_error(&err, rt);
                             continue;
                         }
                         println!(
@@ -290,7 +315,7 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                                 if let Err(err) =
                                     rt.dispatch(Command::OverrideFocus { subskill_id }).await
                                 {
-                                    eprintln!("Error: {err}");
+                                    report_step_error(&err, rt);
                                 }
                             }
                             Err(err) => eprintln!("Invalid subskill slug: {err}"),
@@ -306,7 +331,7 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                     "quit" | "exit" => break,
                     "pause" => {
                         if let Err(err) = rt.dispatch(Command::PauseSession).await {
-                            eprintln!("Error: {err}");
+                            report_step_error(&err, rt);
                             continue;
                         }
                         println!(
@@ -315,15 +340,22 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                         );
                         break;
                     }
+                    "retry" => {
+                        match rt.retry_pending().await {
+                            Ok(()) => {}
+                            Err(err) => report_step_error(&err, rt),
+                        }
+                        continue;
+                    }
                     "show progress" => {
                         if let Err(err) = rt.dispatch(Command::ShowProgress).await {
-                            eprintln!("Error: {err}");
+                            report_step_error(&err, rt);
                         }
                         continue;
                     }
                     "return" => {
                         if let Err(err) = rt.dispatch(Command::ReturnToStudy).await {
-                            eprintln!("Error: {err}");
+                            report_step_error(&err, rt);
                         }
                         continue;
                     }
@@ -334,7 +366,7 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                             })
                             .await
                         {
-                            eprintln!("Error: {err}");
+                            report_step_error(&err, rt);
                         }
                         continue;
                     }
@@ -345,13 +377,13 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                             })
                             .await
                         {
-                            eprintln!("Error: {err}");
+                            report_step_error(&err, rt);
                         }
                         continue;
                     }
                     "just tell me" => {
                         if let Err(err) = rt.dispatch(Command::JustTellMe).await {
-                            eprintln!("Error: {err}");
+                            report_step_error(&err, rt);
                         }
                         continue;
                     }
@@ -380,7 +412,7 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), Box<dyn std
                     })
                     .await
                 {
-                    eprintln!("Error: {err}");
+                    report_step_error(&err, rt);
                 }
             }
         }
