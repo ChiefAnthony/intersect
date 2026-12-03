@@ -437,7 +437,6 @@ impl SessionRuntime {
         let attempt = inv.attempt;
         let failure_reason = match generated {
             Ok(output) => {
-                let asked = output.question.clone();
                 match reduce(
                     Some(&self.state),
                     &dag,
@@ -448,7 +447,7 @@ impl SessionRuntime {
                 ) {
                     Ok(out) => {
                         let rest = self.commit_output(out, &answered_question)?;
-                        self.core.note_question(&asked);
+                        self.core.note_view_question(&self.state.active_view);
                         return Ok(rest);
                     }
                     Err(EngineError::Validation(val_err)) => val_err.to_string(),
@@ -481,11 +480,11 @@ impl SessionRuntime {
         let dag = self.core.vault.load_dag()?;
         let author =
             ExerciseAuthor::new(self.core.provider.as_ref(), &self.core.config.models.author);
-        let mut last_error = String::new();
+        let mut last_error: Option<String> = None;
         let mut authored: Option<FlawSpotterArtifact> = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
             match author
-                .author_flaw_spotter(&dag, subskill_id, difficulty)
+                .author_flaw_spotter_with_feedback(&dag, subskill_id, difficulty, last_error.as_deref())
                 .await
             {
                 Ok(artifact) => match validate_flaw_artifact(&artifact) {
@@ -493,17 +492,18 @@ impl SessionRuntime {
                         authored = Some(artifact);
                         break;
                     }
-                    Err(reason) => last_error = reason,
+                    Err(reason) => last_error = Some(reason),
                 },
-                Err(AgentError::Parse(reason)) => last_error = reason,
+                Err(AgentError::Parse(reason)) => last_error = Some(reason),
                 Err(err) => {
-                    last_error = err.to_string();
+                    last_error = Some(err.to_string());
                     break;
                 }
             }
         }
         let Some(artifact) = authored else {
-            eprintln!("intersect: FlawSpotter authoring for {subskill_id} failed: {last_error}");
+            let reason = last_error.unwrap_or_default();
+            eprintln!("intersect: FlawSpotter authoring for {subskill_id} failed: {reason}");
             return Ok(None);
         };
         let prompt = artifact.prompt_question.clone();

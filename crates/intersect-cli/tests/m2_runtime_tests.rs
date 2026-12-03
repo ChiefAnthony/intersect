@@ -385,6 +385,20 @@ async fn structurally_invalid_artifacts_are_retried_then_a_valid_one_is_presente
     assert!(sigs.iter().any(|s| s.ends_with("flaw_spotter")));
     assert_eq!(flaw_presented(&rt), 1);
     assert!(probe.author_calls.load(Ordering::SeqCst) >= 2);
+    let author_prompts: Vec<String> = probe
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.dynamic_prompt.starts_with("ROLE=author\n"))
+        .map(|r| r.dynamic_prompt.clone())
+        .collect();
+    assert!(
+        author_prompts
+            .iter()
+            .any(|p| p.contains("VALIDATION_FEEDBACK=")),
+        "expected retry prompt to carry VALIDATION_FEEDBACK: {author_prompts:#?}"
+    );
 }
 
 // ---- stage-aware tutor prompts ---------------------------------------------------------------
@@ -457,6 +471,40 @@ async fn surprise_reviews_never_leak_into_the_banner_but_reach_the_tutor() {
     for p in surprise {
         assert!(p.contains("STAGE_RULE: Ask naturally about SUBSKILL"));
     }
+    rt.flush_beliefs().await;
+    // After a passing surprise review restores the paused banner view, belief extraction
+    // for the resumed skill must receive the resumed question, not the discarded surprise one.
+    {
+        let requests = probe.requests.lock().unwrap();
+        let first_surprise = requests
+            .iter()
+            .position(|r| r.dynamic_prompt.contains("MODE=surprise_review"))
+            .expect("surprise review request must exist");
+        let post_surprise_extractors: Vec<&str> = requests[first_surprise..]
+            .iter()
+            .filter(|r| {
+                r.dynamic_prompt.starts_with("ROLE=extractor\n")
+                    && !r.dynamic_prompt.contains("QUESTION=Diagnostic probe")
+            })
+            .map(|r| r.dynamic_prompt.as_str())
+            .collect();
+        assert!(!post_surprise_extractors.is_empty());
+        for p in post_surprise_extractors {
+            let sub = p
+                .lines()
+                .find_map(|l| l.strip_prefix("SUBSKILL="))
+                .unwrap();
+            let q = p
+                .lines()
+                .find_map(|l| l.strip_prefix("QUESTION="))
+                .unwrap();
+            assert!(
+                q.contains(sub) || q.contains("What is wrong") || q.contains("flaw"),
+                "extractor question did not match subskill `{sub}`: {q}"
+            );
+        }
+    }
+    rt.shutdown().await;
 }
 
 // ---- resume recovery -------------------------------------------------------------------------
