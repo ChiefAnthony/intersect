@@ -644,6 +644,7 @@ fn reduce_active(
                 state.failed_attempts,
                 state.reveal_threshold,
                 state.scaffolds_used_on_subskill,
+                state.pending_submission.is_some(),
             )?;
 
             if let (Some(verdict), Some(sub_id)) =
