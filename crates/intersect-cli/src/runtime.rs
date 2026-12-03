@@ -272,12 +272,14 @@ impl SessionRuntime {
         }
     }
 
-    pub async fn dispatch(
-        &mut self,
-        cmd: Command,
-    ) -> Result<ActiveWorkspaceView, RuntimeError> {
+    pub async fn dispatch(&mut self, cmd: Command) -> Result<ActiveWorkspaceView, RuntimeError> {
         let dag = self.core.vault.load_dag()?;
-        let out = reduce(Some(&self.state), &dag, EngineInput::Command(cmd), Utc::now())?;
+        let out = reduce(
+            Some(&self.state),
+            &dag,
+            EngineInput::Command(cmd),
+            Utc::now(),
+        )?;
         self.commit_step(out.state, &out.events, &out.effects)?;
         self.drain_effects(out.effects).await?;
         Ok(self.state.active_view.clone())
@@ -305,9 +307,15 @@ impl SessionRuntime {
 
     /// Commits a reducer output and returns the effects still to run. Belief extractions are
     /// handed to the worker here, with the question the learner answered.
-    fn commit_output(&mut self, out: ReduceOutput, answered_question: &str) -> Result<Vec<Effect>, RuntimeError> {
+    fn commit_output(
+        &mut self,
+        out: ReduceOutput,
+        answered_question: &str,
+    ) -> Result<Vec<Effect>, RuntimeError> {
         self.commit_step(out.state, &out.events, &out.effects)?;
-        Ok(self.core.dispatch_extractions(out.effects, answered_question))
+        Ok(self
+            .core
+            .dispatch_extractions(out.effects, answered_question))
     }
 
     async fn drain_effects(&mut self, initial: Vec<Effect>) -> Result<(), RuntimeError> {
@@ -346,7 +354,12 @@ impl SessionRuntime {
                         (&dag, &topic_id, &topic_prompt, &architect);
                     let out = retry_bounded(|feedback| async move {
                         let curriculum = architect
-                            .map_curriculum(topic_id, topic_prompt, target_level, feedback.as_deref())
+                            .map_curriculum(
+                                topic_id,
+                                topic_prompt,
+                                target_level,
+                                feedback.as_deref(),
+                            )
                             .await?;
                         Ok(reduce(
                             Some(state),
@@ -525,7 +538,9 @@ where
         match attempt(feedback.take()).await {
             Err(
                 err @ (RuntimeError::Agent(AgentError::Parse(_))
-                | RuntimeError::Engine(EngineError::Domain(_) | EngineError::InvalidFinalExam(_))),
+                | RuntimeError::Engine(
+                    EngineError::Domain(_) | EngineError::InvalidFinalExam(_),
+                )),
             ) if tries < MAX_VALIDATION_RETRIES => feedback = Some(err.to_string()),
             result => return result,
         }

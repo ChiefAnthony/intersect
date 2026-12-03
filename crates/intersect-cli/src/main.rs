@@ -112,7 +112,10 @@ fn build_provider(
         return Ok(Arc::new(MockLlmProvider::new()));
     }
     let cfg = vault.load_config()?;
-    Ok(ProviderRegistry::build_shared_client(&cfg, provider_override)?)
+    Ok(ProviderRegistry::build_shared_client(
+        &cfg,
+        provider_override,
+    )?)
 }
 
 /// What the input loops need from a running session, study or review.
@@ -597,7 +600,11 @@ fn spawn_background_watcher(vault_path: &Path) -> Option<WatcherHandle> {
 }
 
 /// Runs the input loop for a study session, then drains the belief queue and releases the lock.
-async fn drive_study(mut rt: SessionRuntime, json: bool, vault_path: &Path) -> Result<(), BoxError> {
+async fn drive_study(
+    mut rt: SessionRuntime,
+    json: bool,
+    vault_path: &Path,
+) -> Result<(), BoxError> {
     let result = if json {
         run_json_loop(&mut rt).await
     } else {

@@ -87,9 +87,11 @@ fn full_block_walks_every_stage_and_takes_a_flaw_spotter_submission() {
             ..
         }
     )));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, DomainEvent::FlawSpotterPresented { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, DomainEvent::FlawSpotterPresented { .. }))
+    );
 
     // End the block, let the skills decay, and come back: block 2 opens on cold recall.
     let parked = session.send(&Command::EndBlock);
@@ -157,7 +159,11 @@ fn beliefs_are_written_one_per_file_reload_and_do_not_duplicate_on_a_rerun() {
     let before = files(&vault);
     assert!(!before.is_empty(), "the worker must write beliefs/*.md");
     let loaded = vault.load_beliefs().unwrap();
-    assert_eq!(loaded.len(), before.len(), "every file reloads as one belief");
+    assert_eq!(
+        loaded.len(),
+        before.len(),
+        "every file reloads as one belief"
+    );
     for belief in &loaded {
         assert!(before.contains(&format!("{}.md", belief.id)));
         assert!(!belief.proposition.is_empty());
@@ -189,13 +195,19 @@ fn assessed_turns_leave_fsrs_state_in_the_vault_and_the_index_agrees() {
         .values()
         .filter(|s| s.fsrs.stability > 0.0)
         .collect();
-    assert!(!reviewed.is_empty(), "assessed turns must update FSRS state");
+    assert!(
+        !reviewed.is_empty(),
+        "assessed turns must update FSRS state"
+    );
     for sub in &reviewed {
         assert!(sub.fsrs.last_reviewed.is_some() && sub.fsrs.due.is_some());
         assert!(sub.fsrs.due > sub.fsrs.last_reviewed);
         // The frontmatter on disk carries it, not only the loaded copy.
         let raw = fs::read_to_string(vault.subskill_path(&sub.id)).unwrap();
-        assert!(raw.contains("stability:") && raw.contains("last_reviewed:"), "{raw}");
+        assert!(
+            raw.contains("stability:") && raw.contains("last_reviewed:"),
+            "{raw}"
+        );
     }
 
     // `fsrs_due` in the index matches the files, so the review queue sees the same skills.
@@ -251,7 +263,10 @@ fn review_quick_with_due_items_completes_with_a_debrief_and_updates_fsrs() {
             track_completed,
         } => {
             assert!(!track_completed);
-            assert!(debrief.summary_markdown.starts_with("Reviewed"), "{debrief:?}");
+            assert!(
+                debrief.summary_markdown.starts_with("Reviewed"),
+                "{debrief:?}"
+            );
         }
         other => panic!("review must end on a debrief, got {other:?}"),
     }
@@ -270,11 +285,20 @@ fn review_quick_with_due_items_completes_with_a_debrief_and_updates_fsrs() {
 
     // The review has its own log, which a study resume never mistakes for a session.
     let events = session_events(&vault, &rev_id);
-    assert!(matches!(events[0], DomainEvent::ReviewSessionStarted { quick: true, .. }));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, DomainEvent::ReviewSessionCompleted { .. })));
-    assert!(vault.session_debrief_path(&intersect_domain::SessionId::new(&rev_id).unwrap()).exists());
+    assert!(matches!(
+        events[0],
+        DomainEvent::ReviewSessionStarted { quick: true, .. }
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, DomainEvent::ReviewSessionCompleted { .. }))
+    );
+    assert!(
+        vault
+            .session_debrief_path(&intersect_domain::SessionId::new(&rev_id).unwrap())
+            .exists()
+    );
     let latest = intersect_cli::SessionRuntime::find_latest_session(&vault, None).unwrap();
     assert_ne!(latest.as_str(), rev_id);
 }
@@ -301,14 +325,21 @@ fn run_capture(tmp: &TempDir, args: &[&str]) -> Value {
         .args(args)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
 #[test]
 fn capture_then_start_capture_marks_it_mapped() {
     let tmp = TempDir::new().unwrap();
-    let out = run_capture(&tmp, &["Paxos quorums", "--source", "notes/consensus.md:42"]);
+    let out = run_capture(
+        &tmp,
+        &["Paxos quorums", "--source", "notes/consensus.md:42"],
+    );
     assert_eq!(out["status"], "captured");
     let id = out["id"].as_str().unwrap().to_owned();
     assert!(id.starts_with("paxos-quorums-"), "{id}");
@@ -319,8 +350,17 @@ fn capture_then_start_capture_marks_it_mapped() {
         .unwrap();
     assert_eq!(item.status, CaptureStatus::Pending);
     let source = item.source.unwrap();
-    assert_eq!((source.path.as_str(), source.line), ("notes/consensus.md", Some(42)));
-    assert_eq!(SqliteIndex::open_or_rebuild(&vault).unwrap().capture_count().unwrap(), 1);
+    assert_eq!(
+        (source.path.as_str(), source.line),
+        ("notes/consensus.md", Some(42))
+    );
+    assert_eq!(
+        SqliteIndex::open_or_rebuild(&vault)
+            .unwrap()
+            .capture_count()
+            .unwrap(),
+        1
+    );
 
     // The block debrief of an unrelated session lists it as pending.
     let (mut other, frames) = {
@@ -337,12 +377,20 @@ fn capture_then_start_capture_marks_it_mapped() {
     // Starting from the capture uses its concept as the topic and maps it.
     let start = JsonSession::spawn(tmp.path(), &["start", "--capture", &id]);
     let expected_topic = TopicId::from_title("Paxos quorums").unwrap();
-    assert_eq!(start.first.view.header.topic_id.as_ref(), Some(&expected_topic));
+    assert_eq!(
+        start.first.view.header.topic_id.as_ref(),
+        Some(&expected_topic)
+    );
     start.finish();
     let mapped = vault
         .load_capture(&intersect_domain::CaptureId::new(&id).unwrap())
         .unwrap();
-    assert_eq!(mapped.status, CaptureStatus::Mapped { topic_id: expected_topic });
+    assert_eq!(
+        mapped.status,
+        CaptureStatus::Mapped {
+            topic_id: expected_topic
+        }
+    );
     // A mapped capture is no longer pending.
     let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
     assert_eq!(idx.capture_count().unwrap(), 1);
