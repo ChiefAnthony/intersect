@@ -709,6 +709,83 @@ fn failed_non_contiguous_append_writes_nothing() {
 }
 
 #[test]
+fn concurrent_sessions_on_one_shared_subskill_lose_no_updates() {
+    const THREADS: u32 = 8;
+    const ROUNDS: u32 = 40;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let seed = VaultStore::open(&root).unwrap();
+
+    for round in 0..ROUNDS {
+        let sub_id = SubskillId::new(format!("shared-{round}")).unwrap();
+        seed.save_subskill(&Subskill {
+            id: sub_id.clone(),
+            title: "Shared".into(),
+            topics: vec![TopicId::new("topic-1").unwrap()],
+            mastery_level: MasteryLevel::DEVELOPING,
+            target_level: MasteryLevel::INDEPENDENT,
+            prerequisites: vec![],
+            prerequisite_weights: BTreeMap::new(),
+            fsrs: FsrsState::default(),
+            evidence_at_current_level: Vec::new(),
+            last_applied_events: BTreeMap::new(),
+            notes_markdown: String::new(),
+        })
+        .unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS as usize));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let root = root.clone();
+                let sub_id = sub_id.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    // Each thread is its own "process": a private VaultStore handle.
+                    let vault = VaultStore::open_without_reconcile(&root).unwrap();
+                    let evidence = EvidenceRecord {
+                        level: MasteryLevel::DEVELOPING,
+                        turn: TurnNumber::new(t + 1),
+                        kind: CheckKind::Prediction,
+                        unprompted: true,
+                        confidence_pct: ConfidencePct::new(80).unwrap(),
+                        recorded_at: fixed_time(),
+                    };
+                    barrier.wait();
+                    vault
+                        .apply_mastery_update_idempotent(
+                            &SessionId::new(format!("sess-{t}")).unwrap(),
+                            EventSeq::new(1),
+                            &sub_id,
+                            MasteryLevel::DEVELOPING,
+                            MasteryLevel::DEVELOPING,
+                            Some(&evidence),
+                            false,
+                        )
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let sub = seed.load_subskill(&sub_id).unwrap();
+        assert_eq!(
+            sub.last_applied_events.len(),
+            THREADS as usize,
+            "round {round}: lost last_applied_events entries: {:?}",
+            sub.last_applied_events
+        );
+        assert_eq!(
+            sub.evidence_at_current_level.len(),
+            THREADS as usize,
+            "round {round}: lost evidence"
+        );
+    }
+}
+
+#[test]
 fn lock_free_load_never_modifies_a_torn_log_and_locked_append_repairs_it() {
     let tmp = TempDir::new().unwrap();
     let vault = VaultStore::open(tmp.path()).unwrap();
