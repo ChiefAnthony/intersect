@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -378,7 +378,9 @@ impl CliHarnessClient {
     pub fn parse_harness_output(harness: HarnessKind, stdout: &str) -> Result<String, AgentError> {
         let trimmed = stdout.trim();
         if trimmed.is_empty() {
-            return Err(AgentError::Parse("cli harness returned empty stdout".into()));
+            return Err(AgentError::Parse(
+                "cli harness returned empty stdout".into(),
+            ));
         }
 
         match harness {
@@ -495,6 +497,14 @@ impl ProviderRegistry {
         })
     }
 
+    /// Like [`Self::build_client`], but shareable across tokio tasks.
+    pub fn build_shared_client(
+        config: &VaultConfig,
+        provider_override: Option<&str>,
+    ) -> Result<Arc<dyn LlmProvider>, AgentError> {
+        Self::build_client(config, provider_override).map(Arc::from)
+    }
+
     pub fn build_client(
         config: &VaultConfig,
         provider_override: Option<&str>,
@@ -575,16 +585,55 @@ impl MockLlmProvider {
         None
     }
 
+    fn has_role(prompt: &str, role: &str) -> bool {
+        prompt
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim() == format!("ROLE={role}"))
+    }
+
+    /// Deterministic responses for the extractor and author roles (first-line `ROLE=` marker).
+    fn role_response(req: &CompletionRequest) -> Option<String> {
+        let prompt = &req.dynamic_prompt;
+        if Self::has_role(prompt, "extractor") {
+            let sub = Self::extract_marker(prompt, "SUBSKILL=").unwrap_or("unknown-subskill");
+            let has_misconception = prompt
+                .lines()
+                .any(|l| l.starts_with("VERDICT_MISCONCEPTION="));
+            let belief = if has_misconception {
+                json!({
+                    "proposition": format!("The learner holds a misconception about {sub}"),
+                    "reasoning_pattern": "Applied a plausible but incorrect rule",
+                    "status": "active_misconception"
+                })
+            } else {
+                json!({
+                    "proposition": format!("The learner correctly understands {sub}"),
+                    "reasoning_pattern": "Reasoned from first principles to the right answer",
+                    "status": "verified_mental_model"
+                })
+            };
+            return Some(json!({ "beliefs": [belief], "resolves": [] }).to_string());
+        }
+        if Self::has_role(prompt, "author") {
+            return Some(mock_flaw_artifact_json());
+        }
+        None
+    }
+
     fn default_response(&self, req: &CompletionRequest) -> String {
+        if let Some(resp) = Self::role_response(req) {
+            return resp;
+        }
         let mut count = self.turn_counter.lock().unwrap();
         *count += 1;
         let turn_idx = *count;
 
         if req.dynamic_prompt.contains("ROLE=architect") {
-            let topic_slug = Self::extract_marker(&req.dynamic_prompt, "TOPIC_ID=")
-                .unwrap_or("study-topic");
-            let topic_title = Self::extract_marker(&req.dynamic_prompt, "TOPIC_TITLE=")
-                .unwrap_or("Study Topic");
+            let topic_slug =
+                Self::extract_marker(&req.dynamic_prompt, "TOPIC_ID=").unwrap_or("study-topic");
+            let topic_title =
+                Self::extract_marker(&req.dynamic_prompt, "TOPIC_TITLE=").unwrap_or("Study Topic");
             let w = PrerequisiteWeight::new(0.7).unwrap();
             let s1 = SubskillId::new(format!("{topic_slug}-foundations")).unwrap();
             let s2 = SubskillId::new(format!("{topic_slug}-mechanics")).unwrap();
@@ -649,8 +698,9 @@ impl MockLlmProvider {
                 .collect();
             items.push(FinalExamItem {
                 target_subskills: ids,
-                prompt: "Trace a multi-step failure scenario that combines all subskills in this track."
-                    .into(),
+                prompt:
+                    "Trace a multi-step failure scenario that combines all subskills in this track."
+                        .into(),
                 integrative: true,
             });
             return serde_json::to_string(&FinalExamPlan { items }).unwrap();
@@ -667,14 +717,14 @@ impl MockLlmProvider {
 
         let verdict = if has_answer {
             let lower = answer_text.to_ascii_lowercase();
-            let kind = if lower.contains("wrong") || lower.contains("idk") || lower.trim().is_empty()
-            {
-                VerdictKind::Incorrect
-            } else if lower.contains("vague") {
-                VerdictKind::Vague
-            } else {
-                VerdictKind::Correct
-            };
+            let kind =
+                if lower.contains("wrong") || lower.contains("idk") || lower.trim().is_empty() {
+                    VerdictKind::Incorrect
+                } else if lower.contains("vague") {
+                    VerdictKind::Vague
+                } else {
+                    VerdictKind::Correct
+                };
             let check_kind = match mode {
                 "edge_case_probe" => CheckKind::EdgeCase,
                 "teach_back" => CheckKind::TeachBack,
@@ -718,22 +768,32 @@ impl MockLlmProvider {
 
         let question = match (phase, mode) {
             ("diagnostic", _) => {
-                format!("Diagnostic probe #{turn_idx} on `{subskill}`: predict what breaks first under stress?")
+                format!(
+                    "Diagnostic probe #{turn_idx} on `{subskill}`: predict what breaks first under stress?"
+                )
             }
             (_, "just_tell_me") => {
-                format!("Fresh-angle retest for `{subskill}`: apply that rule to a brand-new boundary case.")
+                format!(
+                    "Fresh-angle retest for `{subskill}`: apply that rule to a brand-new boundary case."
+                )
             }
             (_, "devils_advocate") => {
-                format!("Challenge on `{subskill}`: could an adversary still violate your claim if timing shifts?")
+                format!(
+                    "Challenge on `{subskill}`: could an adversary still violate your claim if timing shifts?"
+                )
             }
             (_, "teach_back") => {
                 format!("Teach `{subskill}` from scratch so a peer could apply it without notes.")
             }
             (_, "edge_case_probe") => {
-                format!("Identify the nastiest boundary condition in `{subskill}` and justify how it holds.")
+                format!(
+                    "Identify the nastiest boundary condition in `{subskill}` and justify how it holds."
+                )
             }
             _ => {
-                format!("Probe #{turn_idx} on `{subskill}`: why does this invariant hold under failure?")
+                format!(
+                    "Probe #{turn_idx} on `{subskill}`: why does this invariant hold under failure?"
+                )
             }
         };
 
@@ -769,4 +829,16 @@ impl LlmProvider for MockLlmProvider {
             })
         })
     }
+}
+
+/// The deterministic artifact returned for `ROLE=author`: an off-by-one on line 3.
+pub fn mock_flaw_artifact_json() -> String {
+    json!({
+        "numbered_artifact": "1: fn sum_first(xs: &[i32], n: usize) -> i32 {\n2:     let mut total = 0;\n3:     for i in 0..=n {\n4:         total += xs[i];\n5:     }\n6:     total\n7: }",
+        "language_or_domain": "rust",
+        "prompt_question": "What is wrong with this function, and where?",
+        "flaw_spans": [{"start_line": 3, "end_line": 3}],
+        "answer_explanation": "The range 0..=n is inclusive, so it sums n + 1 elements and can index out of bounds; it should be 0..n."
+    })
+    .to_string()
 }
