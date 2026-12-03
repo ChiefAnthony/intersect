@@ -559,3 +559,17 @@ fn append_after_newline_less_last_line_keeps_every_event() {
     let loaded = vault.load_session_events(&sid).unwrap();
     assert_eq!(loaded.len(), 3);
 }
+
+#[test]
+fn failed_non_contiguous_append_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let sid = SessionId::new("sess-partial").unwrap();
+
+    let lock = vault.acquire_session_lock(&sid).unwrap();
+    let result = vault.append_events(&lock, &[difficulty_env(1), difficulty_env(3)]);
+    assert!(matches!(result, Err(VaultError::CorruptEventLog { .. })));
+    drop(lock);
+
+    assert!(vault.load_session_events(&sid).unwrap().is_empty());
+}
