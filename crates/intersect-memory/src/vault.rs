@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use fs4::fs_std::FileExt;
@@ -329,25 +329,10 @@ impl VaultStore {
             .unwrap_or_else(|| EventSeq::new(1));
 
         let path = self.session_events_path(&lock.session_id);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
-        let mut writer = BufWriter::new(&file);
 
-        // A crash can leave the last line complete but without its '\n'; terminate it so the
-        // next event does not get glued onto it.
-        if !ends_with_newline_or_empty(&path)? {
-            writer.write_all(b"\n").map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
-        }
-
+        // Validate and serialize the whole batch before touching the file so a rejected batch
+        // persists nothing.
+        let mut buf = Vec::new();
         for env in envelopes {
             if env.seq != expected_seq {
                 return Err(VaultError::CorruptEventLog {
@@ -358,22 +343,27 @@ impl VaultStore {
                     ),
                 });
             }
-            let mut line = serde_json::to_string(env)?;
-            line.push('\n');
-            writer.write_all(line.as_bytes()).map_err(|e| VaultError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
+            serde_json::to_writer(&mut buf, env)?;
+            buf.push(b'\n');
             expected_seq = expected_seq.next();
         }
-        writer.flush().map_err(|e| VaultError::Io {
+
+        let io_err = |e| VaultError::Io {
             path: path.clone(),
             source: e,
-        })?;
-        file.sync_all().map_err(|e| VaultError::Io {
-            path,
-            source: e,
-        })?;
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(io_err)?;
+        // A crash can leave the last line complete but without its '\n'; terminate it so the
+        // next event does not get glued onto it.
+        if !ends_with_newline_or_empty(&path)? {
+            buf.insert(0, b'\n');
+        }
+        file.write_all(&buf).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
         Ok(())
     }
 
