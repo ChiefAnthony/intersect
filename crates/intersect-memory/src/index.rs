@@ -34,16 +34,42 @@ pub struct SqliteIndex {
 impl SqliteIndex {
     pub fn open_or_rebuild(vault: &VaultStore) -> Result<Self, IndexError> {
         let path = vault.index_path();
-        let existed = path.exists();
-        let conn = Connection::open(&path)?;
-        let mut idx = Self { conn, path };
+        let mut idx = Self {
+            conn: Connection::open(&path)?,
+            path,
+        };
 
-        let version_ok = existed && idx.read_schema_version().ok() == Some(INDEX_SCHEMA_VERSION);
+        let version_ok = idx.read_schema_version().ok() == Some(INDEX_SCHEMA_VERSION);
         let stale = vault.take_index_stale();
         if !version_ok || stale {
+            if !version_ok {
+                // The index is always rebuildable: discard an unreadable or outdated file.
+                idx.discard_files()?;
+            }
             idx.rebuild_from_vault(vault)?;
         }
         Ok(idx)
+    }
+
+    fn discard_files(&mut self) -> Result<(), IndexError> {
+        // Swap in an in-memory connection to close the file before deleting it.
+        self.conn = Connection::open_in_memory()?;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = self.path.clone().into_os_string();
+            file.push(suffix);
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(IndexError::Vault(VaultError::Io {
+                        path: file.into(),
+                        source: e,
+                    }));
+                }
+            }
+        }
+        self.conn = Connection::open(&self.path)?;
+        Ok(())
     }
 
     pub fn path(&self) -> &PathBuf {
