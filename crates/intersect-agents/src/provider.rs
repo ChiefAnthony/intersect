@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
-use std::process::Command as StdCommand;
+use std::process::Stdio;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use intersect_domain::{
     AssessmentVerdict, CheckKind, FinalExamItem, FinalExamPlan, MappedCurriculum,
@@ -14,6 +15,7 @@ use intersect_memory::{HarnessKind, ProviderConfig, VaultConfig, WireProtocol};
 use reqwest::Client;
 use serde_json::{Value, json};
 use thiserror::Error;
+use tokio::process::Command;
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -41,6 +43,8 @@ pub enum AgentError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cli harness `{binary}` timed out after {secs}s (is it waiting on login?)")]
+    HarnessTimeout { binary: String, secs: u64 },
     #[error(
         "no model configured for endpoint `{0}`; set `[models]` in config.toml or pass --model"
     )]
@@ -52,6 +56,16 @@ pub enum AgentError {
 /// Used when the configured model is empty ("provider default").
 pub const DEFAULT_OPENCODE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
+
+/// Deadline for one generation, for both HTTP requests and CLI harness runs.
+pub const GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn http_client() -> Client {
+    Client::builder()
+        .timeout(GENERATION_TIMEOUT)
+        .build()
+        .expect("reqwest client with static configuration")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionRequest {
@@ -88,7 +102,7 @@ impl AnthropicClient {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         let use_bearer_auth = base_url.contains("opencode.ai");
         Self {
-            http: Client::new(),
+            http: http_client(),
             base_url,
             api_key: api_key.into(),
             use_bearer_auth,
@@ -183,7 +197,7 @@ pub struct OpenAiCompatibleClient {
 impl OpenAiCompatibleClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
-            http: Client::new(),
+            http: http_client(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key: api_key.into(),
         }
@@ -251,6 +265,7 @@ impl LlmProvider for OpenAiCompatibleClient {
 pub struct CliHarnessClient {
     harness: HarnessKind,
     binary: String,
+    timeout: Duration,
 }
 
 impl CliHarnessClient {
@@ -258,7 +273,13 @@ impl CliHarnessClient {
         Self {
             harness,
             binary: binary.into(),
+            timeout: GENERATION_TIMEOUT,
         }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub fn resolve_binary(binary: &str) -> String {
@@ -421,15 +442,18 @@ impl LlmProvider for CliHarnessClient {
             let bin = Self::resolve_binary(&self.binary);
             let args = Self::build_command_args(self.harness, req);
             let bin_for_err = bin.clone();
-            let output = tokio::task::spawn_blocking(move || {
-                StdCommand::new(&bin).args(&args).output()
-            })
-            .await
-            .map_err(|e| AgentError::Parse(format!("harness task join error: {e}")))?
-            .map_err(|source| AgentError::HarnessIo {
-                binary: bin_for_err.clone(),
-                source,
-            })?;
+            let mut command = Command::new(&bin);
+            command.args(&args).stdin(Stdio::null()).kill_on_drop(true);
+            let output = tokio::time::timeout(self.timeout, command.output())
+                .await
+                .map_err(|_| AgentError::HarnessTimeout {
+                    binary: bin_for_err.clone(),
+                    secs: self.timeout.as_secs(),
+                })?
+                .map_err(|source| AgentError::HarnessIo {
+                    binary: bin_for_err.clone(),
+                    source,
+                })?;
 
             if !output.status.success() {
                 return Err(AgentError::HarnessFailed {
