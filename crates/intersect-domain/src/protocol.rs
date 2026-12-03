@@ -7,8 +7,10 @@ use crate::ids::{EventSeq, SessionId, SubskillId, TopicId, TurnNumber};
 use crate::session::{
     DifficultyBias, SessionStage, TrackPhase, TurnMode, TutorTurnOutput,
 };
-use crate::skill::{EvidenceRecord, MasteryLevel, PrerequisiteWeight};
-use crate::surface::{ActiveWorkspaceView, DebriefSummary, UserSubmission};
+use crate::skill::{
+    EvidenceRecord, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig,
+};
+use crate::surface::{ActiveWorkspaceView, DebriefSummary, FlawSpotterArtifact, UserSubmission};
 
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
 
@@ -62,6 +64,8 @@ pub enum DomainEvent {
         reveal_threshold: u8,
         initial_prompt: String,
         ambiguous_intent: bool,
+        #[serde(default)]
+        scheduler: SchedulerConfig,
         view: ActiveWorkspaceView,
     },
     IntentResolved {
@@ -160,6 +164,64 @@ pub enum DomainEvent {
         debrief: DebriefSummary,
         view: ActiveWorkspaceView,
     },
+    /// One event per touched node, explicit and implicit (FIRe) alike.
+    FsrsUpdated {
+        subskill_id: SubskillId,
+        credit: ReviewCredit,
+        before: FsrsState,
+        after: FsrsState,
+    },
+    StudyBlockStarted {
+        block: u32,
+        cold_recall_queue: Vec<SubskillId>,
+        frontier_targets: Vec<SubskillId>,
+        view: ActiveWorkspaceView,
+    },
+    StageAdvanced {
+        next_stage: SessionStage,
+        synthesis_items: Vec<Vec<SubskillId>>,
+        view: ActiveWorkspaceView,
+    },
+    SurpriseReviewStarted {
+        target: SubskillId,
+        return_mode: TurnMode,
+    },
+    SurpriseReviewResolved {
+        target: SubskillId,
+        passed: bool,
+    },
+    RepairPushed {
+        origin: SubskillId,
+        repair: SubskillId,
+        restore_level: MasteryLevel,
+    },
+    RepairPopped {
+        origin: SubskillId,
+    },
+    FlawSpotterPresented {
+        artifact: FlawSpotterArtifact,
+        view: ActiveWorkspaceView,
+    },
+    BlockDebriefed {
+        debrief: DebriefSummary,
+        view: ActiveWorkspaceView,
+    },
+    /// First event of a standalone review log. Deep-study replay rejects it.
+    ReviewSessionStarted {
+        session_id: SessionId,
+        quick: bool,
+        queue: Vec<SubskillId>,
+        scheduler: SchedulerConfig,
+        view: ActiveWorkspaceView,
+    },
+    ReviewItemScored {
+        subskill_id: SubskillId,
+        passed: bool,
+    },
+    ReviewSessionCompleted {
+        debrief: DebriefSummary,
+        view: ActiveWorkspaceView,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +254,8 @@ pub enum Command {
     JustTellMe,
     PauseSession,
     ResumeSession,
+    StartNextBlock,
+    EndBlock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +281,9 @@ pub enum RuntimeEvent {
     FinalExamGenerated {
         plan: FinalExamPlan,
     },
+    ArtifactAuthored {
+        artifact: FlawSpotterArtifact,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +302,13 @@ pub enum VaultMutation {
     WriteSessionDebrief {
         session_id: SessionId,
         debrief: DebriefSummary,
+    },
+    ApplyFsrsUpdate {
+        session_id: SessionId,
+        seq: EventSeq,
+        subskill_id: SubskillId,
+        before: FsrsState,
+        after: FsrsState,
     },
 }
 
@@ -267,5 +341,17 @@ pub enum Effect {
     },
     PersistVaultMutation {
         mutation: VaultMutation,
+    },
+    ExtractBeliefs {
+        session_id: SessionId,
+        turn: TurnNumber,
+        subskill_id: SubskillId,
+        scratchpad: String,
+        answer: String,
+        misconceptions: Vec<String>,
+    },
+    AuthorArtifact {
+        subskill_id: SubskillId,
+        difficulty: DifficultyBias,
     },
 }

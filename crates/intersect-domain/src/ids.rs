@@ -128,6 +128,7 @@ define_slug_id!(SubskillId);
 define_slug_id!(SessionId);
 define_slug_id!(BeliefId);
 define_slug_id!(SourceId);
+define_slug_id!(CaptureId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[serde(transparent)]

@@ -290,6 +290,8 @@ impl SessionRuntime {
                         let sub = self.vault.load_subskill(subskill_id)?;
                         self.index.upsert_subskill(&sub)?;
                     }
+                    // Placeholder until the CLI slice (S6) re-indexes after FSRS updates.
+                    VaultMutation::ApplyFsrsUpdate { .. } => {}
                     VaultMutation::WriteSessionDebrief { session_id, .. } => {
                         let path = self.vault.session_debrief_path(session_id);
                         if let Ok(content) = fs::read_to_string(&path) {
@@ -314,6 +316,8 @@ impl SessionRuntime {
 
             match effect {
                 Effect::UpdateUiSurface { .. } | Effect::PersistVaultMutation { .. } => {}
+                // Placeholders until the CLI slice (S6) wires the extractor and author agents.
+                Effect::ExtractBeliefs { .. } | Effect::AuthorArtifact { .. } => {}
                 Effect::GenerateCurriculum {
                     topic_id,
                     topic_prompt,

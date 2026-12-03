@@ -802,6 +802,8 @@ impl VaultStore {
                 self.write_session_debrief(session_id, debrief)?;
                 Ok(None)
             }
+            // Placeholder until the memory slice (S2) applies FSRS updates to the vault.
+            VaultMutation::ApplyFsrsUpdate { .. } => Ok(None),
         }
     }
 

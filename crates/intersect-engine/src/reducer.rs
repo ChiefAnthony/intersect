@@ -294,6 +294,7 @@ pub fn reduce(
                 reveal_threshold: reveal_threshold.clamp(2, 3),
                 initial_prompt: topic_prompt.clone(),
                 ambiguous_intent,
+                scheduler: Default::default(),
                 view: view.clone(),
             });
 
@@ -836,6 +837,26 @@ fn reduce_active(
             view.header.paused = false;
             eb.push(DomainEvent::SessionResumed { view: view.clone() });
             effects.push(Effect::UpdateUiSurface { view });
+        }
+
+        // Placeholders until the deep-study pacer reducer (slice S4) lands.
+        EngineInput::Command(Command::StartNextBlock) => {
+            return Err(EngineError::InvalidPhaseForCommand {
+                command: "start_next_block",
+                phase: state.phase,
+            });
+        }
+        EngineInput::Command(Command::EndBlock) => {
+            return Err(EngineError::InvalidPhaseForCommand {
+                command: "end_block",
+                phase: state.phase,
+            });
+        }
+        EngineInput::Runtime(RuntimeEvent::ArtifactAuthored { .. }) => {
+            return Err(EngineError::InvalidPhaseForCommand {
+                command: "artifact_authored",
+                phase: state.phase,
+            });
         }
     }
 
