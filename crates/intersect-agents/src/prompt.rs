@@ -157,6 +157,7 @@ Return ONLY raw JSON with no surrounding commentary, matching this exact schema:
     }
   ]
 }
+The topic_id field must equal the given TOPIC_ID exactly. \
 Every id must be unique lowercase ascii [a-z0-9-] with no consecutive hyphens. \
 Every prerequisite must reference an id in the same list with no cycles, and weights must be in 0.0..=1.0."
         .to_owned();
