@@ -10,7 +10,7 @@ use intersect_domain::{
     SubskillId, TopicId, TrackPhase, TurnMode, TurnNumber, WorkspaceHeader,
 };
 use intersect_engine::SessionState;
-use intersect_memory::{SqliteIndex, VaultError, VaultStore};
+use intersect_memory::{ConflictKind, SqliteIndex, VaultError, VaultStore};
 use tempfile::TempDir;
 
 fn fixed_time() -> chrono::DateTime<Utc> {
@@ -342,8 +342,13 @@ fn two_sessions_sharing_subskill_detect_conflict_without_undoing_newer_promotion
 
     let report = vault.reconcile_all_sessions().unwrap();
     assert_eq!(report.conflicts.len(), 1);
-    assert_eq!(report.conflicts[0].expected_before, MasteryLevel::GUIDED);
-    assert_eq!(report.conflicts[0].actual_level, MasteryLevel::INDEPENDENT);
+    assert_eq!(
+        report.conflicts[0].kind,
+        ConflictKind::Mastery {
+            expected_before: MasteryLevel::GUIDED,
+            actual_level: MasteryLevel::INDEPENDENT,
+        }
+    );
 
     // Session B's Level 4 promotion must remain untouched.
     sub = vault.load_subskill(&sub_id).unwrap();
