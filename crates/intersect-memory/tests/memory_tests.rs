@@ -585,6 +585,61 @@ fn conflicting_event_is_consumed_so_stale_promotion_never_resurrects() {
     );
 }
 
+#[test]
+fn index_reflects_mastery_healed_by_reconcile_at_open() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open_without_reconcile(tmp.path()).unwrap();
+
+    let sub_id = SubskillId::new("shared-skill").unwrap();
+    let sub = Subskill {
+        id: sub_id.clone(),
+        title: "Shared Skill".into(),
+        topics: vec![TopicId::new("topic-a").unwrap()],
+        mastery_level: MasteryLevel::GUIDED,
+        target_level: MasteryLevel::INDEPENDENT,
+        prerequisites: vec![],
+        prerequisite_weights: BTreeMap::new(),
+        fsrs: FsrsState::default(),
+        evidence_at_current_level: Vec::new(),
+        last_applied_events: BTreeMap::new(),
+        notes_markdown: String::new(),
+    };
+    vault.save_subskill(&sub).unwrap();
+    let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(idx.subskill_mastery(&sub_id).unwrap(), Some(2));
+    drop(idx);
+
+    // Events were fsynced (level 2 -> 3) but the process died before Markdown was written.
+    let sid = SessionId::new("sess-crash").unwrap();
+    let lock = vault.acquire_session_lock(&sid).unwrap();
+    vault
+        .append_events(
+            &lock,
+            &[EventEnvelope {
+                schema_version: EVENT_SCHEMA_VERSION,
+                seq: EventSeq::new(1),
+                at: fixed_time(),
+                event: DomainEvent::MasteryUpdated {
+                    subskill_id: sub_id.clone(),
+                    before_level: MasteryLevel::GUIDED,
+                    after_level: MasteryLevel::DEVELOPING,
+                    evidence_added: None,
+                    evidence_cleared: true,
+                },
+            }],
+        )
+        .unwrap();
+    drop(lock);
+
+    let reopened = VaultStore::open(tmp.path()).unwrap();
+    assert_eq!(
+        reopened.load_subskill(&sub_id).unwrap().mastery_level,
+        MasteryLevel::DEVELOPING
+    );
+    let idx = SqliteIndex::open_or_rebuild(&reopened).unwrap();
+    assert_eq!(idx.subskill_mastery(&sub_id).unwrap(), Some(3));
+}
+
 fn difficulty_env(seq: u64) -> EventEnvelope {
     EventEnvelope {
         schema_version: EVENT_SCHEMA_VERSION,
