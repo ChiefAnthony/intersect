@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fs4::fs_std::FileExt;
 use intersect_domain::{
@@ -188,20 +190,32 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
 #[derive(Debug, Clone)]
 pub struct VaultStore {
     root: PathBuf,
+    /// Set when reconcile at open changed vault state the SQLite index has not seen.
+    index_stale: Arc<AtomicBool>,
 }
 
 impl VaultStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
-        let store = Self { root: root.into() };
-        store.ensure_layout()?;
-        store.reconcile_all_sessions()?;
+        let store = Self::open_without_reconcile(root)?;
+        let report = store.reconcile_all_sessions()?;
+        if report.reapplied > 0 || !report.conflicts.is_empty() {
+            store.index_stale.store(true, Ordering::SeqCst);
+        }
         Ok(store)
     }
 
     pub fn open_without_reconcile(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
-        let store = Self { root: root.into() };
+        let store = Self {
+            root: root.into(),
+            index_stale: Arc::new(AtomicBool::new(false)),
+        };
         store.ensure_layout()?;
         Ok(store)
+    }
+
+    /// Returns whether reconcile at open changed vault state, clearing the flag.
+    pub fn take_index_stale(&self) -> bool {
+        self.index_stale.swap(false, Ordering::SeqCst)
     }
 
     pub fn root(&self) -> &Path {
