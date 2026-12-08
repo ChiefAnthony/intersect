@@ -14,13 +14,14 @@
 - `launcher.rs` — Pure endpoint resolution, daemon command construction, capped backoff (`250ms` doubling to `5s`), and auto-spawn with an injected `DaemonSystem` so tests never launch a real binary or sleep.
 - `lib.rs` — Exports all modules and unit tests covering `CodeSpan` line-coalescing, `view_seq` draft rules, correlation, typed errors, reconnect refusal, empty-draft validation, debrief dispatch splits, `FlawSpotter` M2 line-prefix stripping, and shortcut routing/guards.
 - `theme.rs` — Dark-first study desk palette (`Kit::neutral(true)`), mastery `0..=5` OKLCH color ladder, FSRS retrievability freshness color bands, typography helpers, and layout constants.
-- `app.rs` — `UiAppState`, `LauncherState`/`LauncherRow`, `SurfaceDraft` (backed by `rune::TextEdit` for all text fields), `coalesce_line_spans`, `apply_transport_event`, `dispatch_command`, `submit_active_surface`, `run_sandbox_tests`, `AppSpec::setup` (installs `rune::Waker`), `AppSpec::poll` (drains transport events + ticks optional countdown timer), and 12 named `AppSpec::scenes`.
+- `app.rs` — `UiAppState`, `LauncherState`/`LauncherRow`, `SurfaceDraft` (backed by `rune::TextEdit` for all text fields), `coalesce_line_spans`, `apply_transport_event`, `dispatch_command`, `submit_active_surface`, `run_sandbox_tests`, `AppSpec::setup` (installs `rune::Waker`), `AppSpec::poll` (drains transport events + ticks optional countdown timer), and 21 named `AppSpec::scenes`.
 - `shortcuts.rs` — One `PRIMARY_ACTIONS` table drives `Cmd+Enter` / `Cmd+Shift+Enter` routing, the status-bar hint, and the cheat sheet. Other chords (`Cmd+M`, `Cmd+]`/`Cmd+[`, `Cmd+Shift+T`, `Cmd+Shift+P`, `Cmd+L`, `Cmd+/`) stay beside it. Guards cover pause, placement review, hint lock, and phases that do not take study shortcuts.
 - `transport/`:
   - `mod.rs` — `WorkspaceTransport` trait (dispatch, list, start/resume/review, attach, detach), `TransportEvent` (views, status, typed list/bound/detached results), `ConnectionStatus` (including reconnect attempts), `ResponseError`, `TransportError`.
   - `fixture.rs` — Deterministic in-process fixture driver covering all 7 `SemanticSurface` variants, Placement Review, Paused state, and live command transitions.
-  - `daemon_rpc.rs` — JSON-RPC 2.0 + NDJSON client over a Unix socket or a spawned child daemon's pipes, built on the frozen `intersect-protocol` types. Sends `hello` first, reconnects with capped backoff, re-runs `hello` + `attach_session` for the last bound session, and wakes Rune on inbound frames.
+  - `daemon_rpc.rs` — JSON-RPC 2.0 + NDJSON client over a Unix socket or a spawned child daemon's pipes, built on the frozen `intersect-protocol` types. Sends `hello` first, reconnects with capped backoff, re-runs `hello` + `attach_session` for the last bound session, resumes when `attach_session` returns `NotFound`, re-attaches on `SessionHeld`, hydrates a resumed view with `inspect_workspace`, and wakes Rune on inbound frames.
 - `tests/stub_daemon.rs` — Scripted Unix-socket stub speaking `intersect-protocol` types. It serves `hello`, `attach_session` (with a same-`view_seq` snapshot), and `dispatch_command`, and can be stopped and restarted at the same path to test reconnect end to end.
+- `tests/live_daemon.rs` — Ignored-by-default live test against the real `intersect daemon --mock`, run by `scripts/check-all.sh` with `INTERSECT_BIN` set.
 - `components/`:
   - `header.rs` — Persistent `WorkspaceHeader` bar (topic, phase, stage, stealth-safe `visible_focus` rendered verbatim, difficulty controls, Skill Map toggle, Pause button).
   - `confidence.rs` — Shared `0..=100%` `rune_kit::Slider` with calibration readout.
@@ -79,9 +80,10 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 ```
 
 ## Verification Results
-- `cargo test`: **49 unit passed; 4 stub-daemon integration passed; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello tests, the `UiAppState` correlation/busy/error/draft tests, the primary-action-table row tests, the transition/draft tests, the skill-map scale test, and the live kill/restart reconnect tests.
+- `cargo test`: **52 unit passed; 4 stub-daemon integration passed; 1 live daemon integration ignored; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello/reconnect-fallback tests, the `UiAppState` correlation/busy/error/draft tests, the primary-action-table row tests, the transition/draft tests, the skill-map scale test, and the stub kill/restart reconnect tests.
+- `cargo test -- --ignored` with `INTERSECT_BIN` set: **1 live end-to-end passed** against the real `intersect daemon --mock`. See "Live daemon verification" below.
 - `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
-- `scripts/check-all.sh` runs fmt, clippy, and tests for the root workspace and then for `apps/intersect-ui-rune`.
+- `scripts/check-all.sh` runs fmt, clippy, and tests for the root workspace, builds the root `intersect` binary, then runs fmt, clippy, tests, and the ignored live test for `apps/intersect-ui-rune`. It exports `INTERSECT_BIN`; the live test fails rather than skipping when the variable is unset.
 - `--list-scenes`: confirmed all 21 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `skill_map_large`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`, `intent_guard`, `shortcut_help`, `mapping_busy`, `evaluating`, `quick_exit_debrief`, `stale_view_note`, `reconnecting`, `launcher`, `launcher_empty`, `launcher_connecting`, `launcher_nothing_due`).
 - Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 21 scenes with no collapsed viewports. Every zero-height tree node is an anonymous group (flex spacer or text-input internals), the same pattern as the earlier scenes. The populated, empty, connecting, and nothing-due desks fit without scrolling.
 - Fixture headers mirror the reducer: the Raft scenes (`intent_guard`, `mapping_busy`, `skill_map_large`, `evaluating`) carry topic `raft-consensus`; the Rust scenes carry `rust-ownership`. `IntentGuard`, `CurriculumMapping`, `PlacementReview`, and `FinalAssessment` keep `FrontierClimb` because the reducer keeps the initial stage there; only the completed-track debrief uses `Debrief`.
@@ -120,7 +122,7 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
   - The vault is `--vault`, then `INTERSECT_VAULT`, then `~/.intersect/vault`.
 - When nothing answers on the socket, the transport spawns `intersect daemon --vault <vault> --socket <path>` detached (binary from `INTERSECT_BIN` or `PATH`), reaps it in a background thread, and waits up to 5 s for the socket to open. The explicit `--socket` keeps the spawned daemon on the same path whether it came from a flag, the environment, or the vault default.
 - `--stdio` now pipes a child daemon instead of using the app's own stdin/stdout. The child is killed when the connection loop ends.
-- Reconnect retries with `250ms`, `500ms`, `1s`, `2s`, `4s`, then `5s` forever (pure `backoff_delay`). Each attempt sends `hello`, then `attach_session` for the last successfully bound session id, and consumes the attach snapshot. The 1b draft rule keeps the draft because re-attach reuses the same `view_seq`.
+- Reconnect retries with `250ms`, `500ms`, `1s`, `2s`, `4s`, then `5s` forever (pure `backoff_delay`). Each attempt sends `hello`, then `attach_session` for the last successfully bound session id, and consumes the attach snapshot. The 1b draft rule keeps the draft because re-attach reuses the same `view_seq`. If the daemon restarted and no longer holds the session, `attach_session` returns `NotFound`; the transport falls back to `resume_session` and then `inspect_workspace` to hydrate. If another client reopened the session first (`SessionHeld` or `already open`), it falls back to attach. The handshake retries are bounded and spaced so two clients can reopen one session concurrently.
 - The transport refuses `dispatch` unless its status is `Connected`, and `UiAppState` refuses earlier with "Waiting for the daemon connection — your draft is kept." so a disconnected client never queues commands per keypress.
 - The status bar shows `Connecting…`, `Daemon Connected`, `Reconnecting (attempt N, Xms)…`, or `Disconnected (<reason>)` without taking focus. A disconnect reason is also kept in the error slot until the next successful connection.
 
@@ -184,7 +186,90 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - `JustTellMe` is gated to `DeepStudySession` + `FrontierClimb`, and Skill Map / difficulty controls are disabled in `TrackPhase::Review`.
 - The live `intersect-daemon` RPC hookup uses the frozen `intersect-protocol` types, and the client now discovers, spawns, and reconnects to the daemon.
 
-## Remaining M3 Daemon Hookup Items
-- Live CLI sync verification (`intersect ui dispatch` updating the open Rune window in real time) lands with the end-to-end daemon test in commit 4.
-- The launcher keys, `Cmd+M`, `Cmd+]`/`Cmd+[`, `Cmd+Shift+P`, and `Cmd+Shift+T` are scripted as `UiAppState` + key-event tests rather than Rune `--script` JSON; the cheat-sheet scene is `shortcut_help`.
-- The real daemon binary is not built in this worktree yet; the launcher and reconnect paths are verified against `tests/stub_daemon.rs`, and commit 4 swaps in the real `intersect daemon --mock`.
+## Live daemon verification (commit 4)
+`apps/intersect-ui-rune/tests/live_daemon.rs` spawns `intersect daemon --mock` on a temp vault and a temp socket, then drives `DaemonRpcTransport` + `UiAppState` with no window:
+
+1. A fresh vault's `start_review(false)` returns `NothingDue`; the desk stays put with "Nothing is due for review." and no session is bound.
+2. The launcher starts an ambiguous track, so `IntentGuard` renders; `confirm_intent(true)` enters `CurriculumMapping`, which is bracketed by `session_status { busy: true }` then `false`.
+3. The test answers diagnostic turns with low-confidence `idk` answers, confirms placement, answers one study block (including FlawSpotter lines when they appear), and stops at the block debrief.
+4. While in deep study it runs `intersect --daemon-socket <s> --vault <v> --mock --json ui dispatch <payload> --session <id>` for `show_progress` and `return_to_study`, and asserts the live client's projected surface switches.
+5. A second `DaemonRpcTransport` attaches to the same session. A pause from the second client updates both, and both report the same `view_seq`. While the first client has a real in-flight request, replaying the second client's real broadcast does not clear the first client's `pending_request`.
+6. The daemon is killed mid-session, restarted on the same vault and socket, and the client reconnects. `attach_session` returns `NotFound`; the transport resumes the session from its event log, falls back to attach if another client reopened it first, and hydrates with `inspect_workspace`. `EndBlock` then pauses the debrief, proving the connection is bound.
+7. The client returns to the desk and reopens the paused row. The launcher attaches to the open session and sends `ResumeSession`; the session reopens unpaused.
+
+The stub-daemon tests stay in `tests/stub_daemon.rs` for fast fault injection. The live test is `#[ignore]` only so plain `cargo test` stays offline; `scripts/check-all.sh` builds the root binary, exports `INTERSECT_BIN`, and runs it with `--ignored`. It fails, not skips, when `INTERSECT_BIN` is unset.
+
+## Launching a live session
+
+Build the daemon/CLI once from the repo root:
+
+```sh
+cargo build -p intersect-cli --bin intersect
+```
+
+**Zero flags (the normal path).** From `apps/intersect-ui-rune`:
+
+```sh
+INTERSECT_BIN=/path/to/intersect-h2/target/debug/intersect cargo run
+```
+
+The app resolves the vault from `--vault`, then `INTERSECT_VAULT`, then `~/.intersect/vault`; resolves that vault's default socket; and if nothing answers, spawns `intersect daemon --vault <vault> --socket <path>` detached. If `intersect` is already on `PATH`, `INTERSECT_BIN` is optional.
+
+**Attach to a daemon you started:**
+
+```sh
+intersect daemon --vault /tmp/intersect-demo --socket /tmp/intersect-demo.sock
+# in another terminal, from apps/intersect-ui-rune:
+INTERSECT_BIN=/path/to/intersect-h2/target/debug/intersect \
+  cargo run -- --vault /tmp/intersect-demo --daemon-socket /tmp/intersect-demo.sock
+```
+
+Drop `--mock` on the daemon to use the configured provider. `--daemon-socket` / `INTERSECT_SOCKET` takes precedence over the vault-derived path.
+
+**Stdio child daemon:**
+
+```sh
+INTERSECT_BIN=/path/to/intersect-h2/target/debug/intersect \
+  cargo run -- --stdio --vault /tmp/intersect-demo
+```
+
+**Fixture mode (offline visual iteration only):**
+
+```sh
+cargo run -- --fixture prompt_reason
+```
+
+**External dispatch into the open app:**
+
+```sh
+printf '{"type":"show_progress"}' > /tmp/payload.json
+intersect --daemon-socket /tmp/intersect-demo.sock --vault /tmp/intersect-demo \
+  ui dispatch /tmp/payload.json --session <session-id>
+```
+
+`intersect ui inspect --session <id>` prints the authoritative view and metadata. The Rune window receives the same `view_updated` broadcast and switches surfaces.
+
+**Headless scene:**
+
+```sh
+cargo run -- --fixture prompt_reason --scene prompt_reason --size 1280x800 \
+  --theme dark --settle --snap /tmp/prompt.png --tree /tmp/prompt.tree.json
+```
+
+## Settled UI decisions
+- **Primary actions.** The table in "Primary actions, intent guard, and cheat sheet (commit 3)" is the source of truth. The status-bar hint and cheat sheet are generated from it.
+- **Draft rule.** `header_only` and same-`view_seq` updates keep the draft; a new surface reseeds it and keeps non-empty displaced text as the "unsent answer" note. `StaleView` keeps the draft as that note.
+- **Calm connection text.** Only `ConnectionStatus::label()` is rendered. Raw socket/path/OS detail goes to stderr and `detail()`.
+- **Completed work returns to the desk.** A completed track's debrief and a completed review both `detach_session` back to the study desk, because `ReturnToStudy` only re-emits the debrief at completion. Completed tracks hide Pause and difficulty because the engine rejects them.
+- **Attach first.** Any launcher row attaches to a session the daemon still holds; a paused row then resumes it. `NotFound` falls back to `resume_session`, the only call that reopens a session after a daemon restart.
+- **Reconnect.** Re-hello, re-attach, resume on `NotFound`, attach on `SessionHeld`/`already open`, then `inspect_workspace` to hydrate. The handshake retries are bounded so two clients can reopen one session concurrently.
+
+## Open product question
+The intent guard's quick path ("Skip the mastery track") still produces no answer. `ConfirmIntent { mastery_track: false }` ends the session with a track-completed debrief and no tutor effect. If the quick path should answer the question, that requires an engine/tutor effect, not UI work. The UI card describes the actual outcome so it does not promise an answer.
+
+## Headless scenes from live state
+Rune's `--scene` hook replaces the app state with the named fixture before capture, and `--settle` only settles layout plus an optional `App::settle_ready` predicate. This app does not define a daemon-aware `settle_ready`, so a headless capture cannot wait for a live socket, mapping cascade, or a resumed session. The 21 fixture scenes remain the visual evidence; the live end-to-end test is the data-path evidence. Rendering live state would need a new daemon-aware capture mode, not a fixture scene.
+
+## Remaining M3 follow-ups
+- The launcher keys, `Cmd+M`, `Cmd+]`/`Cmd+[`, `Cmd+Shift+P`, `Cmd+Shift+T`, and the primary-action rows are scripted as `UiAppState` + key-event tests rather than Rune `--script` JSON; `shortcut_help` renders the generated table.
+- Live belief updates between turns remain a seam; the daemon does not re-project on belief writes.

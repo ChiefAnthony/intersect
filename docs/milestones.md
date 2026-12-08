@@ -13,7 +13,7 @@ Use this checklist to resume work cleanly in a new session. Read [roadmap.md](ro
    ```sh
    cargo run -p intersect-cli -- --vault /tmp/intersect-smoke start "Binary search invariants"
    ```
-3. Pick up at **Milestone 3** below. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M2 plan and its settled decisions live in [m2-plan.md](m2-plan.md).
+3. Pick up at **Milestone 5** below. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M2 plan and its settled decisions live in [m2-plan.md](m2-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
 
 ---
 
@@ -65,13 +65,17 @@ Not yet proven, carried forward:
 
 ---
 
-## Milestone 4: Native Rune desktop client
+## Milestone 4: Native Rune desktop client (DONE)
 
-- [ ] `apps/intersect-ui-rune` pinned to a specific `anomalyco/rune` (`dev` branch) `rev` with required workspace `[patch.crates-io]` entries.
-- [ ] Pure `fn view(state, cx)` mirroring `ActiveWorkspaceView` with zero pedagogical logic.
-- [ ] Render `PromptAndReasonSurface` (separate scratchpad, final answer, 0 to 100% confidence slider), `FlawSpotterSurface`, `TeachBackSurface`, `SkillMapSurface` (DAG mastery 0 to 5, FSRS freshness, frontier badge, belief highlights, focus override), and `SessionDebriefSurface`.
-- [ ] Global keyboard shortcuts for submit, `show_progress`, `harder`/`easier`, `just_tell_me`, and sandbox run.
-- [ ] Verification: full deep-study session runs natively in Rune, verified via Rune headless PNG/element-tree checks; external `intersect ui dispatch` switches surfaces live.
+The client is `apps/intersect-ui-rune`, a **standalone Cargo workspace** with its own `[workspace]` table. The Rune pins and `[patch.crates-io]` entries live in `apps/intersect-ui-rune/Cargo.toml`, not at the repo root. The root `cargo test --workspace` never builds it; `scripts/check-all.sh` checks both workspaces.
+
+- [x] `apps/intersect-ui-rune` pinned to `anomalyco/rune` `rev = db60aabee07a81cf388500394b7ba930c1611ea2`, with `#![forbid(unsafe_code)]` and dependencies only on `intersect-domain` and `intersect-protocol`.
+- [x] Pure `fn view(state, cx)` projection of `ActiveWorkspaceView` with zero pedagogical, scheduling, or vault-write logic. Branching only on `header.phase` / `header.stage` / surface kind to choose affordances is projection.
+- [x] Render all 7 surfaces: `PromptAndReasonSurface` (separate scratchpad, final answer, 0 to 100% confidence slider), `FlawSpotterSurface`, `TeachBackSurface`, `SkillMapSurface` (DAG mastery 0 to 5, FSRS freshness, frontier and proposed-focus badges, projected misconceptions, focus override), `SessionDebriefSurface`, `SandboxExerciseSurface`, and `ExcerptInterrogationSurface`. Also Placement Review, Paused, Intent Guard, and the mapping/evaluating/reconnecting transitions.
+- [x] Global keyboard shortcuts for submit, `show_progress`, `harder`/`easier`, `just_tell_me`, sandbox run, pause, and study desk. One `PRIMARY_ACTIONS` table drives `Cmd+Enter` / `Cmd+Shift+Enter`, the status hint, and the generated cheat sheet.
+- [x] Study-desk launcher driven by `list_sessions`, `list_captures`, and `list_topics`: attach/resume a session, start a mastery track, start a Quick/Full review, and start from a capture. Nothing-due and not-attached stay calm.
+- [x] Daemon transport over the frozen `intersect-protocol`: `hello`, request correlation, typed errors, `session_status { busy }`, the `view_seq` draft rule, endpoint resolution, detached auto-spawn, `--stdio` child daemon, and capped-backoff reconnect with re-hello/re-attach plus a resume fallback when a restarted daemon no longer holds the session.
+- [x] Verification: 21 headless scenes at 1280x800 dark with `--snap` / `--tree`; 52 UI unit tests; 4 scripted stub-daemon integration tests; and one live end-to-end test against the real `intersect daemon --mock` that drives launcher -> intent -> mapping -> diagnostic -> placement -> a study block -> the block debrief, opens a second client, runs an external `intersect ui dispatch`, and kills/restarts the daemon to prove reconnect and session reopen. `scripts/check-all.sh` fails if `INTERSECT_BIN` is unset instead of skipping.
 
 ---
 
