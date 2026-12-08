@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use intersect_domain::{Command, SessionId};
 use intersect_protocol::{
     AttachSessionParams, DetachSessionParams, DetachSessionResult, DispatchCommandParams,
-    HelloParams, HelloResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, ListParams, PROTOCOL_VERSION, RequestId, ResumeSessionParams, RpcError,
-    SessionAccepted, SessionStatusParams, StartReviewParams, StartTrackParams, ViewUpdatedParams,
-    methods,
+    HelloParams, HelloResult, InspectWorkspaceParams, InspectWorkspaceResult, JSONRPC_VERSION,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListParams, PROTOCOL_VERSION, RequestId,
+    ResumeSessionParams, RpcError, SessionAccepted, SessionStatusParams, StartReviewParams,
+    StartTrackParams, ViewUpdatedParams, methods,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -39,6 +39,8 @@ struct IoState {
     next_id: AtomicU64,
     pending: Mutex<HashMap<RequestId, PendingKind>>,
     last_session: Mutex<Option<SessionId>>,
+    /// Bounds the attach/resume ping-pong when several clients reopen one session at once.
+    reconnect_attempts: Mutex<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,8 @@ enum PendingKind {
     Detach,
     ReconnectAttach,
     ReconnectResume,
+    ReconnectAttachRetry,
+    ReconnectInspect,
 }
 
 impl IoState {
@@ -62,6 +66,21 @@ impl IoState {
             next_id: AtomicU64::new(HELLO_REQUEST_ID + 1),
             pending: Mutex::new(HashMap::new()),
             last_session: Mutex::new(None),
+            reconnect_attempts: Mutex::new(0),
+        }
+    }
+
+    fn reconnect_retry(&self) -> bool {
+        let Ok(mut attempts) = self.reconnect_attempts.lock() else {
+            return false;
+        };
+        *attempts += 1;
+        *attempts <= 40
+    }
+
+    fn reset_reconnect_attempts(&self) {
+        if let Ok(mut attempts) = self.reconnect_attempts.lock() {
+            *attempts = 0;
         }
     }
 }
@@ -390,23 +409,53 @@ fn transport_event(frame: WireFrame, io: &IoState) -> (Option<TransportEvent>, O
 }
 
 fn reconnect_resume_line(io: &IoState) -> Option<String> {
+    reconnect_session_line(io, PendingKind::ReconnectResume, methods::RESUME_SESSION)
+}
+
+fn reconnect_attach_line(io: &IoState) -> Option<String> {
+    reconnect_session_line(
+        io,
+        PendingKind::ReconnectAttachRetry,
+        methods::ATTACH_SESSION,
+    )
+}
+
+/// `resume_session` binds without sending a snapshot, so hydrate explicitly. The snapshot
+/// carries the same `view_seq`, which lets the draft rule keep the learner's draft.
+fn reconnect_inspect_line(io: &IoState, session_id: SessionId) -> Option<String> {
+    let id = RequestId::Number(io.next_id.fetch_add(1, Ordering::Relaxed));
+    io.pending
+        .lock()
+        .ok()?
+        .insert(id.clone(), PendingKind::ReconnectInspect);
+    request_line(
+        id,
+        methods::INSPECT_WORKSPACE,
+        InspectWorkspaceParams {
+            session_id: Some(session_id),
+        },
+    )
+}
+
+fn reconnect_session_line(io: &IoState, kind: PendingKind, method: &str) -> Option<String> {
     let session_id = io
         .last_session
         .lock()
         .ok()
         .and_then(|session| session.clone())?;
     let id = RequestId::Number(io.next_id.fetch_add(1, Ordering::Relaxed));
-    io.pending
-        .lock()
-        .ok()?
-        .insert(id.clone(), PendingKind::ReconnectResume);
-    request_line(
-        id,
-        methods::RESUME_SESSION,
-        ResumeSessionParams {
-            session_id: Some(session_id),
-        },
-    )
+    io.pending.lock().ok()?.insert(id.clone(), kind);
+    if method == methods::RESUME_SESSION {
+        request_line(
+            id,
+            method,
+            ResumeSessionParams {
+                session_id: Some(session_id),
+            },
+        )
+    } else {
+        request_line(id, method, AttachSessionParams { session_id })
+    }
 }
 
 fn response_event(
@@ -441,13 +490,43 @@ fn response_event(
             ),
             PendingKind::ReconnectAttach => {
                 if matches!(&error, ResponseError::Typed(RpcError::NotFound { .. }))
+                    && io.reconnect_retry()
                     && let Some(line) = reconnect_resume_line(io)
                 {
                     return (None, Some(line));
                 }
                 (Some(reconnect_error("re-attach", &error)), None)
             }
-            PendingKind::ReconnectResume => (Some(reconnect_error("reopen", &error)), None),
+            PendingKind::ReconnectResume => {
+                // Another client may have reopened the session first. The daemon reports
+                // either `Internal { "already open" }` or `SessionHeld`; attaching now
+                // succeeds because this daemon already holds the session.
+                let reopened_elsewhere =
+                    matches!(&error, ResponseError::Typed(RpcError::SessionHeld { .. }))
+                        || matches!(
+                            &error,
+                            ResponseError::Typed(RpcError::Internal { message })
+                                if message.contains("already open")
+                        );
+                if reopened_elsewhere
+                    && io.reconnect_retry()
+                    && let Some(line) = reconnect_attach_line(io)
+                {
+                    return (None, Some(line));
+                }
+                (Some(reconnect_error("reopen", &error)), None)
+            }
+            PendingKind::ReconnectAttachRetry => {
+                // The other client may still be installing the session. Resume again; its
+                // eventual `SessionHeld` sends us back to attach.
+                if matches!(&error, ResponseError::Typed(RpcError::NotFound { .. }))
+                    && io.reconnect_retry()
+                    && let Some(line) = reconnect_resume_line(io)
+                {
+                    return (None, Some(line));
+                }
+                (Some(reconnect_error("re-attach", &error)), None)
+            }
             _ => (Some(TransportEvent::RequestFailed(error)), None),
         };
     }
@@ -463,13 +542,50 @@ fn response_event(
 
     match kind {
         PendingKind::Dispatch => (Some(TransportEvent::Response { id, error: None }), None),
-        PendingKind::ReconnectAttach | PendingKind::ReconnectResume => {
-            if let Ok(accepted) = serde_json::from_value::<SessionAccepted>(result)
-                && let Ok(mut slot) = io.last_session.lock()
-            {
-                *slot = Some(accepted.session_id);
+        PendingKind::ReconnectAttach
+        | PendingKind::ReconnectResume
+        | PendingKind::ReconnectAttachRetry => {
+            match serde_json::from_value::<SessionAccepted>(result) {
+                Ok(accepted) => {
+                    io.reset_reconnect_attempts();
+                    if let Ok(mut slot) = io.last_session.lock() {
+                        *slot = Some(accepted.session_id.clone());
+                    }
+                    let followup = if matches!(
+                        kind,
+                        PendingKind::ReconnectResume | PendingKind::ReconnectAttachRetry
+                    ) {
+                        reconnect_inspect_line(io, accepted.session_id.clone())
+                    } else {
+                        None
+                    };
+                    (Some(TransportEvent::SessionBound(accepted)), followup)
+                }
+                Err(error) => (
+                    Some(TransportEvent::Error(format!(
+                        "invalid session result: {error}"
+                    ))),
+                    None,
+                ),
             }
-            (None, None)
+        }
+        PendingKind::ReconnectInspect => {
+            match serde_json::from_value::<InspectWorkspaceResult>(result) {
+                Ok(inspected) => (
+                    Some(TransportEvent::ViewUpdated {
+                        view: inspected.view,
+                        is_header_only: false,
+                        view_seq: inspected.view_seq,
+                    }),
+                    None,
+                ),
+                Err(error) => (
+                    Some(TransportEvent::Error(format!(
+                        "invalid workspace snapshot: {error}"
+                    ))),
+                    None,
+                ),
+            }
         }
         PendingKind::Attach
         | PendingKind::StartTrack
@@ -574,6 +690,7 @@ fn parse_ndjson_line(line: &str, io: &IoState) -> (Option<TransportEvent>, Optio
 }
 
 fn handshake_lines(io: &IoState) -> Vec<String> {
+    io.reset_reconnect_attempts();
     let mut lines = Vec::with_capacity(2);
     if let Ok(mut line) = serde_json::to_string(&hello_request()) {
         line.push('\n');
@@ -833,6 +950,9 @@ where
                     Ok(Some(line)) => {
                         let (event, followup) = parse_ndjson_line(&line, io);
                         if let Some(followup) = followup {
+                            // Give a concurrent client's reopen time to install the session
+                            // before this client retries the attach/resume handshake.
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                             if let Err(error) = writer.write_all(followup.as_bytes()).await {
                                 return ConnectionEnd::Lost(error.to_string());
                             }
