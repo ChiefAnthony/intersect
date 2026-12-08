@@ -56,10 +56,9 @@ pub fn status_bar(state: &UiAppState, k: &Kit) -> El {
     let shortcut_hint = if state.shows_launcher() {
         "Enter Open · Up/Down Move · Cmd+/ Shortcuts".to_owned()
     } else {
-        let primary = crate::shortcuts::primary_action_row(state)
-            .map(|row| row.primary.short_label())
-            .unwrap_or("Submit");
-        let mut hint = format!("Cmd+Enter {primary}");
+        let mut hint = crate::shortcuts::primary_action_row(state)
+            .map(|row| format!("Cmd+Enter {}", row.primary.short_label()))
+            .unwrap_or_else(|| "Preparing…".to_owned());
         if state.can_toggle_skill_map() {
             hint.push_str(" · Cmd+M Skill Map");
         }

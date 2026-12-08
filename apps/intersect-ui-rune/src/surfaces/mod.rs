@@ -7,6 +7,7 @@ pub mod prompt_reason;
 pub mod sandbox_exercise;
 pub mod skill_map;
 pub mod teach_back;
+pub mod transition;
 
 use intersect_domain::{SemanticSurface, TrackPhase};
 use rune::{Cx, El};
@@ -26,6 +27,14 @@ pub fn view_surface(s: &UiAppState, k: &Kit, cx: &mut Cx<UiAppState>) -> El {
         } = &view.surface
     {
         return intent_guard::view_intent_guard(s, k, cx, prompt_markdown);
+    }
+
+    if view.header.phase == TrackPhase::CurriculumMapping
+        && let SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown, ..
+        } = &view.surface
+    {
+        return transition::view_mapping(s, k, cx, prompt_markdown);
     }
 
     match &view.surface {

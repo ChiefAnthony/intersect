@@ -653,6 +653,24 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 hint_locked: true,
             },
         },
+        "mapping_busy" => FixtureTransport::mapping_view(),
+        "evaluating" => ActiveWorkspaceView {
+            header: base_header(
+                TrackPhase::FinalAssessment,
+                SessionStage::FrontierClimb,
+                Some("raft-consensus-mechanics"),
+                TurnMode::Normal,
+            ),
+            surface: SemanticSurface::PromptAndReasonSurface {
+                prompt_markdown: "### Final Assessment\n\nExplain when a Raft leader may commit an entry from a previous term, and why that rule is safe.".to_owned(),
+                scaffold_card: None,
+                explanation_card: None,
+                timer_seconds: None,
+                hint_locked: true,
+            },
+        },
+        "stale_view_note" => fixture_for_scene("teach_back"),
+        "reconnecting" => fixture_for_scene("prompt_reason"),
         _ => ActiveWorkspaceView {
             header: base_header(
                 TrackPhase::DeepStudySession,

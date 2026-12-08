@@ -1230,4 +1230,92 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn busy_reconnect_and_stale_states_keep_the_draft() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "keep through busy");
+        state.dispatch_command(Command::PauseSession);
+        state.apply_transport_event(TransportEvent::Response {
+            id: pending_id(&state),
+            error: Some(ResponseError::Typed(RpcError::Busy)),
+        });
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Tutor is still thinking…")
+        );
+        assert_eq!(draft_final_answer(&state), "keep through busy");
+
+        state.apply_transport_event(TransportEvent::SessionStatus {
+            busy: true,
+            view_seq: 2,
+        });
+        assert!(state.session_busy);
+        assert_eq!(draft_final_answer(&state), "keep through busy");
+
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Reconnecting {
+                attempt: 3,
+                delay_ms: 2000,
+            },
+        ));
+        assert_eq!(draft_final_answer(&state), "keep through busy");
+        assert!(state.last_error.is_none());
+        assert!(state.connection.label().contains("retrying in 2 s"));
+    }
+
+    #[test]
+    fn mapping_takes_no_primary_action() {
+        let (mut state, recorder) = state_with_view("mapping_busy");
+        state.session_busy = true;
+        assert!(crate::shortcuts::primary_action_row(&state).is_none());
+        let mut tx = Tx::default();
+        assert!(!handle_key_event(
+            &mut state,
+            &cmd_event(Key::Enter, false),
+            &mut tx
+        ));
+        assert!(recorder.dispatched().is_empty());
+    }
+
+    #[test]
+    fn scene_stale_view_note_keeps_the_prior_answer_as_a_note() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        state.scene_stale_view_note();
+        assert!(matches!(
+            state.active_view.as_ref().map(|view| &view.surface),
+            Some(SemanticSurface::TeachBackSurface { .. })
+        ));
+        assert!(
+            state
+                .unsent_answer
+                .as_ref()
+                .map(|note| note.text.as_str())
+                .unwrap_or_default()
+                .contains("My unsent answer")
+        );
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("view moved on")
+        );
+    }
+
+    #[test]
+    fn scene_evaluating_keeps_a_real_draft_while_busy() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        state.scene_evaluating();
+        assert!(state.session_busy);
+        assert_eq!(
+            state.active_view.as_ref().map(|view| view.header.phase),
+            Some(TrackPhase::FinalAssessment)
+        );
+        assert_eq!(
+            crate::components::evaluating_label(TrackPhase::FinalAssessment),
+            Some("Scoring your final assessment…")
+        );
+        assert!(!draft_final_answer(&state).is_empty());
+    }
 }

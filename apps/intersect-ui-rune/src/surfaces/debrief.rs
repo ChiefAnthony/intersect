@@ -13,7 +13,7 @@ pub fn view_debrief(
     debrief: &DebriefSummary,
     track_completed: bool,
 ) -> El {
-    let disabled = s.awaiting_response() || s.is_paused();
+    let disabled = s.input_disabled();
     let mode = s
         .active_view
         .as_ref()

@@ -18,7 +18,7 @@ pub fn view_prompt_reason(
     _timer_seconds: Option<u32>,
     hint_locked: bool,
 ) -> El {
-    let disabled = s.awaiting_response() || s.is_paused();
+    let disabled = s.input_disabled();
     let SurfaceDraft::PromptAndReason {
         scratchpad,
         final_answer,

@@ -149,6 +149,10 @@ pub fn action_context(state: &UiAppState) -> Option<ActionContext> {
     if view.header.phase == TrackPhase::IntentGuard {
         return Some(ActionContext::IntentGuard);
     }
+    if view.header.phase == TrackPhase::CurriculumMapping {
+        // The mapping screen takes no learner input.
+        return None;
+    }
     match &view.surface {
         SemanticSurface::SkillMapSurface {
             placement_review, ..

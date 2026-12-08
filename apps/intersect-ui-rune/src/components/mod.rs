@@ -3,9 +3,9 @@ pub mod header;
 pub mod markdown_view;
 pub mod status_bar;
 
-use intersect_domain::Command;
+use intersect_domain::{Command, TrackPhase};
 use rune::{El, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
 
 use crate::app::{ProtocolMismatchInfo, UiAppState, UnsentAnswer};
 use crate::shortcuts;
@@ -272,5 +272,73 @@ pub fn unsent_answer_note(note: &UnsentAnswer, k: &Kit) -> El {
                 .on_press(|s: &mut UiAppState| s.dismiss_unsent_answer())
                 .build(k)
                 .key("btn-dismiss-unsent"),
+        )
+}
+
+/// Specific calm feedback for phases where the daemon is evaluating an answer.
+pub fn evaluating_label(phase: TrackPhase) -> Option<&'static str> {
+    match phase {
+        TrackPhase::Diagnostic => Some("Evaluating your diagnostic answer…"),
+        TrackPhase::FinalAssessment => Some("Scoring your final assessment…"),
+        _ => None,
+    }
+}
+
+/// Busy strip shown above a surface while the daemon evaluates an answer.
+pub fn evaluating_strip(label: &str, k: &Kit) -> El {
+    row()
+        .key("evaluating-strip")
+        .role("status")
+        .label(label)
+        .w_full()
+        .px(20.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .fill(theme::elevated_bg())
+        .border(1.0, theme::accent_color())
+        .child(
+            Spinner::new()
+                .size(14.0)
+                .color(theme::accent_color())
+                .build(k),
+        )
+        .child(
+            text(label)
+                .font(theme::body_style(k))
+                .color(theme::accent_color()),
+        )
+        .child(rune::spacer())
+        .child(
+            text("Your draft is kept.")
+                .font(theme::caption_style(k))
+                .color(theme::text_secondary()),
+        )
+}
+
+/// Calm connection strip shown above an open session while the daemon is not ready.
+pub fn connection_strip(status: &crate::transport::ConnectionStatus, k: &Kit) -> El {
+    let label = status.label();
+    row()
+        .key("connection-strip")
+        .role("status")
+        .label(label.clone())
+        .w_full()
+        .px(20.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .fill(theme::elevated_bg())
+        .border(1.0, theme::warning_color())
+        .child(
+            text(label)
+                .font(theme::body_style(k))
+                .color(theme::warning_color()),
+        )
+        .child(rune::spacer())
+        .child(
+            text("Your draft is kept.")
+                .font(theme::caption_style(k))
+                .color(theme::text_secondary()),
         )
 }
