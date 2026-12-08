@@ -38,7 +38,8 @@ pub fn view_prompt_reason(
 
     let mut content = col()
         .key("prompt-reason-content")
-        .w(theme::layout::MAX_SURFACE_WIDTH)
+        .w_full()
+        .max_w(theme::layout::MAX_SURFACE_WIDTH)
         .self_center()
         .gap(theme::layout::SECTION_GAP);
 

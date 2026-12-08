@@ -29,7 +29,8 @@ pub fn view_teach_back(
 
     let mut content = col()
         .key("teach-back-content")
-        .w(theme::layout::MAX_SURFACE_WIDTH)
+        .w_full()
+        .max_w(theme::layout::MAX_SURFACE_WIDTH)
         .self_center()
         .gap(theme::layout::SECTION_GAP);
 

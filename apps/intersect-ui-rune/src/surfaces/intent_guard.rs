@@ -71,7 +71,8 @@ pub fn view_intent_guard(
 
     let mut content = col()
         .key("intent-guard-content")
-        .w(theme::layout::MAX_SURFACE_WIDTH)
+        .w_full()
+        .max_w(theme::layout::MAX_SURFACE_WIDTH)
         .self_center()
         .gap(theme::layout::SECTION_GAP);
 

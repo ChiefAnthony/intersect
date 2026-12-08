@@ -43,7 +43,8 @@ pub fn view_flaw_spotter(
 
     let mut content = col()
         .key("flaw-spotter-content")
-        .w(theme::layout::MAX_SURFACE_WIDTH)
+        .w_full()
+        .max_w(theme::layout::MAX_SURFACE_WIDTH)
         .self_center()
         .gap(theme::layout::SECTION_GAP);
 

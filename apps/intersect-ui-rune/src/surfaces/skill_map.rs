@@ -248,7 +248,8 @@ pub fn view_skill_map(
 
     let mut content = col()
         .key("skill-map-content")
-        .w(theme::layout::MAX_SURFACE_WIDTH)
+        .w_full()
+        .max_w(theme::layout::MAX_SURFACE_WIDTH)
         .self_center()
         .gap(theme::layout::SECTION_GAP);
 

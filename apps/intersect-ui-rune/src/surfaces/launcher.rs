@@ -153,7 +153,7 @@ fn session_card(s: &UiAppState, k: &Kit, index: usize, ready: bool) -> El {
                 .child(
                     text(format!(
                         "Last activity {}",
-                        summary.last_activity_at.format("%Y-%m-%d %H:%M UTC")
+                        summary.last_activity_at.format("%Y-%m-%d")
                     ))
                     .font(theme::caption_style(k))
                     .color(theme::text_muted()),
@@ -256,7 +256,7 @@ fn capture_card(s: &UiAppState, k: &Kit, index: usize, ready: bool) -> El {
                 .child(
                     text(format!(
                         "Captured {}",
-                        capture.captured_at.format("%Y-%m-%d %H:%M UTC")
+                        capture.captured_at.format("%Y-%m-%d")
                     ))
                     .font(theme::caption_style(k))
                     .color(theme::text_muted()),
@@ -273,8 +273,9 @@ fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
     let form_focused = s.launcher.focus == form_row;
     let (form_border, form_color) = focused_border(form_focused);
 
-    let mut level_buttons = row().w_full().gap(6.0).center_y();
-    level_buttons = level_buttons.child(
+    let mut level_buttons = col().key("launcher-levels").w_full().gap(6.0);
+    let mut level_row = row().w_full().gap(6.0).center_y();
+    level_row = level_row.child(
         Button::new("Default")
             .variant(if s.launcher.target_level.is_none() {
                 ButtonVariant::Submit
@@ -289,7 +290,7 @@ fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
         let Some(mastery) = MasteryLevel::new(level).ok() else {
             continue;
         };
-        level_buttons = level_buttons.child(
+        level_row = level_row.child(
             Button::new(mastery.label())
                 .variant(if s.launcher.target_level == Some(mastery) {
                     ButtonVariant::Submit
@@ -302,7 +303,12 @@ fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
                 })
                 .build(k),
         );
+        if level == 2 {
+            level_buttons = level_buttons.child(level_row);
+            level_row = row().w_full().gap(6.0).center_y();
+        }
     }
+    level_buttons = level_buttons.child(level_row);
 
     let mut topic_chips = row().w_full().gap(6.0).center_y();
     if !s.launcher.topics.is_empty() {
@@ -364,7 +370,6 @@ fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
                 .child(
                     Switch::new(s.launcher.ambiguous)
                         .label("Ambiguous intent")
-                        .description("Ask one disambiguation question before mapping.")
                         .on_toggle(|state: &mut UiAppState| state.toggle_launcher_ambiguous())
                         .build(k)
                         .key("launcher-ambiguous"),
@@ -380,6 +385,13 @@ fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
                         .key("btn-launcher-start-track"),
                 ),
         )
+        .child(
+            text("Ask one disambiguation question before mapping.")
+                .w_full()
+                .wrap()
+                .font(theme::caption_style(k))
+                .color(theme::text_muted()),
+        )
 }
 
 /// The keyboard-first study desk shown whenever no session is bound.
@@ -388,7 +400,8 @@ pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut Cx<UiAppState>) -> El {
 
     let mut content = col()
         .key("launcher-content")
-        .w(theme::layout::MAX_SURFACE_WIDTH)
+        .w_full()
+        .max_w(theme::layout::MAX_SURFACE_WIDTH)
         .self_center()
         .gap(14.0)
         .child(
