@@ -10,7 +10,7 @@ use intersect_protocol::{RequestId, RpcError, SessionSummary, StartTrackParams, 
 use rune::{AppSpec, Cx, El, TextEdit, Tx, col};
 
 use crate::components;
-use crate::shortcuts;
+use crate::shortcuts::{self, PrimaryCommand};
 use crate::surfaces;
 use crate::theme;
 use crate::transport::fixture::{
@@ -472,18 +472,15 @@ impl UiAppState {
     }
 
     pub fn can_toggle_skill_map(&self) -> bool {
-        self.active_view.as_ref().is_some_and(|v| {
-            !matches!(
-                v.header.phase,
-                TrackPhase::PlacementReview | TrackPhase::Review
-            )
-        })
+        self.active_view
+            .as_ref()
+            .is_some_and(|v| v.header.phase == TrackPhase::DeepStudySession)
     }
 
     pub fn can_adjust_difficulty(&self) -> bool {
         self.active_view
             .as_ref()
-            .is_some_and(|v| v.header.phase != TrackPhase::Review)
+            .is_some_and(|v| v.header.phase == TrackPhase::DeepStudySession)
     }
 
     /// Apply an inbound transport event. Preserves `draft` on header-only updates and on
@@ -730,8 +727,100 @@ impl UiAppState {
         self.dispatch_command(Command::SubmitAnswer { submission });
     }
 
-    /// Syntactic-only validation and submission for the active surface.
+    /// Submit through the active table row. Buttons on answer surfaces call this.
     pub fn submit_active_surface(&mut self) {
+        self.run_primary_action();
+    }
+
+    /// Run the active table row's `Cmd+Enter` action.
+    pub fn run_primary_action(&mut self) {
+        let Some(row) = shortcuts::primary_action_row(self) else {
+            return;
+        };
+        self.apply_primary_command(row.primary);
+    }
+
+    /// Run the active table row's `Cmd+Shift+Enter` action.
+    pub fn run_secondary_action(&mut self) {
+        let Some((command, _)) = shortcuts::primary_action_row(self).and_then(|row| row.secondary)
+        else {
+            return;
+        };
+        self.apply_primary_command(command);
+    }
+
+    /// Execute one primary-action table command. A paused session or an in-flight request
+    /// never starts another one, matching the shortcut router's guards.
+    pub fn apply_primary_command(&mut self, command: PrimaryCommand) {
+        match command {
+            PrimaryCommand::ActivateLauncherRow => self.activate_launcher_row(),
+            PrimaryCommand::ReturnToLauncher => self.return_to_launcher(),
+            _ => {
+                if self.is_paused() || self.awaiting_response() {
+                    return;
+                }
+                match command {
+                    PrimaryCommand::ConfirmIntent { mastery_track } => {
+                        self.confirm_intent(mastery_track)
+                    }
+                    PrimaryCommand::SubmitAnswer => self.submit_answer(false),
+                    PrimaryCommand::SubmitFinal => self.submit_answer(true),
+                    PrimaryCommand::RunTests => self.run_sandbox_tests(),
+                    PrimaryCommand::ConfirmPlacement => self.confirm_placement(),
+                    PrimaryCommand::ReturnToStudy => self.dispatch_command(Command::ReturnToStudy),
+                    PrimaryCommand::StartNextBlock => {
+                        self.dispatch_command(Command::StartNextBlock)
+                    }
+                    PrimaryCommand::EndBlock => self.dispatch_command(Command::EndBlock),
+                    PrimaryCommand::ActivateLauncherRow | PrimaryCommand::ReturnToLauncher => {
+                        unreachable!("handled before the guard")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Confirm the intent guard's two outcomes. Never sends `SubmitAnswer`.
+    pub fn confirm_intent(&mut self, mastery_track: bool) {
+        let in_intent_guard = self
+            .active_view
+            .as_ref()
+            .is_some_and(|view| view.header.phase == TrackPhase::IntentGuard);
+        if !in_intent_guard
+            || self.is_paused()
+            || self.awaiting_response()
+            || !self.dispatch_enabled()
+        {
+            return;
+        }
+        self.dispatch_command(Command::ConfirmIntent { mastery_track });
+    }
+
+    /// Confirm the placement focus. An override is sent only when the learner selected a
+    /// different subskill than the daemon proposed.
+    pub fn confirm_placement(&mut self) {
+        if self.is_paused() || self.awaiting_response() || !self.dispatch_enabled() {
+            return;
+        }
+        let Some(view) = &self.active_view else {
+            return;
+        };
+        let SemanticSurface::SkillMapSurface { proposed_focus, .. } = &view.surface else {
+            return;
+        };
+        let proposed_focus = proposed_focus.clone();
+        let selected = match &self.draft {
+            SurfaceDraft::SkillMap { selected_subskill } => selected_subskill.clone(),
+            _ => None,
+        };
+        let override_focus =
+            selected.filter(|selection| Some(selection) != proposed_focus.as_ref());
+        self.dispatch_command(Command::ConfirmPlacement { override_focus });
+    }
+
+    /// Submit the active answer surface. The primary-action table decides which surface is
+    /// active; this method only builds the submission and runs the syntactic validation.
+    fn submit_answer(&mut self, submit_final_for_sandbox: bool) {
         if self.is_paused() || self.awaiting_response() || !self.dispatch_enabled() {
             return;
         }
@@ -827,7 +916,7 @@ impl UiAppState {
                     .expect("clamped confidence_pct is always <= 100");
                 let submission = UserSubmission::SandboxExercise {
                     submitted_artifact: artifact_draft.text.clone(),
-                    submit_final: true,
+                    submit_final: submit_final_for_sandbox,
                     confidence_pct: confidence,
                 };
                 self.dispatch_command(Command::SubmitAnswer { submission });
@@ -854,36 +943,6 @@ impl UiAppState {
                 };
                 self.dispatch_command(Command::SubmitAnswer { submission });
             }
-            (
-                SemanticSurface::SkillMapSurface {
-                    placement_review, ..
-                },
-                SurfaceDraft::SkillMap { selected_subskill },
-            ) => {
-                if *placement_review {
-                    self.dispatch_command(Command::ConfirmPlacement {
-                        override_focus: selected_subskill.clone(),
-                    });
-                } else if let Some(subskill_id) = selected_subskill.clone() {
-                    self.dispatch_command(Command::OverrideFocus { subskill_id });
-                } else {
-                    self.dispatch_command(Command::ReturnToStudy);
-                }
-            }
-            (
-                SemanticSurface::SessionDebriefSurface {
-                    track_completed, ..
-                },
-                SurfaceDraft::SessionDebrief,
-            ) => match debrief_mode(view.header.phase, view.header.stage, *track_completed) {
-                DebriefMode::TrackCompleted => {
-                    self.dispatch_command(Command::ReturnToStudy);
-                }
-                DebriefMode::BlockDebrief => {
-                    self.dispatch_command(Command::StartNextBlock);
-                }
-                DebriefMode::ReviewCompleted => {}
-            },
             _ => {}
         }
     }
@@ -1063,7 +1122,7 @@ pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
         shell = shell.child(components::pause_overlay(&k));
     }
     if state.show_shortcut_help {
-        shell = shell.child(components::shortcut_help_overlay(&k));
+        shell = shell.child(components::shortcut_help_overlay(state, &k));
     }
     shell
 }
@@ -1083,6 +1142,11 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                 s.set_scene("excerpt_interrogation")
             }),
             ("paused", |s| s.set_scene("paused")),
+            ("intent_guard", |s| s.set_scene("intent_guard")),
+            ("shortcut_help", |s| {
+                s.set_scene("prompt_reason");
+                s.show_shortcut_help = true;
+            }),
             ("launcher", |s| s.set_scene("launcher")),
             ("launcher_empty", |s| s.set_scene("launcher_empty")),
             ("launcher_connecting", |s| {

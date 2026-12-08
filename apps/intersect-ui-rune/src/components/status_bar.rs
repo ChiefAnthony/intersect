@@ -54,9 +54,19 @@ pub fn status_bar(state: &UiAppState, k: &Kit) -> El {
     }
 
     let shortcut_hint = if state.shows_launcher() {
-        "Enter Open · Up/Down Move · Cmd+/ Shortcuts"
+        "Enter Open · Up/Down Move · Cmd+/ Shortcuts".to_owned()
     } else {
-        "Cmd+Enter Submit · Cmd+M Skill Map · Cmd+[ / ] Difficulty"
+        let primary = crate::shortcuts::primary_action_row(state)
+            .map(|row| row.primary.short_label())
+            .unwrap_or("Submit");
+        let mut hint = format!("Cmd+Enter {primary}");
+        if state.can_toggle_skill_map() {
+            hint.push_str(" · Cmd+M Skill Map");
+        }
+        if state.can_adjust_difficulty() {
+            hint.push_str(" · Cmd+[ / ] Difficulty");
+        }
+        hint
     };
     bar.child(spacer())
         .child(

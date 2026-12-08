@@ -19,18 +19,21 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use intersect_domain::{
-        CodeSpan, Command, DifficultyBias, DifficultyDirection, FlawSpotterArtifact, MasteryLevel,
-        SchedulerConfig, SemanticSurface, SessionId, SessionStage, TrackPhase,
-        validate_flaw_artifact,
+        CodeSpan, Command, ConfidencePct, DifficultyBias, DifficultyDirection, FlawSpotterArtifact,
+        MasteryLevel, SchedulerConfig, SemanticSurface, SessionId, SessionStage, TrackPhase,
+        UserSubmission, validate_flaw_artifact,
     };
     use intersect_protocol::{
         ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, RpcError,
         SessionAccepted, StartTrackParams,
     };
-    use rune::{Key, KeyEvent, Mods, TextEdit};
+    use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 
     use crate::app::{ProtocolMismatchInfo, SurfaceDraft, UiAppState, coalesce_line_spans};
-    use crate::shortcuts::{ShortcutAction, route_key_event};
+    use crate::shortcuts::{
+        ActionContext, PRIMARY_ACTIONS, PrimaryCommand, ShortcutAction, handle_key_event,
+        route_key_event,
+    };
     use crate::surfaces::flaw_spotter::strip_line_number_prefix;
     use crate::transport::fixture::{FixtureTransport, fixture_for_scene, launcher_fixture};
     use crate::transport::{
@@ -224,6 +227,103 @@ mod tests {
         }
     }
 
+    fn state_for_context(context: ActionContext) -> (UiAppState, Arc<RecordingTransport>) {
+        let (state, recorder) = match context {
+            ActionContext::Launcher => launcher_state(),
+            ActionContext::IntentGuard => state_with_view("intent_guard"),
+            ActionContext::Answering => {
+                let (mut state, recorder) = state_with_view("prompt_reason");
+                write_prompt_draft(&mut state, "table answer");
+                (state, recorder)
+            }
+            ActionContext::SandboxExercise => state_with_view("sandbox_exercise"),
+            ActionContext::PlacementReview => state_with_view("placement_review"),
+            ActionContext::SkillMap => state_with_view("skill_map"),
+            ActionContext::BlockDebrief => debrief_state(TrackPhase::DeepStudySession, false),
+            ActionContext::TrackDebrief => debrief_state(TrackPhase::Completed, true),
+            ActionContext::CompletedReview => debrief_state(TrackPhase::Completed, false),
+        };
+        let _ = recorder.take_requests();
+        (state, recorder)
+    }
+
+    fn assert_table_outcome(
+        context: ActionContext,
+        command: PrimaryCommand,
+        recorder: &Arc<RecordingTransport>,
+    ) {
+        let expected_submission = |submit_final: bool| {
+            let SemanticSurface::SandboxExerciseSurface {
+                starter_artifact, ..
+            } = &fixture_for_scene("sandbox_exercise").surface
+            else {
+                panic!("sandbox fixture lost its surface");
+            };
+            Command::SubmitAnswer {
+                submission: UserSubmission::SandboxExercise {
+                    submitted_artifact: starter_artifact.clone(),
+                    submit_final,
+                    confidence_pct: ConfidencePct::new(50).expect("valid confidence"),
+                },
+            }
+        };
+        match command {
+            PrimaryCommand::ActivateLauncherRow => {
+                assert_eq!(
+                    recorder.take_requests(),
+                    vec![RecordedRequest::Attach(
+                        SessionId::new("sess-00000001").expect("valid session id")
+                    )],
+                    "{context:?} should open the focused row"
+                );
+                assert!(recorder.dispatched().is_empty());
+            }
+            PrimaryCommand::ReturnToLauncher => {
+                assert_eq!(
+                    recorder.take_requests(),
+                    vec![RecordedRequest::Detach],
+                    "{context:?} should return to the desk"
+                );
+                assert!(recorder.dispatched().is_empty());
+            }
+            PrimaryCommand::ConfirmIntent { mastery_track } => assert_eq!(
+                recorder.dispatched(),
+                vec![Command::ConfirmIntent { mastery_track }]
+            ),
+            PrimaryCommand::SubmitAnswer => assert_eq!(
+                recorder.dispatched(),
+                vec![Command::SubmitAnswer {
+                    submission: UserSubmission::PromptAndReason {
+                        reasoning_scratchpad: String::new(),
+                        final_answer: "table answer".to_owned(),
+                        confidence_pct: ConfidencePct::new(50).expect("valid confidence"),
+                    },
+                }]
+            ),
+            PrimaryCommand::SubmitFinal => {
+                assert_eq!(recorder.dispatched(), vec![expected_submission(true)])
+            }
+            PrimaryCommand::RunTests => {
+                assert_eq!(recorder.dispatched(), vec![expected_submission(false)])
+            }
+            PrimaryCommand::ConfirmPlacement => assert_eq!(
+                recorder.dispatched(),
+                vec![Command::ConfirmPlacement {
+                    override_focus: None
+                }]
+            ),
+            PrimaryCommand::ReturnToStudy => {
+                assert_eq!(recorder.dispatched(), vec![Command::ReturnToStudy])
+            }
+            PrimaryCommand::StartNextBlock => {
+                assert_eq!(recorder.dispatched(), vec![Command::StartNextBlock])
+            }
+            PrimaryCommand::EndBlock => {
+                assert_eq!(recorder.dispatched(), vec![Command::EndBlock])
+            }
+        }
+    }
+
     #[test]
     fn coalesce_line_spans_merges_contiguous_ranges() {
         let lines = BTreeSet::from([2, 3, 4, 7, 9, 10]);
@@ -343,8 +443,13 @@ mod tests {
         );
 
         let (mut review_done, review_transport) = debrief_state(TrackPhase::Completed, false);
+        let _ = review_transport.take_requests();
         review_done.submit_active_surface();
         assert!(review_transport.dispatched().is_empty());
+        assert_eq!(
+            review_transport.take_requests(),
+            vec![RecordedRequest::Detach]
+        );
     }
 
     #[test]
@@ -447,7 +552,7 @@ mod tests {
         // Normal PromptAndReason shortcuts.
         assert_eq!(
             route_key_event(&state, &cmd_event(Key::Enter, false)),
-            Some(ShortcutAction::Submit)
+            Some(ShortcutAction::Primary)
         );
         assert_eq!(
             route_key_event(&state, &cmd_event(Key::Command('m'), false)),
@@ -499,7 +604,7 @@ mod tests {
         state.set_scene("sandbox_exercise");
         assert_eq!(
             route_key_event(&state, &cmd_event(Key::Enter, true)),
-            Some(ShortcutAction::RunSandboxTests)
+            Some(ShortcutAction::Secondary)
         );
 
         // hint_locked blocks JustTellMe.
@@ -980,7 +1085,7 @@ mod tests {
         );
         assert_eq!(
             route_key_event(&state, &cmd_event(Key::Enter, false)),
-            Some(ShortcutAction::LauncherActivate)
+            Some(ShortcutAction::Primary)
         );
         assert_eq!(
             route_key_event(
@@ -990,7 +1095,7 @@ mod tests {
                     mods: Mods::default(),
                 }
             ),
-            Some(ShortcutAction::LauncherActivate)
+            Some(ShortcutAction::Primary)
         );
     }
 
@@ -1017,5 +1122,112 @@ mod tests {
 
         state.return_to_launcher();
         assert!(recorder.take_requests().contains(&RecordedRequest::Detach));
+    }
+
+    #[test]
+    fn primary_action_table_dispatches_every_row() {
+        for row in PRIMARY_ACTIONS {
+            let (mut state, recorder) = state_for_context(row.context);
+            let mut tx = Tx::default();
+            assert!(
+                handle_key_event(&mut state, &cmd_event(Key::Enter, false), &mut tx),
+                "{}: Cmd+Enter should be handled",
+                row.label
+            );
+            assert_table_outcome(row.context, row.primary, &recorder);
+
+            let (mut state, recorder) = state_for_context(row.context);
+            let mut tx = Tx::default();
+            let handled = handle_key_event(&mut state, &cmd_event(Key::Enter, true), &mut tx);
+            match row.secondary {
+                Some((command, _)) => {
+                    assert!(handled, "{}: Cmd+Shift+Enter should be handled", row.label);
+                    assert_table_outcome(row.context, command, &recorder);
+                }
+                None => {
+                    assert!(!handled, "{}: no secondary action", row.label);
+                    assert!(recorder.dispatched().is_empty());
+                    assert!(recorder.take_requests().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn intent_guard_submit_confirms_the_intent_instead_of_answering() {
+        let (mut state, recorder) = state_with_view("intent_guard");
+        state.submit_active_surface();
+        assert_eq!(
+            recorder.dispatched(),
+            vec![Command::ConfirmIntent {
+                mastery_track: true
+            }]
+        );
+
+        let (mut state, recorder) = state_with_view("intent_guard");
+        state.run_secondary_action();
+        assert_eq!(
+            recorder.dispatched(),
+            vec![Command::ConfirmIntent {
+                mastery_track: false
+            }]
+        );
+
+        // The study shortcuts that write to a track are not offered during the intent guard.
+        let (state, _) = state_with_view("intent_guard");
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command('m'), false)),
+            None
+        );
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command(']'), false)),
+            None
+        );
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command('t'), true)),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_shortcuts_dispatch_exact_commands() {
+        let cases = [
+            (cmd_event(Key::Command('m'), false), Command::ShowProgress),
+            (
+                cmd_event(Key::Command(']'), false),
+                Command::SetDifficulty {
+                    direction: DifficultyDirection::Harder,
+                },
+            ),
+            (
+                cmd_event(Key::Command('['), false),
+                Command::SetDifficulty {
+                    direction: DifficultyDirection::Easier,
+                },
+            ),
+            (cmd_event(Key::Command('p'), true), Command::PauseSession),
+            (cmd_event(Key::Command('t'), true), Command::JustTellMe),
+        ];
+        for (event, expected) in cases {
+            let (mut state, recorder) = state_with_view("prompt_reason");
+            let mut tx = Tx::default();
+            assert!(handle_key_event(&mut state, &event, &mut tx));
+            assert_eq!(recorder.dispatched(), vec![expected]);
+        }
+    }
+
+    #[test]
+    fn cheat_sheet_rows_are_generated_from_the_primary_action_table() {
+        let rows: Vec<_> = crate::shortcuts::cheat_sheet_rows().collect();
+        assert_eq!(rows.len(), PRIMARY_ACTIONS.len());
+        for (row, table) in rows.iter().zip(PRIMARY_ACTIONS) {
+            assert_eq!(row.label, table.label);
+            assert_eq!(row.primary.0, "Cmd + Enter");
+            assert_eq!(row.primary.1, table.primary_description);
+            assert_eq!(
+                row.secondary.map(|(chord, _)| chord),
+                table.secondary.map(|_| "Cmd + Shift + Enter")
+            );
+        }
     }
 }
