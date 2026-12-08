@@ -90,12 +90,8 @@ fn main() {
 
     let transport: Arc<dyn WorkspaceTransport> = match resolve_endpoint(&flags, &env) {
         ResolvedEndpoint::Fixture { scene } => Arc::new(FixtureTransport::new(&scene)),
-        ResolvedEndpoint::Socket {
-            path,
-            vault,
-            auto_spawn,
-        } => {
-            let command = auto_spawn.then(|| DaemonCommand::socket(daemon_binary(&env), &vault));
+        ResolvedEndpoint::Socket { path, vault } => {
+            let command = Some(DaemonCommand::socket(daemon_binary(&env), &vault, &path));
             Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
                 path,
                 command,
