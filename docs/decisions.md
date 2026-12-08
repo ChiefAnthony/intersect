@@ -4,7 +4,7 @@ This document records the settled design decisions that refine [prd.md](prd.md) 
 
 ## Naming and workspace
 
-- Workspace crates use `intersect-*` (`intersect-domain`, `intersect-engine`, `intersect-memory`, `intersect-agents`, `intersect-exec`, `intersect-daemon`, `intersect-cli`, `intersect-ui-rune`).
+- Workspace crates use `intersect-*` (`intersect-domain`, `intersect-engine`, `intersect-memory`, `intersect-agents`, `intersect-protocol`, `intersect-exec`, `intersect-daemon`, `intersect-cli`); the Rune desktop client lives in `apps/intersect-ui-rune`.
 - The CLI binary is `intersect`, the default vault path is `~/.intersect/vault` (overridable via `--vault` or `INTERSECT_VAULT`), and the derived SQLite index is `.intersect-index.sqlite`.
 - The Cargo workspace uses Rust edition 2024 from M1 so `anomalyco/rune` integrates in M4 without an edition migration.
 
@@ -62,3 +62,9 @@ These were settled before implementation. [m2-plan.md](m2-plan.md) section 7 has
 - `header_only` is computed in exactly one place in the session actor: `prev.surface == next.surface && prev.header != next.header`. Equal views send nothing; the flag is never derived from method or event names.
 - One daemon per vault holds `<vault>/.intersect-daemon.lock` and the vault-level `fs4` lock. Shared services start once: the belief worker and watcher. Every session actor borrows the one `BeliefWorker` (single-writer rule from the M2 plan), and opens its own SQLite connection.
 - Session actors own their `SessionState` / `ReviewSessionState` and `SessionLock`. Lifecycle methods return once the session is bound; the effect cascade continues in the actor, bracketed by `session_status { busy }` notifications and view snapshots on the per-session broadcast channel.
+- **Snapshots, not patches.** Notifications carry the full `ActiveWorkspaceView`; this replaces the `StatePatch` / `UiSurfaceChanged` split named in the M3 plan. `view_updated` params keep `view` and `header_only` at the top level, plus `session_id` and `view_seq`.
+- **Transports.** Unix Domain Socket (macOS/Linux), `--stdio`, and an in-memory duplex pair sit behind one `Transport` trait. Windows Named Pipes are deferred behind the same trait until a Windows test environment exists; M3 ships the Unix transports.
+- **Wire freeze.** `crates/intersect-protocol` is the single source of wire types (protocol version 1, JSON-RPC 2.0 framing, typed errors, socket path). It depends only on `intersect-domain` and serde. After the freeze, protocol changes are additive and recorded under "Changes since freeze" in `docs/daemon-protocol.md`. The `intersect daemon` CLI contract for Handoff 2 is recorded there; no message shape changed after the freeze.
+- **Daemon lifecycle.** `intersect daemon` owns the vault-level lock and shared services; the canonical `intersect` CLI auto-spawns a detached daemon (bounded connect + `hello` readiness), and an idle Unix-socket daemon exits after a configurable grace, draining `BeliefWorker` and stopping `VaultWatcher`. `--stdio` serves one connection and shuts down on stdin EOF.
+- **Embedded coexistence.** `intersect --embedded` runs the same daemon core over duplex without taking `<vault>/.intersect-daemon.lock`, so it can coexist with a live daemon. It still takes per-session `fs4` locks and returns `SessionHeld { socket_path }` (from the daemon lock file) when a session is held. It skips vault reconciliation while a live daemon holds the lock, so it cannot truncate a log the daemon is appending.
+- No settled M3 rule was changed during implementation. The recorded additions are the snapshots-over-patches replacement, the Named Pipe deferral, the embedded lock/reconcile behavior, and the frozen wire contract.
