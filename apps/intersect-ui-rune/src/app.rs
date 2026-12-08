@@ -231,6 +231,12 @@ impl UiAppState {
 
     /// Replace the active view directly with a named fixture scene (for Rune `--scene`).
     pub fn set_scene(&mut self, name: &str) {
+        self.connection = ConnectionStatus::Fixture;
+        self.session_busy = false;
+        self.last_error = None;
+        self.validation_error = None;
+        self.unsent_answer = None;
+        self.show_shortcut_help = false;
         if let Some(fixture) = launcher_fixture(name) {
             self.active_view = None;
             self.last_view_seq = None;
@@ -557,16 +563,18 @@ impl UiAppState {
             }
             TransportEvent::ConnectionChanged(status) => {
                 match &status {
-                    ConnectionStatus::Disconnected { reason } => {
+                    ConnectionStatus::Disconnected { .. } => {
                         self.pending_request = None;
                         self.session_busy = false;
                         self.launcher.binding = false;
-                        self.last_error = Some(reason.clone());
+                        // The connection indicator carries the calm status; the raw reason is logged.
+                        self.last_error = None;
                     }
                     ConnectionStatus::Reconnecting { .. } => {
                         self.pending_request = None;
                         self.session_busy = false;
                         self.launcher.binding = false;
+                        self.last_error = None;
                     }
                     ConnectionStatus::Connected => self.last_error = None,
                     ConnectionStatus::Connecting | ConnectionStatus::Fixture => {}
@@ -1077,6 +1085,10 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("paused", |s| s.set_scene("paused")),
             ("launcher", |s| s.set_scene("launcher")),
             ("launcher_empty", |s| s.set_scene("launcher_empty")),
+            ("launcher_connecting", |s| {
+                s.set_scene("launcher_connecting");
+                s.connection = ConnectionStatus::Connecting;
+            }),
             ("launcher_nothing_due", |s| {
                 s.set_scene("launcher_nothing_due")
             }),

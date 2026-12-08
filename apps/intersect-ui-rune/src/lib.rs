@@ -728,7 +728,8 @@ mod tests {
             delay_ms: 500,
         };
         assert!(reconnecting.label().contains("attempt 2"));
-        assert!(reconnecting.label().contains("500ms"));
+        assert!(reconnecting.label().contains("500 ms"));
+        assert!(reconnecting.label().contains("Daemon not reachable"));
 
         let (mut state, recorder) = state_with_view("prompt_reason");
         state.apply_transport_event(TransportEvent::ConnectionChanged(reconnecting));
@@ -746,15 +747,19 @@ mod tests {
 
         state.apply_transport_event(TransportEvent::ConnectionChanged(
             ConnectionStatus::Disconnected {
-                reason: "daemon closed the socket".to_owned(),
+                reason:
+                    "/Users/learner/.intersect/run/abc.sock: No such file or directory (os error 2)"
+                        .to_owned(),
             },
         ));
+        assert!(state.last_error.is_none());
+        assert_eq!(state.connection.label(), "Study daemon not reachable");
         assert!(
             state
-                .last_error
-                .as_deref()
+                .connection
+                .detail()
                 .unwrap_or_default()
-                .contains("daemon closed the socket")
+                .contains(".sock")
         );
 
         state.apply_transport_event(TransportEvent::ConnectionChanged(
@@ -763,6 +768,37 @@ mod tests {
         assert!(state.last_error.is_none());
         state.dispatch_command(Command::PauseSession);
         assert_eq!(recorder.dispatched(), vec![Command::PauseSession]);
+    }
+
+    #[test]
+    fn connection_labels_stay_calm_and_never_show_a_socket_path() {
+        let cases = [
+            ConnectionStatus::Connecting,
+            ConnectionStatus::Connected,
+            ConnectionStatus::Reconnecting {
+                attempt: 3,
+                delay_ms: 2000,
+            },
+            ConnectionStatus::Disconnected {
+                reason:
+                    "/Users/learner/.intersect/run/abc.sock: No such file or directory (os error 2)"
+                        .to_owned(),
+            },
+        ];
+        for status in cases {
+            let label = status.label();
+            assert!(!label.contains("/Users"), "{label}");
+            assert!(!label.contains(".sock"), "{label}");
+            assert!(!label.contains("os error"), "{label}");
+        }
+        assert_eq!(
+            ConnectionStatus::Reconnecting {
+                attempt: 3,
+                delay_ms: 2000
+            }
+            .label(),
+            "Daemon not reachable, retrying in 2 s (attempt 3)…"
+        );
     }
 
     #[test]
