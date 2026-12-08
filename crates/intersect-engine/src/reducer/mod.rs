@@ -46,8 +46,6 @@ pub enum EngineError {
         command: &'static str,
         stage: SessionStage,
     },
-    #[error("command `{command}` is not available right now")]
-    CommandUnavailable { command: &'static str },
     #[error("session is paused; resume before submitting answers")]
     SessionPaused,
     #[error(
@@ -587,9 +585,11 @@ fn reduce_active(
                     command: "override_focus",
                 });
             }
-            if state.surprise.is_some() {
-                return Err(EngineError::CommandUnavailable {
-                    command: "override_focus",
+            if let Some(surprise) = &state.surprise {
+                // Changing focus ends the stealth review without a grade. The target keeps its
+                // FSRS schedule, so a later review picks it up instead of losing it.
+                eb.push(DomainEvent::SurpriseReviewDeferred {
+                    target: surprise.target.clone(),
                 });
             }
             if state.phase == TrackPhase::DeepStudySession
@@ -882,26 +882,25 @@ fn reduce_active(
                     phase: state.phase,
                 });
             }
-            if state.surprise.is_some() {
-                return Err(EngineError::CommandUnavailable {
-                    command: "just_tell_me",
-                });
-            }
             if state.stage != SessionStage::FrontierClimb {
                 return Err(EngineError::InvalidStageForCommand {
                     command: "just_tell_me",
                     stage: state.stage,
                 });
             }
-            let sub_id = state
-                .active_subskill
-                .clone()
-                .ok_or_else(|| EngineError::Replay("no active subskill for just_tell_me".into()))?;
-            eb.push(DomainEvent::JustTellMeInvoked {
-                subskill_id: sub_id,
-                next_mode: TurnMode::JustTellMe,
-            });
-            effects.push(tutor_effect(&eb.state, None, 0));
+            if state.surprise.is_some() {
+                // The learner gets the same explanation turn; the hidden item is graded failed.
+                deep_study::just_tell_me_during_surprise(state, dag, now, &mut eb, &mut effects)?;
+            } else {
+                let sub_id = state.active_subskill.clone().ok_or_else(|| {
+                    EngineError::Replay("no active subskill for just_tell_me".into())
+                })?;
+                eb.push(DomainEvent::JustTellMeInvoked {
+                    subskill_id: sub_id,
+                    next_mode: TurnMode::JustTellMe,
+                });
+                effects.push(tutor_effect(&eb.state, None, 0));
+            }
         }
 
         EngineInput::Command(Command::PauseSession) => {

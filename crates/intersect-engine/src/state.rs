@@ -540,6 +540,23 @@ impl SessionState {
                 self.turn_mode = active.return_mode;
                 self.pacer.turns_since_surprise = 0;
             }
+            DomainEvent::SurpriseReviewDeferred { target } => {
+                let Some(active) = self.surprise.take() else {
+                    return Err(EngineError::Replay(
+                        "surprise_review_deferred without an active surprise review".into(),
+                    ));
+                };
+                if &active.target != target {
+                    return Err(EngineError::Replay(format!(
+                        "surprise_review_deferred target `{target}` does not match active `{}`",
+                        active.target
+                    )));
+                }
+                // No grade: the item stays due and a later review picks it up. Resetting the
+                // cadence counter stops the deferral from immediately re-triggering a surprise.
+                self.turn_mode = active.return_mode;
+                self.pacer.turns_since_surprise = 0;
+            }
             DomainEvent::RepairPushed {
                 origin,
                 repair,

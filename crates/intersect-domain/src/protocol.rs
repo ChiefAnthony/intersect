@@ -227,6 +227,11 @@ pub enum DomainEvent {
     ReviewItemSkipped {
         subskill_id: SubskillId,
     },
+    /// A stealth surprise review ended without a grade because the learner changed focus.
+    /// The target keeps its FSRS schedule, so a later review picks it up.
+    SurpriseReviewDeferred {
+        target: SubskillId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
