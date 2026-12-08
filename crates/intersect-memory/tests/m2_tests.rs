@@ -126,18 +126,34 @@ fn fsrs_mutation_applies_once_is_idempotent_and_conflicts_on_external_edit() {
     let after = fsrs(Some(t(3, 0)), Some(t(9, 0)), 4.0);
     let m = fsrs_mutation(&session, 5, &id, original.fsrs.clone(), after.clone());
 
-    assert_eq!(vault.apply_vault_mutation(&m, MasteryLevel::INDEPENDENT).unwrap(), None);
+    assert_eq!(
+        vault
+            .apply_vault_mutation(&m, MasteryLevel::INDEPENDENT)
+            .unwrap(),
+        None
+    );
     let loaded = vault.load_subskill(&id).unwrap();
     assert_eq!(loaded.fsrs, after);
     assert_eq!(loaded.last_applied_events[&session], EventSeq::new(5));
 
     // Re-applying (same seq) is a no-op, even though `before` no longer matches the vault.
-    assert_eq!(vault.apply_vault_mutation(&m, MasteryLevel::INDEPENDENT).unwrap(), None);
+    assert_eq!(
+        vault
+            .apply_vault_mutation(&m, MasteryLevel::INDEPENDENT)
+            .unwrap(),
+        None
+    );
     assert_eq!(vault.load_subskill(&id).unwrap().fsrs, after);
 
     // Another session whose `before` is stale conflicts and leaves the vault alone.
     let other = SessionId::new("s2").unwrap();
-    let stale = fsrs_mutation(&other, 2, &id, original.fsrs.clone(), fsrs(Some(t(4, 0)), None, 9.0));
+    let stale = fsrs_mutation(
+        &other,
+        2,
+        &id,
+        original.fsrs.clone(),
+        fsrs(Some(t(4, 0)), None, 9.0),
+    );
     let conflict = vault
         .apply_vault_mutation(&stale, MasteryLevel::INDEPENDENT)
         .unwrap()
@@ -163,8 +179,19 @@ fn fsrs_conflicts_when_user_edited_last_reviewed_in_the_vault() {
     vault.save_subskill(&edited).unwrap();
 
     let session = SessionId::new("s1").unwrap();
-    let m = fsrs_mutation(&session, 1, &id, before, fsrs(Some(t(3, 0)), Some(t(9, 0)), 4.0));
-    assert!(vault.apply_vault_mutation(&m, MasteryLevel::INDEPENDENT).unwrap().is_some());
+    let m = fsrs_mutation(
+        &session,
+        1,
+        &id,
+        before,
+        fsrs(Some(t(3, 0)), Some(t(9, 0)), 4.0),
+    );
+    assert!(
+        vault
+            .apply_vault_mutation(&m, MasteryLevel::INDEPENDENT)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(vault.load_subskill(&id).unwrap().fsrs, edited.fsrs);
 }
 
@@ -189,7 +216,9 @@ fn reconcile_heals_crash_between_fsrs_event_append_and_markdown_write() {
                     1,
                     DomainEvent::FsrsUpdated {
                         subskill_id: id.clone(),
-                        credit: ReviewCredit::Explicit { rating: FsrsRating::Good },
+                        credit: ReviewCredit::Explicit {
+                            rating: FsrsRating::Good,
+                        },
                         before: original.fsrs.clone(),
                         after: after_fsrs.clone(),
                     },
@@ -208,7 +237,10 @@ fn reconcile_heals_crash_between_fsrs_event_append_and_markdown_write() {
                     3,
                     DomainEvent::FsrsUpdated {
                         subskill_id: id.clone(),
-                        credit: ReviewCredit::Implicit { source: sid("other"), fraction: 0.5 },
+                        credit: ReviewCredit::Implicit {
+                            source: sid("other"),
+                            fraction: 0.5,
+                        },
                         before: after_fsrs,
                         after: second.clone(),
                     },
@@ -243,7 +275,11 @@ fn belief_ids_are_stable_and_upsert_twice_yields_one_file() {
 
     let tmp = TempDir::new().unwrap();
     let vault = VaultStore::open(tmp.path()).unwrap();
-    let rec = belief("raft-election", "leaders are chosen by lowest id", BeliefStatus::ActiveMisconception);
+    let rec = belief(
+        "raft-election",
+        "leaders are chosen by lowest id",
+        BeliefStatus::ActiveMisconception,
+    );
     vault.upsert_belief(&rec).unwrap();
     vault.upsert_belief(&rec).unwrap();
     let files: Vec<_> = fs::read_dir(vault.beliefs_dir()).unwrap().collect();
@@ -267,25 +303,44 @@ fn belief_ids_are_stable_and_upsert_twice_yields_one_file() {
 fn m1_multi_belief_files_still_load_alongside_single_belief_files() {
     let tmp = TempDir::new().unwrap();
     let vault = VaultStore::open(tmp.path()).unwrap();
-    let old = belief("raft-election", "old multi belief", BeliefStatus::VerifiedMentalModel);
-    let old2 = belief("raft-election", "second old belief", BeliefStatus::ActiveMisconception);
+    let old = belief(
+        "raft-election",
+        "old multi belief",
+        BeliefStatus::VerifiedMentalModel,
+    );
+    let old2 = belief(
+        "raft-election",
+        "second old belief",
+        BeliefStatus::ActiveMisconception,
+    );
     let yaml = serde_yaml_ng::to_string(&BTreeMap::from([("beliefs", vec![&old, &old2])])).unwrap();
     fs::write(
         vault.beliefs_dir().join("raft.md"),
         format!("---\n{yaml}---\nM1 body\n"),
     )
     .unwrap();
-    let new = belief("quorum", "new single belief", BeliefStatus::ActiveMisconception);
+    let new = belief(
+        "quorum",
+        "new single belief",
+        BeliefStatus::ActiveMisconception,
+    );
     vault.upsert_belief(&new).unwrap();
 
-    let mut got: Vec<BeliefId> = vault.load_beliefs().unwrap().into_iter().map(|b| b.id).collect();
+    let mut got: Vec<BeliefId> = vault
+        .load_beliefs()
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
     got.sort();
     let mut want = vec![old.id.clone(), old2.id.clone(), new.id.clone()];
     want.sort();
     assert_eq!(got, want);
 
     // A status change on an M1-resident belief materializes a single file that wins.
-    vault.set_belief_status(&old.id, BeliefStatus::Resolved, t(5, 0)).unwrap();
+    vault
+        .set_belief_status(&old.id, BeliefStatus::Resolved, t(5, 0))
+        .unwrap();
     let loaded = vault.load_beliefs().unwrap();
     assert_eq!(loaded.len(), 3);
     assert_eq!(
@@ -303,7 +358,9 @@ fn captures_round_trip_and_list_in_capture_order() {
     b.captured_at = t(3, 11);
     b.id = new_capture_id(&b.concept, b.captured_at);
     b.source = None;
-    b.status = CaptureStatus::Mapped { topic_id: TopicId::new("rust").unwrap() };
+    b.status = CaptureStatus::Mapped {
+        topic_id: TopicId::new("rust").unwrap(),
+    };
     vault.save_capture(&b).unwrap();
     vault.save_capture(&a).unwrap();
 
@@ -331,11 +388,20 @@ fn due_subskills_orders_by_due_and_respects_now_and_limit() {
 
     let due = idx.due_subskills(t(6, 0), 10).unwrap();
     assert_eq!(due, vec![sid("early"), sid("middle"), sid("late")]);
-    assert_eq!(idx.due_subskills(t(6, 0), 2).unwrap(), vec![sid("early"), sid("middle")]);
-    assert_eq!(idx.due_subskills(t(3, 0), 10).unwrap(), vec![sid("early"), sid("middle")]);
+    assert_eq!(
+        idx.due_subskills(t(6, 0), 2).unwrap(),
+        vec![sid("early"), sid("middle")]
+    );
+    assert_eq!(
+        idx.due_subskills(t(3, 0), 10).unwrap(),
+        vec![sid("early"), sid("middle")]
+    );
 
     idx.delete_subskill(&sid("early")).unwrap();
-    assert_eq!(idx.due_subskills(t(6, 0), 10).unwrap(), vec![sid("middle"), sid("late")]);
+    assert_eq!(
+        idx.due_subskills(t(6, 0), 10).unwrap(),
+        vec![sid("middle"), sid("late")]
+    );
 }
 
 #[test]
@@ -344,7 +410,11 @@ fn rebuild_after_deleting_sqlite_restores_beliefs_captures_and_due() {
     let vault = VaultStore::open(tmp.path()).unwrap();
     vault.save_subskill(&sub("raft", Some(t(2, 0)))).unwrap();
     vault
-        .upsert_belief(&belief("raft", "a wrong idea", BeliefStatus::ActiveMisconception))
+        .upsert_belief(&belief(
+            "raft",
+            "a wrong idea",
+            BeliefStatus::ActiveMisconception,
+        ))
         .unwrap();
     let cap = capture("zebracorn concept");
     vault.save_capture(&cap).unwrap();
@@ -392,10 +462,16 @@ fn sync_path_handles_each_kind_deletes_and_ignores_unrelated_files() {
     // subskill
     vault.save_subskill(&sub("raft", Some(t(2, 0)))).unwrap();
     let p = vault.subskill_path(&sid("raft"));
-    assert_eq!(sync_path(&vault, &mut idx, &p).unwrap(), SyncOutcome::Upserted(SyncKind::Subskill));
+    assert_eq!(
+        sync_path(&vault, &mut idx, &p).unwrap(),
+        SyncOutcome::Upserted(SyncKind::Subskill)
+    );
     assert_eq!(idx.subskill_mastery(&sid("raft")).unwrap(), Some(2));
     fs::remove_file(&p).unwrap();
-    assert_eq!(sync_path(&vault, &mut idx, &p).unwrap(), SyncOutcome::Deleted(SyncKind::Subskill));
+    assert_eq!(
+        sync_path(&vault, &mut idx, &p).unwrap(),
+        SyncOutcome::Deleted(SyncKind::Subskill)
+    );
     assert_eq!(idx.subskill_mastery(&sid("raft")).unwrap(), None);
 
     // topic
@@ -409,30 +485,48 @@ fn sync_path_handles_each_kind_deletes_and_ignores_unrelated_files() {
     };
     vault.save_topic(&topic).unwrap();
     let p = vault.topic_path(&topic.id);
-    assert_eq!(sync_path(&vault, &mut idx, &p).unwrap(), SyncOutcome::Upserted(SyncKind::Topic));
+    assert_eq!(
+        sync_path(&vault, &mut idx, &p).unwrap(),
+        SyncOutcome::Upserted(SyncKind::Topic)
+    );
     assert_eq!(idx.search_fts("uniquetopicword").unwrap().len(), 1);
     fs::remove_file(&p).unwrap();
-    assert_eq!(sync_path(&vault, &mut idx, &p).unwrap(), SyncOutcome::Deleted(SyncKind::Topic));
+    assert_eq!(
+        sync_path(&vault, &mut idx, &p).unwrap(),
+        SyncOutcome::Deleted(SyncKind::Topic)
+    );
     assert!(idx.search_fts("uniquetopicword").unwrap().is_empty());
 
     // belief
     let b = belief("raft", "propositionzed", BeliefStatus::ActiveMisconception);
     vault.upsert_belief(&b).unwrap();
     let p = vault.belief_path(&b.id);
-    assert_eq!(sync_path(&vault, &mut idx, &p).unwrap(), SyncOutcome::Upserted(SyncKind::Belief));
+    assert_eq!(
+        sync_path(&vault, &mut idx, &p).unwrap(),
+        SyncOutcome::Upserted(SyncKind::Belief)
+    );
     assert_eq!(idx.belief_count().unwrap(), 1);
     fs::remove_file(&p).unwrap();
-    assert_eq!(sync_path(&vault, &mut idx, &p).unwrap(), SyncOutcome::Deleted(SyncKind::Belief));
+    assert_eq!(
+        sync_path(&vault, &mut idx, &p).unwrap(),
+        SyncOutcome::Deleted(SyncKind::Belief)
+    );
     assert_eq!(idx.belief_count().unwrap(), 0);
 
     // capture
     let c = capture("gadgetry");
     vault.save_capture(&c).unwrap();
     let p = vault.capture_path(&c.id);
-    assert_eq!(sync_path(&vault, &mut idx, &p).unwrap(), SyncOutcome::Upserted(SyncKind::Capture));
+    assert_eq!(
+        sync_path(&vault, &mut idx, &p).unwrap(),
+        SyncOutcome::Upserted(SyncKind::Capture)
+    );
     assert_eq!(idx.capture_count().unwrap(), 1);
     fs::remove_file(&p).unwrap();
-    assert_eq!(sync_path(&vault, &mut idx, &p).unwrap(), SyncOutcome::Deleted(SyncKind::Capture));
+    assert_eq!(
+        sync_path(&vault, &mut idx, &p).unwrap(),
+        SyncOutcome::Deleted(SyncKind::Capture)
+    );
     assert_eq!(idx.capture_count().unwrap(), 0);
 
     // ignored: wrong extension, wrong directory, tmp file
@@ -443,7 +537,10 @@ fn sync_path_handles_each_kind_deletes_and_ignores_unrelated_files() {
         vault.root().join("README.md"),
     ] {
         fs::write(&ignored, "x").unwrap();
-        assert_eq!(sync_path(&vault, &mut idx, &ignored).unwrap(), SyncOutcome::Ignored);
+        assert_eq!(
+            sync_path(&vault, &mut idx, &ignored).unwrap(),
+            SyncOutcome::Ignored
+        );
     }
 }
 
@@ -538,7 +635,10 @@ fn open_or_rebuild_waits_for_lock_without_unlinking_live_db() {
     std::thread::sleep(Duration::from_millis(150));
     locker.execute_batch("COMMIT;").unwrap();
 
-    assert!(rx.recv().unwrap(), "open_or_rebuild should wait on busy_timeout");
+    assert!(
+        rx.recv().unwrap(),
+        "open_or_rebuild should wait on busy_timeout"
+    );
     handle.join().unwrap();
 
     // Update through a fresh connection and verify the original reader still sees the same DB file.

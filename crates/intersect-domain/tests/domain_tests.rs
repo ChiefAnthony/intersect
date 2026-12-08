@@ -5,13 +5,7 @@ use intersect_domain::{
     Subskill, SubskillId, Topic, TopicId, TurnNumber, slugify,
 };
 
-fn make_subskill(
-    id: &str,
-    topics: &[&str],
-    mastery: u8,
-    target: u8,
-    prereqs: &[&str],
-) -> Subskill {
+fn make_subskill(id: &str, topics: &[&str], mastery: u8, target: u8, prereqs: &[&str]) -> Subskill {
     let prereq_ids: Vec<SubskillId> = prereqs
         .iter()
         .map(|p| SubskillId::new(*p).unwrap())
@@ -43,7 +37,10 @@ fn validates_slug_and_numeric_ids() {
     assert!(SubskillId::new("double--dash").is_err());
     assert!(SubskillId::new("").is_err());
 
-    assert_eq!(slugify("Raft Leader Election!").unwrap(), "raft-leader-election");
+    assert_eq!(
+        slugify("Raft Leader Election!").unwrap(),
+        "raft-leader-election"
+    );
     assert_eq!(TurnNumber::ZERO.next(), TurnNumber::new(1));
     assert_eq!(EventSeq::ZERO.next(), EventSeq::new(1));
 }
@@ -149,7 +146,13 @@ fn computes_knowledge_frontier_with_shared_multi_topic_subskills() {
     // quorum-consensus is shared across both topics and already mastered at Level 4.
     dag.subskills.insert(
         SubskillId::new("quorum-consensus").unwrap(),
-        make_subskill("quorum-consensus", &["distributed-systems", "databases"], 4, 4, &[]),
+        make_subskill(
+            "quorum-consensus",
+            &["distributed-systems", "databases"],
+            4,
+            4,
+            &[],
+        ),
     );
     dag.subskills.insert(
         SubskillId::new("raft-leader-election").unwrap(),

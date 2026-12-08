@@ -80,8 +80,22 @@ fn llm_claimed_edge_case_and_teach_back_in_normal_mode_do_not_promote_to_level_5
 #[test]
 fn llm_claimed_edge_case_in_devils_advocate_fallback_does_not_count() {
     let mut s = independent_subskill();
-    step(&mut s, TurnMode::DevilsAdvocate, CheckKind::EdgeCase, 1, 90, None);
-    step(&mut s, TurnMode::DevilsAdvocate, CheckKind::TeachBack, 2, 90, None);
+    step(
+        &mut s,
+        TurnMode::DevilsAdvocate,
+        CheckKind::EdgeCase,
+        1,
+        90,
+        None,
+    );
+    step(
+        &mut s,
+        TurnMode::DevilsAdvocate,
+        CheckKind::TeachBack,
+        2,
+        90,
+        None,
+    );
     assert_eq!(s.mastery_level, MasteryLevel::INDEPENDENT);
 }
 
@@ -91,20 +105,48 @@ fn held_low_confidence_normal_turn_claims_do_not_count_after_devils_advocate() {
     let held = step(&mut s, TurnMode::Normal, CheckKind::EdgeCase, 1, 20, None)
         .hold_devils_advocate
         .expect("low confidence holds credit");
-    step(&mut s, TurnMode::DevilsAdvocate, CheckKind::EdgeCase, 2, 90, Some(&held));
+    step(
+        &mut s,
+        TurnMode::DevilsAdvocate,
+        CheckKind::EdgeCase,
+        2,
+        90,
+        Some(&held),
+    );
     let held = step(&mut s, TurnMode::Normal, CheckKind::TeachBack, 3, 20, None)
         .hold_devils_advocate
         .expect("low confidence holds credit");
-    step(&mut s, TurnMode::DevilsAdvocate, CheckKind::TeachBack, 4, 90, Some(&held));
+    step(
+        &mut s,
+        TurnMode::DevilsAdvocate,
+        CheckKind::TeachBack,
+        4,
+        90,
+        Some(&held),
+    );
     assert_eq!(s.mastery_level, MasteryLevel::INDEPENDENT);
 }
 
 #[test]
 fn legitimate_edge_case_probe_then_teach_back_turns_promote_to_level_5() {
     let mut s = independent_subskill();
-    step(&mut s, TurnMode::EdgeCaseProbe, CheckKind::EdgeCase, 1, 90, None);
+    step(
+        &mut s,
+        TurnMode::EdgeCaseProbe,
+        CheckKind::EdgeCase,
+        1,
+        90,
+        None,
+    );
     assert_eq!(s.mastery_level, MasteryLevel::INDEPENDENT);
-    step(&mut s, TurnMode::TeachBack, CheckKind::TeachBack, 2, 90, None);
+    step(
+        &mut s,
+        TurnMode::TeachBack,
+        CheckKind::TeachBack,
+        2,
+        90,
+        None,
+    );
     assert_eq!(s.mastery_level, MasteryLevel::CAN_TEACH);
 }
 
@@ -112,11 +154,25 @@ fn legitimate_edge_case_probe_then_teach_back_turns_promote_to_level_5() {
 fn engine_driven_edge_case_probe_then_teach_back_promotes_to_level_5() {
     let mut s = independent_subskill();
     // The verdict label is irrelevant: the engine derives the kind from the turn mode.
-    let first = step(&mut s, TurnMode::EdgeCaseProbe, CheckKind::Prediction, 1, 90, None);
+    let first = step(
+        &mut s,
+        TurnMode::EdgeCaseProbe,
+        CheckKind::Prediction,
+        1,
+        90,
+        None,
+    );
     assert_eq!(first.next_mode, TurnMode::TeachBack);
     assert_eq!(s.mastery_level, MasteryLevel::INDEPENDENT);
     assert_eq!(s.evidence_at_current_level[0].kind, CheckKind::EdgeCase);
-    step(&mut s, TurnMode::TeachBack, CheckKind::Prediction, 2, 90, None);
+    step(
+        &mut s,
+        TurnMode::TeachBack,
+        CheckKind::Prediction,
+        2,
+        90,
+        None,
+    );
     assert_eq!(s.mastery_level, MasteryLevel::CAN_TEACH);
 }
 

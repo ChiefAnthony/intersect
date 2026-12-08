@@ -285,7 +285,10 @@ impl Core {
         mut step: F,
     ) -> Result<(O, String), RuntimeError>
     where
-        F: FnMut(&intersect_domain::SkillDag, intersect_engine::EngineInput) -> Result<O, intersect_engine::EngineError>,
+        F: FnMut(
+            &intersect_domain::SkillDag,
+            intersect_engine::EngineInput,
+        ) -> Result<O, intersect_engine::EngineError>,
     {
         let dag = self.vault.load_dag()?;
         let answered_question = self.answered_question(active_view);

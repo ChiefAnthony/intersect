@@ -41,11 +41,7 @@ impl MasteryLevel {
     }
 
     pub const fn promote(self) -> Self {
-        if self.0 < 5 {
-            Self(self.0 + 1)
-        } else {
-            self
-        }
+        if self.0 < 5 { Self(self.0 + 1) } else { self }
     }
 
     pub const fn demote(self) -> Self {

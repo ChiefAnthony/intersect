@@ -158,7 +158,10 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
     assert_eq!(reloaded.mastery_level, MasteryLevel::INDEPENDENT);
     assert_eq!(reloaded.fsrs.stability, 12.0);
     assert_eq!(reloaded.evidence_at_current_level.len(), 1);
-    assert_eq!(reloaded.notes_markdown, "# Personal notes\nDo not wipe me!\n");
+    assert_eq!(
+        reloaded.notes_markdown,
+        "# Personal notes\nDo not wipe me!\n"
+    );
     assert_eq!(
         reloaded.topics,
         vec![
@@ -195,8 +198,16 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
         reloaded_topic.overview_markdown,
         "# Custom Topic B Notes\nKeep this overview.\n"
     );
-    assert!(reloaded_topic.subskills.contains(&SubskillId::new("compaction").unwrap()));
-    assert!(reloaded_topic.subskills.contains(&SubskillId::new("log-replication").unwrap()));
+    assert!(
+        reloaded_topic
+            .subskills
+            .contains(&SubskillId::new("compaction").unwrap())
+    );
+    assert!(
+        reloaded_topic
+            .subskills
+            .contains(&SubskillId::new("log-replication").unwrap())
+    );
 }
 
 #[test]
@@ -393,7 +404,8 @@ fn torn_trailing_jsonl_line_recovers_seq_gaps_fail_and_lockfile_blocks_concurren
             .append(true)
             .open(vault.session_events_path(&sid))
             .unwrap();
-        f.write_all(b"{\"schema_version\":1,\"seq\":2,\"partial").unwrap();
+        f.write_all(b"{\"schema_version\":1,\"seq\":2,\"partial")
+            .unwrap();
     }
 
     let loaded = vault.load_session_events(&sid).unwrap();
@@ -662,7 +674,11 @@ fn index_reflects_mastery_healed_by_reconcile_at_open() {
 fn corrupt_sqlite_index_is_discarded_and_rebuilt() {
     let tmp = TempDir::new().unwrap();
     let vault = VaultStore::open(tmp.path()).unwrap();
-    fs::write(vault.index_path(), b"this is not a sqlite database, just garbage bytes").unwrap();
+    fs::write(
+        vault.index_path(),
+        b"this is not a sqlite database, just garbage bytes",
+    )
+    .unwrap();
 
     let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
     assert_eq!(idx.dag_edge_count().unwrap(), 0);
@@ -809,7 +825,8 @@ fn lock_free_load_never_modifies_a_torn_log_and_locked_append_repairs_it() {
     let path = vault.session_events_path(&sid);
     {
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-        f.write_all(b"{\"schema_version\":1,\"seq\":3,\"partial").unwrap();
+        f.write_all(b"{\"schema_version\":1,\"seq\":3,\"partial")
+            .unwrap();
     }
     let before = fs::read(&path).unwrap();
 

@@ -41,9 +41,21 @@ fn sample_curriculum() -> MappedCurriculum {
         title: "Raft Consensus".into(),
         subskills: vec![
             proposed("terms-and-clocks", "Terms and Logical Clocks", None),
-            proposed("leader-election", "Leader Election", Some("terms-and-clocks")),
-            proposed("log-replication", "Log Replication", Some("leader-election")),
-            proposed("safety-commit-rule", "Safety Commit Rule", Some("log-replication")),
+            proposed(
+                "leader-election",
+                "Leader Election",
+                Some("terms-and-clocks"),
+            ),
+            proposed(
+                "log-replication",
+                "Log Replication",
+                Some("leader-election"),
+            ),
+            proposed(
+                "safety-commit-rule",
+                "Safety Commit Rule",
+                Some("log-replication"),
+            ),
         ],
         overview_markdown: "Raft consensus overview".into(),
     }
@@ -161,7 +173,11 @@ fn bootstrap_placement_confirmed() -> (SessionState, SkillDag) {
         }),
     );
     dag = dag_from_curriculum(&curr, target);
-    state = tutor(&state, &dag, tutor_output(None, "What does a Raft term represent?"));
+    state = tutor(
+        &state,
+        &dag,
+        tutor_output(None, "What does a Raft term represent?"),
+    );
     for _ in 0..state.diagnostic_target_turns {
         state = submit(&state, &dag);
         state = tutor(
@@ -185,7 +201,11 @@ fn bootstrap_placement_confirmed() -> (SessionState, SkillDag) {
 /// DeepStudySession (no tutor turn owed).
 fn bootstrap_deep_study() -> (SessionState, SkillDag) {
     let (mut state, dag) = bootstrap_placement_confirmed();
-    state = tutor(&state, &dag, tutor_output(None, "Why does a candidate bump its term?"));
+    state = tutor(
+        &state,
+        &dag,
+        tutor_output(None, "Why does a candidate bump its term?"),
+    );
     assert_eq!(state.phase, TrackPhase::DeepStudySession);
     assert!(!state.awaiting_tutor_turn);
     (state, dag)
@@ -316,7 +336,10 @@ fn submit_while_tutor_turn_owed_is_rejected() {
         }),
         fixed_time(),
     );
-    assert!(second.is_err(), "second submit must be rejected, got {second:?}");
+    assert!(
+        second.is_err(),
+        "second submit must be rejected, got {second:?}"
+    );
 }
 
 #[test]
@@ -331,7 +354,10 @@ fn submit_before_opening_tutor_question_is_rejected() {
         }),
         fixed_time(),
     );
-    assert!(res.is_err(), "submit before the opening question must be rejected, got {res:?}");
+    assert!(
+        res.is_err(),
+        "submit before the opening question must be rejected, got {res:?}"
+    );
 }
 
 #[test]
@@ -345,14 +371,20 @@ fn override_focus_before_opening_tutor_question_is_rejected() {
         }),
         fixed_time(),
     );
-    assert!(res.is_err(), "override before the opening question must be rejected, got {res:?}");
+    assert!(
+        res.is_err(),
+        "override before the opening question must be rejected, got {res:?}"
+    );
 }
 
 // ---------- Bug 3: OverrideFocus must not escape ForcedRetest or a pending turn ----------
 
 fn into_forced_retest(state: &SessionState, dag: &SkillDag) -> SessionState {
     let state = step(state, dag, EngineInput::Command(Command::JustTellMe));
-    let mut out = tutor_output(None, "Suppose a leader sees a higher term; what must it do?");
+    let mut out = tutor_output(
+        None,
+        "Suppose a leader sees a higher term; what must it do?",
+    );
     out.explanation_markdown = Some("Terms are logical clocks.".into());
     let state = tutor(&state, dag, out);
     assert_eq!(state.turn_mode, TurnMode::ForcedRetest);
@@ -368,10 +400,15 @@ fn override_focus_rejected_during_forced_retest() {
         let res = reduce(
             Some(&locked),
             &dag,
-            EngineInput::Command(Command::OverrideFocus { subskill_id: target }),
+            EngineInput::Command(Command::OverrideFocus {
+                subskill_id: target,
+            }),
             fixed_time(),
         );
-        assert!(res.is_err(), "override must be rejected under ForcedRetest, got {res:?}");
+        assert!(
+            res.is_err(),
+            "override must be rejected under ForcedRetest, got {res:?}"
+        );
     }
 }
 
@@ -387,7 +424,10 @@ fn override_focus_rejected_while_submission_pending() {
         }),
         fixed_time(),
     );
-    assert!(res.is_err(), "override with pending submission must be rejected, got {res:?}");
+    assert!(
+        res.is_err(),
+        "override with pending submission must be rejected, got {res:?}"
+    );
 }
 
 #[test]

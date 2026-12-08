@@ -1,8 +1,10 @@
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use intersect_agents::provider::BoxFuture;
-use intersect_agents::{AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider};
+use intersect_agents::{
+    AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider,
+};
 use intersect_cli::{RuntimeError, SessionRuntime};
 use intersect_domain::{Command, ConfidencePct, MasteryLevel, TrackPhase, UserSubmission};
 use intersect_engine::EngineError;
@@ -97,7 +99,10 @@ async fn retry_pending_recovers_after_tutor_retries_exhausted() {
     // The learner is blocked until the owed tutor turn is produced.
     let blocked = rt.dispatch(submit_answer()).await.unwrap_err();
     assert!(
-        matches!(blocked, RuntimeError::Engine(EngineError::TutorTurnPending { .. })),
+        matches!(
+            blocked,
+            RuntimeError::Engine(EngineError::TutorTurnPending { .. })
+        ),
         "unexpected error: {blocked:?}"
     );
 
@@ -118,7 +123,10 @@ async fn retry_pending_recovers_after_provider_outage() {
 
     mode.store(OUTAGE, Ordering::SeqCst);
     let err = rt.dispatch(submit_answer()).await.unwrap_err();
-    assert!(matches!(err, RuntimeError::Agent(_)), "unexpected error: {err:?}");
+    assert!(
+        matches!(err, RuntimeError::Agent(_)),
+        "unexpected error: {err:?}"
+    );
 
     // Still failing: retry reports the error and leaves the owed turn in place.
     assert!(rt.retry_pending().await.is_err());
@@ -144,5 +152,8 @@ async fn retry_pending_is_a_noop_when_nothing_is_owed() {
     rt.retry_pending().await.unwrap();
 
     assert_eq!(rt.state().diagnostic_completed_turns, turns_before);
-    assert_eq!(rt.vault().load_session_events(&sid).unwrap().len(), events_before);
+    assert_eq!(
+        rt.vault().load_session_events(&sid).unwrap().len(),
+        events_before
+    );
 }

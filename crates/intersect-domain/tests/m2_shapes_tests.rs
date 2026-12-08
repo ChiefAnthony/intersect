@@ -1,10 +1,10 @@
 use chrono::{TimeZone, Utc};
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, CodeSpan,
-    DebriefSummary, DifficultyBias, DomainEvent, Effect, FSRS5_DEFAULT_WEIGHTS,
-    FlawSpotterArtifact, FsrsRating, FsrsState, MasteryLevel, ReviewCredit, RuntimeEvent,
-    SchedulerConfig, SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId, TopicId,
-    TrackPhase, TurnMode, TurnNumber, VaultMutation, WorkspaceHeader, EventSeq,
+    ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, CodeSpan, DebriefSummary,
+    DifficultyBias, DomainEvent, Effect, EventSeq, FSRS5_DEFAULT_WEIGHTS, FlawSpotterArtifact,
+    FsrsRating, FsrsState, MasteryLevel, ReviewCredit, RuntimeEvent, SchedulerConfig,
+    SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId, TopicId, TrackPhase, TurnMode,
+    TurnNumber, VaultMutation, WorkspaceHeader,
 };
 
 fn sub(s: &str) -> SubskillId {
@@ -46,7 +46,10 @@ fn artifact() -> FlawSpotterArtifact {
         numbered_artifact: "1: a\n2: b".into(),
         language_or_domain: "rust".into(),
         prompt_question: "what is wrong?".into(),
-        flaw_spans: vec![CodeSpan { start_line: 2, end_line: 2 }],
+        flaw_spans: vec![CodeSpan {
+            start_line: 2,
+            end_line: 2,
+        }],
         answer_explanation: "line 2 is wrong".into(),
     }
 }
@@ -65,13 +68,18 @@ fn every_new_event_variant_round_trips_through_json() {
     let events = vec![
         DomainEvent::FsrsUpdated {
             subskill_id: sub("terms"),
-            credit: ReviewCredit::Explicit { rating: FsrsRating::Good },
+            credit: ReviewCredit::Explicit {
+                rating: FsrsRating::Good,
+            },
             before: FsrsState::default(),
             after: fsrs(3.2),
         },
         DomainEvent::FsrsUpdated {
             subskill_id: sub("terms"),
-            credit: ReviewCredit::Implicit { source: sub("leader-election"), fraction: 0.42 },
+            credit: ReviewCredit::Implicit {
+                source: sub("leader-election"),
+                fraction: 0.42,
+            },
             before: fsrs(3.0),
             after: fsrs(3.5),
         },
@@ -90,15 +98,26 @@ fn every_new_event_variant_round_trips_through_json() {
             target: sub("terms"),
             return_mode: TurnMode::Normal,
         },
-        DomainEvent::SurpriseReviewResolved { target: sub("terms"), passed: true },
+        DomainEvent::SurpriseReviewResolved {
+            target: sub("terms"),
+            passed: true,
+        },
         DomainEvent::RepairPushed {
             origin: sub("leader-election"),
             repair: sub("terms"),
             restore_level: MasteryLevel::GUIDED,
         },
-        DomainEvent::RepairPopped { origin: sub("leader-election") },
-        DomainEvent::FlawSpotterPresented { artifact: artifact(), view: view() },
-        DomainEvent::BlockDebriefed { debrief: debrief(), view: view() },
+        DomainEvent::RepairPopped {
+            origin: sub("leader-election"),
+        },
+        DomainEvent::FlawSpotterPresented {
+            artifact: artifact(),
+            view: view(),
+        },
+        DomainEvent::BlockDebriefed {
+            debrief: debrief(),
+            view: view(),
+        },
         DomainEvent::ReviewSessionStarted {
             session_id: SessionId::new("review-1").unwrap(),
             quick: true,
@@ -106,8 +125,14 @@ fn every_new_event_variant_round_trips_through_json() {
             scheduler: SchedulerConfig::default(),
             view: view(),
         },
-        DomainEvent::ReviewItemScored { subskill_id: sub("terms"), passed: false },
-        DomainEvent::ReviewSessionCompleted { debrief: debrief(), view: view() },
+        DomainEvent::ReviewItemScored {
+            subskill_id: sub("terms"),
+            passed: false,
+        },
+        DomainEvent::ReviewSessionCompleted {
+            debrief: debrief(),
+            view: view(),
+        },
     ];
     for event in events {
         let json = serde_json::to_string(&event).unwrap();
@@ -127,7 +152,10 @@ fn new_effects_runtime_event_and_vault_mutation_round_trip() {
             answer: "ans".into(),
             misconceptions: vec!["m".into()],
         },
-        Effect::AuthorArtifact { subskill_id: sub("terms"), difficulty: DifficultyBias::Harder },
+        Effect::AuthorArtifact {
+            subskill_id: sub("terms"),
+            difficulty: DifficultyBias::Harder,
+        },
         Effect::PersistVaultMutation {
             mutation: VaultMutation::ApplyFsrsUpdate {
                 session_id: SessionId::new("s1").unwrap(),
@@ -142,7 +170,9 @@ fn new_effects_runtime_event_and_vault_mutation_round_trip() {
         let back: Effect = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert_eq!(back, e);
     }
-    let rt = RuntimeEvent::ArtifactAuthored { artifact: artifact() };
+    let rt = RuntimeEvent::ArtifactAuthored {
+        artifact: artifact(),
+    };
     let back: RuntimeEvent = serde_json::from_str(&serde_json::to_string(&rt).unwrap()).unwrap();
     assert_eq!(back, rt);
 }
@@ -157,7 +187,10 @@ fn session_started_without_scheduler_deserializes_to_default() {
         reveal_threshold: 2,
         initial_prompt: "Raft".into(),
         ambiguous_intent: false,
-        scheduler: SchedulerConfig { desired_retention: 0.8, ..SchedulerConfig::default() },
+        scheduler: SchedulerConfig {
+            desired_retention: 0.8,
+            ..SchedulerConfig::default()
+        },
         view: view(),
     })
     .unwrap();
@@ -176,8 +209,18 @@ fn scheduler_defaults_match_plan_and_weights_serialize_as_array() {
     assert_eq!(cfg.fsrs_weights, FSRS5_DEFAULT_WEIGHTS);
     assert_eq!(cfg.fsrs_weights.len(), 19);
     assert_eq!((cfg.fire_min_credit, cfg.fire_max_depth), (0.1, 4));
-    assert_eq!((cfg.frontier_turn_budget, cfg.cold_recall_max, cfg.synthesis_items), (12, 3, 2));
-    assert_eq!((cfg.surprise_interval_min, cfg.surprise_interval_max), (3, 8));
+    assert_eq!(
+        (
+            cfg.frontier_turn_budget,
+            cfg.cold_recall_max,
+            cfg.synthesis_items
+        ),
+        (12, 3, 2)
+    );
+    assert_eq!(
+        (cfg.surprise_interval_min, cfg.surprise_interval_max),
+        (3, 8)
+    );
     let json = serde_json::to_value(&cfg).unwrap();
     assert_eq!(json["fsrs_weights"].as_array().unwrap().len(), 19);
     // A partial config fills in the rest from defaults.
@@ -188,7 +231,10 @@ fn scheduler_defaults_match_plan_and_weights_serialize_as_array() {
 
 #[test]
 fn rating_serializes_snake_case_with_fsrs_numeric_values() {
-    assert_eq!(serde_json::to_string(&FsrsRating::Again).unwrap(), "\"again\"");
+    assert_eq!(
+        serde_json::to_string(&FsrsRating::Again).unwrap(),
+        "\"again\""
+    );
     assert_eq!(FsrsRating::Again as u8, 1);
     assert_eq!(FsrsRating::Easy as u8, 4);
 }
@@ -198,9 +244,14 @@ fn capture_item_round_trips_and_validates_id() {
     let item = CaptureItem {
         id: CaptureId::new("cap-1").unwrap(),
         concept: "log compaction".into(),
-        source: Some(SourceRef { path: "notes/raft.md".into(), line: Some(12) }),
+        source: Some(SourceRef {
+            path: "notes/raft.md".into(),
+            line: Some(12),
+        }),
         captured_at: Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap(),
-        status: CaptureStatus::Mapped { topic_id: TopicId::new("raft-consensus").unwrap() },
+        status: CaptureStatus::Mapped {
+            topic_id: TopicId::new("raft-consensus").unwrap(),
+        },
     };
     let back: CaptureItem = serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
     assert_eq!(back, item);

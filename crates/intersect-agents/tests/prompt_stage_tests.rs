@@ -183,7 +183,10 @@ fn static_prefix_is_identical_across_stages_and_free_of_per_turn_data() {
 
 #[test]
 fn compressed_synthesis_detour_omits_synthesis_rule_when_targets_empty() {
-    let (_, dy) = prompt(plain(SessionStage::CompressedSynthesis, TurnMode::PrereqCheck));
+    let (_, dy) = prompt(plain(
+        SessionStage::CompressedSynthesis,
+        TurnMode::PrereqCheck,
+    ));
     assert!(dy.contains("Prerequisite check"));
     assert!(!dy.contains("Compressed synthesis:"));
 

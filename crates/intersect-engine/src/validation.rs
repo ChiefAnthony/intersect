@@ -9,26 +9,36 @@ pub enum ValidationError {
     EmptyQuestion,
     #[error("verdict is required when responding to a learner submission")]
     MissingVerdict,
-    #[error("question contains {0} question marks outside code and quotes; ask one question per turn")]
+    #[error(
+        "question contains {0} question marks outside code and quotes; ask one question per turn"
+    )]
     MultipleQuestions(usize),
     #[error("question appears to contain a multi-part numbered or bulleted question list")]
     MultiPartList,
-    #[error("scaffold_markdown is forbidden in phase {phase:?} mode {mode:?} (scaffolds_used={scaffolds_used})")]
+    #[error(
+        "scaffold_markdown is forbidden in phase {phase:?} mode {mode:?} (scaffolds_used={scaffolds_used})"
+    )]
     ScaffoldNotAllowed {
         phase: TrackPhase,
         mode: TurnMode,
         scaffolds_used: u8,
     },
-    #[error("explanation_markdown is forbidden in phase {phase:?} mode {mode:?} before reveal threshold ({failed_attempts}/{reveal_threshold})")]
+    #[error(
+        "explanation_markdown is forbidden in phase {phase:?} mode {mode:?} before reveal threshold ({failed_attempts}/{reveal_threshold})"
+    )]
     ExplanationNotAllowed {
         phase: TrackPhase,
         mode: TurnMode,
         failed_attempts: u8,
         reveal_threshold: u8,
     },
-    #[error("scaffold_markdown is forbidden in {stage:?}: this turn is a single hint-locked assessment")]
+    #[error(
+        "scaffold_markdown is forbidden in {stage:?}: this turn is a single hint-locked assessment"
+    )]
     ScaffoldNotAllowedInStage { stage: SessionStage },
-    #[error("explanation_markdown is forbidden in {stage:?}: this turn is a single hint-locked assessment")]
+    #[error(
+        "explanation_markdown is forbidden in {stage:?}: this turn is a single hint-locked assessment"
+    )]
     ExplanationNotAllowedInStage { stage: SessionStage },
 }
 
@@ -214,8 +224,10 @@ pub fn validate_turn_fields_in_stage(
         }
         TrackPhase::DeepStudySession => {
             let hint_locked = turn_mode == TurnMode::SurpriseReview
-                || (matches!(stage, SessionStage::ColdRecall | SessionStage::CompressedSynthesis)
-                    && turn_mode != TurnMode::PrereqCheck);
+                || (matches!(
+                    stage,
+                    SessionStage::ColdRecall | SessionStage::CompressedSynthesis
+                ) && turn_mode != TurnMode::PrereqCheck);
             if hint_locked {
                 if has_scaffold {
                     return Err(ValidationError::ScaffoldNotAllowedInStage { stage });

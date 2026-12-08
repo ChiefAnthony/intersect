@@ -2,9 +2,10 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 use intersect_domain::{
-    ActiveWorkspaceView, CodeSpan, DebriefSummary, DifficultyBias, DomainEvent, EVENT_SCHEMA_VERSION,
-    EventEnvelope, EventSeq, FlawSpotterArtifact, MasteryLevel, SchedulerConfig, SemanticSurface,
-    SessionId, SessionStage, SubskillId, TopicId, TrackPhase, TurnMode, WorkspaceHeader,
+    ActiveWorkspaceView, CodeSpan, DebriefSummary, DifficultyBias, DomainEvent,
+    EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, FlawSpotterArtifact, MasteryLevel,
+    SchedulerConfig, SemanticSurface, SessionId, SessionStage, SubskillId, TopicId, TrackPhase,
+    TurnMode, WorkspaceHeader,
 };
 use intersect_engine::{EngineError, RepairFrame, SessionState, SurpriseState};
 
@@ -76,8 +77,10 @@ fn started(scheduler: SchedulerConfig) -> DomainEvent {
 #[test]
 fn golden_m1_fixture_still_replays() {
     let raw = include_str!("../../intersect-memory/tests/fixtures/m1_session.events.jsonl");
-    let events: Vec<EventEnvelope> =
-        raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let events: Vec<EventEnvelope> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
     let state = SessionState::replay(&events).unwrap();
     assert_eq!(state.scheduler, SchedulerConfig::default());
     assert_eq!(state.pacer.block, 0);
@@ -88,7 +91,10 @@ fn golden_m1_fixture_still_replays() {
 
 #[test]
 fn pinned_scheduler_is_projected() {
-    let cfg = SchedulerConfig { desired_retention: 0.8, ..SchedulerConfig::default() };
+    let cfg = SchedulerConfig {
+        desired_retention: 0.8,
+        ..SchedulerConfig::default()
+    };
     let state = SessionState::replay(&log(vec![started(cfg.clone())])).unwrap();
     assert_eq!(state.scheduler, cfg);
 }
@@ -102,7 +108,10 @@ fn replay_rejects_a_log_starting_with_review_session_started() {
         scheduler: SchedulerConfig::default(),
         view: view(SessionStage::ColdRecall, TurnMode::Normal, None),
     }]);
-    assert!(matches!(SessionState::replay(&events), Err(EngineError::Replay(_))));
+    assert!(matches!(
+        SessionState::replay(&events),
+        Err(EngineError::Replay(_))
+    ));
 }
 
 #[test]
@@ -110,7 +119,10 @@ fn review_events_cannot_be_applied_to_a_study_session() {
     let events = log(vec![started(SchedulerConfig::default())]);
     let mut state = SessionState::replay(&events).unwrap();
     for event in [
-        DomainEvent::ReviewItemScored { subskill_id: sub("terms"), passed: true },
+        DomainEvent::ReviewItemScored {
+            subskill_id: sub("terms"),
+            passed: true,
+        },
         DomainEvent::ReviewSessionCompleted {
             debrief: debrief(),
             view: view(SessionStage::Debrief, TurnMode::Normal, None),
@@ -122,13 +134,20 @@ fn review_events_cannot_be_applied_to_a_study_session() {
             at: at(),
             event,
         };
-        assert!(matches!(state.apply_event(&env), Err(EngineError::Replay(_))));
+        assert!(matches!(
+            state.apply_event(&env),
+            Err(EngineError::Replay(_))
+        ));
     }
 }
 
 #[test]
 fn block_replay_projects_pacer_surprise_repair_and_debrief() {
-    let banner = view(SessionStage::FrontierClimb, TurnMode::Normal, Some("leader-election"));
+    let banner = view(
+        SessionStage::FrontierClimb,
+        TurnMode::Normal,
+        Some("leader-election"),
+    );
     let events = log(vec![
         started(SchedulerConfig::default()),
         DomainEvent::StudyBlockStarted {
@@ -142,18 +161,30 @@ fn block_replay_projects_pacer_surprise_repair_and_debrief() {
             synthesis_items: vec![],
             view: banner.clone(),
         },
-        DomainEvent::SurpriseReviewStarted { target: sub("terms"), return_mode: TurnMode::Normal },
-        DomainEvent::SurpriseReviewResolved { target: sub("terms"), passed: false },
+        DomainEvent::SurpriseReviewStarted {
+            target: sub("terms"),
+            return_mode: TurnMode::Normal,
+        },
+        DomainEvent::SurpriseReviewResolved {
+            target: sub("terms"),
+            passed: false,
+        },
         DomainEvent::RepairPushed {
             origin: sub("leader-election"),
             repair: sub("terms"),
             restore_level: MasteryLevel::GUIDED,
         },
-        DomainEvent::RepairPopped { origin: sub("leader-election") },
+        DomainEvent::RepairPopped {
+            origin: sub("leader-election"),
+        },
         DomainEvent::StageAdvanced {
             next_stage: SessionStage::CompressedSynthesis,
             synthesis_items: vec![vec![sub("leader-election"), sub("terms")]],
-            view: view(SessionStage::CompressedSynthesis, TurnMode::Normal, Some("leader-election")),
+            view: view(
+                SessionStage::CompressedSynthesis,
+                TurnMode::Normal,
+                Some("leader-election"),
+            ),
         },
         DomainEvent::BlockDebriefed {
             debrief: debrief(),
@@ -165,7 +196,10 @@ fn block_replay_projects_pacer_surprise_repair_and_debrief() {
     let after_start = SessionState::replay(&events[..2]).unwrap();
     assert_eq!(after_start.pacer.block, 1);
     assert_eq!(after_start.stage, SessionStage::ColdRecall);
-    assert_eq!(after_start.pacer.cold_recall_queue, [sub("terms"), sub("votes")]);
+    assert_eq!(
+        after_start.pacer.cold_recall_queue,
+        [sub("terms"), sub("votes")]
+    );
     assert_eq!(after_start.pacer.frontier_targets, [sub("leader-election")]);
     assert_eq!(after_start.phase, TrackPhase::DeepStudySession);
     assert_eq!(after_start.active_subskill, Some(sub("terms")));
@@ -205,7 +239,10 @@ fn block_replay_projects_pacer_surprise_repair_and_debrief() {
 
     let end = SessionState::replay(&events).unwrap();
     assert!(end.repair_stack.is_empty());
-    assert_eq!(end.pacer.synthesis_queue, [vec![sub("leader-election"), sub("terms")]]);
+    assert_eq!(
+        end.pacer.synthesis_queue,
+        [vec![sub("leader-election"), sub("terms")]]
+    );
     assert_eq!(end.stage, SessionStage::Debrief);
     assert_eq!(end.last_seq, EventSeq::new(9));
 }
@@ -216,7 +253,10 @@ fn flaw_spotter_presented_holds_the_answer_key() {
         numbered_artifact: "1: a\n2: b".into(),
         language_or_domain: "rust".into(),
         prompt_question: "what is wrong?".into(),
-        flaw_spans: vec![CodeSpan { start_line: 2, end_line: 2 }],
+        flaw_spans: vec![CodeSpan {
+            start_line: 2,
+            end_line: 2,
+        }],
         answer_explanation: "line 2".into(),
     };
     let events = log(vec![
@@ -244,17 +284,26 @@ fn repair_stack_invariants_are_enforced_on_replay() {
         push("b", "c"),
         push("c", "d"),
     ]);
-    assert!(matches!(SessionState::replay(&too_deep), Err(EngineError::Replay(_))));
+    assert!(matches!(
+        SessionState::replay(&too_deep),
+        Err(EngineError::Replay(_))
+    ));
     // Pops must match the top frame, and cannot pop an empty stack.
     let wrong_pop = log(vec![
         started(SchedulerConfig::default()),
         push("a", "b"),
         DomainEvent::RepairPopped { origin: sub("zzz") },
     ]);
-    assert!(matches!(SessionState::replay(&wrong_pop), Err(EngineError::Replay(_))));
+    assert!(matches!(
+        SessionState::replay(&wrong_pop),
+        Err(EngineError::Replay(_))
+    ));
     let empty_pop = log(vec![
         started(SchedulerConfig::default()),
         DomainEvent::RepairPopped { origin: sub("a") },
     ]);
-    assert!(matches!(SessionState::replay(&empty_pop), Err(EngineError::Replay(_))));
+    assert!(matches!(
+        SessionState::replay(&empty_pop),
+        Err(EngineError::Replay(_))
+    ));
 }

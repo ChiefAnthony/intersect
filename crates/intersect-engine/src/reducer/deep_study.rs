@@ -218,7 +218,10 @@ fn scaffold_state(
     (scaffolds, hint_turn, mode)
 }
 
-pub(super) fn handle_deep_study_turn(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), EngineError> {
+pub(super) fn handle_deep_study_turn(
+    cx: &mut TurnCx<'_>,
+    output: TutorTurnOutput,
+) -> Result<(), EngineError> {
     let state = cx.state;
     if state.stage == SessionStage::Debrief {
         return Err(EngineError::InvalidStageForCommand {
@@ -786,9 +789,7 @@ fn finish_frontier_turn(
         begin_synthesis(cx, Some(worked));
     } else if owes_opener {
         cx.ask_tutor();
-    } else if settled
-        && next_mode == TurnMode::Normal
-        && !start_surprise_review(cx, &next_subskill)
+    } else if settled && next_mode == TurnMode::Normal && !start_surprise_review(cx, &next_subskill)
     {
         schedule_flaw_spotter(cx, &next_subskill);
     }
@@ -1131,4 +1132,3 @@ fn end_block(cx: &mut TurnCx<'_>) {
     });
     cx.effects.push(Effect::UpdateUiSurface { view });
 }
-

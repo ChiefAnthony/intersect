@@ -50,7 +50,13 @@ impl VaultStore {
                     *evidence_cleared,
                 )?,
                 DomainEvent::FsrsUpdated { before, after, .. } => self
-                    .apply_fsrs_update_idempotent(session_id, env.seq, subskill_id, before, after)?,
+                    .apply_fsrs_update_idempotent(
+                        session_id,
+                        env.seq,
+                        subskill_id,
+                        before,
+                        after,
+                    )?,
                 _ => continue,
             };
             match outcome {

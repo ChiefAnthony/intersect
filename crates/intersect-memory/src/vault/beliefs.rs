@@ -108,5 +108,4 @@ impl VaultStore {
         self.upsert_belief(&belief)?;
         Ok(belief)
     }
-
 }

@@ -448,7 +448,12 @@ impl SessionRuntime {
         let mut authored: Option<FlawSpotterArtifact> = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
             match author
-                .author_flaw_spotter_with_feedback(&dag, subskill_id, difficulty, last_error.as_deref())
+                .author_flaw_spotter_with_feedback(
+                    &dag,
+                    subskill_id,
+                    difficulty,
+                    last_error.as_deref(),
+                )
                 .await
             {
                 Ok(artifact) => match validate_flaw_artifact(&artifact) {

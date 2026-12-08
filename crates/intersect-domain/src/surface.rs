@@ -214,10 +214,7 @@ impl UserSubmission {
                 selected_spans,
                 explanation,
                 ..
-            } => (
-                format!("spans: {:?}", selected_spans),
-                explanation.clone(),
-            ),
+            } => (format!("spans: {:?}", selected_spans), explanation.clone()),
             Self::SandboxExercise {
                 submitted_artifact, ..
             } => (String::new(), submitted_artifact.clone()),
