@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":3,"method":"dispatch_command","params":{"command":{"type":"submit_answer","submission":{"type":"prompt_and_reason","reasoning_scratchpad":"quorum intersection","final_answer":"a majority agrees","confidence_pct":80}},"expected_seq":41}}

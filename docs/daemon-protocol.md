@@ -1,0 +1,326 @@
+# Intersect daemon wire protocol (v1, frozen)
+
+**Freeze commit:** the commit that introduced `crates/intersect-protocol` (Commit 3a).
+**Protocol version:** `1` (`intersect_protocol::PROTOCOL_VERSION`).
+**Status:** frozen. Every later change is additive and is listed under
+[Changes since freeze](#changes-since-freeze). Clients may depend on
+`crates/intersect-protocol` by path exactly as they depend on `intersect-domain`; they must not
+hand-roll a parallel copy of these types.
+
+The crate depends only on `intersect-domain` and serde. It has no dependency on
+`intersect-engine`, `intersect-memory`, `intersect-agents`, or an async runtime.
+
+## 1. Transport and framing
+
+- One JSON object per line (NDJSON) over a Unix Domain Socket, `--stdio`, or an in-memory
+  duplex transport used by `--embedded` and tests.
+- JSON-RPC 2.0 framing: every frame has `"jsonrpc":"2.0"`.
+- A request carries `id`, `method`, and `params`. Its **one** response carries the same `id`
+  and either `result` or `error`.
+- A notification carries `method` and `params` and **never** an `id`.
+- Requests may omit `params` when the method takes none (`list_*`, `detach_session`). The daemon
+  also accepts `{}`.
+- The socket is created with mode `0600`. The default path is
+  `$XDG_RUNTIME_DIR/intersect/<vault-hash>.sock`, falling back to
+  `~/.intersect/run/<vault-hash>.sock`. `<vault-hash>` is 12 lowercase hex characters from a
+  deterministic FNV-1a hash of the canonicalized vault path; the socket never lives inside the
+  vault and stays well under macOS's ~104-byte Unix socket limit. A daemon that holds the
+  vault lock removes a stale socket file before binding.
+
+## 2. Handshake and versioning
+
+The first request on a connection should be `hello`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol_version":1,"client_name":"rune-desktop"}}
+```
+
+Success result:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"daemon_version":"0.1.0","vault":"/Users/learner/.intersect/vault"}}
+```
+
+- A client that sends a different `protocol_version` gets `ProtocolMismatch` with
+  `data: {"kind":"protocol_mismatch","client_version":<n>,"server_version":1}` and is not
+  served.
+- **v1 fallback:** a connection that sends any other request before `hello` is served as
+  protocol version 1 and the daemon logs a warning. This keeps the current Rune client
+  connecting, which never sends `hello`.
+- `hello` is idempotent and does not bind a session.
+
+## 3. Connection-to-session binding
+
+- A connection attaches to **at most one** session at a time.
+- `start_track`, `resume_session`, `start_review`, and `attach_session` bind the connection to
+  the returned `session_id`.
+- `dispatch_command` routes to the bound session. On an unbound connection it returns
+  `NotAttached`.
+- `detach_session` unbinds the connection without pausing the session. The session keeps
+  running for other attached clients.
+- `inspect_workspace` with no `session_id` inspects the bound session. With a `session_id` it
+  reads any open session without changing the binding.
+
+## 4. Methods
+
+All request params and results are the Rust types in `intersect_protocol::wire`. Results are
+JSON-RPC success results; the examples below are the golden fixtures under
+`crates/intersect-protocol/tests/fixtures/`.
+
+### 4.1 `dispatch_command`
+
+Params are either the **bare `Command`** object the v1 client already sends, or an envelope
+with an optional optimistic-concurrency guard:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"dispatch_command","params":{"type":"submit_answer","submission":{"type":"prompt_and_reason","reasoning_scratchpad":"quorum intersection","final_answer":"a majority agrees","confidence_pct":80}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"dispatch_command","params":{"command":{"type":"submit_answer","submission":{"type":"prompt_and_reason","reasoning_scratchpad":"quorum intersection","final_answer":"a majority agrees","confidence_pct":80}},"expected_seq":41}}
+```
+
+`DispatchCommandParams` is an untagged enum `Bare(Command) | Envelope { command, expected_seq }`.
+The forms are unambiguous because `Command` is internally tagged on `type`, while the envelope
+has no top-level `type`.
+
+Result (returned as soon as the command is accepted):
+
+```json
+{"jsonrpc":"2.0","id":2,"result":{"accepted":true,"view_seq":42}}
+```
+
+- `expected_seq` present and stale: `StaleView { current_seq }`, and the command does nothing.
+- `expected_seq` absent: the command proceeds (v1 compatibility).
+- While the bound session's effect cascade is in flight, another mutating `dispatch_command`
+  returns `Busy` instead of queueing. Read methods are always served.
+- `view_seq` in the result is the session sequence **at acceptance**, before the cascade. The
+  resulting views arrive as notifications.
+
+### 4.2 `list_topics`
+
+Params `{}` (or omitted). Result:
+
+```json
+{"jsonrpc":"2.0","id":4,"result":{"topics":[{"topic_id":"raft-consensus","title":"Raft Consensus","target_level":4,"subskill_count":4}]}}
+```
+
+### 4.3 `list_sessions`
+
+Params `{}` (or omitted). Result:
+
+```json
+{"jsonrpc":"2.0","id":5,"result":{"sessions":[{"session_id":"sess-00000001","kind":"study","topic":"raft-consensus","phase":"deep_study_session","stage":"frontier_climb","paused":false,"last_activity_at":"2026-12-08T12:00:00Z","visible_focus":"raft-consensus-mechanics","attached_clients":1}]}}
+```
+
+`visible_focus` is the **only** focus field. `SessionSummary` deliberately has no
+`active_subskill`: while a stealth surprise review runs, the engine's active target is the
+hidden subskill and must not be on the wire. `last_activity_at` is the timestamp of the newest
+event in the session log. `kind` is `study` or `review`.
+
+### 4.4 `list_captures`
+
+Params `{}` (or omitted). Result `{"captures":[CaptureItem, ...]}`. `CaptureItem` is the
+`intersect-domain` type; it contains no engine state.
+
+### 4.5 `start_track`
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"start_track","params":{"topic":"Raft Consensus","capture_id":"cap-00000001","target_level":4,"ambiguous":false}}
+```
+
+- `topic` and `capture_id` are optional, but at least one is required. `capture_id` does what
+  `intersect start --capture <id>` does today; `topic` is the raw prompt.
+- `target_level` falls back to the vault's `default_target_level`.
+- `ambiguous` mirrors `intersect start --ambiguous` and defaults to `false`.
+- Binds the connection and returns early: `{"session_id":..., "view_seq":...}`.
+- Unknown capture: `NotFound`. Bad params: `InvalidParams`.
+
+### 4.6 `resume_session`
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"resume_session","params":{"session_id":"rev-00000002"}}
+```
+
+- With `session_id`, replays that log. `rev-…` ids reopen a standalone review; other ids open a
+  study session.
+- With `session_id` omitted, resumes the latest open study session, matching
+  `intersect resume`. Review sessions must be named explicitly.
+- Binds the connection and returns early: `{"session_id":..., "view_seq":...}`.
+- Unknown or completed session: `NotFound`.
+
+### 4.7 `start_review`
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"start_review","params":{"quick":true}}
+```
+
+- `quick` mirrors `intersect review --quick`.
+- Binds the connection and returns early: `{"session_id":..., "view_seq":...}`.
+- An empty due queue is **not** opened as an empty session: it returns
+  `NothingDue` (`data: {"kind":"nothing_due"}`).
+
+### 4.8 `attach_session`
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"attach_session","params":{"session_id":"sess-00000001"}}
+```
+
+- Binds the connection and returns `{"session_id":..., "view_seq":...}`.
+- Immediately sends one full snapshot notification with the current `view` and `view_seq`,
+  `header_only: false` (see §6).
+- A session whose `fs4` lock is held by another process returns `SessionHeld { socket_path }`.
+
+### 4.9 `detach_session`
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"detach_session","params":{}}
+```
+
+Unbinds this connection without pausing the session. Result `{"session_id":"..."}`. Calling it
+while unbound returns `NotAttached`.
+
+### 4.10 `inspect_workspace`
+
+```json
+{"jsonrpc":"2.0","id":12,"method":"inspect_workspace","params":{"session_id":"sess-00000001"}}
+```
+
+Result:
+
+```json
+{"jsonrpc":"2.0","id":12,"result":{"session_id":"sess-00000001","kind":"study","topic":"raft-consensus","phase":"deep_study_session","stage":"frontier_climb","view_seq":12,"paused":false,"attached_clients":1,"busy":false,"view":{"header":{"topic_id":"raft-consensus","phase":"deep_study_session","stage":"frontier_climb","visible_focus":"raft-consensus-mechanics","turn_mode":"normal","difficulty":"standard","paused":false},"surface":{"type":"prompt_and_reason_surface","prompt_markdown":"Why does a leader need a majority before committing?","hint_locked":false}}}}
+```
+
+`view` is the authoritative `ActiveWorkspaceView`. `busy` is true while the actor is inside an
+effect cascade. No `SessionState`, `ReviewSessionState`, `DomainEvent`, hidden surprise target,
+`FlawSpotterArtifact.flaw_spans`, or `answer_explanation` is ever included.
+
+## 5. Notifications
+
+Notifications are id-less JSON-RPC 2.0 frames. They go to every connection attached to the
+session, the originator included.
+
+### 5.1 `view_updated`
+
+```json
+{"jsonrpc":"2.0","method":"view_updated","params":{"session_id":"sess-00000001","view_seq":12,"view":{...ActiveWorkspaceView...},"header_only":false}}
+```
+
+- `view` and `header_only` stay at the top level of `params` because that is where the current
+  Rune client reads them. `session_id` and `view_seq` are additive fields the v1 client ignores.
+- Notifications carry the full `ActiveWorkspaceView` snapshot, not a patch. This replaces the
+  `StatePatch` / `UiSurfaceChanged` split named in `docs/milestones.md`.
+- `view_seq` is a per-session monotonically increasing counter. A client tracks it, sends it
+  back as `expected_seq`, and uses it to detect missed frames.
+
+### 5.2 `header_only` rule
+
+The daemon computes the flag in exactly one place:
+
+```
+header_only = prev.surface == next.surface && prev.header != next.header
+```
+
+- If `prev.header == next.header` and `prev.surface == next.surface`, no notification is sent.
+- The flag is never derived from a list of command or event names.
+- `PauseSession`, `ResumeSession`, and a `SetDifficulty` that keeps the surface emit
+  `header_only: true`.
+
+### 5.3 `session_status`
+
+```json
+{"jsonrpc":"2.0","method":"session_status","params":{"session_id":"sess-00000001","busy":true,"view_seq":12}}
+```
+
+Emitted whenever a session actor enters (`busy: true`) or leaves (`busy: false`) an effect
+cascade, including before the early `start_track` / `resume_session` / `start_review` /
+`dispatch_command` result is flushed. Every attached client can show a calm "thinking" state.
+It carries no view and no session state.
+
+## 6. Attach and reconnect hydration
+
+- `attach_session` immediately sends one full snapshot notification with
+  `header_only: false` and the current `view_seq`.
+- A client that reconnects after a disconnect calls `attach_session` again. The session lock is
+  not released and an in-flight cascade is not disturbed; the snapshot reflects the current
+  authoritative view.
+- The daemon holds each session's `fs4` lock while the session is open. An `--embedded` CLI that
+  tries to open a session the daemon holds gets `SessionHeld { socket_path }`, never a hang.
+
+## 7. Errors
+
+Every error is a JSON-RPC error object with a stable numeric `code`, a human-readable
+`message`, and a typed `data` payload. The v1 Rune client reads only `message`; newer clients
+branch on `data.kind`.
+
+```json
+{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"stale view: the current view_seq is 41","data":{"kind":"stale_view","current_seq":41}}}
+```
+
+| `data.kind` | JSON-RPC `code` | `data` fields | Meaning |
+| --- | --- | --- | --- |
+| `busy` | `-32001` | — | A mutating command is already in flight for the bound session. |
+| `stale_view` | `-32002` | `current_seq` | `expected_seq` did not match; nothing was applied. |
+| `not_attached` | `-32003` | — | The connection has no bound session. |
+| `session_held` | `-32004` | `socket_path` | Another process holds the session's `fs4` lock. |
+| `protocol_mismatch` | `-32005` | `client_version`, `server_version` | `hello` versions differ. |
+| `nothing_due` | `-32006` | — | `start_review` found an empty due queue. |
+| `not_found` | `-32007` | `what` | Unknown session, topic, or capture. |
+| `engine` | `-32010` | `message` | The deterministic engine or validation rejected the command. |
+| `invalid_params` | `-32602` | `message` | Params did not match the method's type. |
+| `internal` | `-32603` | `message` | Unexpected daemon failure. |
+
+Standard JSON-RPC codes `-32700` (parse), `-32600` (invalid request), and `-32601` (method not
+found) are also used at the framing layer.
+
+**Synchronous vs asynchronous errors.** Errors raised while accepting or validating a command
+are returned in the response. After an early return, a tutor/provider failure inside the
+cascade is logged by the daemon; the session's authoritative view stays at the last committed
+step. A dedicated asynchronous error notification is not part of v1 (see
+[Changes since freeze](#changes-since-freeze)); if it is added, it must be additive.
+
+## 8. Read-only projection and no-leak rule
+
+Responses and notifications carry only:
+
+- `ActiveWorkspaceView` (header and `SemanticSurface`), whose header masks a surprise target as
+  `Normal` with the banner focus, and
+- purpose-built metadata: ids, kind, phase, stage, `view_seq`, paused, attached count, busy,
+  topic summaries, captures, and topic/session lists.
+
+They never carry `SessionState`, `ReviewSessionState`, raw `DomainEvent`s, the hidden
+surprise-review subskill, or `FlawSpotterArtifact.flaw_spans` / `answer_explanation`. A
+`FlawSpotterSurface` contains only the numbered artifact, language/domain, and prompt question.
+
+## 9. Compatibility with the current Rune client
+
+Checked line by line against `apps/intersect-ui-rune/src/transport/daemon_rpc.rs`.
+
+| Current client behavior | Status | Handoff 2 action |
+| --- | --- | --- |
+| Sends `dispatch_command` with `params: <Command>` (bare) | ✅ Compatible | None; keep the bare form or add `expected_seq`. |
+| Never sends `hello` | ✅ Served with a warning as v1 | Send `hello` first and check `protocol_version`. |
+| Sends no `expected_seq` | ✅ Allowed | Track `view_seq` and send it as `expected_seq`. |
+| `IncomingFrame::JsonRpcNotification { method, params }` with `params.view` + `params.header_only` | ✅ Compatible for `view_updated`; unknown fields ignored | Follow the `header_only` flag; delete the event-name heuristic. |
+| The event-name `header_only` heuristic in `parse_ndjson_line` (`header_updated`, `difficulty_changed`, `session_paused`, `session_resumed`) | ⚠️ Dead for `view_updated`, but still applied to legacy `EventEnvelope` frames | Delete the heuristic and trust `params.header_only`. |
+| Any inbound `ViewUpdated` clears `awaiting_response` | ❌ Broadcasts from other clients clear it | Correlate by request `id`; do not clear on broadcasts. |
+| Success responses (`{id,result}`) | ❌ No matching `IncomingFrame`; parsed as an "invalid daemon NDJSON frame" error | Add a response arm, match `id`, ignore successful results. |
+| JSON-RPC errors (`error.message`) | ✅ Compatible | Branch on `error.data.kind`; keep showing `message`. |
+| `session_status` notifications (no `view`) | ❌ `JsonRpcNotification` requires `params.view`; parsed as an invalid frame | Add a status arm or ignore unknown notification methods; use `busy` for the thinking state. |
+| `EventEnvelope { event, view, header_only }` frames | ✅ Still parses but the daemon never sends them | Delete the dead arm. |
+| Raw `ActiveWorkspaceView` frames | ✅ Still parses but the daemon never sends them | Delete the dead arm. |
+| Connection starts unbound and the client only dispatches | ❌ `dispatch_command` returns `NotAttached` | Call `start_track` or `attach_session` after connecting. |
+| No `list_*` / `inspect_workspace` use | ✅ Additive | Use `list_topics`, `list_sessions`, `inspect_workspace` as needed. |
+| No reconnection backoff | ✅ Additive | Track `view_seq`, re-attach, and re-hydrate from the attach snapshot. |
+
+**Summary for Handoff 2:** depend on `crates/intersect-protocol` by path and delete the
+hand-rolled frame types; send `hello`; start or attach a session before dispatching; send
+`expected_seq`; correlate responses by `id` and stop clearing `awaiting_response` on broadcasts;
+handle `Busy`, `StaleView`, and `NotAttached` by `data.kind`; use `session_status.busy`; trust
+`header_only`; track `view_seq` and re-attach on reconnect.
+
+## 10. Changes since freeze
+
+**None yet.** After the freeze commit, every protocol change is additive and gets a row here
+with the message shape and the reason.

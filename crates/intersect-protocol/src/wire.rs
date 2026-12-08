@@ -1,0 +1,258 @@
+//! Request params, results, and notification payloads for every daemon method.
+//!
+//! Nothing here carries engine state. Results and notifications expose only an
+//! `ActiveWorkspaceView` plus purpose-built metadata, so a hidden surprise-review target,
+//! raw `DomainEvent`s, or a FlawSpotter answer key cannot cross the wire.
+
+use chrono::{DateTime, Utc};
+use intersect_domain::{
+    ActiveWorkspaceView, CaptureId, CaptureItem, Command, MasteryLevel, SessionId, SessionStage,
+    SubskillId, TopicId, TrackPhase,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::rpc::JsonRpcNotification;
+
+/// Serde helper: an absent optional field deserializes to `None` without requiring the
+/// payload type to implement `Default`.
+fn none<T>() -> Option<T> {
+    None
+}
+
+// ---------------------------------------------------------------------------------------------
+// hello
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloParams {
+    pub protocol_version: u32,
+    pub client_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloResult {
+    pub protocol_version: u32,
+    pub daemon_version: String,
+    pub vault: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// dispatch_command
+// ---------------------------------------------------------------------------------------------
+
+/// `dispatch_command` accepts two params shapes.
+///
+/// The bare form is exactly what the v1 Rune client sends:
+/// `{"jsonrpc":"2.0","id":7,"method":"dispatch_command","params":{"type":"submit_answer",...}}`.
+/// The envelope form adds an optimistic-concurrency guard:
+/// `{"command":{"type":"submit_answer",...},"expected_seq":42}`.
+///
+/// The forms are unambiguous because a `Command` is an internally tagged enum (`type`), while
+/// the envelope is a plain object with no `type` field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DispatchCommandParams {
+    Bare(Command),
+    Envelope(DispatchCommandEnvelope),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DispatchCommandEnvelope {
+    pub command: Command,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub expected_seq: Option<u64>,
+}
+
+impl DispatchCommandParams {
+    pub fn command(&self) -> &Command {
+        match self {
+            Self::Bare(command) => command,
+            Self::Envelope(envelope) => &envelope.command,
+        }
+    }
+
+    pub fn expected_seq(&self) -> Option<u64> {
+        match self {
+            Self::Bare(_) => None,
+            Self::Envelope(envelope) => envelope.expected_seq,
+        }
+    }
+
+    pub fn into_parts(self) -> (Command, Option<u64>) {
+        match self {
+            Self::Bare(command) => (command, None),
+            Self::Envelope(envelope) => (envelope.command, envelope.expected_seq),
+        }
+    }
+}
+
+/// Returned as soon as the command is accepted. The effect cascade continues in the session
+/// actor and its views arrive as `view_updated` notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchCommandResult {
+    pub accepted: bool,
+    pub view_seq: u64,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session lifecycle
+// ---------------------------------------------------------------------------------------------
+
+/// Result shared by `start_track`, `resume_session`, `start_review`, and `attach_session`.
+/// These methods bind the connection to the session and return before the cascade finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAccepted {
+    pub session_id: SessionId,
+    pub view_seq: u64,
+}
+
+pub type StartTrackResult = SessionAccepted;
+pub type ResumeSessionResult = SessionAccepted;
+pub type StartReviewResult = SessionAccepted;
+pub type AttachSessionResult = SessionAccepted;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartTrackParams {
+    /// Topic prompt, matching `intersect start "<topic>"`.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Pending capture to start from, matching `intersect start --capture <id>`.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<CaptureId>,
+    /// Falls back to the vault's `default_target_level` when omitted.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub target_level: Option<MasteryLevel>,
+    /// Trigger the Intent Guard disambiguation before mapping, matching `start --ambiguous`.
+    #[serde(default)]
+    pub ambiguous: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeSessionParams {
+    /// Omitted resumes the latest open study session, matching `intersect resume`.
+    /// Review sessions (`rev-…`) must be named explicitly.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartReviewParams {
+    /// Cap the review at the quick queue size.
+    #[serde(default)]
+    pub quick: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachSessionParams {
+    pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachSessionParams {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachSessionResult {
+    pub session_id: SessionId,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read methods
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListParams {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTopicsResult {
+    pub topics: Vec<TopicSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicSummary {
+    pub topic_id: TopicId,
+    pub title: String,
+    pub target_level: MasteryLevel,
+    pub subskill_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    Study,
+    Review,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSessionsResult {
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// A safe per-session summary. It reports `visible_focus` only, never the engine's
+/// `active_subskill` while a stealth surprise review runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: SessionId,
+    pub kind: SessionKind,
+    pub topic: Option<TopicId>,
+    pub phase: TrackPhase,
+    pub stage: SessionStage,
+    pub paused: bool,
+    pub last_activity_at: DateTime<Utc>,
+    pub visible_focus: Option<SubskillId>,
+    pub attached_clients: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListCapturesResult {
+    pub captures: Vec<CaptureItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectWorkspaceParams {
+    /// Omitted inspects the connection's attached session. A named session is read-only and
+    /// does not change the attachment.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectWorkspaceResult {
+    pub session_id: SessionId,
+    pub kind: SessionKind,
+    pub topic: Option<TopicId>,
+    pub phase: TrackPhase,
+    pub stage: SessionStage,
+    pub view_seq: u64,
+    pub paused: bool,
+    pub attached_clients: usize,
+    pub busy: bool,
+    /// Authoritative, stealth-safe projection. Never raw engine state.
+    pub view: ActiveWorkspaceView,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------------------------
+
+/// Params of the id-less `view_updated` notification. `view` and `header_only` stay at the
+/// top level of `params` so the unmodified v1 Rune client can read them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewUpdatedParams {
+    pub session_id: SessionId,
+    pub view_seq: u64,
+    pub view: ActiveWorkspaceView,
+    pub header_only: bool,
+}
+
+pub type ViewUpdatedNotification = JsonRpcNotification<ViewUpdatedParams>;
+
+/// Params of the id-less `session_status` notification, emitted whenever a session actor
+/// enters (`busy: true`) or leaves (`busy: false`) an effect cascade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatusParams {
+    pub session_id: SessionId,
+    pub busy: bool,
+    pub view_seq: u64,
+}
+
+pub type SessionStatusNotification = JsonRpcNotification<SessionStatusParams>;

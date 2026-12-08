@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"session_status","params":{"session_id":"sess-00000001","busy":true,"view_seq":12}}
