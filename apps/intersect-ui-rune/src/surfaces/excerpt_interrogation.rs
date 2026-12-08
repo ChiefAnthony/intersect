@@ -18,7 +18,7 @@ pub fn view_excerpt_interrogation(
     highlighted_anchor: &str,
     question: &str,
 ) -> El {
-    let disabled = s.awaiting_response || s.is_paused();
+    let disabled = s.awaiting_response() || s.is_paused();
     let SurfaceDraft::ExcerptInterrogation {
         scratchpad,
         final_answer,

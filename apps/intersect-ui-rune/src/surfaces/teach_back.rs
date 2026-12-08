@@ -12,7 +12,7 @@ pub fn view_teach_back(
     target_concept: &str,
     evaluation_criteria: &[String],
 ) -> El {
-    let disabled = s.awaiting_response || s.is_paused();
+    let disabled = s.awaiting_response() || s.is_paused();
     let SurfaceDraft::TeachBack {
         structured_explanation,
         confidence_pct,

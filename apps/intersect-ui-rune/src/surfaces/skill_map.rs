@@ -15,7 +15,7 @@ pub fn view_skill_map(
     proposed_focus: Option<&SubskillId>,
     placement_review: bool,
 ) -> El {
-    let disabled = s.awaiting_response || s.is_paused();
+    let disabled = s.awaiting_response() || s.is_paused();
     let selected_subskill = match &s.draft {
         SurfaceDraft::SkillMap { selected_subskill } => selected_subskill.as_ref(),
         _ => None,

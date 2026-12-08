@@ -29,9 +29,9 @@ pub fn status_bar(state: &UiAppState, k: &Kit) -> El {
                 .color(conn_color),
         );
 
-    if state.awaiting_response {
+    if state.session_busy {
         bar = bar.child(
-            text("Evaluating…")
+            text("Tutor is thinking…")
                 .key("status-awaiting")
                 .font(theme::caption_style(k))
                 .color(theme::accent_color()),

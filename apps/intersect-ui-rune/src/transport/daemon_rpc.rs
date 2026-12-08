@@ -1,16 +1,18 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use intersect_domain::Command;
 use intersect_protocol::{
-    DispatchCommandParams, HelloParams, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, PROTOCOL_VERSION, SessionStatusParams, ViewUpdatedParams, methods,
+    DispatchCommandParams, HelloParams, HelloResult, JSONRPC_VERSION, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION, RequestId, RpcError, SessionStatusParams,
+    ViewUpdatedParams, methods,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use super::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
+use super::{ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport};
 
 /// `hello` must be the first request on a connection, so it owns the lowest id.
 const HELLO_REQUEST_ID: u64 = 1;
@@ -51,6 +53,7 @@ pub struct DaemonRpcTransport {
     waker: Arc<Mutex<Option<rune::Waker>>>,
     status: Arc<Mutex<ConnectionStatus>>,
     next_id: AtomicU64,
+    pending: Arc<Mutex<HashSet<RequestId>>>,
 }
 
 impl DaemonRpcTransport {
@@ -63,9 +66,11 @@ impl DaemonRpcTransport {
         let _ = out_tx.send(hello_line);
         let waker: Arc<Mutex<Option<rune::Waker>>> = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(ConnectionStatus::Connecting));
+        let pending: Arc<Mutex<HashSet<RequestId>>> = Arc::new(Mutex::new(HashSet::new()));
 
         let waker_bg = Arc::clone(&waker);
         let status_bg = Arc::clone(&status);
+        let pending_bg = Arc::clone(&pending);
 
         std::thread::Builder::new()
             .name("intersect-daemon-rpc".to_owned())
@@ -87,7 +92,9 @@ impl DaemonRpcTransport {
                         return;
                     }
                 };
-                rt.block_on(run_io_loop(endpoint, out_rx, in_tx, status_bg, waker_bg));
+                rt.block_on(run_io_loop(
+                    endpoint, out_rx, in_tx, status_bg, waker_bg, pending_bg,
+                ));
             })
             .expect("spawn daemon rpc thread");
 
@@ -97,23 +104,36 @@ impl DaemonRpcTransport {
             waker,
             status,
             next_id: AtomicU64::new(HELLO_REQUEST_ID + 1),
+            pending,
         }
     }
 }
 
 impl WorkspaceTransport for DaemonRpcTransport {
-    fn dispatch(&self, cmd: Command) -> Result<(), TransportError> {
+    fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError> {
+        let id = RequestId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let req = JsonRpcRequest::new(
-            self.next_id.fetch_add(1, Ordering::Relaxed),
+            id.clone(),
             methods::DISPATCH_COMMAND,
             DispatchCommandParams::Bare(cmd),
         );
         let mut line = serde_json::to_string(&req)
             .map_err(|e| TransportError::Serialization(e.to_string()))?;
         line.push('\n');
-        self.outbound
-            .send(line)
-            .map_err(|_| TransportError::Disconnected("daemon writer closed".to_owned()))
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(id.clone());
+        }
+        match self.outbound.send(line) {
+            Ok(()) => Ok(id),
+            Err(_) => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&id);
+                }
+                Err(TransportError::Disconnected(
+                    "daemon writer closed".to_owned(),
+                ))
+            }
+        }
     }
 
     fn try_recv(&self) -> Option<TransportEvent> {
@@ -224,24 +244,76 @@ fn decode_frame(line: &str) -> Result<Option<WireFrame>, String> {
     Err("frame is neither a request, a response, nor a notification".to_owned())
 }
 
-fn transport_event(frame: WireFrame) -> Option<TransportEvent> {
+fn transport_event(
+    frame: WireFrame,
+    pending: &Mutex<HashSet<RequestId>>,
+) -> Option<TransportEvent> {
     match frame {
         WireFrame::ViewUpdated(notification) => Some(TransportEvent::ViewUpdated {
             view: notification.params.view,
             is_header_only: notification.params.header_only,
+            view_seq: notification.params.view_seq,
         }),
-        // Stage 1b consumes `busy`; today the frame only needs to stop being an error.
-        WireFrame::SessionStatus(_) => None,
-        WireFrame::Response(response) => response
-            .error
-            .map(|error| TransportEvent::Error(error.message)),
+        WireFrame::SessionStatus(notification) => Some(TransportEvent::SessionStatus {
+            busy: notification.params.busy,
+            view_seq: notification.params.view_seq,
+        }),
+        WireFrame::Response(response) => response_event(response, pending),
         WireFrame::Notification(_) | WireFrame::Request(_) => None,
     }
 }
 
-fn parse_ndjson_line(line: &str) -> Option<TransportEvent> {
+fn response_event(
+    response: JsonRpcResponse<serde_json::Value>,
+    pending: &Mutex<HashSet<RequestId>>,
+) -> Option<TransportEvent> {
+    if response.id == RequestId::Number(HELLO_REQUEST_ID) {
+        return hello_response_event(response);
+    }
+    let id = response.id;
+    let was_pending = pending
+        .lock()
+        .map(|mut pending| pending.remove(&id))
+        .unwrap_or(false);
+    if !was_pending {
+        return None;
+    }
+    let error = response.error.map(|error| match error.data {
+        Some(error) => ResponseError::Typed(error),
+        None => ResponseError::Message(error.message),
+    });
+    Some(TransportEvent::Response { id, error })
+}
+
+fn hello_response_event(response: JsonRpcResponse<serde_json::Value>) -> Option<TransportEvent> {
+    if let Some(error) = response.error {
+        return match error.data {
+            Some(RpcError::ProtocolMismatch {
+                client_version,
+                server_version,
+            }) => Some(TransportEvent::ProtocolMismatch {
+                client_version,
+                server_version,
+            }),
+            _ => Some(TransportEvent::Error(error.message)),
+        };
+    }
+    let result = response.result?;
+    match serde_json::from_value::<HelloResult>(result) {
+        Ok(hello) if hello.protocol_version == PROTOCOL_VERSION => None,
+        Ok(hello) => Some(TransportEvent::ProtocolMismatch {
+            client_version: PROTOCOL_VERSION,
+            server_version: hello.protocol_version,
+        }),
+        Err(error) => Some(TransportEvent::Error(format!(
+            "invalid hello response: {error}"
+        ))),
+    }
+}
+
+fn parse_ndjson_line(line: &str, pending: &Mutex<HashSet<RequestId>>) -> Option<TransportEvent> {
     match decode_frame(line) {
-        Ok(Some(frame)) => transport_event(frame),
+        Ok(Some(frame)) => transport_event(frame, pending),
         Ok(None) => None,
         Err(e) => Some(TransportEvent::Error(format!(
             "invalid daemon NDJSON frame: {e}"
@@ -255,6 +327,7 @@ async fn run_io_loop(
     in_tx: mpsc::Sender<TransportEvent>,
     status: Arc<Mutex<ConnectionStatus>>,
     waker: Arc<Mutex<Option<rune::Waker>>>,
+    pending: Arc<Mutex<HashSet<RequestId>>>,
 ) {
     match endpoint {
         DaemonEndpoint::Stdio => {
@@ -274,7 +347,7 @@ async fn run_io_loop(
                     read_res = reader.next_line() => {
                         match read_res {
                             Ok(Some(line)) => {
-                                if let Some(ev) = parse_ndjson_line(&line) {
+                                if let Some(ev) = parse_ndjson_line(&line, &pending) {
                                     emit_event(&in_tx, &waker, ev);
                                 }
                             }
@@ -324,7 +397,7 @@ async fn run_io_loop(
                         read_res = reader.next_line() => {
                             match read_res {
                                 Ok(Some(line)) => {
-                                    if let Some(ev) = parse_ndjson_line(&line) {
+                                    if let Some(ev) = parse_ndjson_line(&line, &pending) {
                                         emit_event(&in_tx, &waker, ev);
                                     }
                                 }
@@ -450,5 +523,91 @@ mod tests {
             .expect("hello.request.ndjson");
         let line = serde_json::to_string(&hello_request()).expect("hello serializes");
         assert_eq!(line, golden.trim());
+    }
+
+    #[test]
+    fn hello_response_is_validated_against_the_protocol_version() {
+        let golden = std::fs::read_to_string(fixtures_dir().join("hello.response.ndjson"))
+            .expect("hello.response.ndjson");
+        let Some(WireFrame::Response(accepted)) = decode_frame(&golden).expect("hello decodes")
+        else {
+            panic!("hello.response.ndjson is not a response frame");
+        };
+        assert_eq!(hello_response_event(accepted), None);
+
+        let mismatch = r#"{"jsonrpc":"2.0","id":1,"result":{"protocol_version":2,"daemon_version":"9.9.9","vault":"/v"}}"#;
+        let Some(WireFrame::Response(response)) = decode_frame(mismatch).expect("mismatch decodes")
+        else {
+            panic!("mismatch result is not a response frame");
+        };
+        assert_eq!(
+            hello_response_event(response),
+            Some(TransportEvent::ProtocolMismatch {
+                client_version: PROTOCOL_VERSION,
+                server_version: 2,
+            })
+        );
+
+        let typed = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"protocol version mismatch","data":{"kind":"protocol_mismatch","client_version":0,"server_version":1}}}"#;
+        let Some(WireFrame::Response(response)) = decode_frame(typed).expect("typed error decodes")
+        else {
+            panic!("typed hello error is not a response frame");
+        };
+        assert_eq!(
+            hello_response_event(response),
+            Some(TransportEvent::ProtocolMismatch {
+                client_version: 0,
+                server_version: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn responses_only_surface_for_pending_request_ids() {
+        let pending = Mutex::new(HashSet::new());
+        let response_line = r#"{"jsonrpc":"2.0","id":7,"result":{"accepted":true,"view_seq":42}}"#;
+        let Some(WireFrame::Response(response)) =
+            decode_frame(response_line).expect("response decodes")
+        else {
+            panic!("not a response frame");
+        };
+        assert_eq!(
+            transport_event(WireFrame::Response(response), &pending),
+            None
+        );
+
+        pending
+            .lock()
+            .expect("pending lock")
+            .insert(RequestId::Number(7));
+        let Some(WireFrame::Response(response)) =
+            decode_frame(response_line).expect("response decodes")
+        else {
+            panic!("not a response frame");
+        };
+        assert_eq!(
+            transport_event(WireFrame::Response(response), &pending),
+            Some(TransportEvent::Response {
+                id: RequestId::Number(7),
+                error: None,
+            })
+        );
+
+        let error_line = r#"{"jsonrpc":"2.0","id":8,"error":{"code":-32001,"message":"the session is busy with an in-flight command","data":{"kind":"busy"}}}"#;
+        let Some(WireFrame::Response(response)) = decode_frame(error_line).expect("error decodes")
+        else {
+            panic!("not an error response frame");
+        };
+        pending
+            .lock()
+            .expect("pending lock")
+            .insert(RequestId::Number(8));
+        assert_eq!(
+            transport_event(WireFrame::Response(response), &pending),
+            Some(TransportEvent::Response {
+                id: RequestId::Number(8),
+                error: Some(ResponseError::Typed(RpcError::Busy)),
+            })
+        );
     }
 }
