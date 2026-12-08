@@ -6,10 +6,15 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+fs4.workspace = true
 intersect-agents = { path = "../intersect-agents" }
 intersect-domain = { path = "../intersect-domain" }
 intersect-engine = { path = "../intersect-engine" }
 intersect-memory = { path = "../intersect-memory" }
+intersect-protocol = { path = "../intersect-protocol" }
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

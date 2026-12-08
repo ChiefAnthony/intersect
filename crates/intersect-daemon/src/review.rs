@@ -14,7 +14,7 @@ use intersect_engine::{EngineInput, ReviewReduceOutput, ReviewSessionState, redu
 use intersect_memory::VaultStore;
 use uuid::Uuid;
 
-use crate::core::{Core, IntoSharedProvider, TutorInvocation};
+use crate::core::{Core, IntoSharedProvider, TutorInvocation, ViewObserver};
 use crate::runtime::RuntimeError;
 
 const MAX_EFFECT_STEPS: usize = 32;
@@ -23,6 +23,7 @@ pub struct ReviewRuntime {
     core: Core,
     lock: intersect_memory::SessionLock,
     state: ReviewSessionState,
+    view_observer: Option<ViewObserver>,
 }
 
 impl ReviewRuntime {
@@ -37,10 +38,21 @@ impl ReviewRuntime {
         if let Some(model) = model_override {
             Core::override_models(&mut config, &model);
         }
+        let core = Core::open(vault, provider.into_shared(), config)?;
+        let (mut rt, effects) = Self::start_pending(core, quick)?;
+        rt.drain_effects(effects).await?;
+        Ok(rt)
+    }
+
+    /// Accepts a review session without running its effect cascade.
+    pub(crate) fn start_pending(
+        core: Core,
+        quick: bool,
+    ) -> Result<(Self, Vec<Effect>), RuntimeError> {
         let session_id =
             SessionId::new(format!("rev-{}", &Uuid::new_v4().simple().to_string()[..8]))?;
-        let lock = vault.acquire_session_lock(&session_id)?;
-        let dag = vault.load_dag()?;
+        let lock = core.vault.acquire_session_lock(&session_id)?;
+        let dag = core.vault.load_dag()?;
         let out = reduce_review(
             None,
             &dag,
@@ -48,24 +60,23 @@ impl ReviewRuntime {
                 session_id: session_id.clone(),
                 quick,
                 scheduler: SchedulerConfig {
-                    desired_retention: config.desired_retention,
+                    desired_retention: core.config.desired_retention,
                     ..Default::default()
                 },
             }),
             Utc::now(),
         )?;
 
-        let core = Core::open(vault, provider.into_shared(), config)?;
         core.vault.append_events(&lock, &out.events)?;
         let mut rt = Self {
             core,
             lock,
             state: out.state,
+            view_observer: None,
         };
         rt.core.index.upsert_events(&session_id, &out.events)?;
         rt.core.persist(&out.effects, MasteryLevel::INDEPENDENT)?;
-        rt.drain_effects(out.effects).await?;
-        Ok(rt)
+        Ok((rt, out.effects))
     }
 
     /// Reopens an existing review log, replays it, and recovers any owed tutor turn.
@@ -80,17 +91,36 @@ impl ReviewRuntime {
         if let Some(model) = model_override {
             Core::override_models(&mut config, &model);
         }
-        let lock = vault.acquire_session_lock(&session_id)?;
-        let events = vault.load_session_events(&session_id)?;
-        let state = ReviewSessionState::replay(&events)?;
-
         let core = Core::open(vault, provider.into_shared(), config)?;
-        let mut rt = Self { core, lock, state };
-        if rt.state.paused {
-            rt.dispatch(Command::ResumeSession).await?;
-        }
-        rt.retry_pending().await?;
+        let mut rt = Self::resume_pending(core, session_id)?;
+        rt.recover().await?;
         Ok(rt)
+    }
+
+    /// Replays an existing review log without running resume recovery.
+    pub(crate) fn resume_pending(core: Core, session_id: SessionId) -> Result<Self, RuntimeError> {
+        let lock = core.vault.acquire_session_lock(&session_id)?;
+        let events = core.vault.load_session_events(&session_id)?;
+        let state = ReviewSessionState::replay(&events)?;
+        Ok(Self {
+            core,
+            lock,
+            state,
+            view_observer: None,
+        })
+    }
+
+    /// Auto-resumes a paused review and reruns any owed tutor turn.
+    pub(crate) async fn recover(&mut self) -> Result<(), RuntimeError> {
+        if self.state.paused {
+            self.dispatch(Command::ResumeSession).await?;
+        }
+        self.retry_pending().await
+    }
+
+    /// Sets the view observer notified after every committed reduce step.
+    pub(crate) fn set_view_observer(&mut self, observer: ViewObserver) {
+        self.view_observer = Some(observer);
     }
 
     pub async fn resume(
@@ -126,6 +156,13 @@ impl ReviewRuntime {
     }
 
     pub async fn dispatch(&mut self, cmd: Command) -> Result<ActiveWorkspaceView, RuntimeError> {
+        let effects = self.dispatch_pending(cmd)?;
+        self.drain_effects(effects).await?;
+        Ok(self.state.active_view.clone())
+    }
+
+    /// Reduces and commits `cmd`, returning the effects still to run.
+    pub(crate) fn dispatch_pending(&mut self, cmd: Command) -> Result<Vec<Effect>, RuntimeError> {
         let dag = self.core.vault.load_dag()?;
         let out = reduce_review(
             Some(&self.state),
@@ -133,9 +170,7 @@ impl ReviewRuntime {
             EngineInput::Command(cmd),
             Utc::now(),
         )?;
-        let effects = self.commit_output(out, "")?;
-        self.drain_effects(effects).await?;
-        Ok(self.state.active_view.clone())
+        self.commit_output(out, "")
     }
 
     /// Re-asks the tutor for a turn a failed provider call left owed. A no-op otherwise.
@@ -199,10 +234,18 @@ impl ReviewRuntime {
             events,
             effects,
             MasteryLevel::INDEPENDENT,
-        )
+        )?;
+        self.notify_view();
+        Ok(())
     }
 
-    async fn drain_effects(&mut self, initial: Vec<Effect>) -> Result<(), RuntimeError> {
+    fn notify_view(&self) {
+        if let Some(observer) = &self.view_observer {
+            observer(&self.state.active_view, self.state.last_seq.as_u64());
+        }
+    }
+
+    pub(crate) async fn drain_effects(&mut self, initial: Vec<Effect>) -> Result<(), RuntimeError> {
         let mut queue: VecDeque<Effect> = initial.into();
         let mut steps = 0usize;
         while let Some(effect) = queue.pop_front() {

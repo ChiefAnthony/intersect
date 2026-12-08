@@ -1,0 +1,965 @@
+//! Daemon session manager: one actor per active session, shared services, and the safe
+//! projection the transports serve.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use intersect_agents::LlmProvider;
+use intersect_domain::{ActiveWorkspaceView, Command, Effect, SessionId, TopicId};
+use intersect_engine::review_queue;
+use intersect_memory::index::IndexError;
+use intersect_memory::{
+    SqliteIndex, VaultConfig, VaultError, VaultStore, VaultWatcher, WatcherHandle,
+};
+use intersect_protocol::{
+    AttachSessionParams, DetachSessionResult, DispatchCommandParams, DispatchCommandResult,
+    HelloParams, HelloResult, InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult,
+    ListSessionsResult, ListTopicsResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError,
+    SessionAccepted, SessionKind, SessionStatusParams, SessionSummary, StartReviewParams,
+    StartTrackParams, TopicSummary, ViewUpdatedParams,
+};
+use thiserror::Error;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::beliefs::{BeliefWorker, DRAIN_TIMEOUT};
+use crate::core::{Core, ViewObserver};
+use crate::lock::{VaultDaemonLock, VaultLockError};
+use crate::review::ReviewRuntime;
+use crate::runtime::{RuntimeError, SessionRuntime};
+
+/// How many notifications a slow subscriber may fall behind before it starts losing frames.
+const BROADCAST_CAPACITY: usize = 256;
+
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    #[error(transparent)]
+    Index(#[from] IndexError),
+    #[error(transparent)]
+    Lock(#[from] VaultLockError),
+}
+
+/// Everything a daemon needs to start. The caller builds the provider from its CLI flags.
+pub struct DaemonOptions {
+    pub vault_path: PathBuf,
+    pub provider: Arc<dyn LlmProvider>,
+    pub socket_path: PathBuf,
+    pub model_override: Option<String>,
+    pub start_watcher: bool,
+}
+
+impl DaemonOptions {
+    pub fn new(vault_path: impl Into<PathBuf>, provider: Arc<dyn LlmProvider>) -> Self {
+        let vault_path = vault_path.into();
+        let socket_path = intersect_protocol::default_socket_path(&vault_path);
+        Self {
+            vault_path,
+            provider,
+            socket_path,
+            model_override: None,
+            start_watcher: true,
+        }
+    }
+}
+
+/// The daemon lives for one vault. Dropping it releases the vault-level lock.
+pub struct Daemon {
+    inner: Arc<DaemonInner>,
+    _vault_lock: VaultDaemonLock,
+}
+
+impl Daemon {
+    pub async fn start(options: DaemonOptions) -> Result<Self, DaemonError> {
+        // Take the vault lock before opening (and reconciling) the vault so a second daemon
+        // fails fast without touching shared state.
+        std::fs::create_dir_all(&options.vault_path).map_err(|source| VaultError::Io {
+            path: options.vault_path.clone(),
+            source,
+        })?;
+        let vault_lock = VaultDaemonLock::acquire(&options.vault_path, &options.socket_path)?;
+        let vault = VaultStore::open(&options.vault_path)?;
+        let mut config = vault.load_config()?;
+        if let Some(model) = &options.model_override {
+            Core::override_models(&mut config, model);
+        }
+        let worker_index = SqliteIndex::open_or_rebuild(&vault)?;
+        let beliefs = Arc::new(BeliefWorker::spawn(
+            vault.clone(),
+            worker_index,
+            Arc::clone(&options.provider),
+            config.models.extractor.clone(),
+        ));
+        let watcher = if options.start_watcher {
+            match VaultWatcher::spawn(vault.root().to_path_buf()) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    eprintln!("intersect daemon: vault watcher not started: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            inner: Arc::new(DaemonInner {
+                vault,
+                config,
+                provider: options.provider,
+                beliefs,
+                watcher: Mutex::new(watcher),
+                sessions: Mutex::new(HashMap::new()),
+                bindings: Mutex::new(HashMap::new()),
+                next_conn: AtomicU64::new(1),
+                socket_path: options.socket_path,
+            }),
+            _vault_lock: vault_lock,
+        })
+    }
+
+    pub fn handle(&self) -> DaemonHandle {
+        DaemonHandle {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.inner.socket_path
+    }
+
+    pub fn vault_path(&self) -> &Path {
+        self.inner.vault.root()
+    }
+
+    /// Stops every actor, drains the one belief worker, and releases the vault lock.
+    pub async fn shutdown(self) -> bool {
+        self.inner.shutdown().await
+    }
+}
+
+/// A cheap, cloneable handle used by connections and transports.
+#[derive(Clone)]
+pub struct DaemonHandle {
+    inner: Arc<DaemonInner>,
+}
+
+impl DaemonHandle {
+    pub fn connect(&self) -> Connection {
+        Connection {
+            daemon: self.clone(),
+            id: self.inner.next_conn.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.inner.socket_path
+    }
+
+    pub fn vault_path(&self) -> &Path {
+        self.inner.vault.root()
+    }
+
+    pub fn hello(&self, params: HelloParams) -> Result<HelloResult, RpcError> {
+        self.inner.hello(params)
+    }
+
+    pub fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
+        self.inner.list_topics()
+    }
+
+    pub fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
+        self.inner.list_sessions()
+    }
+
+    pub fn list_captures(&self) -> Result<ListCapturesResult, RpcError> {
+        self.inner.list_captures()
+    }
+
+    pub fn subscribe(&self, session_id: &SessionId) -> Result<SessionSubscription, RpcError> {
+        self.inner.subscribe(session_id)
+    }
+
+    pub fn inspect(&self, session_id: &SessionId) -> Result<InspectWorkspaceResult, RpcError> {
+        self.inner.inspect(session_id)
+    }
+
+    /// The one belief worker shared by every session. Exposed for diagnostics and tests.
+    pub fn belief_worker(&self) -> Arc<BeliefWorker> {
+        Arc::clone(&self.inner.beliefs)
+    }
+
+    /// The worker a session actor uses. Must always be the daemon's single worker.
+    pub fn session_belief_worker(&self, session_id: &SessionId) -> Option<Arc<BeliefWorker>> {
+        self.inner
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(session_id).map(|s| Arc::clone(&s.beliefs)))
+    }
+}
+
+/// One in-process client connection. Binds to at most one session at a time.
+#[derive(Clone)]
+pub struct Connection {
+    daemon: DaemonHandle,
+    id: u64,
+}
+
+impl Connection {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn hello(&self, params: HelloParams) -> Result<HelloResult, RpcError> {
+        self.daemon.hello(params)
+    }
+
+    pub fn start_track(&self, params: StartTrackParams) -> Result<SessionAccepted, RpcError> {
+        let handle = self.daemon.inner.spawn_study(params)?;
+        let accepted = SessionAccepted {
+            session_id: handle.id.clone(),
+            view_seq: handle.view_seq(),
+        };
+        self.bind(handle.id.clone());
+        Ok(accepted)
+    }
+
+    pub fn resume_session(&self, params: ResumeSessionParams) -> Result<SessionAccepted, RpcError> {
+        let handle = self.daemon.inner.spawn_resume(params)?;
+        let accepted = SessionAccepted {
+            session_id: handle.id.clone(),
+            view_seq: handle.view_seq(),
+        };
+        self.bind(handle.id.clone());
+        Ok(accepted)
+    }
+
+    pub fn start_review(&self, params: StartReviewParams) -> Result<SessionAccepted, RpcError> {
+        let handle = self.daemon.inner.spawn_review(params)?;
+        let accepted = SessionAccepted {
+            session_id: handle.id.clone(),
+            view_seq: handle.view_seq(),
+        };
+        self.bind(handle.id.clone());
+        Ok(accepted)
+    }
+
+    /// Binds the connection and returns the response plus the immediate full snapshot the
+    /// transport sends as a `header_only: false` view notification.
+    pub fn attach_session(
+        &self,
+        params: AttachSessionParams,
+    ) -> Result<(SessionAccepted, SessionSubscription), RpcError> {
+        let subscription = self.daemon.inner.subscribe(&params.session_id)?;
+        let accepted = SessionAccepted {
+            session_id: params.session_id.clone(),
+            view_seq: subscription.view.view_seq,
+        };
+        self.bind(params.session_id);
+        Ok((accepted, subscription))
+    }
+
+    pub fn detach_session(&self) -> Result<DetachSessionResult, RpcError> {
+        let session_id = self
+            .daemon
+            .inner
+            .bindings
+            .lock()
+            .ok()
+            .and_then(|mut bindings| bindings.remove(&self.id))
+            .ok_or(RpcError::NotAttached)?;
+        Ok(DetachSessionResult { session_id })
+    }
+
+    pub async fn dispatch_command(
+        &self,
+        params: DispatchCommandParams,
+    ) -> Result<DispatchCommandResult, RpcError> {
+        let (command, expected_seq) = params.into_parts();
+        let session_id = self.bound()?;
+        let handle = self.daemon.inner.session(&session_id)?;
+
+        if let Some(expected) = expected_seq {
+            let current = handle.view_seq();
+            if expected != current {
+                return Err(RpcError::StaleView {
+                    current_seq: current,
+                });
+            }
+        }
+        if !handle.try_begin() {
+            return Err(RpcError::Busy);
+        }
+        let (reply, accepted) = oneshot::channel();
+        if handle
+            .tx
+            .send(ActorCommand::Dispatch {
+                command: Box::new(command),
+                reply,
+            })
+            .is_err()
+        {
+            handle.set_busy(false);
+            return Err(RpcError::Internal {
+                message: "session actor is gone".into(),
+            });
+        }
+        match accepted.await {
+            Ok(result) => result,
+            Err(_) => {
+                handle.set_busy(false);
+                Err(RpcError::Internal {
+                    message: "session actor dropped the command".into(),
+                })
+            }
+        }
+    }
+
+    pub fn inspect_workspace(
+        &self,
+        params: InspectWorkspaceParams,
+    ) -> Result<InspectWorkspaceResult, RpcError> {
+        let session_id = match params.session_id {
+            Some(session_id) => session_id,
+            None => self.bound()?,
+        };
+        self.daemon.inner.inspect(&session_id)
+    }
+
+    fn bind(&self, session_id: SessionId) {
+        if let Ok(mut bindings) = self.daemon.inner.bindings.lock() {
+            bindings.insert(self.id, session_id);
+        }
+    }
+
+    fn bound(&self) -> Result<SessionId, RpcError> {
+        self.daemon
+            .inner
+            .bindings
+            .lock()
+            .ok()
+            .and_then(|bindings| bindings.get(&self.id).cloned())
+            .ok_or(RpcError::NotAttached)
+    }
+}
+
+/// The current snapshot and the live event stream of one session.
+pub struct SessionSubscription {
+    pub session_id: SessionId,
+    pub view: ViewUpdatedParams,
+    pub status: SessionStatusParams,
+    pub receiver: broadcast::Receiver<SessionEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEvent {
+    View(ViewUpdatedParams),
+    Status(SessionStatusParams),
+}
+
+struct DaemonInner {
+    vault: VaultStore,
+    config: VaultConfig,
+    provider: Arc<dyn LlmProvider>,
+    beliefs: Arc<BeliefWorker>,
+    watcher: Mutex<Option<WatcherHandle>>,
+    sessions: Mutex<HashMap<SessionId, Arc<SessionHandle>>>,
+    bindings: Mutex<HashMap<u64, SessionId>>,
+    next_conn: AtomicU64,
+    socket_path: PathBuf,
+}
+
+impl DaemonInner {
+    async fn shutdown(&self) -> bool {
+        let handles: Vec<Arc<SessionHandle>> = self
+            .sessions
+            .lock()
+            .map(|mut sessions| sessions.drain().map(|(_, handle)| handle).collect())
+            .unwrap_or_default();
+        for handle in handles {
+            let (reply, done) = oneshot::channel();
+            let sent = handle.tx.send(ActorCommand::Shutdown { reply }).is_ok();
+            let stopped = sent && tokio::time::timeout(DRAIN_TIMEOUT, done).await.is_ok();
+            if !stopped
+                && let Ok(mut task) = handle.task.lock()
+                && let Some(task) = task.take()
+            {
+                task.abort();
+            }
+        }
+        let watcher = self
+            .watcher
+            .lock()
+            .ok()
+            .and_then(|mut watcher| watcher.take());
+        if let Some(mut watcher) = watcher {
+            watcher.stop();
+        }
+        self.beliefs.shutdown(DRAIN_TIMEOUT).await
+    }
+
+    fn hello(&self, params: HelloParams) -> Result<HelloResult, RpcError> {
+        if params.protocol_version != PROTOCOL_VERSION {
+            return Err(RpcError::ProtocolMismatch {
+                client_version: params.protocol_version,
+                server_version: PROTOCOL_VERSION,
+            });
+        }
+        Ok(HelloResult {
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            vault: self.vault.root().display().to_string(),
+        })
+    }
+
+    fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
+        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
+            message: err.to_string(),
+        })?;
+        let topics = dag
+            .topics
+            .values()
+            .map(|topic| TopicSummary {
+                topic_id: topic.id.clone(),
+                title: topic.title.clone(),
+                target_level: topic.target_level,
+                subskill_count: topic.subskills.len(),
+            })
+            .collect();
+        Ok(ListTopicsResult { topics })
+    }
+
+    fn list_captures(&self) -> Result<ListCapturesResult, RpcError> {
+        let captures = self
+            .vault
+            .list_captures()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        Ok(ListCapturesResult { captures })
+    }
+
+    fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
+        let handles: Vec<Arc<SessionHandle>> = self
+            .sessions
+            .lock()
+            .map(|sessions| sessions.values().cloned().collect())
+            .map_err(|_| RpcError::Internal {
+                message: "session table is poisoned".into(),
+            })?;
+        let mut sessions = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let (view, last_activity_at) = {
+                let shared = handle.shared.lock().map_err(|_| RpcError::Internal {
+                    message: "session snapshot is poisoned".into(),
+                })?;
+                (shared.view.clone(), shared.last_activity_at)
+            };
+            sessions.push(SessionSummary {
+                session_id: handle.id.clone(),
+                kind: handle.kind,
+                topic: handle.topic.clone(),
+                phase: view.header.phase,
+                stage: view.header.stage,
+                paused: view.header.paused,
+                last_activity_at,
+                // Stealth-safe: the header never shows a surprise target.
+                visible_focus: view.header.visible_focus.clone(),
+                attached_clients: self.attached_count(&handle.id),
+            });
+        }
+        sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        Ok(ListSessionsResult { sessions })
+    }
+
+    fn inspect(&self, session_id: &SessionId) -> Result<InspectWorkspaceResult, RpcError> {
+        let handle = self.session(session_id)?;
+        let (view, view_seq, busy) = {
+            let shared = handle.shared.lock().map_err(|_| RpcError::Internal {
+                message: "session snapshot is poisoned".into(),
+            })?;
+            (shared.view.clone(), shared.view_seq, shared.busy)
+        };
+        Ok(InspectWorkspaceResult {
+            session_id: session_id.clone(),
+            kind: handle.kind,
+            topic: handle.topic.clone(),
+            phase: view.header.phase,
+            stage: view.header.stage,
+            view_seq,
+            paused: view.header.paused,
+            attached_clients: self.attached_count(session_id),
+            busy,
+            view,
+        })
+    }
+
+    fn subscribe(&self, session_id: &SessionId) -> Result<SessionSubscription, RpcError> {
+        let handle = self.session(session_id)?;
+        // Subscribe before reading the snapshot: the client can ignore frames whose view_seq
+        // does not exceed the snapshot it received.
+        let receiver = handle.broadcast.subscribe();
+        let (view, view_seq, busy) = {
+            let shared = handle.shared.lock().map_err(|_| RpcError::Internal {
+                message: "session snapshot is poisoned".into(),
+            })?;
+            (shared.view.clone(), shared.view_seq, shared.busy)
+        };
+        Ok(SessionSubscription {
+            session_id: session_id.clone(),
+            view: ViewUpdatedParams {
+                session_id: session_id.clone(),
+                view_seq,
+                view,
+                header_only: false,
+            },
+            status: SessionStatusParams {
+                session_id: session_id.clone(),
+                busy,
+                view_seq,
+            },
+            receiver,
+        })
+    }
+
+    fn session(&self, session_id: &SessionId) -> Result<Arc<SessionHandle>, RpcError> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(session_id).cloned())
+            .ok_or_else(|| RpcError::NotFound {
+                what: format!("session {session_id}"),
+            })
+    }
+
+    fn attached_count(&self, session_id: &SessionId) -> usize {
+        self.bindings
+            .lock()
+            .map(|bindings| {
+                bindings
+                    .values()
+                    .filter(|bound| *bound == session_id)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn spawn_study(&self, params: StartTrackParams) -> Result<Arc<SessionHandle>, RpcError> {
+        let (topic_prompt, capture_id) = match (params.topic, params.capture_id) {
+            (Some(topic), _) => (topic, None),
+            (None, Some(capture_id)) => {
+                let capture =
+                    self.vault
+                        .load_capture(&capture_id)
+                        .map_err(|_| RpcError::NotFound {
+                            what: format!("capture {capture_id}"),
+                        })?;
+                (capture.concept, Some(capture_id))
+            }
+            (None, None) => {
+                return Err(RpcError::InvalidParams {
+                    message: "start_track requires `topic` or `capture_id`".into(),
+                });
+            }
+        };
+        let core = self.core_for_actor()?;
+        let (mut runtime, effects) = SessionRuntime::start_track_pending(
+            core,
+            topic_prompt,
+            params.target_level,
+            params.ambiguous,
+        )
+        .map_err(|err| self.map_runtime_error(err))?;
+        if let Some(capture_id) = &capture_id {
+            runtime
+                .mark_capture_mapped(capture_id)
+                .map_err(|err| self.map_runtime_error(err))?;
+        }
+        self.install(
+            ActiveRuntime::Study(Box::new(runtime)),
+            InitialWork::Effects(effects),
+            SessionKind::Study,
+        )
+    }
+
+    fn spawn_resume(&self, params: ResumeSessionParams) -> Result<Arc<SessionHandle>, RpcError> {
+        let session_id = match params.session_id {
+            Some(session_id) => session_id,
+            None => SessionRuntime::find_latest_session(&self.vault, None).map_err(|_| {
+                RpcError::NotFound {
+                    what: "open study session".into(),
+                }
+            })?,
+        };
+        let core = self.core_for_actor()?;
+        let (runtime, kind) = if session_id.as_str().starts_with("rev-") {
+            (
+                ActiveRuntime::Review(Box::new(
+                    ReviewRuntime::resume_pending(core, session_id)
+                        .map_err(|err| self.map_runtime_error(err))?,
+                )),
+                SessionKind::Review,
+            )
+        } else {
+            (
+                ActiveRuntime::Study(Box::new(
+                    SessionRuntime::resume_pending(core, session_id)
+                        .map_err(|err| self.map_runtime_error(err))?,
+                )),
+                SessionKind::Study,
+            )
+        };
+        self.install(runtime, InitialWork::Recover, kind)
+    }
+
+    fn spawn_review(&self, params: StartReviewParams) -> Result<Arc<SessionHandle>, RpcError> {
+        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
+            message: err.to_string(),
+        })?;
+        if review_queue(&dag, params.quick, Utc::now()).is_empty() {
+            return Err(RpcError::NothingDue);
+        }
+        let core = self.core_for_actor()?;
+        let (runtime, effects) = ReviewRuntime::start_pending(core, params.quick)
+            .map_err(|err| self.map_runtime_error(err))?;
+        self.install(
+            ActiveRuntime::Review(Box::new(runtime)),
+            InitialWork::Effects(effects),
+            SessionKind::Review,
+        )
+    }
+
+    fn install(
+        &self,
+        mut runtime: ActiveRuntime,
+        initial: InitialWork,
+        kind: SessionKind,
+    ) -> Result<Arc<SessionHandle>, RpcError> {
+        let session_id = runtime.session_id().clone();
+        let topic = runtime.topic();
+        let shared = Arc::new(Mutex::new(SharedState {
+            view: runtime.active_view().clone(),
+            view_seq: runtime.last_seq(),
+            busy: true,
+            last_activity_at: Utc::now(),
+        }));
+        let (broadcast, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(SessionHandle {
+            id: session_id.clone(),
+            kind,
+            topic,
+            shared: Arc::clone(&shared),
+            tx,
+            broadcast: broadcast.clone(),
+            beliefs: Arc::clone(&self.beliefs),
+            task: Mutex::new(None),
+        });
+        {
+            let mut sessions = self.sessions.lock().map_err(|_| RpcError::Internal {
+                message: "session table is poisoned".into(),
+            })?;
+            if sessions.contains_key(&session_id) {
+                return Err(RpcError::Internal {
+                    message: format!("session {session_id} is already open"),
+                });
+            }
+            sessions.insert(session_id, Arc::clone(&handle));
+        }
+        runtime.set_view_observer(make_observer(Arc::clone(&handle)));
+        // Bracket the cascade before the actor task can finish it.
+        handle.set_busy(true);
+        let task = spawn_actor(runtime, initial, Arc::clone(&handle), rx);
+        if let Ok(mut slot) = handle.task.lock() {
+            *slot = Some(task);
+        }
+        Ok(handle)
+    }
+
+    fn core_for_actor(&self) -> Result<Core, RpcError> {
+        let index =
+            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        Ok(Core::from_shared(
+            self.vault.clone(),
+            index,
+            Arc::clone(&self.provider),
+            self.config.clone(),
+            Arc::clone(&self.beliefs),
+        ))
+    }
+
+    fn map_runtime_error(&self, err: RuntimeError) -> RpcError {
+        match err {
+            RuntimeError::Vault(VaultError::SessionLocked(_)) => RpcError::SessionHeld {
+                socket_path: self.socket_path.display().to_string(),
+            },
+            RuntimeError::Vault(err) => RpcError::Internal {
+                message: err.to_string(),
+            },
+            RuntimeError::Engine(err) => RpcError::Engine {
+                message: err.to_string(),
+            },
+            RuntimeError::Domain(err) => RpcError::Engine {
+                message: err.to_string(),
+            },
+            RuntimeError::NoSessionsFound => RpcError::NotFound {
+                what: "open session".into(),
+            },
+            other => RpcError::Internal {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+struct SharedState {
+    view: ActiveWorkspaceView,
+    view_seq: u64,
+    busy: bool,
+    last_activity_at: chrono::DateTime<Utc>,
+}
+
+struct SessionHandle {
+    id: SessionId,
+    kind: SessionKind,
+    topic: Option<TopicId>,
+    shared: Arc<Mutex<SharedState>>,
+    tx: mpsc::UnboundedSender<ActorCommand>,
+    broadcast: broadcast::Sender<SessionEvent>,
+    beliefs: Arc<BeliefWorker>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SessionHandle {
+    fn view_seq(&self) -> u64 {
+        self.shared
+            .lock()
+            .map(|shared| shared.view_seq)
+            .unwrap_or(0)
+    }
+
+    fn try_begin(&self) -> bool {
+        let view_seq = {
+            let Ok(mut shared) = self.shared.lock() else {
+                return false;
+            };
+            if shared.busy {
+                return false;
+            }
+            shared.busy = true;
+            shared.last_activity_at = Utc::now();
+            shared.view_seq
+        };
+        self.send_status(true, view_seq);
+        true
+    }
+
+    fn set_busy(&self, busy: bool) {
+        let view_seq = {
+            let Ok(mut shared) = self.shared.lock() else {
+                return;
+            };
+            shared.busy = busy;
+            if busy {
+                shared.last_activity_at = Utc::now();
+            }
+            shared.view_seq
+        };
+        self.send_status(busy, view_seq);
+    }
+
+    fn send_status(&self, busy: bool, view_seq: u64) {
+        let _ = self
+            .broadcast
+            .send(SessionEvent::Status(SessionStatusParams {
+                session_id: self.id.clone(),
+                busy,
+                view_seq,
+            }));
+    }
+}
+
+fn make_observer(handle: Arc<SessionHandle>) -> ViewObserver {
+    Arc::new(move |view: &ActiveWorkspaceView, view_seq: u64| {
+        let params = {
+            let Ok(mut shared) = handle.shared.lock() else {
+                return;
+            };
+            if shared.view == *view {
+                return;
+            }
+            let header_only =
+                shared.view.surface == view.surface && shared.view.header != view.header;
+            shared.view = view.clone();
+            shared.view_seq = view_seq;
+            shared.last_activity_at = Utc::now();
+            ViewUpdatedParams {
+                session_id: handle.id.clone(),
+                view_seq,
+                view: view.clone(),
+                header_only,
+            }
+        };
+        let _ = handle.broadcast.send(SessionEvent::View(params));
+    })
+}
+
+enum ActorCommand {
+    Dispatch {
+        command: Box<Command>,
+        reply: oneshot::Sender<Result<DispatchCommandResult, RpcError>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+enum InitialWork {
+    Effects(Vec<Effect>),
+    Recover,
+}
+
+enum ActiveRuntime {
+    Study(Box<SessionRuntime>),
+    Review(Box<ReviewRuntime>),
+}
+
+impl ActiveRuntime {
+    fn session_id(&self) -> &SessionId {
+        match self {
+            Self::Study(runtime) => runtime.as_ref().session_id(),
+            Self::Review(runtime) => runtime.as_ref().session_id(),
+        }
+    }
+
+    fn topic(&self) -> Option<TopicId> {
+        match self {
+            Self::Study(runtime) => Some(runtime.as_ref().state().topic_id.clone()),
+            Self::Review(_) => None,
+        }
+    }
+
+    fn active_view(&self) -> &ActiveWorkspaceView {
+        match self {
+            Self::Study(runtime) => runtime.as_ref().active_view(),
+            Self::Review(runtime) => runtime.as_ref().active_view(),
+        }
+    }
+
+    fn last_seq(&self) -> u64 {
+        match self {
+            Self::Study(runtime) => runtime.as_ref().state().last_seq.as_u64(),
+            Self::Review(runtime) => runtime.as_ref().state().last_seq.as_u64(),
+        }
+    }
+
+    fn set_view_observer(&mut self, observer: ViewObserver) {
+        match self {
+            Self::Study(runtime) => runtime.as_mut().set_view_observer(observer),
+            Self::Review(runtime) => runtime.as_mut().set_view_observer(observer),
+        }
+    }
+
+    fn dispatch_pending(&mut self, command: Command) -> Result<Vec<Effect>, RuntimeError> {
+        match self {
+            Self::Study(runtime) => runtime.as_mut().dispatch_pending(command),
+            Self::Review(runtime) => runtime.as_mut().dispatch_pending(command),
+        }
+    }
+
+    async fn drain_effects(&mut self, effects: Vec<Effect>) -> Result<(), RuntimeError> {
+        match self {
+            Self::Study(runtime) => runtime.as_mut().drain_effects(effects).await,
+            Self::Review(runtime) => runtime.as_mut().drain_effects(effects).await,
+        }
+    }
+
+    async fn recover(&mut self) -> Result<(), RuntimeError> {
+        match self {
+            Self::Study(runtime) => runtime.as_mut().recover().await,
+            Self::Review(runtime) => runtime.as_mut().recover().await,
+        }
+    }
+}
+
+fn spawn_actor(
+    mut runtime: ActiveRuntime,
+    initial: InitialWork,
+    handle: Arc<SessionHandle>,
+    mut commands: mpsc::UnboundedReceiver<ActorCommand>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        match initial {
+            InitialWork::Effects(effects) => {
+                if let Err(err) = runtime.drain_effects(effects).await {
+                    eprintln!(
+                        "intersect daemon: session {} cascade failed: {err}",
+                        handle.id
+                    );
+                }
+            }
+            InitialWork::Recover => {
+                if let Err(err) = runtime.recover().await {
+                    eprintln!(
+                        "intersect daemon: session {} resume recovery failed: {err}",
+                        handle.id
+                    );
+                }
+            }
+        }
+        handle.set_busy(false);
+
+        while let Some(command) = commands.recv().await {
+            match command {
+                ActorCommand::Dispatch { command, reply } => {
+                    match runtime.dispatch_pending(*command) {
+                        Ok(effects) => {
+                            let result = DispatchCommandResult {
+                                accepted: true,
+                                view_seq: handle.view_seq(),
+                            };
+                            let _ = reply.send(Ok(result));
+                            if let Err(err) = runtime.drain_effects(effects).await {
+                                eprintln!(
+                                    "intersect daemon: session {} command cascade failed: {err}",
+                                    handle.id
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(map_dispatch_error(err)));
+                        }
+                    }
+                    handle.set_busy(false);
+                }
+                ActorCommand::Shutdown { reply } => {
+                    let _ = reply.send(());
+                    break;
+                }
+            }
+        }
+        // Dropping the runtime releases the session lock and this actor's worker handle.
+        // The daemon owns the one BeliefWorker and drains it once on shutdown.
+        drop(runtime);
+    })
+}
+
+fn map_dispatch_error(err: RuntimeError) -> RpcError {
+    match err {
+        RuntimeError::Engine(err) => RpcError::Engine {
+            message: err.to_string(),
+        },
+        RuntimeError::Domain(err) => RpcError::Engine {
+            message: err.to_string(),
+        },
+        other => RpcError::Internal {
+            message: other.to_string(),
+        },
+    }
+}

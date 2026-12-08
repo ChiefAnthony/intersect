@@ -5,16 +5,19 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use intersect_agents::{AgentError, LiveSocraticTutor, LlmProvider, TutorPromptParams};
+use intersect_agents::{LiveSocraticTutor, LlmProvider, TutorPromptParams};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect, FlawSpotterArtifact,
     MasteryLevel, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase, TurnExchange,
-    TurnMode, TutorTurnOutput, UserSubmission, VaultMutation,
+    TurnMode, UserSubmission, VaultMutation,
 };
 use intersect_memory::{SqliteIndex, VaultConfig, VaultStore};
 
 use crate::beliefs::{BeliefJob, BeliefWorker, DRAIN_TIMEOUT};
 use crate::runtime::RuntimeError;
+
+/// Notified after every committed reduce step with the projected view and its durable event seq.
+pub type ViewObserver = Arc<dyn Fn(&ActiveWorkspaceView, u64) + Send + Sync>;
 
 /// Anything a runtime can run on. `Box<dyn LlmProvider>` and `Box<ConcreteProvider>` keep
 /// working next to the `Arc<dyn LlmProvider>` that `ProviderRegistry::build_shared_client` returns.
@@ -103,13 +106,14 @@ pub(crate) struct Core {
     pub index: SqliteIndex,
     pub config: VaultConfig,
     pub provider: Arc<dyn LlmProvider>,
-    pub beliefs: BeliefWorker,
+    pub beliefs: Arc<BeliefWorker>,
     /// The question the learner is currently answering, when the runtime saw the tutor ask it.
     last_question: Option<String>,
 }
 
 impl Core {
-    /// Opens the index and spawns the belief worker. Must run inside a tokio runtime.
+    /// Opens the index and spawns a private belief worker. The CLI's standalone runtimes use
+    /// this; the daemon session manager uses [`Self::from_shared`] with its one shared worker.
     pub(crate) fn open(
         vault: VaultStore,
         provider: Arc<dyn LlmProvider>,
@@ -117,20 +121,31 @@ impl Core {
     ) -> Result<Self, RuntimeError> {
         let index = SqliteIndex::open_or_rebuild(&vault)?;
         let worker_index = SqliteIndex::open_or_rebuild(&vault)?;
-        let beliefs = BeliefWorker::spawn(
+        let beliefs = Arc::new(BeliefWorker::spawn(
             vault.clone(),
             worker_index,
             Arc::clone(&provider),
             config.models.extractor.clone(),
-        );
-        Ok(Self {
+        ));
+        Ok(Self::from_shared(vault, index, provider, config, beliefs))
+    }
+
+    /// Builds a context around services already owned by a daemon.
+    pub(crate) fn from_shared(
+        vault: VaultStore,
+        index: SqliteIndex,
+        provider: Arc<dyn LlmProvider>,
+        config: VaultConfig,
+        beliefs: Arc<BeliefWorker>,
+    ) -> Self {
+        Self {
             vault,
             index,
             config,
             provider,
             beliefs,
             last_question: None,
-        })
+        }
     }
 
     /// Applies one model to every role.
@@ -221,43 +236,6 @@ impl Core {
         }
     }
 
-    /// Calls the tutor for the owed turn.
-    pub(crate) async fn tutor_turn(
-        &self,
-        dag: &intersect_domain::SkillDag,
-        inv: &TutorInvocation,
-        window: &VecDeque<TurnExchange>,
-        submission: Option<&UserSubmission>,
-        flaw_key: Option<&FlawSpotterArtifact>,
-    ) -> Result<TutorTurnOutput, AgentError> {
-        let beliefs = self.vault.load_beliefs().unwrap_or_default();
-        // The answer key only goes out while a FlawSpotter submission is being graded.
-        let flaw_key =
-            flaw_key.filter(|_| matches!(submission, Some(UserSubmission::FlawSpotter { .. })));
-        LiveSocraticTutor::new(self.provider.as_ref(), &self.config.models.tutor)
-            .next_turn(
-                dag,
-                &beliefs,
-                window,
-                &TutorPromptParams {
-                    topic_id: &inv.topic_id,
-                    subskill_id: inv.subskill_id.as_ref(),
-                    phase: inv.phase,
-                    turn_mode: inv.turn_mode,
-                    difficulty: inv.difficulty,
-                    failed_attempts: inv.failed_attempts,
-                    reveal_threshold: inv.reveal_threshold,
-                    scaffolds_used: inv.scaffolds_used,
-                    latest_submission: submission,
-                    validation_feedback: inv.validation_feedback.as_deref(),
-                    stage: inv.stage,
-                    synthesis_targets: &inv.synthesis_targets,
-                    flaw_key,
-                },
-            )
-            .await
-    }
-
     /// Persists appended events to the session log, SQLite index, and vault mutations.
     pub(crate) fn commit_events(
         &mut self,
@@ -275,54 +253,90 @@ impl Core {
     }
 
     /// Runs one tutor turn and reduces either the generated reply or a parse/validation failure.
-    pub(crate) async fn run_tutor_step<O, F>(
+    ///
+    /// The returned future clones the provider, model, and vault before awaiting, so it never
+    /// holds `&Core`. That keeps the future `Send` even though `SqliteIndex` is not `Sync`, and
+    /// lets a daemon actor own its runtime inside a tokio task.
+    pub(crate) fn run_tutor_step<'a, O, F>(
         &self,
-        inv: &TutorInvocation,
-        window: &VecDeque<TurnExchange>,
-        submission: Option<&UserSubmission>,
-        flaw_key: Option<&FlawSpotterArtifact>,
-        active_view: &ActiveWorkspaceView,
+        inv: &'a TutorInvocation,
+        window: &'a VecDeque<TurnExchange>,
+        submission: Option<&'a UserSubmission>,
+        flaw_key: Option<&'a FlawSpotterArtifact>,
+        active_view: &'a ActiveWorkspaceView,
         mut step: F,
-    ) -> Result<(O, String), RuntimeError>
+    ) -> impl std::future::Future<Output = Result<(O, String), RuntimeError>> + Send + 'a
     where
+        O: Send + 'a,
         F: FnMut(
-            &intersect_domain::SkillDag,
-            intersect_engine::EngineInput,
-        ) -> Result<O, intersect_engine::EngineError>,
+                &intersect_domain::SkillDag,
+                intersect_engine::EngineInput,
+            ) -> Result<O, intersect_engine::EngineError>
+            + Send
+            + 'a,
     {
-        let dag = self.vault.load_dag()?;
+        let provider = Arc::clone(&self.provider);
+        let model = self.config.models.tutor.clone();
+        let vault = self.vault.clone();
         let answered_question = self.answered_question(active_view);
-        let generated = self
-            .tutor_turn(&dag, inv, window, submission, flaw_key)
-            .await;
 
-        let failure_reason = match generated {
-            Ok(output) => match step(
+        async move {
+            let dag = vault.load_dag()?;
+            let beliefs = vault.load_beliefs().unwrap_or_default();
+            // The answer key only goes out while a FlawSpotter submission is being graded.
+            let flaw_key =
+                flaw_key.filter(|_| matches!(submission, Some(UserSubmission::FlawSpotter { .. })));
+            let generated = LiveSocraticTutor::new(provider.as_ref(), &model)
+                .next_turn(
+                    &dag,
+                    &beliefs,
+                    window,
+                    &TutorPromptParams {
+                        topic_id: &inv.topic_id,
+                        subskill_id: inv.subskill_id.as_ref(),
+                        phase: inv.phase,
+                        turn_mode: inv.turn_mode,
+                        difficulty: inv.difficulty,
+                        failed_attempts: inv.failed_attempts,
+                        reveal_threshold: inv.reveal_threshold,
+                        scaffolds_used: inv.scaffolds_used,
+                        latest_submission: submission,
+                        validation_feedback: inv.validation_feedback.as_deref(),
+                        stage: inv.stage,
+                        synthesis_targets: &inv.synthesis_targets,
+                        flaw_key,
+                    },
+                )
+                .await;
+
+            let failure_reason = match generated {
+                Ok(output) => match step(
+                    &dag,
+                    intersect_engine::EngineInput::Runtime(
+                        intersect_domain::RuntimeEvent::TutorTurnGenerated {
+                            output: Box::new(output),
+                        },
+                    ),
+                ) {
+                    Ok(out) => return Ok((out, answered_question)),
+                    Err(intersect_engine::EngineError::Validation(val_err)) => val_err.to_string(),
+                    Err(err) => return Err(err.into()),
+                },
+                Err(intersect_agents::AgentError::Parse(reason)) => reason,
+                Err(err) => return Err(err.into()),
+            };
+
+            let retry_out = step(
                 &dag,
                 intersect_engine::EngineInput::Runtime(
-                    intersect_domain::RuntimeEvent::TutorTurnGenerated {
-                        output: Box::new(output),
+                    intersect_domain::RuntimeEvent::TutorValidationFailed {
+                        reason: failure_reason,
+                        attempt: inv.attempt,
                     },
                 ),
-            ) {
-                Ok(out) => return Ok((out, answered_question)),
-                Err(intersect_engine::EngineError::Validation(val_err)) => val_err.to_string(),
-                Err(err) => return Err(err.into()),
-            },
-            Err(intersect_agents::AgentError::Parse(reason)) => reason,
-            Err(err) => return Err(err.into()),
-        };
-
-        let retry_out = step(
-            &dag,
-            intersect_engine::EngineInput::Runtime(
-                intersect_domain::RuntimeEvent::TutorValidationFailed {
-                    reason: failure_reason,
-                    attempt: inv.attempt,
-                },
-            ),
-        )?;
-        Ok((retry_out, answered_question))
+            )?;
+            Ok((retry_out, answered_question))
+        }
     }
 
     /// Hands every `ExtractBeliefs` among `effects` to the belief worker and returns the rest.
