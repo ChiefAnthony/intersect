@@ -16,6 +16,7 @@ fn phase_label(phase: TrackPhase) -> &'static str {
         TrackPhase::DeepStudySession => "Deep Study",
         TrackPhase::FinalAssessment => "Final Assessment",
         TrackPhase::Completed => "Completed",
+        TrackPhase::Review => "Review",
     }
 }
 
