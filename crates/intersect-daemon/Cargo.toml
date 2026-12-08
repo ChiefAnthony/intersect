@@ -1,0 +1,15 @@
+[package]
+name = "intersect-daemon"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+intersect-agents = { path = "../intersect-agents" }
+intersect-domain = { path = "../intersect-domain" }
+intersect-engine = { path = "../intersect-engine" }
+intersect-memory = { path = "../intersect-memory" }
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
