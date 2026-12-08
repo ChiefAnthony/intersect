@@ -50,18 +50,9 @@ fn non_empty_env(name: &str) -> Option<OsString> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedEndpoint {
-    Fixture {
-        scene: String,
-    },
-    Stdio {
-        vault: PathBuf,
-    },
-    Socket {
-        path: PathBuf,
-        vault: PathBuf,
-        /// Auto-spawn only makes sense for the socket the daemon derives from the vault.
-        auto_spawn: bool,
-    },
+    Fixture { scene: String },
+    Stdio { vault: PathBuf },
+    Socket { path: PathBuf, vault: PathBuf },
 }
 
 /// Resolve the transport endpoint. `--fixture` is the only way to select the fixture
@@ -83,14 +74,12 @@ pub fn resolve_endpoint(flags: &LaunchFlags, env: &LaunchEnv) -> ResolvedEndpoin
             home: env.home.clone(),
         },
     );
-    let explicit = flags.daemon_socket.clone().or_else(|| env.socket.clone());
-    let auto_spawn = explicit.is_none();
-    let path = explicit.unwrap_or(default);
-    ResolvedEndpoint::Socket {
-        path,
-        vault,
-        auto_spawn,
-    }
+    let path = flags
+        .daemon_socket
+        .clone()
+        .or_else(|| env.socket.clone())
+        .unwrap_or(default);
+    ResolvedEndpoint::Socket { path, vault }
 }
 
 /// `--vault` beats `INTERSECT_VAULT`, which beats the default vault under `$HOME`.
@@ -120,13 +109,15 @@ pub struct DaemonCommand {
 }
 
 impl DaemonCommand {
-    pub fn socket(program: PathBuf, vault: &Path) -> Self {
+    pub fn socket(program: PathBuf, vault: &Path, socket: &Path) -> Self {
         Self {
             program,
             args: vec![
                 "daemon".into(),
                 "--vault".into(),
                 vault.as_os_str().to_owned(),
+                "--socket".into(),
+                socket.as_os_str().to_owned(),
             ],
         }
     }
@@ -260,7 +251,7 @@ mod tests {
     fn bare_launch_resolves_the_default_socket_not_a_fixture() {
         let launch_env = env(Some("/home/learner"), None);
         let endpoint = resolve_endpoint(&LaunchFlags::default(), &launch_env);
-        let ResolvedEndpoint::Socket { path, vault, .. } = endpoint else {
+        let ResolvedEndpoint::Socket { path, vault } = endpoint else {
             panic!("bare launch must resolve to a socket, got {endpoint:?}");
         };
         assert_eq!(vault, Path::new("/home/learner/.intersect/vault"));
@@ -300,7 +291,6 @@ mod tests {
             ResolvedEndpoint::Socket {
                 path: PathBuf::from("/flag/daemon.sock"),
                 vault: PathBuf::from("/home/learner/.intersect/vault"),
-                auto_spawn: false,
             }
         );
 
@@ -309,22 +299,17 @@ mod tests {
             ResolvedEndpoint::Socket {
                 path: PathBuf::from("/env/daemon.sock"),
                 vault: PathBuf::from("/home/learner/.intersect/vault"),
-                auto_spawn: false,
             }
         );
 
         let default = resolve_endpoint(&LaunchFlags::default(), &env(Some("/home/learner"), None));
-        let ResolvedEndpoint::Socket {
-            path, auto_spawn, ..
-        } = &default
-        else {
+        let ResolvedEndpoint::Socket { path, .. } = &default else {
             panic!("default must be a socket, got {default:?}");
         };
         assert!(
             path.starts_with("/home/learner/.intersect/run"),
             "default must come from the vault socket path, got {default:?}"
         );
-        assert!(auto_spawn, "the derived default socket may auto-spawn");
     }
 
     #[test]
@@ -396,6 +381,38 @@ mod tests {
         assert_eq!(backoff_delay(u32::MAX), Duration::from_secs(5));
     }
 
+    #[test]
+    fn socket_command_passes_the_vault_and_socket() {
+        let socket = DaemonCommand::socket(
+            PathBuf::from("intersect"),
+            Path::new("/vault"),
+            Path::new("/run/daemon.sock"),
+        );
+        let args = socket
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                "daemon",
+                "--vault",
+                "/vault",
+                "--socket",
+                "/run/daemon.sock"
+            ]
+        );
+
+        let stdio = DaemonCommand::stdio(PathBuf::from("intersect"), Path::new("/vault"));
+        let args = stdio
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args, ["daemon", "--stdio", "--vault", "/vault"]);
+    }
+
     struct FakeSystem {
         answers: Mutex<bool>,
         spawns: AtomicU32,
@@ -436,7 +453,11 @@ mod tests {
     }
 
     fn command() -> DaemonCommand {
-        DaemonCommand::socket(PathBuf::from("intersect"), Path::new("/tmp/vault"))
+        DaemonCommand::socket(
+            PathBuf::from("intersect"),
+            Path::new("/tmp/vault"),
+            Path::new("/tmp/daemon.sock"),
+        )
     }
 
     #[test]
