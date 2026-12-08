@@ -79,11 +79,11 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 ```
 
 ## Verification Results
-- `cargo test`: **37 unit passed; 4 stub-daemon integration passed; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello tests, the `UiAppState` correlation/busy/error/draft tests, and the live kill/restart reconnect tests.
+- `cargo test`: **47 unit passed; 4 stub-daemon integration passed; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello tests, the `UiAppState` correlation/busy/error/draft tests, the primary-action-table row tests, the transition/draft tests, the skill-map scale test, and the live kill/restart reconnect tests.
 - `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
 - `scripts/check-all.sh` runs fmt, clippy, and tests for the root workspace and then for `apps/intersect-ui-rune`.
-- `--list-scenes`: confirmed all 12 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`, `launcher`, `launcher_empty`, `launcher_nothing_due`).
-- Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 12 scenes with no collapsed viewports (the remaining zero-height tree nodes are flex spacers and empty text-input internals, the same pattern as the existing scenes) and verified text wrapping via visual inspection of the rendered PNGs. The three launcher scenes were inspected: the populated desk, the empty desk, and the "Nothing is due" notice.
+- `--list-scenes`: confirmed all 20 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `skill_map_large`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`, `intent_guard`, `shortcut_help`, `mapping_busy`, `evaluating`, `stale_view_note`, `reconnecting`, `launcher`, `launcher_empty`, `launcher_connecting`, `launcher_nothing_due`).
+- Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 20 scenes with no collapsed viewports. Every zero-height tree node is an anonymous group (flex spacer or text-input internals), the same pattern as the earlier scenes. The populated, empty, connecting, and nothing-due desks fit without scrolling.
 
 ## M3 protocol alignment (commit 1a)
 - The transport now decodes every inbound frame with `intersect-protocol` types. The hand-rolled `IncomingFrame`, `JsonRpcRequest`, `NotificationParams`, and `RpcErrorPayload` are gone, and the event-name `header_only` heuristic is deleted; `params.header_only` is trusted verbatim.
@@ -175,13 +175,12 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 
 ## Milestone 2 Compatibility
 - Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.
-- Deep-study block debriefs (`phase == DeepStudySession`, `stage == Debrief`, `track_completed: false`) dispatch `StartNextBlock` or `EndBlock`; completed tracks dispatch `ReturnToStudy`; completed standalone reviews (`phase == Completed`, `track_completed: false`) are terminal and dispatch no follow-up command.
+- Deep-study block debriefs (`phase == DeepStudySession`, `stage == Debrief`, `track_completed: false`) dispatch `StartNextBlock` or `EndBlock`; completed tracks dispatch `ReturnToStudy`; completed standalone reviews return to the study desk on `Cmd+Enter` (a `detach_session`, no domain command).
 - `flaw_spotter.rs` strips M2 `"{n}: "` / `"{n}:"` line prefixes before rendering alongside its line-number gutter, and the `flaw_spotter` fixture conforms to `validate_flaw_artifact`.
 - `JustTellMe` is gated to `DeepStudySession` + `FrontierClimb`, and Skill Map / difficulty controls are disabled in `TrackPhase::Review`.
 - The live `intersect-daemon` RPC hookup uses the frozen `intersect-protocol` types, and the client now discovers, spawns, and reconnects to the daemon.
 
 ## Remaining M3 Daemon Hookup Items
 - Live CLI sync verification (`intersect ui dispatch` updating the open Rune window in real time) lands with the end-to-end daemon test in commit 4.
-- Scripted headless interaction tests (`--script`) exercising `Cmd+M`, `Cmd+]`, `Cmd+Shift+P`, `Cmd+Enter`, and the new launcher keys are commit 3 work.
-- Commit 3 also owns the `IntentGuard` actions, the primary-action table, and the transition-state scenes.
+- The launcher keys, `Cmd+M`, `Cmd+]`/`Cmd+[`, `Cmd+Shift+P`, and `Cmd+Shift+T` are scripted as `UiAppState` + key-event tests rather than Rune `--script` JSON; the cheat-sheet scene is `shortcut_help`.
 - The real daemon binary is not built in this worktree yet; the launcher and reconnect paths are verified against `tests/stub_daemon.rs`, and commit 4 swaps in the real `intersect daemon --mock`.
