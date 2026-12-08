@@ -14,6 +14,7 @@ pub use app::{
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeSet, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use intersect_domain::{
@@ -21,17 +22,21 @@ mod tests {
         SchedulerConfig, SemanticSurface, SessionId, SessionStage, TrackPhase,
         validate_flaw_artifact,
     };
+    use intersect_protocol::{RequestId, RpcError};
     use rune::{Key, KeyEvent, Mods, TextEdit};
 
-    use crate::app::{SurfaceDraft, UiAppState, coalesce_line_spans};
+    use crate::app::{ProtocolMismatchInfo, SurfaceDraft, UiAppState, coalesce_line_spans};
     use crate::shortcuts::{ShortcutAction, route_key_event};
     use crate::surfaces::flaw_spotter::strip_line_number_prefix;
     use crate::transport::fixture::{FixtureTransport, fixture_for_scene};
-    use crate::transport::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
+    use crate::transport::{
+        ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
+    };
 
     struct RecordingTransport {
         dispatched: Mutex<Vec<Command>>,
         queue: Mutex<VecDeque<TransportEvent>>,
+        next_id: AtomicU64,
     }
 
     impl RecordingTransport {
@@ -39,6 +44,7 @@ mod tests {
             Self {
                 dispatched: Mutex::new(Vec::new()),
                 queue: Mutex::new(VecDeque::new()),
+                next_id: AtomicU64::new(1),
             }
         }
 
@@ -48,9 +54,11 @@ mod tests {
     }
 
     impl WorkspaceTransport for RecordingTransport {
-        fn dispatch(&self, cmd: Command) -> Result<(), TransportError> {
+        fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError> {
             self.dispatched.lock().expect("recording lock").push(cmd);
-            Ok(())
+            Ok(RequestId::Number(
+                self.next_id.fetch_add(1, Ordering::Relaxed),
+            ))
         }
 
         fn try_recv(&self) -> Option<TransportEvent> {
@@ -62,6 +70,39 @@ mod tests {
         fn status(&self) -> ConnectionStatus {
             ConnectionStatus::Fixture
         }
+    }
+
+    fn state_with_view(scene: &str) -> (UiAppState, Arc<RecordingTransport>) {
+        let recorder = Arc::new(RecordingTransport::new());
+        let transport: Arc<dyn WorkspaceTransport> = recorder.clone();
+        let mut state = UiAppState::new(transport);
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene(scene),
+            is_header_only: false,
+            view_seq: 1,
+        });
+        (state, recorder)
+    }
+
+    fn write_prompt_draft(state: &mut UiAppState, text: &str) {
+        let SurfaceDraft::PromptAndReason { final_answer, .. } = &mut state.draft else {
+            panic!("expected PromptAndReason draft");
+        };
+        *final_answer = TextEdit::new(text);
+    }
+
+    fn draft_final_answer(state: &UiAppState) -> &str {
+        let SurfaceDraft::PromptAndReason { final_answer, .. } = &state.draft else {
+            panic!("expected PromptAndReason draft");
+        };
+        final_answer.text.as_str()
+    }
+
+    fn pending_id(state: &UiAppState) -> RequestId {
+        state
+            .pending_request
+            .clone()
+            .expect("a dispatched request is pending")
     }
 
     fn debrief_state(
@@ -83,6 +124,7 @@ mod tests {
         state.apply_transport_event(TransportEvent::ViewUpdated {
             view,
             is_header_only: false,
+            view_seq: 1,
         });
         (state, recorder)
     }
@@ -383,5 +425,215 @@ mod tests {
             route_key_event(&state, &cmd_event(Key::Command('t'), true)),
             None
         );
+    }
+
+    #[test]
+    fn broadcast_does_not_clear_pending_but_the_matching_response_does() {
+        let (mut state, recorder) = state_with_view("prompt_reason");
+        state.dispatch_command(Command::PauseSession);
+        let pending = pending_id(&state);
+        assert_eq!(recorder.dispatched(), vec![Command::PauseSession]);
+
+        // Another client's broadcast arrives before our own response.
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("prompt_reason"),
+            is_header_only: false,
+            view_seq: 2,
+        });
+        assert_eq!(state.pending_request, Some(pending.clone()));
+
+        // A response carrying a different id belongs to an older request.
+        state.apply_transport_event(TransportEvent::Response {
+            id: RequestId::Number(999),
+            error: None,
+        });
+        assert_eq!(state.pending_request, Some(pending.clone()));
+
+        state.apply_transport_event(TransportEvent::Response {
+            id: pending,
+            error: None,
+        });
+        assert!(!state.awaiting_response());
+    }
+
+    #[test]
+    fn header_only_update_keeps_the_draft() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "keep me through a difficulty change");
+        let revision = state.view_revision;
+
+        let mut view = fixture_for_scene("prompt_reason");
+        view.header.difficulty = DifficultyBias::Harder;
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view,
+            is_header_only: true,
+            view_seq: 2,
+        });
+
+        assert_eq!(state.view_revision, revision);
+        assert_eq!(
+            draft_final_answer(&state),
+            "keep me through a difficulty change"
+        );
+        assert!(state.unsent_answer.is_none());
+    }
+
+    #[test]
+    fn same_view_seq_snapshot_keeps_the_draft() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "keep me through a hydration");
+        let revision = state.view_revision;
+
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("prompt_reason"),
+            is_header_only: false,
+            view_seq: 1,
+        });
+
+        assert_eq!(state.view_revision, revision);
+        assert_eq!(draft_final_answer(&state), "keep me through a hydration");
+        assert!(state.unsent_answer.is_none());
+    }
+
+    #[test]
+    fn new_surface_reseeds_the_draft_and_keeps_it_as_an_unsent_note() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "my unsent proof");
+        let revision = state.view_revision;
+
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("flaw_spotter"),
+            is_header_only: false,
+            view_seq: 2,
+        });
+
+        assert_eq!(state.view_revision, revision + 1);
+        assert!(matches!(state.draft, SurfaceDraft::FlawSpotter { .. }));
+        assert_eq!(
+            state.unsent_answer.as_ref().map(|note| note.text.as_str()),
+            Some("my unsent proof")
+        );
+
+        state.dismiss_unsent_answer();
+        assert!(state.unsent_answer.is_none());
+    }
+
+    #[test]
+    fn stale_view_keeps_the_draft_as_an_unsent_note() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "stale draft");
+        state.dispatch_command(Command::PauseSession);
+
+        state.apply_transport_event(TransportEvent::Response {
+            id: pending_id(&state),
+            error: Some(ResponseError::Typed(RpcError::StaleView { current_seq: 7 })),
+        });
+
+        assert!(!state.awaiting_response());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("view moved on")
+        );
+        assert_eq!(draft_final_answer(&state), "stale draft");
+        assert_eq!(
+            state.unsent_answer.as_ref().map(|note| note.text.as_str()),
+            Some("stale draft")
+        );
+
+        // The authoritative snapshot reseeds the draft; the note survives.
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("teach_back"),
+            is_header_only: false,
+            view_seq: 8,
+        });
+        assert!(matches!(state.draft, SurfaceDraft::TeachBack { .. }));
+        assert_eq!(
+            state.unsent_answer.as_ref().map(|note| note.text.as_str()),
+            Some("stale draft")
+        );
+    }
+
+    #[test]
+    fn typed_errors_map_to_status_messages_and_protocol_mismatch_blocks_dispatch() {
+        let cases = [
+            (RpcError::Busy, "Tutor is still thinking…"),
+            (
+                RpcError::NotAttached,
+                "No session is attached. Return to the launcher to continue.",
+            ),
+            (RpcError::NothingDue, "Nothing is due for review."),
+        ];
+        for (error, expected) in cases {
+            let (mut state, _) = state_with_view("prompt_reason");
+            state.dispatch_command(Command::PauseSession);
+            state.apply_transport_event(TransportEvent::Response {
+                id: pending_id(&state),
+                error: Some(ResponseError::Typed(error)),
+            });
+            assert_eq!(state.last_error.as_deref(), Some(expected));
+        }
+
+        let (mut state, _) = state_with_view("prompt_reason");
+        state.dispatch_command(Command::PauseSession);
+        state.apply_transport_event(TransportEvent::Response {
+            id: pending_id(&state),
+            error: Some(ResponseError::Typed(RpcError::ProtocolMismatch {
+                client_version: 1,
+                server_version: 3,
+            })),
+        });
+        assert_eq!(
+            state.protocol_mismatch,
+            Some(ProtocolMismatchInfo {
+                client_version: 1,
+                server_version: 3,
+            })
+        );
+
+        let (mut state, recorder) = state_with_view("prompt_reason");
+        state.apply_transport_event(TransportEvent::ProtocolMismatch {
+            client_version: 1,
+            server_version: 2,
+        });
+        assert_eq!(
+            state.protocol_mismatch,
+            Some(ProtocolMismatchInfo {
+                client_version: 1,
+                server_version: 2,
+            })
+        );
+        assert!(!state.dispatch_enabled());
+        state.dispatch_command(Command::PauseSession);
+        assert!(recorder.dispatched().is_empty());
+        assert!(!state.awaiting_response());
+
+        let (mut state, _) = state_with_view("prompt_reason");
+        state.dispatch_command(Command::PauseSession);
+        state.apply_transport_event(TransportEvent::Response {
+            id: pending_id(&state),
+            error: Some(ResponseError::Message("framing broke".to_owned())),
+        });
+        assert_eq!(state.last_error.as_deref(), Some("framing broke"));
+    }
+
+    #[test]
+    fn session_status_busy_drives_the_thinking_indicator() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        assert!(!state.session_busy);
+
+        state.apply_transport_event(TransportEvent::SessionStatus {
+            busy: true,
+            view_seq: 1,
+        });
+        assert!(state.session_busy);
+
+        state.apply_transport_event(TransportEvent::SessionStatus {
+            busy: false,
+            view_seq: 2,
+        });
+        assert!(!state.session_busy);
     }
 }

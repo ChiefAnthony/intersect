@@ -32,7 +32,7 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
     }
 
     if ev.key == Key::Enter && ev.mods.cmd {
-        if state.awaiting_response {
+        if state.awaiting_response() {
             return None;
         }
         if ev.mods.shift {
@@ -64,7 +64,7 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
     }
 
     if ev.is_command('t') && ev.mods.shift {
-        if state.awaiting_response || !state.can_just_tell_me() {
+        if state.awaiting_response() || !state.can_just_tell_me() {
             return None;
         }
         return Some(ShortcutAction::JustTellMe);

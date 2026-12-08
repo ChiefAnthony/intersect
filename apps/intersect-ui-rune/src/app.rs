@@ -6,6 +6,7 @@ use intersect_domain::{
     ActiveWorkspaceView, CodeSpan, Command, ConfidencePct, SemanticSurface, SessionStage,
     SubskillId, TrackPhase, UserSubmission,
 };
+use intersect_protocol::{RequestId, RpcError};
 use rune::{AppSpec, Cx, El, TextEdit, Tx, col};
 
 use crate::components;
@@ -13,7 +14,7 @@ use crate::shortcuts;
 use crate::surfaces;
 use crate::theme;
 use crate::transport::fixture::{FixtureTransport, fixture_for_scene};
-use crate::transport::{ConnectionStatus, TransportEvent, WorkspaceTransport};
+use crate::transport::{ConnectionStatus, ResponseError, TransportEvent, WorkspaceTransport};
 
 static INITIAL_TRANSPORT: Mutex<Option<Arc<dyn WorkspaceTransport>>> = Mutex::new(None);
 
@@ -88,11 +89,28 @@ pub fn debrief_mode(phase: TrackPhase, stage: SessionStage, track_completed: boo
     }
 }
 
+/// Text displaced from a surface by a genuine transition or a stale view, kept until
+/// the learner dismisses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsentAnswer {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolMismatchInfo {
+    pub client_version: u32,
+    pub server_version: u32,
+}
+
 pub struct UiAppState {
     pub active_view: Option<ActiveWorkspaceView>,
     pub view_revision: u64,
+    pub last_view_seq: Option<u64>,
     pub draft: SurfaceDraft,
-    pub awaiting_response: bool,
+    pub unsent_answer: Option<UnsentAnswer>,
+    pub pending_request: Option<RequestId>,
+    pub session_busy: bool,
+    pub protocol_mismatch: Option<ProtocolMismatchInfo>,
     pub connection: ConnectionStatus,
     pub last_error: Option<String>,
     pub validation_error: Option<String>,
@@ -107,8 +125,12 @@ impl UiAppState {
         let mut state = Self {
             active_view: None,
             view_revision: 0,
+            last_view_seq: None,
             draft: SurfaceDraft::None,
-            awaiting_response: false,
+            unsent_answer: None,
+            pending_request: None,
+            session_busy: false,
+            protocol_mismatch: None,
             connection,
             last_error: None,
             validation_error: None,
@@ -130,10 +152,24 @@ impl UiAppState {
     /// Replace the active view directly with a named fixture scene (for Rune `--scene`).
     pub fn set_scene(&mut self, name: &str) {
         let view = fixture_for_scene(name);
+        let view_seq = self.last_view_seq.map_or(1, |seq| seq.wrapping_add(1));
         self.apply_transport_event(TransportEvent::ViewUpdated {
             view,
             is_header_only: false,
+            view_seq,
         });
+    }
+
+    pub fn awaiting_response(&self) -> bool {
+        self.pending_request.is_some()
+    }
+
+    pub fn dispatch_enabled(&self) -> bool {
+        self.protocol_mismatch.is_none()
+    }
+
+    pub fn dismiss_unsent_answer(&mut self) {
+        self.unsent_answer = None;
     }
 
     pub fn is_paused(&self) -> bool {
@@ -176,44 +212,124 @@ impl UiAppState {
             .is_some_and(|v| v.header.phase != TrackPhase::Review)
     }
 
-    /// Apply an inbound transport event. Preserves `draft` on header-only updates;
-    /// increments `view_revision` and re-seeds `draft` on surface/turn changes.
+    /// Apply an inbound transport event. Preserves `draft` on header-only updates and on
+    /// a snapshot whose `view_seq` was already seen; re-seeds it on genuine transitions
+    /// and keeps displaced text as an "unsent answer" note.
     pub fn apply_transport_event(&mut self, ev: TransportEvent) {
         match ev {
             TransportEvent::ViewUpdated {
                 view,
                 is_header_only,
+                view_seq,
             } => {
                 self.last_error = None;
-                self.awaiting_response = false;
-                if is_header_only && let Some(existing) = &mut self.active_view {
-                    existing.header = view.header;
+                let same_view = self.last_view_seq == Some(view_seq);
+                self.last_view_seq = Some(view_seq);
+                if is_header_only {
+                    if let Some(existing) = &mut self.active_view {
+                        existing.header = view.header;
+                    }
                     return;
                 }
+                if same_view && self.active_view.is_some() {
+                    self.active_view = Some(view);
+                    return;
+                }
+                self.keep_draft_as_note();
                 self.view_revision = self.view_revision.wrapping_add(1);
                 self.draft = seed_draft_for_surface(&view.surface);
                 self.validation_error = None;
                 self.active_view = Some(view);
             }
+            TransportEvent::SessionStatus { busy, .. } => {
+                self.session_busy = busy;
+            }
+            TransportEvent::Response { id, error } => {
+                if self.pending_request.as_ref() == Some(&id) {
+                    self.pending_request = None;
+                    if let Some(error) = error {
+                        self.apply_response_error(error);
+                    }
+                }
+            }
+            TransportEvent::ProtocolMismatch {
+                client_version,
+                server_version,
+            } => {
+                self.pending_request = None;
+                self.session_busy = false;
+                self.protocol_mismatch = Some(ProtocolMismatchInfo {
+                    client_version,
+                    server_version,
+                });
+            }
             TransportEvent::ConnectionChanged(status) => {
+                if matches!(status, ConnectionStatus::Disconnected { .. }) {
+                    self.pending_request = None;
+                    self.session_busy = false;
+                }
                 self.connection = status;
             }
             TransportEvent::Error(msg) => {
-                self.awaiting_response = false;
                 self.last_error = Some(msg);
             }
         }
     }
 
+    fn apply_response_error(&mut self, error: ResponseError) {
+        match error {
+            ResponseError::Message(message) => self.last_error = Some(message),
+            ResponseError::Typed(error) => match error {
+                RpcError::Busy => self.last_error = Some("Tutor is still thinking…".to_owned()),
+                RpcError::StaleView { .. } => {
+                    self.last_error =
+                        Some("The view moved on. Your unsent answer is kept below.".to_owned());
+                    self.keep_draft_as_note();
+                }
+                RpcError::NotAttached => {
+                    self.last_error = Some(
+                        "No session is attached. Return to the launcher to continue.".to_owned(),
+                    );
+                }
+                RpcError::NothingDue => {
+                    self.last_error = Some("Nothing is due for review.".to_owned())
+                }
+                RpcError::ProtocolMismatch {
+                    client_version,
+                    server_version,
+                } => {
+                    self.session_busy = false;
+                    self.protocol_mismatch = Some(ProtocolMismatchInfo {
+                        client_version,
+                        server_version,
+                    });
+                }
+                other => self.last_error = Some(other.to_string()),
+            },
+        }
+    }
+
+    fn keep_draft_as_note(&mut self) {
+        let text = draft_text(&self.draft);
+        if !text.is_empty() {
+            self.unsent_answer = Some(UnsentAnswer { text });
+        }
+    }
+
     /// Dispatch a domain `Command` to the active transport without computing pedagogy.
     pub fn dispatch_command(&mut self, cmd: Command) {
+        if self.protocol_mismatch.is_some() {
+            return;
+        }
         self.last_error = None;
         self.validation_error = None;
-        self.awaiting_response = true;
-        if let Err(err) = self.transport.dispatch(cmd) {
-            self.awaiting_response = false;
-            self.last_error = Some(err.to_string());
-            return;
+        match self.transport.dispatch(cmd) {
+            Ok(id) => self.pending_request = Some(id),
+            Err(err) => {
+                self.pending_request = None;
+                self.last_error = Some(err.to_string());
+                return;
+            }
         }
         // Drain synchronous in-process responses (e.g. FixtureTransport) right away.
         while let Some(ev) = self.transport.try_recv() {
@@ -266,7 +382,7 @@ impl UiAppState {
 
     /// Run sandbox tests without final submission (`submit_final: false`).
     pub fn run_sandbox_tests(&mut self) {
-        if self.is_paused() || self.awaiting_response {
+        if self.is_paused() || self.awaiting_response() || !self.dispatch_enabled() {
             return;
         }
         let SurfaceDraft::SandboxExercise {
@@ -293,7 +409,7 @@ impl UiAppState {
 
     /// Syntactic-only validation and submission for the active surface.
     pub fn submit_active_surface(&mut self) {
-        if self.is_paused() || self.awaiting_response {
+        if self.is_paused() || self.awaiting_response() || !self.dispatch_enabled() {
             return;
         }
         let Some(view) = &self.active_view else {
@@ -556,6 +672,36 @@ pub fn seed_draft_for_surface(surface: &SemanticSurface) -> SurfaceDraft {
     }
 }
 
+/// The learner-visible text a draft holds, used for the "unsent answer" note.
+fn draft_text(draft: &SurfaceDraft) -> String {
+    let parts: Vec<&str> = match draft {
+        SurfaceDraft::None | SurfaceDraft::SkillMap { .. } | SurfaceDraft::SessionDebrief => {
+            Vec::new()
+        }
+        SurfaceDraft::PromptAndReason {
+            scratchpad,
+            final_answer,
+            ..
+        }
+        | SurfaceDraft::ExcerptInterrogation {
+            scratchpad,
+            final_answer,
+            ..
+        } => vec![scratchpad.text.as_str(), final_answer.text.as_str()],
+        SurfaceDraft::FlawSpotter { explanation, .. } => vec![explanation.text.as_str()],
+        SurfaceDraft::TeachBack {
+            structured_explanation,
+            ..
+        } => vec![structured_explanation.text.as_str()],
+        SurfaceDraft::SandboxExercise { artifact_draft, .. } => vec![artifact_draft.text.as_str()],
+    };
+    parts
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
     let k = theme::kit();
     let header = components::header::workspace_header(state, &k);
@@ -569,7 +715,16 @@ pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
         .min_h(0.0)
         .fill(theme::desk_bg())
         .child(header)
-        .child(rune::el().w_full().h(1.0).fill(theme::border_subtle()))
+        .child(rune::el().w_full().h(1.0).fill(theme::border_subtle()));
+
+    if let Some(mismatch) = state.protocol_mismatch {
+        shell = shell.child(components::protocol_mismatch_banner(&k, mismatch));
+    }
+    if let Some(note) = &state.unsent_answer {
+        shell = shell.child(components::unsent_answer_note(note, &k));
+    }
+
+    shell = shell
         .child(
             col()
                 .key("surface-viewport")

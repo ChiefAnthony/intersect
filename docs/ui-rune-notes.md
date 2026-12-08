@@ -62,7 +62,7 @@ cargo run -- --stdio
 ```
 
 ## Verification Results
-- `cargo test`: **9 passed; 0 failed** (0 warnings), including `every_golden_fixture_decodes_through_the_transport` and `hello_request_matches_the_golden_fixture`.
+- `cargo test`: **18 passed; 0 failed** (0 warnings), including the transport fixture/hello tests and the `UiAppState` correlation, busy, error, and draft-rule tests.
 - `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
 - `scripts/check-all.sh` runs fmt, clippy, and tests for the root workspace and then for `apps/intersect-ui-rune`.
 - `--list-scenes`: confirmed all 9 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`).
@@ -75,6 +75,24 @@ cargo run -- --stdio
 - `session_status` notifications decode cleanly and are ignored until commit 1b consumes `busy`.
 - `EventEnvelope` and raw `ActiveWorkspaceView` frames are deleted; the frozen daemon never sends them.
 - A fixture that fails to decode fails `every_golden_fixture_decodes_through_the_transport`; unknown fixture names fail the test rather than skipping.
+
+## Request correlation, errors, and drafts (commit 1b)
+- `WorkspaceTransport::dispatch` returns the JSON-RPC `RequestId`; the transport keeps the set of pending ids and only emits a response event for one of its own requests. `UiAppState.pending_request` is cleared only by the matching response. A `view_updated` broadcast from another client no longer clears in-flight state.
+- `hello` results are validated by the transport. A protocol-version mismatch in either the result or a typed `ProtocolMismatch` error emits `TransportEvent::ProtocolMismatch`, which shows a blocking banner naming both versions and refuses every dispatch until the app is updated.
+- Error responses branch on the typed `error.data` (`RpcError`), never on message text:
+  - `Busy` → "Tutor is still thinking…"
+  - `StaleView` → the draft is kept as an "unsent answer" note and the status bar says the view moved on.
+  - `NotAttached` → "No session is attached. Return to the launcher to continue."
+  - `NothingDue` → "Nothing is due for review."
+  - `ProtocolMismatch` → blocking banner.
+  - Other typed errors and untyped framing errors show their own message.
+- `session_status { busy }` drives the status bar's "Tutor is thinking…" indicator for every client; it is cleared on disconnect and on a protocol mismatch.
+- The draft rule tracks the last seen `view_seq`:
+  - `header_only` updates keep the draft.
+  - A snapshot with an already-seen `view_seq` keeps the draft (reconnect hydration of an unchanged view).
+  - Any other view bumps `view_revision` and reseeds the draft.
+  - Non-empty displaced text becomes a dismissible "unsent answer" note rendered under the header.
+- The fixture transport now mirrors the real protocol: every command returns a request id and queues a matching response, so fixture mode exercises the same in-flight path.
 
 ## Milestone 2 Compatibility
 - Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.

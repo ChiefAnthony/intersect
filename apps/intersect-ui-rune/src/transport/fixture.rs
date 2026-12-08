@@ -6,6 +6,7 @@ use intersect_domain::{
     MasteryLevel, SemanticSurface, SessionStage, SkillMapEdge, SkillMapNode, SourceId, SubskillId,
     TestSpec, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
+use intersect_protocol::RequestId;
 
 use super::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
 
@@ -20,23 +21,36 @@ struct FixtureInner {
     saved_study_view: Option<ActiveWorkspaceView>,
     queue: VecDeque<TransportEvent>,
     waker: Option<rune::Waker>,
+    next_id: u64,
+    view_seq: u64,
+}
+
+impl FixtureInner {
+    fn emit(&mut self, view: ActiveWorkspaceView, is_header_only: bool) -> TransportEvent {
+        self.view_seq = self.view_seq.wrapping_add(1);
+        TransportEvent::ViewUpdated {
+            view,
+            is_header_only,
+            view_seq: self.view_seq,
+        }
+    }
 }
 
 impl FixtureTransport {
     pub fn new(initial_scene: &str) -> Self {
         let initial = fixture_for_scene(initial_scene);
-        let mut queue = VecDeque::new();
-        queue.push_back(TransportEvent::ViewUpdated {
-            view: initial.clone(),
-            is_header_only: false,
-        });
+        let mut inner = FixtureInner {
+            current: initial.clone(),
+            saved_study_view: None,
+            queue: VecDeque::new(),
+            waker: None,
+            next_id: 1,
+            view_seq: 0,
+        };
+        let event = inner.emit(initial, false);
+        inner.queue.push_back(event);
         Self {
-            state: Mutex::new(FixtureInner {
-                current: initial,
-                saved_study_view: None,
-                queue,
-                waker: None,
-            }),
+            state: Mutex::new(inner),
         }
     }
 
@@ -53,20 +67,26 @@ impl FixtureTransport {
 }
 
 impl WorkspaceTransport for FixtureTransport {
-    fn dispatch(&self, cmd: Command) -> Result<(), TransportError> {
-        let waker = {
+    fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
             let mut inner = self
                 .state
                 .lock()
                 .map_err(|_| TransportError::Disconnected("fixture lock poisoned".into()))?;
+            let id = RequestId::Number(inner.next_id);
+            inner.next_id += 1;
             let event = apply_fixture_command(&mut inner, cmd);
             inner.queue.push_back(event);
-            inner.waker.clone()
+            inner.queue.push_back(TransportEvent::Response {
+                id: id.clone(),
+                error: None,
+            });
+            (id, inner.waker.clone())
         };
         if let Some(wake) = waker {
             wake();
         }
-        Ok(())
+        Ok(id)
     }
 
     fn try_recv(&self) -> Option<TransportEvent> {
@@ -91,40 +111,25 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
                 DifficultyDirection::Harder => inner.current.header.difficulty.harder(),
                 DifficultyDirection::Easier => inner.current.header.difficulty.easier(),
             };
-            TransportEvent::ViewUpdated {
-                view: inner.current.clone(),
-                is_header_only: true,
-            }
+            inner.emit(inner.current.clone(), true)
         }
         Command::PauseSession => {
             inner.current.header.paused = true;
-            TransportEvent::ViewUpdated {
-                view: inner.current.clone(),
-                is_header_only: true,
-            }
+            inner.emit(inner.current.clone(), true)
         }
         Command::ResumeSession => {
             inner.current.header.paused = false;
-            TransportEvent::ViewUpdated {
-                view: inner.current.clone(),
-                is_header_only: true,
-            }
+            inner.emit(inner.current.clone(), true)
         }
         Command::StartNextBlock => {
             let mut next = fixture_for_scene("prompt_reason");
             next.header.difficulty = inner.current.header.difficulty;
             inner.current = next.clone();
-            TransportEvent::ViewUpdated {
-                view: next,
-                is_header_only: false,
-            }
+            inner.emit(next, false)
         }
         Command::EndBlock => {
             inner.current.header.paused = true;
-            TransportEvent::ViewUpdated {
-                view: inner.current.clone(),
-                is_header_only: true,
-            }
+            inner.emit(inner.current.clone(), true)
         }
         Command::StartReview { .. } => {
             let mut next = fixture_for_scene("prompt_reason");
@@ -140,10 +145,7 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
                 *hint_locked = true;
             }
             inner.current = next.clone();
-            TransportEvent::ViewUpdated {
-                view: next,
-                is_header_only: false,
-            }
+            inner.emit(next, false)
         }
         Command::ShowProgress => {
             if !matches!(
@@ -156,10 +158,7 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
             next.header.difficulty = inner.current.header.difficulty;
             next.header.paused = inner.current.header.paused;
             inner.current = next.clone();
-            TransportEvent::ViewUpdated {
-                view: next,
-                is_header_only: false,
-            }
+            inner.emit(next, false)
         }
         Command::ReturnToStudy => {
             let mut next = inner
@@ -169,10 +168,7 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
             next.header.difficulty = inner.current.header.difficulty;
             next.header.paused = false;
             inner.current = next.clone();
-            TransportEvent::ViewUpdated {
-                view: next,
-                is_header_only: false,
-            }
+            inner.emit(next, false)
         }
         Command::JustTellMe => {
             inner.current.header.turn_mode = TurnMode::JustTellMe;
@@ -192,10 +188,7 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
                 );
                 *hint_locked = true;
             }
-            TransportEvent::ViewUpdated {
-                view: inner.current.clone(),
-                is_header_only: false,
-            }
+            inner.emit(inner.current.clone(), false)
         }
         Command::ConfirmPlacement { override_focus } => {
             let mut next = fixture_for_scene("prompt_reason");
@@ -203,20 +196,14 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
                 next.header.visible_focus = Some(focus);
             }
             inner.current = next.clone();
-            TransportEvent::ViewUpdated {
-                view: next,
-                is_header_only: false,
-            }
+            inner.emit(next, false)
         }
         Command::OverrideFocus { subskill_id } => {
             let mut next = fixture_for_scene("prompt_reason");
             next.header.visible_focus = Some(subskill_id);
             next.header.difficulty = inner.current.header.difficulty;
             inner.current = next.clone();
-            TransportEvent::ViewUpdated {
-                view: next,
-                is_header_only: false,
-            }
+            inner.emit(next, false)
         }
         Command::SubmitAnswer { submission } => {
             if let UserSubmission::SandboxExercise {
@@ -240,10 +227,7 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
                             .to_owned(),
                     );
                 }
-                return TransportEvent::ViewUpdated {
-                    view: inner.current.clone(),
-                    is_header_only: false,
-                };
+                return inner.emit(inner.current.clone(), false);
             }
 
             let next_scene = match inner.current.surface {
@@ -258,18 +242,12 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
             let mut next = fixture_for_scene(next_scene);
             next.header.difficulty = inner.current.header.difficulty;
             inner.current = next.clone();
-            TransportEvent::ViewUpdated {
-                view: next,
-                is_header_only: false,
-            }
+            inner.emit(next, false)
         }
         Command::StartTrack { .. } | Command::ConfirmIntent { .. } => {
             let next = fixture_for_scene("prompt_reason");
             inner.current = next.clone();
-            TransportEvent::ViewUpdated {
-                view: next,
-                is_header_only: false,
-            }
+            inner.emit(next, false)
         }
     }
 }

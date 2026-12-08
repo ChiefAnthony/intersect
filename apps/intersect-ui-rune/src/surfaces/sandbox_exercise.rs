@@ -18,7 +18,7 @@ pub fn view_sandbox_exercise(
     test_specs: &[TestSpec],
     last_runner_output: Option<&str>,
 ) -> El {
-    let disabled = s.awaiting_response || s.is_paused();
+    let disabled = s.awaiting_response() || s.is_paused();
     let SurfaceDraft::SandboxExercise {
         artifact_draft,
         confidence_pct,
