@@ -67,7 +67,7 @@ pub fn view_intent_guard(
     _cx: &mut Cx<UiAppState>,
     prompt_markdown: &str,
 ) -> El {
-    let disabled = s.awaiting_response() || s.is_paused();
+    let disabled = s.input_disabled();
 
     let mut content = col()
         .key("intent-guard-content")

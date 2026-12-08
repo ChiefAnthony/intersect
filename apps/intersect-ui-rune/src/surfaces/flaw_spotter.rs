@@ -23,7 +23,7 @@ pub fn view_flaw_spotter(
     language_or_domain: &str,
     prompt_question: &str,
 ) -> El {
-    let disabled = s.awaiting_response() || s.is_paused();
+    let disabled = s.input_disabled();
     let SurfaceDraft::FlawSpotter {
         selected_lines,
         explanation,

@@ -255,8 +255,60 @@ impl UiAppState {
         });
     }
 
+    /// `CurriculumMapping` with the daemon busy, before any learner input is possible.
+    pub fn scene_mapping_busy(&mut self) {
+        self.set_scene("mapping_busy");
+        self.session_busy = true;
+    }
+
+    /// A final-assessment item with a real draft, evaluated by the daemon.
+    pub fn scene_evaluating(&mut self) {
+        self.set_scene("evaluating");
+        if let SurfaceDraft::PromptAndReason { final_answer, .. } = &mut self.draft {
+            *final_answer = TextEdit::new(
+                "A leader may commit an entry from an earlier term only after it has committed an entry from its own term, which proves a majority already replicated the earlier one.",
+            );
+        }
+        self.session_busy = true;
+    }
+
+    /// A draft displaced onto a new surface by a `StaleView` response.
+    pub fn scene_stale_view_note(&mut self) {
+        self.set_scene("prompt_reason");
+        if let SurfaceDraft::PromptAndReason { final_answer, .. } = &mut self.draft {
+            *final_answer = TextEdit::new(
+                "My unsent answer: the borrow lives until its last use, so the push after the read is fine.",
+            );
+        }
+        self.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("teach_back"),
+            is_header_only: false,
+            view_seq: self.last_view_seq.unwrap_or(0).wrapping_add(1),
+        });
+        self.last_error = Some("The view moved on. Your unsent answer is kept below.".to_owned());
+    }
+
+    /// An open session while the daemon is unreachable. The draft stays visible.
+    pub fn scene_reconnecting(&mut self) {
+        self.set_scene("prompt_reason");
+        if let SurfaceDraft::PromptAndReason { final_answer, .. } = &mut self.draft {
+            *final_answer =
+                TextEdit::new("Draft kept while the daemon reconnects. Nothing is lost.");
+        }
+        self.connection = ConnectionStatus::Reconnecting {
+            attempt: 3,
+            delay_ms: 2000,
+        };
+        self.last_error = None;
+    }
+
     pub fn awaiting_response(&self) -> bool {
         self.pending_request.is_some()
+    }
+
+    /// Learner input is paused, already in flight, or waiting for the daemon.
+    pub fn input_disabled(&self) -> bool {
+        self.awaiting_response() || self.is_paused() || !self.transport_ready()
     }
 
     pub fn dispatch_enabled(&self) -> bool {
@@ -1099,6 +1151,15 @@ pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
         .child(header)
         .child(rune::el().w_full().h(1.0).fill(theme::border_subtle()));
 
+    if state.active_view.is_some() && !state.transport_ready() {
+        shell = shell.child(components::connection_strip(&state.connection, &k));
+    }
+    if state.session_busy
+        && let Some(view) = &state.active_view
+        && let Some(label) = components::evaluating_label(view.header.phase)
+    {
+        shell = shell.child(components::evaluating_strip(label, &k));
+    }
     if let Some(mismatch) = state.protocol_mismatch {
         shell = shell.child(components::protocol_mismatch_banner(&k, mismatch));
     }
@@ -1147,6 +1208,10 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                 s.set_scene("prompt_reason");
                 s.show_shortcut_help = true;
             }),
+            ("mapping_busy", |s| s.scene_mapping_busy()),
+            ("evaluating", |s| s.scene_evaluating()),
+            ("stale_view_note", |s| s.scene_stale_view_note()),
+            ("reconnecting", |s| s.scene_reconnecting()),
             ("launcher", |s| s.set_scene("launcher")),
             ("launcher_empty", |s| s.set_scene("launcher_empty")),
             ("launcher_connecting", |s| {

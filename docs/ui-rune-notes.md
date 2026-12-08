@@ -160,6 +160,13 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - The `Cmd+/` cheat sheet has a `HERE` line for the current context plus a two-column `PRIMARY ACTIONS` grid generated from the table, then the other chords. Scene `shortcut_help` renders it.
 - Scenes: `intent_guard` and `shortcut_help`.
 
+## Transition and connection states (commit 3)
+- `CurriculumMapping` renders `surfaces/transition.rs`: a calm "Mapping your curriculum…" card driven by `session_status { busy }`, with the daemon's own mapping line as quiet detail. It accepts no input; `primary_action_row` returns `None` for the phase, so `Cmd+Enter` dispatches nothing.
+- `Diagnostic` and `FinalAssessment` keep their answer surface. While `session_status { busy }` is true, a strip above the surface says "Evaluating your diagnostic answer…" or "Scoring your final assessment…" and states that the draft is kept.
+- While the daemon is not ready and a session is open, a calm `connection-strip` shows `ConnectionStatus::label()` above the surface. `UiAppState::input_disabled()` now covers paused, in-flight, and not-connected, so every surface's controls disable together while the draft stays visible.
+- `Busy` keeps the draft and maps to "Tutor is still thinking…"; `StaleView` keeps it as the "unsent answer" note. Both are covered by tests.
+- Scenes: `mapping_busy`, `evaluating`, `stale_view_note`, and `reconnecting`.
+
 ## Milestone 2 Compatibility
 - Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.
 - Deep-study block debriefs (`phase == DeepStudySession`, `stage == Debrief`, `track_completed: false`) dispatch `StartNextBlock` or `EndBlock`; completed tracks dispatch `ReturnToStudy`; completed standalone reviews (`phase == Completed`, `track_completed: false`) are terminal and dispatch no follow-up command.
