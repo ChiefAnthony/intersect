@@ -15,12 +15,15 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use intersect_domain::{
-        CodeSpan, Command, DifficultyBias, DifficultyDirection, SemanticSurface, TrackPhase,
+        CodeSpan, Command, DifficultyBias, DifficultyDirection, FlawSpotterArtifact,
+        SchedulerConfig, SemanticSurface, SessionId, SessionStage, TrackPhase,
+        validate_flaw_artifact,
     };
     use rune::{Key, KeyEvent, Mods, TextEdit};
 
     use crate::app::{SurfaceDraft, UiAppState, coalesce_line_spans};
     use crate::shortcuts::{ShortcutAction, route_key_event};
+    use crate::surfaces::flaw_spotter::strip_line_number_prefix;
     use crate::transport::fixture::{FixtureTransport, fixture_for_scene};
     use crate::transport::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
 
@@ -59,11 +62,15 @@ mod tests {
         }
     }
 
-    fn debrief_state(track_completed: bool) -> (UiAppState, Arc<RecordingTransport>) {
+    fn debrief_state(
+        phase: TrackPhase,
+        track_completed: bool,
+    ) -> (UiAppState, Arc<RecordingTransport>) {
         let recorder = Arc::new(RecordingTransport::new());
         let transport: Arc<dyn WorkspaceTransport> = recorder.clone();
         let mut state = UiAppState::new(transport);
         let mut view = fixture_for_scene("debrief");
+        view.header.phase = phase;
         if let SemanticSurface::SessionDebriefSurface {
             track_completed: completed,
             ..
@@ -192,18 +199,115 @@ mod tests {
 
     #[test]
     fn debrief_submission_dispatches_the_block_command_for_the_completion_state() {
-        let (mut nonterminal, nonterminal_transport) = debrief_state(false);
+        let (mut nonterminal, nonterminal_transport) =
+            debrief_state(TrackPhase::DeepStudySession, false);
         nonterminal.submit_active_surface();
         assert_eq!(
             nonterminal_transport.dispatched(),
             vec![Command::StartNextBlock]
         );
 
-        let (mut terminal, terminal_transport) = debrief_state(true);
+        let (mut terminal, terminal_transport) = debrief_state(TrackPhase::Completed, true);
         terminal.submit_active_surface();
         assert_eq!(
             terminal_transport.dispatched(),
             vec![Command::ReturnToStudy]
+        );
+
+        let (mut review_done, review_transport) = debrief_state(TrackPhase::Completed, false);
+        review_done.submit_active_surface();
+        assert!(review_transport.dispatched().is_empty());
+    }
+
+    #[test]
+    fn flaw_spotter_strips_m2_line_prefixes_and_fixture_matches_domain_validator() {
+        assert_eq!(strip_line_number_prefix("1: let x = 1;", 1), "let x = 1;");
+        assert_eq!(strip_line_number_prefix("2:", 2), "");
+        assert_eq!(strip_line_number_prefix("plain line", 3), "plain line");
+        assert_eq!(strip_line_number_prefix("1:wrong", 1), "1:wrong");
+
+        let view = fixture_for_scene("flaw_spotter");
+        let SemanticSurface::FlawSpotterSurface {
+            numbered_artifact,
+            language_or_domain,
+            prompt_question,
+        } = view.surface
+        else {
+            panic!("expected FlawSpotterSurface");
+        };
+        let artifact = FlawSpotterArtifact {
+            numbered_artifact,
+            language_or_domain,
+            prompt_question,
+            flaw_spans: vec![CodeSpan {
+                start_line: 2,
+                end_line: 3,
+            }],
+            answer_explanation: "push may reallocate while first borrows items[0]".to_owned(),
+        };
+        assert_eq!(validate_flaw_artifact(&artifact), Ok(()));
+    }
+
+    #[test]
+    fn fixture_m2_commands_and_review_phase_guards_match_engine_rules() {
+        let transport = Arc::new(FixtureTransport::new("debrief"));
+        let mut state = UiAppState::new(transport);
+
+        state.dispatch_command(Command::EndBlock);
+        assert!(state.is_paused());
+
+        state.dispatch_command(Command::ResumeSession);
+        state.dispatch_command(Command::StartNextBlock);
+        let view = state.active_view.as_ref().unwrap();
+        assert_eq!(view.header.phase, TrackPhase::DeepStudySession);
+        assert_eq!(view.header.stage, SessionStage::FrontierClimb);
+        assert!(matches!(
+            view.surface,
+            SemanticSurface::PromptAndReasonSurface { .. }
+        ));
+
+        state.dispatch_command(Command::StartReview {
+            session_id: SessionId::new("rev-test").unwrap(),
+            quick: true,
+            scheduler: SchedulerConfig::default(),
+        });
+        let review_view = state.active_view.as_ref().unwrap();
+        assert_eq!(review_view.header.phase, TrackPhase::Review);
+        assert_eq!(review_view.header.stage, SessionStage::ColdRecall);
+        assert!(matches!(
+            review_view.surface,
+            SemanticSurface::PromptAndReasonSurface {
+                scaffold_card: None,
+                hint_locked: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command('m'), false)),
+            None
+        );
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command(']'), false)),
+            None
+        );
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command('['), false)),
+            None
+        );
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command('t'), true)),
+            None
+        );
+
+        // Non-FrontierClimb stage blocks JustTellMe even on non-prompt surfaces.
+        state.set_scene("teach_back");
+        assert_eq!(
+            state.active_view.as_ref().unwrap().header.stage,
+            SessionStage::CompressedSynthesis
+        );
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command('t'), true)),
+            None
         );
     }
 

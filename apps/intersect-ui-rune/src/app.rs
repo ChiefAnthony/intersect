@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intersect_domain::{
-    ActiveWorkspaceView, CodeSpan, Command, ConfidencePct, SemanticSurface, SubskillId,
-    TrackPhase, UserSubmission,
+    ActiveWorkspaceView, CodeSpan, Command, ConfidencePct, SemanticSurface, SessionStage,
+    SubskillId, TrackPhase, UserSubmission,
 };
 use rune::{AppSpec, Cx, El, TextEdit, Tx, col};
 
@@ -71,6 +71,23 @@ pub enum SurfaceDraft {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebriefMode {
+    BlockDebrief,
+    TrackCompleted,
+    ReviewCompleted,
+}
+
+pub fn debrief_mode(phase: TrackPhase, stage: SessionStage, track_completed: bool) -> DebriefMode {
+    if track_completed {
+        DebriefMode::TrackCompleted
+    } else if phase == TrackPhase::DeepStudySession && stage == SessionStage::Debrief {
+        DebriefMode::BlockDebrief
+    } else {
+        DebriefMode::ReviewCompleted
+    }
+}
+
 pub struct UiAppState {
     pub active_view: Option<ActiveWorkspaceView>,
     pub view_revision: u64,
@@ -129,7 +146,10 @@ impl UiAppState {
         let Some(view) = &self.active_view else {
             return false;
         };
-        if view.header.paused || view.header.phase == TrackPhase::Diagnostic {
+        if view.header.paused
+            || view.header.phase != TrackPhase::DeepStudySession
+            || view.header.stage != SessionStage::FrontierClimb
+        {
             return false;
         }
         match &view.surface {
@@ -141,6 +161,21 @@ impl UiAppState {
             SemanticSurface::SkillMapSurface { .. }
             | SemanticSurface::SessionDebriefSurface { .. } => false,
         }
+    }
+
+    pub fn can_toggle_skill_map(&self) -> bool {
+        self.active_view.as_ref().is_some_and(|v| {
+            !matches!(
+                v.header.phase,
+                TrackPhase::PlacementReview | TrackPhase::Review
+            )
+        })
+    }
+
+    pub fn can_adjust_difficulty(&self) -> bool {
+        self.active_view
+            .as_ref()
+            .is_some_and(|v| v.header.phase != TrackPhase::Review)
     }
 
     /// Apply an inbound transport event. Preserves `draft` on header-only updates;
@@ -401,13 +436,15 @@ impl UiAppState {
                     track_completed, ..
                 },
                 SurfaceDraft::SessionDebrief,
-            ) => {
-                if *track_completed {
+            ) => match debrief_mode(view.header.phase, view.header.stage, *track_completed) {
+                DebriefMode::TrackCompleted => {
                     self.dispatch_command(Command::ReturnToStudy);
-                } else {
+                }
+                DebriefMode::BlockDebrief => {
                     self.dispatch_command(Command::StartNextBlock);
                 }
-            }
+                DebriefMode::ReviewCompleted => {}
+            },
             _ => {}
         }
     }

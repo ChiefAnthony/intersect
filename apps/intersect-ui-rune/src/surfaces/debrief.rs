@@ -2,7 +2,7 @@ use intersect_domain::{Command, DebriefSummary};
 use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
-use crate::app::UiAppState;
+use crate::app::{DebriefMode, UiAppState, debrief_mode};
 use crate::components::markdown_view::markdown_view;
 use crate::theme;
 
@@ -14,6 +14,15 @@ pub fn view_debrief(
     track_completed: bool,
 ) -> El {
     let disabled = s.awaiting_response || s.is_paused();
+    let mode = s
+        .active_view
+        .as_ref()
+        .map(|v| debrief_mode(v.header.phase, v.header.stage, track_completed))
+        .unwrap_or(if track_completed {
+            DebriefMode::TrackCompleted
+        } else {
+            DebriefMode::ReviewCompleted
+        });
 
     let mut content = col()
         .key("debrief-content")
@@ -33,21 +42,40 @@ pub fn view_debrief(
                 .color(theme::text_primary()),
         );
 
-    if track_completed {
-        header_row = header_row.child(
-            row()
-                .key("debrief-track-completed")
-                .px(10.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(theme::elevated_bg())
-                .border(1.0, theme::success_color())
-                .child(
-                    text("TRACK COMPLETED")
-                        .font(theme::caption_style(k))
-                        .color(theme::success_color()),
-                ),
-        );
+    match mode {
+        DebriefMode::TrackCompleted => {
+            header_row = header_row.child(
+                row()
+                    .key("debrief-track-completed")
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .fill(theme::elevated_bg())
+                    .border(1.0, theme::success_color())
+                    .child(
+                        text("TRACK COMPLETED")
+                            .font(theme::caption_style(k))
+                            .color(theme::success_color()),
+                    ),
+            );
+        }
+        DebriefMode::ReviewCompleted => {
+            header_row = header_row.child(
+                row()
+                    .key("debrief-review-completed")
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .fill(theme::elevated_bg())
+                    .border(1.0, theme::success_color())
+                    .child(
+                        text("REVIEW COMPLETED")
+                            .font(theme::caption_style(k))
+                            .color(theme::success_color()),
+                    ),
+            );
+        }
+        DebriefMode::BlockDebrief => {}
     }
     content = content.child(header_row);
 
@@ -163,43 +191,62 @@ pub fn view_debrief(
     }
 
     // Action row
-    let mut actions = row().key("debrief-actions").w_full().gap(8.0).child(spacer());
-    if track_completed {
-        actions = actions.child(
-            Button::new("Continue")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .shortcut("cmd+enter")
-                .show_shortcut()
-                .disabled(disabled)
-                .on_press(|st: &mut UiAppState| st.dispatch_command(Command::ReturnToStudy))
-                .build(k)
-                .key("btn-debrief-continue"),
-        );
-    } else {
-        actions = actions
-            .child(
-                Button::new("End Block")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Large)
-                    .disabled(disabled)
-                    .on_press(|st: &mut UiAppState| st.dispatch_command(Command::EndBlock))
-                    .build(k)
-                    .key("btn-debrief-end-block"),
-            )
-            .child(
-                Button::new("Start Next Block")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Large)
-                    .shortcut("cmd+enter")
-                    .show_shortcut()
-                    .disabled(disabled)
-                    .on_press(|st: &mut UiAppState| st.dispatch_command(Command::StartNextBlock))
-                    .build(k)
-                    .key("btn-debrief-next-block"),
+    match mode {
+        DebriefMode::TrackCompleted => {
+            content = content.child(
+                row()
+                    .key("debrief-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .child(spacer())
+                    .child(
+                        Button::new("Continue")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Large)
+                            .shortcut("cmd+enter")
+                            .show_shortcut()
+                            .disabled(disabled)
+                            .on_press(|st: &mut UiAppState| {
+                                st.dispatch_command(Command::ReturnToStudy)
+                            })
+                            .build(k)
+                            .key("btn-debrief-continue"),
+                    ),
             );
+        }
+        DebriefMode::BlockDebrief => {
+            content = content.child(
+                row()
+                    .key("debrief-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .child(spacer())
+                    .child(
+                        Button::new("End Block")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Large)
+                            .disabled(disabled)
+                            .on_press(|st: &mut UiAppState| st.dispatch_command(Command::EndBlock))
+                            .build(k)
+                            .key("btn-debrief-end-block"),
+                    )
+                    .child(
+                        Button::new("Start Next Block")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Large)
+                            .shortcut("cmd+enter")
+                            .show_shortcut()
+                            .disabled(disabled)
+                            .on_press(|st: &mut UiAppState| {
+                                st.dispatch_command(Command::StartNextBlock)
+                            })
+                            .build(k)
+                            .key("btn-debrief-next-block"),
+                    ),
+            );
+        }
+        DebriefMode::ReviewCompleted => {}
     }
-    content = content.child(actions);
 
     col()
         .key("debrief-surface")

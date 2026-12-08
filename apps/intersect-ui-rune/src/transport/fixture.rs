@@ -130,6 +130,15 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
             let mut next = fixture_for_scene("prompt_reason");
             next.header.phase = TrackPhase::Review;
             next.header.stage = SessionStage::ColdRecall;
+            if let SemanticSurface::PromptAndReasonSurface {
+                scaffold_card,
+                hint_locked,
+                ..
+            } = &mut next.surface
+            {
+                *scaffold_card = None;
+                *hint_locked = true;
+            }
             inner.current = next.clone();
             TransportEvent::ViewUpdated {
                 view: next,
@@ -304,11 +313,11 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
             ),
             surface: SemanticSurface::FlawSpotterSurface {
                 numbered_artifact: [
-                    "fn append_first(items: &mut Vec<String>) {",
-                    "    let first = &items[0];",
-                    "    items.push(first.clone());",
-                    "    println!(\"first was: {first}\");",
-                    "}",
+                    "1: fn append_first(items: &mut Vec<String>) {",
+                    "2:     let first = &items[0];",
+                    "3:     items.push(first.clone());",
+                    "4:     println!(\"first was: {first}\");",
+                    "5: }",
                 ]
                 .join("\n"),
                 language_or_domain: "rust".to_owned(),
@@ -429,12 +438,12 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
         _ => ActiveWorkspaceView {
             header: base_header(
                 TrackPhase::DeepStudySession,
-                SessionStage::ColdRecall,
+                SessionStage::FrontierClimb,
                 Some("aliasing-and-borrowing"),
                 TurnMode::Normal,
             ),
             surface: SemanticSurface::PromptAndReasonSurface {
-                prompt_markdown: "## Cold Recall: Shared vs Exclusive Borrows\n\n\
+                prompt_markdown: "## Frontier Climb: Shared vs Exclusive Borrows\n\n\
                     Suppose a function holds an immutable reference `r = &v[0]` into a `Vec<i32>` and then calls `v.push(42)` before reading `*r` again.\n\n\
                     Why does Rust reject this at compile time, and what memory hazard would occur if it compiled?"
                     .to_owned(),
