@@ -11,8 +11,8 @@ pub use app::{SurfaceDraft, UiAppState, app_spec, coalesce_line_spans, configure
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::sync::Arc;
+    use std::collections::{BTreeSet, VecDeque};
+    use std::sync::{Arc, Mutex};
 
     use intersect_domain::{
         CodeSpan, Command, DifficultyBias, DifficultyDirection, SemanticSurface, TrackPhase,
@@ -21,7 +21,62 @@ mod tests {
 
     use crate::app::{SurfaceDraft, UiAppState, coalesce_line_spans};
     use crate::shortcuts::{ShortcutAction, route_key_event};
-    use crate::transport::fixture::FixtureTransport;
+    use crate::transport::fixture::{FixtureTransport, fixture_for_scene};
+    use crate::transport::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
+
+    struct RecordingTransport {
+        dispatched: Mutex<Vec<Command>>,
+        queue: Mutex<VecDeque<TransportEvent>>,
+    }
+
+    impl RecordingTransport {
+        fn new() -> Self {
+            Self {
+                dispatched: Mutex::new(Vec::new()),
+                queue: Mutex::new(VecDeque::new()),
+            }
+        }
+
+        fn dispatched(&self) -> Vec<Command> {
+            self.dispatched.lock().expect("recording lock").clone()
+        }
+    }
+
+    impl WorkspaceTransport for RecordingTransport {
+        fn dispatch(&self, cmd: Command) -> Result<(), TransportError> {
+            self.dispatched.lock().expect("recording lock").push(cmd);
+            Ok(())
+        }
+
+        fn try_recv(&self) -> Option<TransportEvent> {
+            self.queue.lock().expect("recording lock").pop_front()
+        }
+
+        fn set_waker(&self, _waker: rune::Waker) {}
+
+        fn status(&self) -> ConnectionStatus {
+            ConnectionStatus::Fixture
+        }
+    }
+
+    fn debrief_state(track_completed: bool) -> (UiAppState, Arc<RecordingTransport>) {
+        let recorder = Arc::new(RecordingTransport::new());
+        let transport: Arc<dyn WorkspaceTransport> = recorder.clone();
+        let mut state = UiAppState::new(transport);
+        let mut view = fixture_for_scene("debrief");
+        if let SemanticSurface::SessionDebriefSurface {
+            track_completed: completed,
+            ..
+        } = &mut view.surface
+        {
+            *completed = track_completed;
+        }
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view,
+            is_header_only: false,
+        });
+        (state, recorder)
+    }
 
     fn cmd_event(key: Key, shift: bool) -> KeyEvent {
         KeyEvent {
@@ -133,6 +188,23 @@ mod tests {
             state.active_view.as_ref().unwrap().surface,
             SemanticSurface::FlawSpotterSurface { .. }
         ));
+    }
+
+    #[test]
+    fn debrief_submission_dispatches_the_block_command_for_the_completion_state() {
+        let (mut nonterminal, nonterminal_transport) = debrief_state(false);
+        nonterminal.submit_active_surface();
+        assert_eq!(
+            nonterminal_transport.dispatched(),
+            vec![Command::StartNextBlock]
+        );
+
+        let (mut terminal, terminal_transport) = debrief_state(true);
+        terminal.submit_active_surface();
+        assert_eq!(
+            terminal_transport.dispatched(),
+            vec![Command::ReturnToStudy]
+        );
     }
 
     #[test]

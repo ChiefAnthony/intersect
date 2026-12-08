@@ -110,6 +110,32 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
                 is_header_only: true,
             }
         }
+        Command::StartNextBlock => {
+            let mut next = fixture_for_scene("prompt_reason");
+            next.header.difficulty = inner.current.header.difficulty;
+            inner.current = next.clone();
+            TransportEvent::ViewUpdated {
+                view: next,
+                is_header_only: false,
+            }
+        }
+        Command::EndBlock => {
+            inner.current.header.paused = true;
+            TransportEvent::ViewUpdated {
+                view: inner.current.clone(),
+                is_header_only: true,
+            }
+        }
+        Command::StartReview { .. } => {
+            let mut next = fixture_for_scene("prompt_reason");
+            next.header.phase = TrackPhase::Review;
+            next.header.stage = SessionStage::ColdRecall;
+            inner.current = next.clone();
+            TransportEvent::ViewUpdated {
+                view: next,
+                is_header_only: false,
+            }
+        }
         Command::ShowProgress => {
             if !matches!(inner.current.surface, SemanticSurface::SkillMapSurface { .. }) {
                 inner.saved_study_view = Some(inner.current.clone());
@@ -325,7 +351,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
         },
         "debrief" => ActiveWorkspaceView {
             header: base_header(
-                TrackPhase::Completed,
+                TrackPhase::DeepStudySession,
                 SessionStage::Debrief,
                 None,
                 TurnMode::Normal,

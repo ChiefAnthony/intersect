@@ -163,23 +163,43 @@ pub fn view_debrief(
     }
 
     // Action row
-    content = content.child(
-        row().key("debrief-actions").w_full().child(spacer()).child(
-            Button::new(if track_completed {
-                "Continue"
-            } else {
-                "Return to Study"
-            })
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Large)
-            .shortcut("cmd+enter")
-            .show_shortcut()
-            .disabled(disabled)
-            .on_press(|st: &mut UiAppState| st.dispatch_command(Command::ReturnToStudy))
-            .build(k)
-            .key("btn-debrief-continue"),
-        ),
-    );
+    let mut actions = row().key("debrief-actions").w_full().gap(8.0).child(spacer());
+    if track_completed {
+        actions = actions.child(
+            Button::new("Continue")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Large)
+                .shortcut("cmd+enter")
+                .show_shortcut()
+                .disabled(disabled)
+                .on_press(|st: &mut UiAppState| st.dispatch_command(Command::ReturnToStudy))
+                .build(k)
+                .key("btn-debrief-continue"),
+        );
+    } else {
+        actions = actions
+            .child(
+                Button::new("End Block")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Large)
+                    .disabled(disabled)
+                    .on_press(|st: &mut UiAppState| st.dispatch_command(Command::EndBlock))
+                    .build(k)
+                    .key("btn-debrief-end-block"),
+            )
+            .child(
+                Button::new("Start Next Block")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Large)
+                    .shortcut("cmd+enter")
+                    .show_shortcut()
+                    .disabled(disabled)
+                    .on_press(|st: &mut UiAppState| st.dispatch_command(Command::StartNextBlock))
+                    .build(k)
+                    .key("btn-debrief-next-block"),
+            );
+    }
+    content = content.child(actions);
 
     col()
         .key("debrief-surface")

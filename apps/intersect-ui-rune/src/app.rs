@@ -396,8 +396,17 @@ impl UiAppState {
                     self.dispatch_command(Command::ReturnToStudy);
                 }
             }
-            (SemanticSurface::SessionDebriefSurface { .. }, SurfaceDraft::SessionDebrief) => {
-                self.dispatch_command(Command::ReturnToStudy);
+            (
+                SemanticSurface::SessionDebriefSurface {
+                    track_completed, ..
+                },
+                SurfaceDraft::SessionDebrief,
+            ) => {
+                if *track_completed {
+                    self.dispatch_command(Command::ReturnToStudy);
+                } else {
+                    self.dispatch_command(Command::StartNextBlock);
+                }
             }
             _ => {}
         }

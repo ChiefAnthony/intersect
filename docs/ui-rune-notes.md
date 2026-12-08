@@ -3,7 +3,7 @@
 ## Overview
 `intersect-ui-rune` is an isolated, native GPU-rendered Rust desktop UI built on `anomalyco/rune` and `rune-kit` inside its own standalone Cargo workspace (`apps/intersect-ui-rune/`).
 
-- **Branch / Worktree:** `ui-rune` (branched from `master`)
+- **Branch:** merged into `master` (originally scaffolded on `ui-rune`)
 - **Pinned `anomalyco/rune` `dev` revision:** `db60aabee07a81cf388500394b7ba930c1611ea2`
 - **Zero-Pedagogical-Logic Invariant:** Depends strictly on `intersect-domain = { path = "../../crates/intersect-domain" }` (never `intersect-engine`, `intersect-memory`, or `intersect-agents`). Root `Cargo.toml` and `crates/*` remain untouched.
 
@@ -31,7 +31,7 @@
 2. `flaw_spotter.rs` — Domain badge, prompt question, clickable 1-indexed artifact lines with Shift-range extend, coalesced `CodeSpan` preview chips, `explanation` `TextArea`, `confidence_slider`, `Submit Flaw Diagnosis`.
 3. `teach_back.rs` — Target concept card, numbered `evaluation_criteria` checklist, multiline `structured_explanation` `TextArea`, `confidence_slider`, `Submit Teach-Back`.
 4. `skill_map.rs` — Placement Review vs Knowledge Frontier view, clickable `SkillMapNode` cards (`L{m}/L{t}` mastery badge, FSRS freshness readout, `FRONTIER` / `PROPOSED FOCUS` badges, active misconceptions), prerequisite dependency edges, `ConfirmPlacement` or `OverrideFocus` + `ReturnToStudy`.
-5. `debrief.rs` — Completion badge, `summary_markdown`, `frontier_gains`, `implicit_fire_refreshes` chips, `newly_recorded_misconceptions` callout, `ReturnToStudy`.
+5. `debrief.rs` — Completion badge, `summary_markdown`, `frontier_gains`, `implicit_fire_refreshes` chips, `newly_recorded_misconceptions` callout. Nonterminal debriefs offer `Start Next Block` (`Command::StartNextBlock`) and `End Block` (`Command::EndBlock`); completed tracks offer `Continue` (`Command::ReturnToStudy`).
 6. `sandbox_exercise.rs` — Language badge, exercise prompt, `test_specs` checklist, `artifact_draft` `TextArea` with `line_home_end(true)`, `last_runner_output` console, `confidence_slider`, `Run Tests` (`submit_final: false`) + `Submit Final`.
 7. `excerpt_interrogation.rs` — Two-column split layout (`source_id`, `citation`, `highlighted_anchor` callout, and `excerpt_markdown` on the left; interrogation `question`, separate `scratchpad` & `final_answer` `TextArea`s, `confidence_slider`, and `Submit Answer` on the right).
 
@@ -62,10 +62,15 @@ cargo run -- --stdio
 ```
 
 ## Verification Results
-- `cargo test`: **4 passed; 0 failed** (0 warnings).
+- `cargo test`: **5 passed; 0 failed** (0 warnings).
 - `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
 - `--list-scenes`: confirmed all 9 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`).
 - Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 9 scenes with `zero_rects=[]` (zero collapsed scroll viewports) and verified text wrapping via visual inspection of the rendered PNGs.
+
+## Milestone 2 Compatibility
+- Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.
+- Nonterminal session debriefs (`track_completed: false`) continue with `StartNextBlock` or `EndBlock`, matching `crates/intersect-engine/src/reducer/mod.rs`; terminal debriefs dispatch `ReturnToStudy`.
+- Live `intersect-daemon` RPC hookup remains deferred to M3 (see below).
 
 ## Remaining M3 Daemon Hookup Items
 - Align exact JSON-RPC method/notification envelope names in `transport/daemon_rpc.rs` once M3 `intersect-daemon` freezes its wire schema (currently supports `EventEnvelope`, JSON-RPC notifications, and raw `ActiveWorkspaceView` NDJSON frames).
