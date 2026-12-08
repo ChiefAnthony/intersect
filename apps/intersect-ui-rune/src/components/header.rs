@@ -107,7 +107,8 @@ pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
     }
 
     let on_skill_map = matches!(view.surface, SemanticSurface::SkillMapSurface { .. });
-    let can_toggle_map = h.phase != TrackPhase::PlacementReview;
+    let can_toggle_map = state.can_toggle_skill_map();
+    let difficulty_disabled = h.paused || !state.can_adjust_difficulty();
 
     let diff_color = match h.difficulty {
         DifficultyBias::Easier => theme::success_color(),
@@ -123,7 +124,7 @@ pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help("Easier (Cmd+[)")
-                .disabled(h.paused)
+                .disabled(difficulty_disabled)
                 .on_press(|s: &mut UiAppState| {
                     s.dispatch_command(Command::SetDifficulty {
                         direction: DifficultyDirection::Easier,
@@ -146,7 +147,7 @@ pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help("Harder (Cmd+])")
-                .disabled(h.paused)
+                .disabled(difficulty_disabled)
                 .on_press(|s: &mut UiAppState| {
                     s.dispatch_command(Command::SetDifficulty {
                         direction: DifficultyDirection::Harder,

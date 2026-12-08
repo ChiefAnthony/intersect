@@ -1,4 +1,4 @@
-use intersect_domain::{Command, DifficultyDirection, SemanticSurface, TrackPhase};
+use intersect_domain::{Command, DifficultyDirection, SemanticSurface};
 use rune::{Key, KeyEvent, Tx};
 
 use crate::app::UiAppState;
@@ -43,17 +43,23 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
     }
 
     if ev.is_command('m') && !ev.mods.shift {
-        if view.header.phase == TrackPhase::PlacementReview {
+        if !state.can_toggle_skill_map() {
             return None;
         }
         return Some(ShortcutAction::ToggleProgress);
     }
 
     if ev.is_command(']') && !ev.mods.shift {
+        if !state.can_adjust_difficulty() {
+            return None;
+        }
         return Some(ShortcutAction::DifficultyHarder);
     }
 
     if ev.is_command('[') && !ev.mods.shift {
+        if !state.can_adjust_difficulty() {
+            return None;
+        }
         return Some(ShortcutAction::DifficultyEasier);
     }
 

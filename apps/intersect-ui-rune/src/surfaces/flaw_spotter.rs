@@ -6,6 +6,15 @@ use crate::components::confidence::confidence_slider;
 use crate::components::markdown_view::markdown_view;
 use crate::theme;
 
+pub fn strip_line_number_prefix(line: &str, line_no: u32) -> &str {
+    let prefix = format!("{line_no}:");
+    match line.strip_prefix(&prefix) {
+        Some("") => "",
+        Some(rest) => rest.strip_prefix(' ').unwrap_or(line),
+        None => line,
+    }
+}
+
 pub fn view_flaw_spotter(
     s: &UiAppState,
     k: &Kit,
@@ -84,11 +93,12 @@ pub fn view_flaw_spotter(
     let selected_bg = oklch(0.28, 0.08, 25.0);
     for (idx, line_text) in numbered_artifact.lines().enumerate() {
         let line_no = (idx + 1) as u32;
+        let display_text = strip_line_number_prefix(line_text, line_no);
         let is_selected = selected_lines.contains(&line_no);
         let mut line_row = row()
             .key(format!("flaw-line-{line_no}"))
             .role("checkbox")
-            .label(format!("Line {line_no}: {line_text}"))
+            .label(format!("Line {line_no}: {display_text}"))
             .checked(is_selected)
             .focusable(!disabled)
             .w_full()
@@ -112,7 +122,7 @@ pub fn view_flaw_spotter(
                     }),
             )
             .child(
-                text(line_text)
+                text(display_text)
                     .grow(1.0)
                     .font(theme::mono_style(k))
                     .color(theme::text_primary()),
