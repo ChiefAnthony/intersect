@@ -1525,13 +1525,6 @@ impl Harness {
                 *self.rejected.entry("invalid_stage").or_default() += 1;
                 Ok(false)
             }
-            Err(EngineError::CommandUnavailable { .. }) => {
-                if before.surprise.is_none() {
-                    return Err("CommandUnavailable outside a surprise review".into());
-                }
-                *self.rejected.entry("command_unavailable").or_default() += 1;
-                Ok(false)
-            }
             Err(other) => Err(format!("unexpected engine error for `{name}`: {other}")),
         }
     }

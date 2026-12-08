@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use intersect_domain::{
-    AssessmentVerdict, CheckKind, CodeSpan, Command, ConfidencePct, DomainEvent, Effect,
-    EventEnvelope, FlawSpotterArtifact, FsrsRating, FsrsState, MappedCurriculum, MasteryLevel,
-    PrerequisiteWeight, ProposedSubskill, ReviewCredit, RuntimeEvent, SchedulerConfig,
-    SemanticSurface, SessionId, SessionStage, SkillDag, Subskill, SubskillId, Topic, TopicId,
-    TrackPhase, TurnMode, TutorTurnOutput, UserSubmission, VaultMutation, VerdictKind,
+    ActiveWorkspaceView, AssessmentVerdict, CheckKind, CodeSpan, Command, ConfidencePct,
+    DomainEvent, Effect, EventEnvelope, FlawSpotterArtifact, FsrsRating, FsrsState,
+    MappedCurriculum, MasteryLevel, PrerequisiteWeight, ProposedSubskill, ReviewCredit,
+    RuntimeEvent, SchedulerConfig, SemanticSurface, SessionId, SessionStage, SkillDag, Subskill,
+    SubskillId, Topic, TopicId, TrackPhase, TurnMode, TutorTurnOutput, UserSubmission,
+    VaultMutation, VerdictKind,
 };
 use intersect_engine::{
     EngineError, EngineInput, ReduceOutput, SessionState, ValidationError, reduce, retrievability,
@@ -1240,6 +1241,195 @@ fn surprise_is_not_scheduled_outside_the_frontier_climb() {
     h.answer(VerdictKind::Correct, 85);
     assert_eq!(h.state.stage, SessionStage::Debrief);
     assert!(h.state.surprise.is_none());
+}
+
+fn just_tell_me_output() -> TutorTurnOutput {
+    let mut out = tutor_turn(None, "Fresh-angle retest for `leader-election`.");
+    out.explanation_markdown = Some("Direct explanation for `leader-election`.".into());
+    out
+}
+
+fn event_view(event: &DomainEvent) -> Option<&ActiveWorkspaceView> {
+    match event {
+        DomainEvent::SessionStarted { view, .. }
+        | DomainEvent::IntentResolved { view, .. }
+        | DomainEvent::CurriculumMapped { view, .. }
+        | DomainEvent::DiagnosticTurnRecorded { view, .. }
+        | DomainEvent::PlacementConfirmed { view, .. }
+        | DomainEvent::TutorTurnCommitted { view, .. }
+        | DomainEvent::ProgressViewed { view }
+        | DomainEvent::ReturnedToStudy { view }
+        | DomainEvent::SessionPaused { view }
+        | DomainEvent::SessionResumed { view }
+        | DomainEvent::FinalAssessmentQueued { view, .. }
+        | DomainEvent::TrackCompleted { view, .. }
+        | DomainEvent::StudyBlockStarted { view, .. }
+        | DomainEvent::StageAdvanced { view, .. }
+        | DomainEvent::FlawSpotterPresented { view, .. }
+        | DomainEvent::BlockDebriefed { view, .. } => Some(view),
+        _ => None,
+    }
+}
+
+/// Every view a reduce output commits or emits must hide the surprise target.
+fn assert_views_hide(out: &ReduceOutput, hidden: &str) {
+    let mut views: Vec<&ActiveWorkspaceView> = out
+        .events
+        .iter()
+        .filter_map(|e| event_view(&e.event))
+        .collect();
+    for effect in &out.effects {
+        if let Effect::UpdateUiSurface { view } = effect {
+            views.push(view);
+        }
+    }
+    for view in views {
+        let json = serde_json::to_string(view).unwrap();
+        assert!(!json.contains(hidden), "a view leaked `{hidden}`: {json}");
+    }
+}
+
+fn reference_just_tell_me_view() -> ActiveWorkspaceView {
+    let mut h = Harness::start(
+        MasteryLevel::INDEPENDENT,
+        sched(|c| {
+            c.cold_recall_max = 0;
+            c.surprise_interval_min = 99;
+            c.surprise_interval_max = 99;
+        }),
+        decayed_root_guided_frontier,
+    );
+    h.confirm(None);
+    h.opener();
+    h.run(EngineInput::Command(Command::JustTellMe));
+    h.tutor(just_tell_me_output());
+    assert!(h.state.surprise.is_none(), "the reference has no surprise");
+    h.state.active_view.clone()
+}
+
+fn reference_override_focus_view(target: &str) -> ActiveWorkspaceView {
+    let mut h = Harness::start(
+        MasteryLevel::INDEPENDENT,
+        sched(|c| {
+            c.cold_recall_max = 0;
+            c.surprise_interval_min = 99;
+            c.surprise_interval_max = 99;
+        }),
+        decayed_root_guided_frontier,
+    );
+    h.confirm(None);
+    h.opener();
+    h.run(EngineInput::Command(Command::OverrideFocus {
+        subskill_id: sid(target),
+    }));
+    h.state.active_view.clone()
+}
+
+#[test]
+fn just_tell_me_during_surprise_explains_the_banner_and_grades_the_hidden_item_failed() {
+    let mut h = surprise_harness();
+    h.confirm(None);
+    h.opener();
+    h.answer(VerdictKind::Correct, 85);
+    h.opener();
+    assert!(h.state.surprise.is_some());
+
+    let out = h.run(EngineInput::Command(Command::JustTellMe));
+
+    // The hidden target gets the same treatment as a wrong surprise answer.
+    assert!(out.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::MasteryUpdated { subskill_id, before_level, after_level, .. }
+            if *subskill_id == sid(TERMS)
+                && *before_level == MasteryLevel::INDEPENDENT
+                && *after_level == MasteryLevel::DEVELOPING
+    )));
+    assert_eq!(
+        fsrs_updates(&out.events),
+        vec![(sid(TERMS), explicit(FsrsRating::Again))]
+    );
+    assert!(out.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::SurpriseReviewResolved { target, passed: false } if *target == sid(TERMS)
+    )));
+    assert!(out.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::RepairPushed { origin, repair, restore_level }
+            if *origin == sid(ELECTION)
+                && *repair == sid(TERMS)
+                && *restore_level == MasteryLevel::INDEPENDENT
+    )));
+    assert!(out.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::JustTellMeInvoked { subskill_id, next_mode }
+            if *subskill_id == sid(ELECTION) && *next_mode == TurnMode::JustTellMe
+    )));
+    assert_eq!(h.state.surprise, None);
+    assert_eq!(h.state.turn_mode, TurnMode::JustTellMe);
+    assert_eq!(
+        h.state.active_view.header.visible_focus,
+        Some(sid(ELECTION)),
+        "the banner focus never moves"
+    );
+    assert_eq!(h.state.active_view.header.turn_mode, TurnMode::JustTellMe);
+    assert_views_hide(&out, TERMS);
+
+    // The tutor is asked about the banner focus, not the hidden item.
+    let ask = invocation(&out.effects).unwrap();
+    assert_eq!(ask.subskill_id, Some(sid(ELECTION)));
+    assert_eq!(ask.turn_mode, TurnMode::JustTellMe);
+
+    // The explanation turn locks ForcedRetest and matches a non-surprise JustTellMe exactly.
+    let out = h.tutor(just_tell_me_output());
+    assert_eq!(h.state.turn_mode, TurnMode::ForcedRetest);
+    assert_eq!(h.view_header().visible_focus, Some(sid(ELECTION)));
+    assert_views_hide(&out, TERMS);
+    assert_eq!(h.state.active_view, reference_just_tell_me_view());
+}
+
+#[test]
+fn override_focus_during_surprise_defers_the_item_and_moves_focus() {
+    let mut h = surprise_harness();
+    h.confirm(None);
+    h.opener();
+    h.answer(VerdictKind::Correct, 85);
+    h.opener();
+    assert!(h.state.surprise.is_some());
+    let target_before = h.dag.subskills.get(&sid(TERMS)).unwrap().fsrs.clone();
+
+    let out = h.run(EngineInput::Command(Command::OverrideFocus {
+        subskill_id: sid(REPLICATION),
+    }));
+
+    assert!(out.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::SurpriseReviewDeferred { target } if *target == sid(TERMS)
+    )));
+    assert!(
+        fsrs_updates(&out.events).is_empty(),
+        "a deferral must not grade the hidden item"
+    );
+    assert!(!has_event(&out.events, "RepairPushed"));
+    assert_eq!(h.state.surprise, None);
+    assert_eq!(h.state.active_subskill, Some(sid(REPLICATION)));
+    assert_views_hide(&out, TERMS);
+
+    // Not lost: the target keeps its FSRS schedule and is still due.
+    let target = &h.dag.subskills[&sid(TERMS)];
+    assert_eq!(target.fsrs, target_before);
+    assert!(
+        target.fsrs.due.is_some_and(|due| due <= h.now),
+        "the deferred item stays due for a later review"
+    );
+
+    let ask = invocation(&out.effects).unwrap();
+    assert_eq!(ask.subskill_id, Some(sid(REPLICATION)));
+
+    // The focus shift looks exactly like the same command on a non-surprise turn.
+    assert_eq!(
+        h.state.active_view,
+        reference_override_focus_view(REPLICATION)
+    );
 }
 
 #[test]

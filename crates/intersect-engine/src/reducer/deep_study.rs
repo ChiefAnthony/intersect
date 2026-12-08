@@ -953,6 +953,60 @@ fn surprise_verdict(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), 
     Ok(())
 }
 
+/// `just_tell_me` during a surprise review. The learner sees an ordinary explanation turn on
+/// the banner focus with `ForcedRetest` locked, while the hidden item is graded as a failed
+/// surprise review: the same demotion, `Again` rating, and repair push as a wrong answer.
+pub(super) fn just_tell_me_during_surprise(
+    state: &SessionState,
+    dag: &SkillDag,
+    now: DateTime<Utc>,
+    eb: &mut EventBuilder,
+    effects: &mut Vec<Effect>,
+) -> Result<(), EngineError> {
+    let surprise = state.surprise.clone().ok_or_else(|| {
+        EngineError::Replay("just_tell_me surprise path without a surprise review".into())
+    })?;
+    let banner = state
+        .active_subskill
+        .clone()
+        .ok_or_else(|| EngineError::Replay("surprise review requires a banner focus".into()))?;
+
+    let mut cx = TurnCx {
+        state,
+        now,
+        eb,
+        effects,
+        work: dag.clone(),
+    };
+    let mut restore_level = None;
+    if let Some(subskill) = cx.work.subskills.get(&surprise.target).cloned() {
+        restore_level = Some(subskill.mastery_level);
+        cx.demote(&surprise.target);
+        cx.fsrs(&surprise.target, FsrsRating::Again);
+    }
+
+    // Keep the banner where the learner sees it; the repair is recorded for the engine.
+    cx.eb.push(DomainEvent::SurpriseReviewResolved {
+        target: surprise.target.clone(),
+        passed: false,
+    });
+    if let Some(restore_level) = restore_level
+        && cx.eb.state.repair_stack.len() < MAX_REPAIR_DEPTH
+    {
+        cx.eb.push(DomainEvent::RepairPushed {
+            origin: banner.clone(),
+            repair: surprise.target.clone(),
+            restore_level,
+        });
+    }
+    cx.eb.push(DomainEvent::JustTellMeInvoked {
+        subskill_id: banner,
+        next_mode: TurnMode::JustTellMe,
+    });
+    cx.effects.push(tutor_effect(&cx.eb.state, None, 0));
+    Ok(())
+}
+
 // ---- compressed synthesis -------------------------------------------------------------------
 
 /// A synthesis answer is one assessment of a multi-skill item. A pass credits every member Good.
