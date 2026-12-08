@@ -2,7 +2,10 @@ pub mod daemon_rpc;
 pub mod fixture;
 
 use intersect_domain::{ActiveWorkspaceView, Command, SessionId};
-use intersect_protocol::{RequestId, RpcError};
+use intersect_protocol::{
+    ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, RpcError, SessionAccepted,
+    StartTrackParams,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -68,6 +71,18 @@ pub enum TransportEvent {
         id: RequestId,
         error: Option<ResponseError>,
     },
+    /// A launcher list result, ready to store as an RPC result.
+    SessionsListed(ListSessionsResult),
+    CapturesListed(ListCapturesResult),
+    TopicsListed(ListTopicsResult),
+    /// A binding call (`start_track`, `resume_session`, `start_review`, or `attach_session`)
+    /// succeeded. The transport has already recorded the session for reconnect.
+    SessionBound(SessionAccepted),
+    /// `detach_session` succeeded; the connection is unbound.
+    SessionDetached(SessionId),
+    /// A non-dispatch request failed. The UI maps the typed error the same way it maps
+    /// a dispatch error.
+    RequestFailed(ResponseError),
     /// The daemon and this client speak different protocol versions. Blocks dispatch.
     ProtocolMismatch {
         client_version: u32,
@@ -77,15 +92,41 @@ pub enum TransportEvent {
     Error(String),
 }
 
+fn unsupported() -> Result<RequestId, TransportError> {
+    Err(TransportError::Disconnected(
+        "this transport does not support daemon RPCs".to_owned(),
+    ))
+}
+
 pub trait WorkspaceTransport: Send + Sync {
     /// Send `cmd` and return the request id whose response will resolve it.
     fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError>;
 
     /// Bind this connection to `session_id`; a reconnect re-attaches to the last bound id.
     fn attach_session(&self, _session_id: SessionId) -> Result<RequestId, TransportError> {
-        Err(TransportError::Disconnected(
-            "this transport cannot bind a daemon session".to_owned(),
-        ))
+        unsupported()
+    }
+
+    fn list_sessions(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn list_captures(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn list_topics(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn start_track(&self, _params: StartTrackParams) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn resume_session(&self, _session_id: Option<SessionId>) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn start_review(&self, _quick: bool) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn detach_session(&self) -> Result<RequestId, TransportError> {
+        unsupported()
     }
 
     fn try_recv(&self) -> Option<TransportEvent>;

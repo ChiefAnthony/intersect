@@ -3,18 +3,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intersect_domain::{
-    ActiveWorkspaceView, CodeSpan, Command, ConfidencePct, SemanticSurface, SessionStage,
-    SubskillId, TrackPhase, UserSubmission,
+    ActiveWorkspaceView, CaptureId, CaptureItem, CodeSpan, Command, ConfidencePct, MasteryLevel,
+    SemanticSurface, SessionId, SessionStage, SubskillId, TrackPhase, UserSubmission,
 };
-use intersect_protocol::{RequestId, RpcError};
+use intersect_protocol::{RequestId, RpcError, SessionSummary, StartTrackParams, TopicSummary};
 use rune::{AppSpec, Cx, El, TextEdit, Tx, col};
 
 use crate::components;
 use crate::shortcuts;
 use crate::surfaces;
 use crate::theme;
-use crate::transport::fixture::{FixtureTransport, fixture_for_scene};
-use crate::transport::{ConnectionStatus, ResponseError, TransportEvent, WorkspaceTransport};
+use crate::transport::fixture::{
+    FixtureTransport, LauncherFixture, fixture_for_scene, launcher_fixture,
+};
+use crate::transport::{
+    ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
+};
 
 static INITIAL_TRANSPORT: Mutex<Option<Arc<dyn WorkspaceTransport>>> = Mutex::new(None);
 
@@ -102,6 +106,72 @@ pub struct ProtocolMismatchInfo {
     pub server_version: u32,
 }
 
+/// The study-desk launcher. Every row is a projection of an RPC result; the only local
+/// state is list selection, form input, and the latest calm notice.
+#[derive(Debug, Clone, Default)]
+pub struct LauncherState {
+    pub sessions: Vec<SessionSummary>,
+    pub captures: Vec<CaptureItem>,
+    pub topics: Vec<TopicSummary>,
+    pub topic_input: TextEdit,
+    pub target_level: Option<MasteryLevel>,
+    pub ambiguous: bool,
+    pub focus: usize,
+    pub notice: Option<String>,
+    pub binding: bool,
+}
+
+impl LauncherState {
+    pub fn from_fixture(fixture: LauncherFixture) -> Self {
+        Self {
+            sessions: fixture.sessions,
+            captures: fixture.captures,
+            topics: fixture.topics,
+            notice: fixture.notice,
+            ..Self::default()
+        }
+    }
+
+    /// Row order: sessions, start-track form, quick review, full review, captures.
+    pub fn row_count(&self) -> usize {
+        self.sessions.len() + 3 + self.captures.len()
+    }
+
+    pub fn row(&self, index: usize) -> Option<LauncherRow> {
+        let sessions = self.sessions.len();
+        if index < sessions {
+            Some(LauncherRow::Session(index))
+        } else if index == sessions {
+            Some(LauncherRow::StartTrack)
+        } else if index == sessions + 1 {
+            Some(LauncherRow::QuickReview)
+        } else if index == sessions + 2 {
+            Some(LauncherRow::FullReview)
+        } else {
+            let capture = index - sessions - 3;
+            (capture < self.captures.len()).then_some(LauncherRow::Capture(capture))
+        }
+    }
+
+    pub fn clamp_focus(&mut self) {
+        let count = self.row_count();
+        if count == 0 {
+            self.focus = 0;
+        } else if self.focus >= count {
+            self.focus = count - 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherRow {
+    Session(usize),
+    StartTrack,
+    QuickReview,
+    FullReview,
+    Capture(usize),
+}
+
 pub struct UiAppState {
     pub active_view: Option<ActiveWorkspaceView>,
     pub view_revision: u64,
@@ -111,6 +181,8 @@ pub struct UiAppState {
     pub pending_request: Option<RequestId>,
     pub session_busy: bool,
     pub protocol_mismatch: Option<ProtocolMismatchInfo>,
+    pub launcher: LauncherState,
+    pub bound_session: Option<SessionId>,
     pub connection: ConnectionStatus,
     pub last_error: Option<String>,
     pub validation_error: Option<String>,
@@ -131,6 +203,8 @@ impl UiAppState {
             pending_request: None,
             session_busy: false,
             protocol_mismatch: None,
+            launcher: LauncherState::default(),
+            bound_session: None,
             connection,
             last_error: None,
             validation_error: None,
@@ -142,6 +216,12 @@ impl UiAppState {
         while let Some(ev) = state.transport.try_recv() {
             state.apply_transport_event(ev);
         }
+        if state.active_view.is_none() {
+            state.refresh_launcher();
+            while let Some(ev) = state.transport.try_recv() {
+                state.apply_transport_event(ev);
+            }
+        }
         state
     }
 
@@ -151,6 +231,15 @@ impl UiAppState {
 
     /// Replace the active view directly with a named fixture scene (for Rune `--scene`).
     pub fn set_scene(&mut self, name: &str) {
+        if let Some(fixture) = launcher_fixture(name) {
+            self.active_view = None;
+            self.last_view_seq = None;
+            self.bound_session = None;
+            self.draft = SurfaceDraft::None;
+            self.unsent_answer = None;
+            self.launcher = LauncherState::from_fixture(fixture);
+            return;
+        }
         let view = fixture_for_scene(name);
         let view_seq = self.last_view_seq.map_or(1, |seq| seq.wrapping_add(1));
         self.apply_transport_event(TransportEvent::ViewUpdated {
@@ -177,6 +266,178 @@ impl UiAppState {
 
     pub fn dismiss_unsent_answer(&mut self) {
         self.unsent_answer = None;
+    }
+
+    pub fn shows_launcher(&self) -> bool {
+        self.active_view.is_none()
+    }
+
+    pub fn launcher_focus_next(&mut self) {
+        let count = self.launcher.row_count();
+        if count > 0 {
+            self.launcher.focus = (self.launcher.focus + 1) % count;
+        }
+    }
+
+    pub fn launcher_focus_prev(&mut self) {
+        let count = self.launcher.row_count();
+        if count > 0 {
+            self.launcher.focus = if self.launcher.focus == 0 {
+                count - 1
+            } else {
+                self.launcher.focus - 1
+            };
+        }
+    }
+
+    pub fn activate_launcher_row(&mut self) {
+        if self.launcher.binding || self.session_busy || !self.dispatch_enabled() {
+            return;
+        }
+        let Some(row) = self.launcher.row(self.launcher.focus) else {
+            return;
+        };
+        match row {
+            LauncherRow::Session(index) => self.resume_launcher_session(index),
+            LauncherRow::StartTrack => self.start_track_from_form(),
+            LauncherRow::QuickReview => self.start_review(true),
+            LauncherRow::FullReview => self.start_review(false),
+            LauncherRow::Capture(index) => {
+                if let Some(capture) = self.launcher.captures.get(index) {
+                    let capture_id = capture.id.clone();
+                    self.start_track_from_capture(capture_id);
+                }
+            }
+        }
+    }
+
+    pub fn start_track_from_form(&mut self) {
+        if self.launcher.binding || !self.can_launch() {
+            return;
+        }
+        let topic = self.launcher.topic_input.text.trim().to_owned();
+        if topic.is_empty() {
+            self.launcher.notice = Some("Enter a topic to start a mastery track.".to_owned());
+            return;
+        }
+        let params = StartTrackParams {
+            topic: Some(topic),
+            capture_id: None,
+            target_level: self.launcher.target_level,
+            ambiguous: self.launcher.ambiguous,
+        };
+        let result = self.transport.start_track(params);
+        self.begin_request(result);
+    }
+
+    pub fn start_track_from_capture(&mut self, capture_id: CaptureId) {
+        if self.launcher.binding || !self.can_launch() {
+            return;
+        }
+        let params = StartTrackParams {
+            topic: None,
+            capture_id: Some(capture_id),
+            target_level: self.launcher.target_level,
+            ambiguous: false,
+        };
+        let result = self.transport.start_track(params);
+        self.begin_request(result);
+    }
+
+    pub fn start_review(&mut self, quick: bool) {
+        if self.launcher.binding || !self.can_launch() {
+            return;
+        }
+        let result = self.transport.start_review(quick);
+        self.begin_request(result);
+    }
+
+    fn resume_launcher_session(&mut self, index: usize) {
+        if self.launcher.binding || !self.can_launch() {
+            return;
+        }
+        let Some(summary) = self.launcher.sessions.get(index).cloned() else {
+            return;
+        };
+        let result = if summary.attached_clients > 0 && !summary.paused {
+            self.transport.attach_session(summary.session_id)
+        } else {
+            self.transport.resume_session(Some(summary.session_id))
+        };
+        self.begin_request(result);
+    }
+
+    /// Unbind without pausing. The daemon keeps the session resumable from the list.
+    pub fn return_to_launcher(&mut self) {
+        if !self.transport_ready() {
+            self.last_error =
+                Some("Waiting for the daemon connection — your draft is kept.".to_owned());
+            return;
+        }
+        match self.transport.detach_session() {
+            Ok(_) => {
+                self.launcher.binding = true;
+                self.last_error = None;
+            }
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+    }
+
+    pub fn set_launcher_target_level(&mut self, level: Option<MasteryLevel>) {
+        self.launcher.target_level = level;
+    }
+
+    pub fn toggle_launcher_ambiguous(&mut self) {
+        self.launcher.ambiguous = !self.launcher.ambiguous;
+    }
+
+    fn can_launch(&mut self) -> bool {
+        if self.session_busy {
+            return false;
+        }
+        if !self.transport_ready() {
+            self.launcher.notice =
+                Some("Waiting for the daemon connection — your work is kept.".to_owned());
+            return false;
+        }
+        true
+    }
+
+    fn begin_request(&mut self, result: Result<RequestId, TransportError>) {
+        match result {
+            Ok(_) => {
+                self.launcher.binding = true;
+                self.launcher.notice = None;
+                self.last_error = None;
+            }
+            Err(error) => {
+                self.launcher.binding = false;
+                self.last_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn refresh_launcher(&mut self) {
+        if !self.transport_ready() {
+            return;
+        }
+        let _ = self.transport.list_sessions();
+        let _ = self.transport.list_captures();
+        let _ = self.transport.list_topics();
+    }
+
+    fn show_launcher(&mut self) {
+        self.keep_draft_as_note();
+        self.active_view = None;
+        self.last_view_seq = None;
+        self.draft = SurfaceDraft::None;
+        self.bound_session = None;
+        self.pending_request = None;
+        self.launcher.binding = false;
+        self.launcher.notice = None;
+        self.launcher.focus = 0;
+        self.session_busy = false;
+        self.refresh_launcher();
     }
 
     pub fn is_paused(&self) -> bool {
@@ -247,6 +508,8 @@ impl UiAppState {
                 self.draft = seed_draft_for_surface(&view.surface);
                 self.validation_error = None;
                 self.active_view = Some(view);
+                self.launcher.binding = false;
+                self.launcher.notice = None;
             }
             TransportEvent::SessionStatus { busy, .. } => {
                 self.session_busy = busy;
@@ -258,6 +521,28 @@ impl UiAppState {
                         self.apply_response_error(error);
                     }
                 }
+            }
+            TransportEvent::SessionsListed(listed) => {
+                self.launcher.sessions = listed.sessions;
+                self.launcher.clamp_focus();
+            }
+            TransportEvent::CapturesListed(listed) => {
+                self.launcher.captures = listed.captures;
+                self.launcher.clamp_focus();
+            }
+            TransportEvent::TopicsListed(listed) => {
+                self.launcher.topics = listed.topics;
+            }
+            TransportEvent::SessionBound(accepted) => {
+                self.bound_session = Some(accepted.session_id);
+                self.launcher.binding = false;
+                self.launcher.notice = None;
+                self.launcher.topic_input = TextEdit::default();
+            }
+            TransportEvent::SessionDetached(_) => self.show_launcher(),
+            TransportEvent::RequestFailed(error) => {
+                self.launcher.binding = false;
+                self.apply_response_error(error);
             }
             TransportEvent::ProtocolMismatch {
                 client_version,
@@ -275,16 +560,21 @@ impl UiAppState {
                     ConnectionStatus::Disconnected { reason } => {
                         self.pending_request = None;
                         self.session_busy = false;
+                        self.launcher.binding = false;
                         self.last_error = Some(reason.clone());
                     }
                     ConnectionStatus::Reconnecting { .. } => {
                         self.pending_request = None;
                         self.session_busy = false;
+                        self.launcher.binding = false;
                     }
                     ConnectionStatus::Connected => self.last_error = None,
                     ConnectionStatus::Connecting | ConnectionStatus::Fixture => {}
                 }
                 self.connection = status;
+                if self.connection == ConnectionStatus::Connected && self.active_view.is_none() {
+                    self.refresh_launcher();
+                }
             }
             TransportEvent::Error(msg) => {
                 self.last_error = Some(msg);
@@ -306,9 +596,13 @@ impl UiAppState {
                     self.last_error = Some(
                         "No session is attached. Return to the launcher to continue.".to_owned(),
                     );
+                    self.show_launcher();
                 }
                 RpcError::NothingDue => {
-                    self.last_error = Some("Nothing is due for review.".to_owned())
+                    let message = "Nothing is due for review.";
+                    self.last_error = Some(message.to_owned());
+                    self.launcher.notice = Some(message.to_owned());
+                    self.launcher.binding = false;
                 }
                 RpcError::ProtocolMismatch {
                     client_version,
@@ -781,6 +1075,11 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                 s.set_scene("excerpt_interrogation")
             }),
             ("paused", |s| s.set_scene("paused")),
+            ("launcher", |s| s.set_scene("launcher")),
+            ("launcher_empty", |s| s.set_scene("launcher_empty")),
+            ("launcher_nothing_due", |s| {
+                s.set_scene("launcher_nothing_due")
+            }),
         ],
         setup: Some(|s: &mut UiAppState, waker: rune::Waker| {
             s.transport.set_waker(waker);

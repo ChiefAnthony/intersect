@@ -51,6 +51,14 @@ pub fn pause_overlay(k: &Kit) -> El {
                         .show_shortcut()
                         .on_press(|s: &mut UiAppState| s.dispatch_command(Command::ResumeSession))
                         .build(k),
+                )
+                .child(
+                    Button::new("Back to Study Desk")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut UiAppState| s.return_to_launcher())
+                        .build(k)
+                        .key("btn-pause-study-desk"),
                 ),
         )
 }
@@ -74,6 +82,8 @@ pub fn shortcut_help_overlay(k: &Kit) -> El {
         ),
         ("Cmd + Shift + P", "Pause / Resume session"),
         ("Cmd + /", "Toggle this shortcut reference"),
+        ("Cmd + L", "Back to the Study Desk"),
+        ("Enter / Cmd + Enter", "Study Desk: open the focused row"),
     ];
 
     let mut list = col().w_full().gap(8.0);

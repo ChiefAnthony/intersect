@@ -1,14 +1,28 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use chrono::{TimeZone, Utc};
 use intersect_domain::{
-    ActiveWorkspaceView, Command, DebriefSummary, DifficultyBias, DifficultyDirection,
-    MasteryLevel, SemanticSurface, SessionStage, SkillMapEdge, SkillMapNode, SourceId, SubskillId,
-    TestSpec, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
+    ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DebriefSummary,
+    DifficultyBias, DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage,
+    SkillMapEdge, SkillMapNode, SourceId, SourceRef, SubskillId, TestSpec, TopicId, TrackPhase,
+    TurnMode, UserSubmission, WorkspaceHeader,
 };
-use intersect_protocol::RequestId;
+use intersect_protocol::{
+    ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, SessionAccepted,
+    SessionKind, SessionSummary, StartTrackParams, TopicSummary,
+};
 
 use super::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
+
+/// Data for the launcher scenes. `--fixture launcher*` seeds these without a daemon.
+#[derive(Debug, Clone, Default)]
+pub struct LauncherFixture {
+    pub sessions: Vec<SessionSummary>,
+    pub captures: Vec<CaptureItem>,
+    pub topics: Vec<TopicSummary>,
+    pub notice: Option<String>,
+}
 
 /// Deterministic in-process fixture driver covering all 7 `SemanticSurface` variants,
 /// Placement Review, Paused state, and live command transitions.
@@ -23,6 +37,8 @@ struct FixtureInner {
     waker: Option<rune::Waker>,
     next_id: u64,
     view_seq: u64,
+    session_id: SessionId,
+    launcher: LauncherFixture,
 }
 
 impl FixtureInner {
@@ -34,11 +50,18 @@ impl FixtureInner {
             view_seq: self.view_seq,
         }
     }
+
+    fn next_request_id(&mut self) -> RequestId {
+        let id = RequestId::Number(self.next_id);
+        self.next_id += 1;
+        id
+    }
 }
 
 impl FixtureTransport {
     pub fn new(initial_scene: &str) -> Self {
         let initial = fixture_for_scene(initial_scene);
+        let launcher = launcher_fixture(initial_scene);
         let mut inner = FixtureInner {
             current: initial.clone(),
             saved_study_view: None,
@@ -46,9 +69,29 @@ impl FixtureTransport {
             waker: None,
             next_id: 1,
             view_seq: 0,
+            session_id: SessionId::new("sess-00000001").expect("valid fixture session id"),
+            launcher: launcher.clone().unwrap_or_default(),
         };
-        let event = inner.emit(initial, false);
-        inner.queue.push_back(event);
+        if let Some(launcher) = launcher {
+            inner
+                .queue
+                .push_back(TransportEvent::SessionsListed(ListSessionsResult {
+                    sessions: launcher.sessions,
+                }));
+            inner
+                .queue
+                .push_back(TransportEvent::CapturesListed(ListCapturesResult {
+                    captures: launcher.captures,
+                }));
+            inner
+                .queue
+                .push_back(TransportEvent::TopicsListed(ListTopicsResult {
+                    topics: launcher.topics,
+                }));
+        } else {
+            let event = inner.emit(initial, false);
+            inner.queue.push_back(event);
+        }
         Self {
             state: Mutex::new(inner),
         }
@@ -61,26 +104,157 @@ impl FixtureTransport {
             inner.current = view.clone();
             inner.saved_study_view = None;
             inner.queue.clear();
+            inner.launcher = launcher_fixture(name).unwrap_or_default();
         }
         view
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, FixtureInner>, TransportError> {
+        self.state
+            .lock()
+            .map_err(|_| TransportError::Disconnected("fixture lock poisoned".into()))
+    }
+
+    fn bind_view(&self, view: ActiveWorkspaceView) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            inner.current = view.clone();
+            let seq = inner.view_seq.wrapping_add(1);
+            let view_event = inner.emit(view, false);
+            let session_id = inner.session_id.clone();
+            inner
+                .queue
+                .push_back(TransportEvent::SessionBound(SessionAccepted {
+                    session_id,
+                    view_seq: seq,
+                }));
+            inner.queue.push_back(view_event);
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
+    }
+
+    fn prompt_view() -> ActiveWorkspaceView {
+        fixture_for_scene("prompt_reason")
+    }
+
+    fn review_view() -> ActiveWorkspaceView {
+        let mut next = fixture_for_scene("prompt_reason");
+        next.header.phase = TrackPhase::Review;
+        next.header.stage = SessionStage::ColdRecall;
+        if let SemanticSurface::PromptAndReasonSurface {
+            scaffold_card,
+            hint_locked,
+            ..
+        } = &mut next.surface
+        {
+            *scaffold_card = None;
+            *hint_locked = true;
+        }
+        next
     }
 }
 
 impl WorkspaceTransport for FixtureTransport {
     fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError> {
         let (id, waker) = {
-            let mut inner = self
-                .state
-                .lock()
-                .map_err(|_| TransportError::Disconnected("fixture lock poisoned".into()))?;
-            let id = RequestId::Number(inner.next_id);
-            inner.next_id += 1;
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
             let event = apply_fixture_command(&mut inner, cmd);
             inner.queue.push_back(event);
             inner.queue.push_back(TransportEvent::Response {
                 id: id.clone(),
                 error: None,
             });
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
+    }
+
+    fn attach_session(&self, _session_id: SessionId) -> Result<RequestId, TransportError> {
+        let view = self.lock()?.current.clone();
+        self.bind_view(view)
+    }
+
+    fn list_sessions(&self) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let sessions = inner.launcher.sessions.clone();
+            inner
+                .queue
+                .push_back(TransportEvent::SessionsListed(ListSessionsResult {
+                    sessions,
+                }));
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
+    }
+
+    fn list_captures(&self) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let captures = inner.launcher.captures.clone();
+            inner
+                .queue
+                .push_back(TransportEvent::CapturesListed(ListCapturesResult {
+                    captures,
+                }));
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
+    }
+
+    fn list_topics(&self) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let topics = inner.launcher.topics.clone();
+            inner
+                .queue
+                .push_back(TransportEvent::TopicsListed(ListTopicsResult { topics }));
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
+    }
+
+    fn start_track(&self, _params: StartTrackParams) -> Result<RequestId, TransportError> {
+        self.bind_view(Self::prompt_view())
+    }
+
+    fn resume_session(&self, _session_id: Option<SessionId>) -> Result<RequestId, TransportError> {
+        self.bind_view(Self::prompt_view())
+    }
+
+    fn start_review(&self, _quick: bool) -> Result<RequestId, TransportError> {
+        self.bind_view(Self::review_view())
+    }
+
+    fn detach_session(&self) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let session_id = inner.session_id.clone();
+            inner
+                .queue
+                .push_back(TransportEvent::SessionDetached(session_id));
             (id, inner.waker.clone())
         };
         if let Some(wake) = waker {
@@ -515,5 +689,89 @@ fn skill_map_surface(placement_review: bool) -> SemanticSurface {
         ],
         proposed_focus: Some(subskill("aliasing-and-borrowing")),
         placement_review,
+    }
+}
+
+/// Launcher data for `--fixture launcher*`. `None` means the name is a session scene.
+pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
+    let populated = || {
+        let at = Utc
+            .with_ymd_and_hms(2026, 12, 8, 12, 0, 0)
+            .single()
+            .expect("valid fixture timestamp");
+        LauncherFixture {
+            sessions: vec![
+                SessionSummary {
+                    session_id: SessionId::new("sess-00000001").expect("valid session id"),
+                    kind: SessionKind::Study,
+                    topic: Some(topic("raft-consensus")),
+                    phase: TrackPhase::DeepStudySession,
+                    stage: SessionStage::FrontierClimb,
+                    paused: false,
+                    last_activity_at: at,
+                    visible_focus: Some(subskill("raft-consensus-mechanics")),
+                    attached_clients: 1,
+                },
+                SessionSummary {
+                    session_id: SessionId::new("rev-00000002").expect("valid review id"),
+                    kind: SessionKind::Review,
+                    topic: Some(topic("rust-ownership")),
+                    phase: TrackPhase::Review,
+                    stage: SessionStage::ColdRecall,
+                    paused: true,
+                    last_activity_at: at,
+                    visible_focus: Some(subskill("lifetime-elision")),
+                    attached_clients: 0,
+                },
+            ],
+            captures: vec![
+                CaptureItem {
+                    id: CaptureId::new("cap-00000001").expect("valid capture id"),
+                    concept: "log compaction".to_owned(),
+                    source: Some(SourceRef {
+                        path: "notes/raft.md".to_owned(),
+                        line: Some(12),
+                    }),
+                    captured_at: at,
+                    status: CaptureStatus::Pending,
+                },
+                CaptureItem {
+                    id: CaptureId::new("cap-00000002").expect("valid capture id"),
+                    concept: "interior mutability trade-offs".to_owned(),
+                    source: Some(SourceRef {
+                        path: "notes/rust-ownership.md".to_owned(),
+                        line: Some(48),
+                    }),
+                    captured_at: at,
+                    status: CaptureStatus::Pending,
+                },
+            ],
+            topics: vec![
+                TopicSummary {
+                    topic_id: topic("raft-consensus"),
+                    title: "Raft Consensus".to_owned(),
+                    target_level: MasteryLevel::INDEPENDENT,
+                    subskill_count: 4,
+                },
+                TopicSummary {
+                    topic_id: topic("rust-ownership"),
+                    title: "Rust Ownership".to_owned(),
+                    target_level: MasteryLevel::GUIDED,
+                    subskill_count: 6,
+                },
+            ],
+            notice: None,
+        }
+    };
+
+    match name {
+        "launcher" => Some(populated()),
+        "launcher_empty" => Some(LauncherFixture::default()),
+        "launcher_nothing_due" => {
+            let mut fixture = populated();
+            fixture.notice = Some("Nothing is due for review.".to_owned());
+            Some(fixture)
+        }
+        _ => None,
     }
 }

@@ -19,23 +19,40 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use intersect_domain::{
-        CodeSpan, Command, DifficultyBias, DifficultyDirection, FlawSpotterArtifact,
+        CodeSpan, Command, DifficultyBias, DifficultyDirection, FlawSpotterArtifact, MasteryLevel,
         SchedulerConfig, SemanticSurface, SessionId, SessionStage, TrackPhase,
         validate_flaw_artifact,
     };
-    use intersect_protocol::{RequestId, RpcError};
+    use intersect_protocol::{
+        ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, RpcError,
+        SessionAccepted, StartTrackParams,
+    };
     use rune::{Key, KeyEvent, Mods, TextEdit};
 
     use crate::app::{ProtocolMismatchInfo, SurfaceDraft, UiAppState, coalesce_line_spans};
     use crate::shortcuts::{ShortcutAction, route_key_event};
     use crate::surfaces::flaw_spotter::strip_line_number_prefix;
-    use crate::transport::fixture::{FixtureTransport, fixture_for_scene};
+    use crate::transport::fixture::{FixtureTransport, fixture_for_scene, launcher_fixture};
     use crate::transport::{
         ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
     };
 
+    #[derive(Debug, Clone, PartialEq)]
+    enum RecordedRequest {
+        Dispatch(Command),
+        Attach(SessionId),
+        ListSessions,
+        ListCaptures,
+        ListTopics,
+        StartTrack(StartTrackParams),
+        ResumeSession(Option<SessionId>),
+        StartReview(bool),
+        Detach,
+    }
+
     struct RecordingTransport {
         dispatched: Mutex<Vec<Command>>,
+        requests: Mutex<Vec<RecordedRequest>>,
         queue: Mutex<VecDeque<TransportEvent>>,
         next_id: AtomicU64,
     }
@@ -44,6 +61,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 dispatched: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
                 queue: Mutex::new(VecDeque::new()),
                 next_id: AtomicU64::new(1),
             }
@@ -52,14 +70,61 @@ mod tests {
         fn dispatched(&self) -> Vec<Command> {
             self.dispatched.lock().expect("recording lock").clone()
         }
+
+        fn record(&self, request: RecordedRequest) -> Result<RequestId, TransportError> {
+            self.requests.lock().expect("recording lock").push(request);
+            Ok(RequestId::Number(
+                self.next_id.fetch_add(1, Ordering::Relaxed),
+            ))
+        }
+
+        fn take_requests(&self) -> Vec<RecordedRequest> {
+            std::mem::take(&mut *self.requests.lock().expect("recording lock"))
+        }
     }
 
     impl WorkspaceTransport for RecordingTransport {
         fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError> {
-            self.dispatched.lock().expect("recording lock").push(cmd);
-            Ok(RequestId::Number(
-                self.next_id.fetch_add(1, Ordering::Relaxed),
-            ))
+            self.dispatched
+                .lock()
+                .expect("recording lock")
+                .push(cmd.clone());
+            self.record(RecordedRequest::Dispatch(cmd))
+        }
+
+        fn attach_session(&self, session_id: SessionId) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::Attach(session_id))
+        }
+
+        fn list_sessions(&self) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::ListSessions)
+        }
+
+        fn list_captures(&self) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::ListCaptures)
+        }
+
+        fn list_topics(&self) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::ListTopics)
+        }
+
+        fn start_track(&self, params: StartTrackParams) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::StartTrack(params))
+        }
+
+        fn resume_session(
+            &self,
+            session_id: Option<SessionId>,
+        ) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::ResumeSession(session_id))
+        }
+
+        fn start_review(&self, quick: bool) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::StartReview(quick))
+        }
+
+        fn detach_session(&self) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::Detach)
         }
 
         fn try_recv(&self) -> Option<TransportEvent> {
@@ -71,6 +136,24 @@ mod tests {
         fn status(&self) -> ConnectionStatus {
             ConnectionStatus::Fixture
         }
+    }
+
+    fn launcher_state() -> (UiAppState, Arc<RecordingTransport>) {
+        let recorder = Arc::new(RecordingTransport::new());
+        let transport: Arc<dyn WorkspaceTransport> = recorder.clone();
+        let mut state = UiAppState::new(transport);
+        let fixture = launcher_fixture("launcher").expect("launcher fixture");
+        state.apply_transport_event(TransportEvent::SessionsListed(ListSessionsResult {
+            sessions: fixture.sessions,
+        }));
+        state.apply_transport_event(TransportEvent::CapturesListed(ListCapturesResult {
+            captures: fixture.captures,
+        }));
+        state.apply_transport_event(TransportEvent::TopicsListed(ListTopicsResult {
+            topics: fixture.topics,
+        }));
+        let _ = recorder.take_requests();
+        (state, recorder)
     }
 
     fn state_with_view(scene: &str) -> (UiAppState, Arc<RecordingTransport>) {
@@ -680,5 +763,223 @@ mod tests {
         assert!(state.last_error.is_none());
         state.dispatch_command(Command::PauseSession);
         assert_eq!(recorder.dispatched(), vec![Command::PauseSession]);
+    }
+
+    #[test]
+    fn launcher_actions_send_the_right_rpc_params() {
+        let (mut state, recorder) = launcher_state();
+        assert!(state.shows_launcher());
+        assert_eq!(state.launcher.sessions.len(), 2);
+        assert_eq!(state.launcher.captures.len(), 2);
+
+        state.launcher.topic_input = TextEdit::new("Raft Consensus");
+        state.set_launcher_target_level(Some(MasteryLevel::INDEPENDENT));
+        state.toggle_launcher_ambiguous();
+        state.start_track_from_form();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartTrack(StartTrackParams {
+                topic: Some("Raft Consensus".to_owned()),
+                capture_id: None,
+                target_level: Some(MasteryLevel::INDEPENDENT),
+                ambiguous: true,
+            })]
+        );
+        state.launcher.binding = false;
+
+        // The default target level is omitted so the daemon applies the vault default.
+        state.launcher.topic_input = TextEdit::new("Ownership");
+        state.set_launcher_target_level(None);
+        state.launcher.ambiguous = false;
+        state.start_track_from_form();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartTrack(StartTrackParams {
+                topic: Some("Ownership".to_owned()),
+                capture_id: None,
+                target_level: None,
+                ambiguous: false,
+            })]
+        );
+        state.launcher.binding = false;
+
+        let capture_id = state.launcher.captures[0].id.clone();
+        state.start_track_from_capture(capture_id.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartTrack(StartTrackParams {
+                topic: None,
+                capture_id: Some(capture_id),
+                target_level: None,
+                ambiguous: false,
+            })]
+        );
+        state.launcher.binding = false;
+
+        state.start_review(true);
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartReview(true)]
+        );
+        state.launcher.binding = false;
+        state.start_review(false);
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartReview(false)]
+        );
+        state.launcher.binding = false;
+
+        // A live session attaches; a paused or unattached one resumes.
+        state.launcher.focus = 0;
+        state.activate_launcher_row();
+        let live = state.launcher.sessions[0].session_id.clone();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::Attach(live)]
+        );
+        state.launcher.binding = false;
+
+        state.launcher.focus = 1;
+        state.activate_launcher_row();
+        let paused = state.launcher.sessions[1].session_id.clone();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::ResumeSession(Some(paused))]
+        );
+    }
+
+    #[test]
+    fn nothing_due_stays_on_the_launcher_with_a_calm_message() {
+        let (mut state, _) = launcher_state();
+        state.start_review(true);
+        state.apply_transport_event(TransportEvent::RequestFailed(ResponseError::Typed(
+            RpcError::NothingDue,
+        )));
+
+        assert!(state.shows_launcher());
+        assert!(!state.launcher.binding);
+        assert!(
+            state
+                .launcher
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Nothing is due for review")
+        );
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Nothing is due for review")
+        );
+    }
+
+    #[test]
+    fn not_attached_returns_to_the_launcher() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        assert!(!state.shows_launcher());
+
+        state.apply_transport_event(TransportEvent::RequestFailed(ResponseError::Typed(
+            RpcError::NotAttached,
+        )));
+
+        assert!(state.shows_launcher());
+        assert!(state.active_view.is_none());
+        assert!(state.bound_session.is_none());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("No session is attached")
+        );
+    }
+
+    #[test]
+    fn detach_clears_the_session_and_shows_the_launcher() {
+        let (mut state, recorder) = launcher_state();
+        let session = SessionId::new("sess-00000009").expect("valid session id");
+        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
+            session_id: session.clone(),
+            view_seq: 3,
+        }));
+        assert_eq!(state.bound_session, Some(session.clone()));
+
+        state.return_to_launcher();
+        assert_eq!(recorder.take_requests(), vec![RecordedRequest::Detach]);
+
+        state.apply_transport_event(TransportEvent::SessionDetached(session.clone()));
+        assert!(state.shows_launcher());
+        assert!(state.bound_session.is_none());
+        let refreshed = recorder.take_requests();
+        assert!(refreshed.contains(&RecordedRequest::ListSessions));
+        assert!(refreshed.contains(&RecordedRequest::ListCaptures));
+        assert!(refreshed.contains(&RecordedRequest::ListTopics));
+    }
+
+    #[test]
+    fn launcher_focus_moves_across_rows_and_keyboard_activates() {
+        let (mut state, _) = launcher_state();
+        let count = state.launcher.row_count();
+        assert_eq!(state.launcher.focus, 0);
+
+        for _ in 0..count {
+            state.launcher_focus_next();
+        }
+        assert_eq!(state.launcher.focus, 0);
+
+        state.launcher_focus_prev();
+        assert_eq!(state.launcher.focus, count - 1);
+
+        assert_eq!(
+            route_key_event(
+                &state,
+                &KeyEvent {
+                    key: Key::Down,
+                    mods: Mods::default(),
+                }
+            ),
+            Some(ShortcutAction::LauncherNext)
+        );
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Enter, false)),
+            Some(ShortcutAction::LauncherActivate)
+        );
+        assert_eq!(
+            route_key_event(
+                &state,
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                }
+            ),
+            Some(ShortcutAction::LauncherActivate)
+        );
+    }
+
+    #[test]
+    fn launcher_session_rows_expose_only_visible_focus() {
+        let fixture = launcher_fixture("launcher").expect("launcher fixture");
+        assert_eq!(
+            fixture.sessions[0]
+                .visible_focus
+                .as_ref()
+                .map(|focus| focus.as_str()),
+            Some("raft-consensus-mechanics")
+        );
+        // `SessionSummary` has no hidden focus field; `visible_focus` is the only one to render.
+    }
+
+    #[test]
+    fn cmd_l_returns_to_the_study_desk() {
+        let (mut state, recorder) = state_with_view("prompt_reason");
+        assert_eq!(
+            route_key_event(&state, &cmd_event(Key::Command('l'), false)),
+            Some(ShortcutAction::ReturnToLauncher)
+        );
+
+        state.return_to_launcher();
+        assert!(recorder.take_requests().contains(&RecordedRequest::Detach));
     }
 }

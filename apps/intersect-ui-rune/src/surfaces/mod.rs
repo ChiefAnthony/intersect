@@ -1,32 +1,22 @@
 pub mod debrief;
 pub mod excerpt_interrogation;
 pub mod flaw_spotter;
+pub mod launcher;
 pub mod prompt_reason;
 pub mod sandbox_exercise;
 pub mod skill_map;
 pub mod teach_back;
 
 use intersect_domain::SemanticSurface;
-use rune::{Cx, El, col, text};
+use rune::{Cx, El};
 use rune_kit::Kit;
 
 use crate::app::UiAppState;
-use crate::theme;
 
 /// Exhaustive single-surface projection (never a scrolling chat log).
 pub fn view_surface(s: &UiAppState, k: &Kit, cx: &mut Cx<UiAppState>) -> El {
     let Some(view) = &s.active_view else {
-        return col()
-            .key("surface-empty")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .center()
-            .child(
-                text("Waiting for active workspace view…")
-                    .font(theme::body_style(k))
-                    .color(theme::text_muted()),
-            );
+        return launcher::view_launcher(s, k, cx);
     };
 
     match &view.surface {

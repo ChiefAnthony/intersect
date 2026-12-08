@@ -14,10 +14,10 @@
 - `launcher.rs` — Pure endpoint resolution, daemon command construction, capped backoff (`250ms` doubling to `5s`), and auto-spawn with an injected `DaemonSystem` so tests never launch a real binary or sleep.
 - `lib.rs` — Exports all modules and unit tests covering `CodeSpan` line-coalescing, `view_seq` draft rules, correlation, typed errors, reconnect refusal, empty-draft validation, debrief dispatch splits, `FlawSpotter` M2 line-prefix stripping, and shortcut routing/guards.
 - `theme.rs` — Dark-first study desk palette (`Kit::neutral(true)`), mastery `0..=5` OKLCH color ladder, FSRS retrievability freshness color bands, typography helpers, and layout constants.
-- `app.rs` — `UiAppState`, `SurfaceDraft` (backed by `rune::TextEdit` for all text fields), `coalesce_line_spans`, `apply_transport_event`, `dispatch_command`, `submit_active_surface`, `run_sandbox_tests`, `AppSpec::setup` (installs `rune::Waker`), `AppSpec::poll` (drains transport events + ticks optional countdown timer), and 9 named `AppSpec::scenes`.
+- `app.rs` — `UiAppState`, `LauncherState`/`LauncherRow`, `SurfaceDraft` (backed by `rune::TextEdit` for all text fields), `coalesce_line_spans`, `apply_transport_event`, `dispatch_command`, `submit_active_surface`, `run_sandbox_tests`, `AppSpec::setup` (installs `rune::Waker`), `AppSpec::poll` (drains transport events + ticks optional countdown timer), and 12 named `AppSpec::scenes`.
 - `shortcuts.rs` — Pure `route_key_event` + `handle_key_event` covering `Cmd+Enter`, `Cmd+Shift+Enter`, `Cmd+M`, `Cmd+]`, `Cmd+[`, `Cmd+Shift+T`, `Cmd+Shift+P`, and `Cmd+/`, enforcing `paused`, `PlacementReview`, and `hint_locked` guards.
 - `transport/`:
-  - `mod.rs` — `WorkspaceTransport` trait, `TransportEvent`, `ConnectionStatus` (including reconnect attempts), `ResponseError`, `TransportError`.
+  - `mod.rs` — `WorkspaceTransport` trait (dispatch, list, start/resume/review, attach, detach), `TransportEvent` (views, status, typed list/bound/detached results), `ConnectionStatus` (including reconnect attempts), `ResponseError`, `TransportError`.
   - `fixture.rs` — Deterministic in-process fixture driver covering all 7 `SemanticSurface` variants, Placement Review, Paused state, and live command transitions.
   - `daemon_rpc.rs` — JSON-RPC 2.0 + NDJSON client over a Unix socket or a spawned child daemon's pipes, built on the frozen `intersect-protocol` types. Sends `hello` first, reconnects with capped backoff, re-runs `hello` + `attach_session` for the last bound session, and wakes Rune on inbound frames.
 - `tests/stub_daemon.rs` — Scripted Unix-socket stub speaking `intersect-protocol` types. It serves `hello`, `attach_session` (with a same-`view_seq` snapshot), and `dispatch_command`, and can be stopped and restarted at the same path to test reconnect end to end.
@@ -25,8 +25,16 @@
   - `header.rs` — Persistent `WorkspaceHeader` bar (topic, phase, stage, stealth-safe `visible_focus` rendered verbatim, difficulty controls, Skill Map toggle, Pause button).
   - `confidence.rs` — Shared `0..=100%` `rune_kit::Slider` with calibration readout.
   - `markdown_view.rs` — Wrapping block Markdown renderer (headings, bullet lists, fenced code blocks, paragraphs).
-  - `status_bar.rs` — Connection indicator (including reconnect attempt and delay), "Tutor is thinking…" busy indicator, validation/transport error readout, and shortcut overlay trigger.
+  - `status_bar.rs` — Connection indicator (including reconnect attempt and delay), "Tutor is thinking…" busy indicator, launcher-aware shortcut hint, validation/transport error readout, and shortcut overlay trigger.
   - `mod.rs` — Pause curtain overlay, shortcut cheat sheet, blocking protocol-mismatch banner, and dismissible "unsent answer" note.
+
+### Study Desk launcher (`apps/intersect-ui-rune/src/surfaces/launcher.rs`)
+- Shown whenever no session is bound. Renders `list_sessions`, `list_captures`, and `list_topics` results held in `UiAppState`.
+- Continue rows show the topic title, kind, phase/stage, `visible_focus` only, paused, and last activity; activating a live session calls `attach_session`, a paused or unattached one calls `resume_session`.
+- New mastery track: topic input, vault-topic chips, target level defaulting to the daemon's vault default (sent as `None`), ambiguous-intent toggle, and capture rows that send `start_track { capture_id }`.
+- Review: "Quick" and "Full" cards with no numbers, sending `quick: true/false`. `NothingDue` stays on the launcher with a calm notice.
+- Up/Down or Tab moves focus; Enter or Cmd+Enter activates the focused row. `Cmd+L` and the header "Study Desk" button detach without pausing; a paused session offers the same in its curtain.
+- Displaced draft text survives the return as the "unsent answer" note.
 
 ### All 7 Semantic Surfaces (`apps/intersect-ui-rune/src/surfaces/`)
 1. `prompt_reason.rs` — Optional countdown timer badge, optional `explanation_card` & `scaffold_card`, Markdown prompt, separate `reasoning_scratchpad` and `final_answer` `TextArea`s, `confidence_slider`, `Just Tell Me` + `Submit Answer`.
@@ -71,11 +79,11 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 ```
 
 ## Verification Results
-- `cargo test`: **29 unit passed; 1 stub-daemon integration passed; 0 failed**, including the launcher policy tests, the transport fixture/hello tests, the `UiAppState` correlation/busy/error/draft tests, and the live kill/restart reconnect test.
+- `cargo test`: **37 unit passed; 4 stub-daemon integration passed; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello tests, the `UiAppState` correlation/busy/error/draft tests, and the live kill/restart reconnect tests.
 - `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
 - `scripts/check-all.sh` runs fmt, clippy, and tests for the root workspace and then for `apps/intersect-ui-rune`.
-- `--list-scenes`: confirmed all 9 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`).
-- Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 9 scenes with `zero_rects=[]` (zero collapsed viewports) and verified text wrapping via visual inspection of the rendered PNGs.
+- `--list-scenes`: confirmed all 12 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`, `launcher`, `launcher_empty`, `launcher_nothing_due`).
+- Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 12 scenes with no collapsed viewports (the remaining zero-height tree nodes are flex spacers and empty text-input internals, the same pattern as the existing scenes) and verified text wrapping via visual inspection of the rendered PNGs. The three launcher scenes were inspected: the populated desk, the empty desk, and the "Nothing is due" notice.
 
 ## M3 protocol alignment (commit 1a)
 - The transport now decodes every inbound frame with `intersect-protocol` types. The hand-rolled `IncomingFrame`, `JsonRpcRequest`, `NotificationParams`, and `RpcErrorPayload` are gone, and the event-name `header_only` heuristic is deleted; `params.header_only` is trusted verbatim.
@@ -115,6 +123,18 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - The transport refuses `dispatch` unless its status is `Connected`, and `UiAppState` refuses earlier with "Waiting for the daemon connection — your draft is kept." so a disconnected client never queues commands per keypress.
 - The status bar shows `Connecting…`, `Daemon Connected`, `Reconnecting (attempt N, Xms)…`, or `Disconnected (<reason>)` without taking focus. A disconnect reason is also kept in the error slot until the next successful connection.
 
+## Session launcher (commit 2)
+- `WorkspaceTransport` now carries the launcher RPCs: `list_sessions`, `list_captures`, `list_topics`, `start_track`, `resume_session`, `start_review`, `attach_session`, and `detach_session`. The daemon transport tags each pending id with the method kind and emits typed events (`SessionsListed`, `CapturesListed`, `TopicsListed`, `SessionBound`, `SessionDetached`) instead of making the UI parse JSON.
+- `start_track`, `resume_session`, `start_review`, and `attach_session` all record the returned `SessionAccepted.session_id` on the transport's `last_session`, so reconnect re-attaches after any of them. `detach_session` clears it, and the reconnect test proves a detached session is not re-attached.
+- The launcher replaces the old "Waiting for active workspace view…" screen. It is a projection of `list_sessions`, `list_captures`, and `list_topics`; local state is limited to list selection, the topic form, the target level, the ambiguous toggle, and calm notices.
+- The target level defaults to `None`, letting the daemon apply the vault's `default_target_level`. No RPC reports that default to the client, so the UI labels the choice "Default" rather than showing a number.
+- Session rows render `visible_focus` verbatim and nothing else as focus. The topic id is mapped to its `list_topics` title for display; the hidden focus field does not exist on the wire.
+- `NothingDue` and `NotAttached` are handled by typed `data.kind`: the first stays on the launcher with "Nothing is due for review.", the second clears the session and returns to the launcher (keeping any non-empty draft as the "unsent answer" note).
+- Returning to the study desk is available from every session through `Cmd+L`, the header "Study Desk" button, and the pause curtain. It calls `detach_session` and refreshes the lists.
+- Keyboard: Up/Down or Tab/Shift+Tab moves the launcher focus; Enter or Cmd+Enter activates the focused row; the first row is focused on open.
+- Fixture/headless scenes: `launcher`, `launcher_empty`, and `launcher_nothing_due`. `--fixture launcher*` seeds the same data without a daemon.
+- The stub daemon now answers every list and lifecycle method from the golden fixtures, so the launcher and reconnect paths run end to end in the UI suite.
+
 ## Milestone 2 Compatibility
 - Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.
 - Deep-study block debriefs (`phase == DeepStudySession`, `stage == Debrief`, `track_completed: false`) dispatch `StartNextBlock` or `EndBlock`; completed tracks dispatch `ReturnToStudy`; completed standalone reviews (`phase == Completed`, `track_completed: false`) are terminal and dispatch no follow-up command.
@@ -124,5 +144,6 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 
 ## Remaining M3 Daemon Hookup Items
 - Live CLI sync verification (`intersect ui dispatch` updating the open Rune window in real time) lands with the end-to-end daemon test in commit 4.
-- Scripted headless interaction tests (`--script`) exercising `Cmd+M`, `Cmd+]`, `Cmd+Shift+P`, and `Cmd+Enter` are commit 3 work.
-- The real daemon binary is not built in this worktree yet; the reconnect path is verified against `tests/stub_daemon.rs`, and commit 4 swaps in the real `intersect daemon --mock`.
+- Scripted headless interaction tests (`--script`) exercising `Cmd+M`, `Cmd+]`, `Cmd+Shift+P`, `Cmd+Enter`, and the new launcher keys are commit 3 work.
+- Commit 3 also owns the `IntentGuard` actions, the primary-action table, and the transition-state scenes.
+- The real daemon binary is not built in this worktree yet; the launcher and reconnect paths are verified against `tests/stub_daemon.rs`, and commit 4 swaps in the real `intersect daemon --mock`.
