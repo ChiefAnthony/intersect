@@ -68,6 +68,39 @@ impl ReviewRuntime {
         Ok(rt)
     }
 
+    /// Reopens an existing review log, replays it, and recovers any owed tutor turn.
+    /// Mirrors `SessionRuntime::resume_session_with_model`.
+    pub async fn resume_with_model(
+        vault: VaultStore,
+        provider: impl IntoSharedProvider,
+        session_id: SessionId,
+        model_override: Option<String>,
+    ) -> Result<Self, RuntimeError> {
+        let mut config = vault.load_config()?;
+        if let Some(model) = model_override {
+            Core::override_models(&mut config, &model);
+        }
+        let lock = vault.acquire_session_lock(&session_id)?;
+        let events = vault.load_session_events(&session_id)?;
+        let state = ReviewSessionState::replay(&events)?;
+
+        let core = Core::open(vault, provider.into_shared(), config)?;
+        let mut rt = Self { core, lock, state };
+        if rt.state.paused {
+            rt.dispatch(Command::ResumeSession).await?;
+        }
+        rt.retry_pending().await?;
+        Ok(rt)
+    }
+
+    pub async fn resume(
+        vault: VaultStore,
+        provider: impl IntoSharedProvider,
+        session_id: SessionId,
+    ) -> Result<Self, RuntimeError> {
+        Self::resume_with_model(vault, provider, session_id, None).await
+    }
+
     pub fn session_id(&self) -> &SessionId {
         &self.state.session_id
     }

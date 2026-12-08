@@ -555,8 +555,12 @@ async fn run_review_interactive(rt: &mut ReviewRuntime) -> Result<(), BoxError> 
         match reasoning.to_ascii_lowercase().as_str() {
             "quit" | "exit" => break,
             "pause" => {
-                // A review log is not resumable in M2; pausing records the stop and exits.
-                dispatch_or_report(rt, Command::PauseSession).await;
+                if dispatch_or_report(rt, Command::PauseSession).await {
+                    println!(
+                        "Review paused. Resume with: intersect resume {}",
+                        rt.session_id()
+                    );
+                }
                 break;
             }
             "retry" => {
@@ -610,6 +614,22 @@ async fn drive_study(
     } else {
         let _watcher = spawn_background_watcher(vault_path);
         run_interactive_loop(&mut rt).await
+    };
+    rt.shutdown().await;
+    result
+}
+
+/// Runs the input loop for a standalone review session, then drains and releases the lock.
+async fn drive_review(
+    mut rt: ReviewRuntime,
+    json: bool,
+    vault_path: &Path,
+) -> Result<(), BoxError> {
+    let result = if json {
+        run_json_loop(&mut rt).await
+    } else {
+        let _watcher = spawn_background_watcher(vault_path);
+        run_review_interactive(&mut rt).await
     };
     rt.shutdown().await;
     result
@@ -746,20 +766,19 @@ async fn main() -> Result<(), BoxError> {
                 Some(raw) => SessionId::new(raw)?,
                 None => SessionRuntime::find_latest_session(&vault, None)?,
             };
-            let rt =
-                SessionRuntime::resume_session_with_model(vault, provider, sid, cli.model).await?;
-            drive_study(rt, cli.json, &vault_path).await?;
+            if sid.as_str().starts_with("rev-") {
+                let rt = ReviewRuntime::resume_with_model(vault, provider, sid, cli.model).await?;
+                drive_review(rt, cli.json, &vault_path).await?;
+            } else {
+                let rt = SessionRuntime::resume_session_with_model(vault, provider, sid, cli.model)
+                    .await?;
+                drive_study(rt, cli.json, &vault_path).await?;
+            }
         }
         Commands::Review { quick } => {
             let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
-            let mut rt = ReviewRuntime::start(vault, provider, quick, cli.model).await?;
-            let result = if cli.json {
-                run_json_loop(&mut rt).await
-            } else {
-                run_review_interactive(&mut rt).await
-            };
-            rt.shutdown().await;
-            result?;
+            let rt = ReviewRuntime::start(vault, provider, quick, cli.model).await?;
+            drive_review(rt, cli.json, &vault_path).await?;
         }
     }
 
