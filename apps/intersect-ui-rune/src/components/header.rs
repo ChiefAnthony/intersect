@@ -108,7 +108,7 @@ pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
 
     let on_skill_map = matches!(view.surface, SemanticSurface::SkillMapSurface { .. });
     let can_toggle_map = state.can_toggle_skill_map();
-    let difficulty_disabled = h.paused || !state.can_adjust_difficulty();
+    let difficulty_disabled = h.paused;
 
     let diff_color = match h.difficulty {
         DifficultyBias::Easier => theme::success_color(),
@@ -116,46 +116,49 @@ pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
         DifficultyBias::Harder => theme::warning_color(),
     };
 
-    let mut right = row()
-        .gap(6.0)
-        .center_y()
-        .child(
-            Button::new("-")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Easier (Cmd+[)")
-                .disabled(difficulty_disabled)
-                .on_press(|s: &mut UiAppState| {
-                    s.dispatch_command(Command::SetDifficulty {
-                        direction: DifficultyDirection::Easier,
-                    });
-                })
-                .build(k)
-                .key("btn-difficulty-easier"),
-        )
-        .child(
-            pill(
-                difficulty_label(h.difficulty),
-                theme::elevated_bg(),
-                diff_color,
-                k,
+    let mut right = row().gap(6.0).center_y();
+
+    // Difficulty only exists during a study block; the engine rejects it elsewhere.
+    if state.can_adjust_difficulty() {
+        right = right
+            .child(
+                Button::new("-")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Easier (Cmd+[)")
+                    .disabled(difficulty_disabled)
+                    .on_press(|s: &mut UiAppState| {
+                        s.dispatch_command(Command::SetDifficulty {
+                            direction: DifficultyDirection::Easier,
+                        });
+                    })
+                    .build(k)
+                    .key("btn-difficulty-easier"),
             )
-            .key("header-difficulty"),
-        )
-        .child(
-            Button::new("+")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Harder (Cmd+])")
-                .disabled(difficulty_disabled)
-                .on_press(|s: &mut UiAppState| {
-                    s.dispatch_command(Command::SetDifficulty {
-                        direction: DifficultyDirection::Harder,
-                    });
-                })
-                .build(k)
-                .key("btn-difficulty-harder"),
-        );
+            .child(
+                pill(
+                    difficulty_label(h.difficulty),
+                    theme::elevated_bg(),
+                    diff_color,
+                    k,
+                )
+                .key("header-difficulty"),
+            )
+            .child(
+                Button::new("+")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Harder (Cmd+])")
+                    .disabled(difficulty_disabled)
+                    .on_press(|s: &mut UiAppState| {
+                        s.dispatch_command(Command::SetDifficulty {
+                            direction: DifficultyDirection::Harder,
+                        });
+                    })
+                    .build(k)
+                    .key("btn-difficulty-harder"),
+            );
+    }
 
     if can_toggle_map {
         right = right.child(
@@ -187,21 +190,23 @@ pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
             .key("btn-study-desk"),
     );
 
-    right = right.child(
-        Button::new(if h.paused { "Resume" } else { "Pause" })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .shortcut("cmd+shift+p")
-            .on_press(|s: &mut UiAppState| {
-                if s.is_paused() {
-                    s.dispatch_command(Command::ResumeSession);
-                } else {
-                    s.dispatch_command(Command::PauseSession);
-                }
-            })
-            .build(k)
-            .key("btn-toggle-pause"),
-    );
+    if state.can_pause() {
+        right = right.child(
+            Button::new(if h.paused { "Resume" } else { "Pause" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .shortcut("cmd+shift+p")
+                .on_press(|s: &mut UiAppState| {
+                    if s.is_paused() {
+                        s.dispatch_command(Command::ResumeSession);
+                    } else {
+                        s.dispatch_command(Command::PauseSession);
+                    }
+                })
+                .build(k)
+                .key("btn-toggle-pause"),
+        );
+    }
 
     row()
         .key("workspace-header")

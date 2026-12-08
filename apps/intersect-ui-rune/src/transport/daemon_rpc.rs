@@ -53,6 +53,7 @@ enum PendingKind {
     ListTopics,
     Detach,
     ReconnectAttach,
+    ReconnectResume,
 }
 
 impl IoState {
@@ -363,73 +364,112 @@ fn decode_frame(line: &str) -> Result<Option<WireFrame>, String> {
     Err("frame is neither a request, a response, nor a notification".to_owned())
 }
 
-fn transport_event(frame: WireFrame, io: &IoState) -> Option<TransportEvent> {
+/// A decoded frame plus an optional follow-up request the transport must write. The only
+/// follow-up is the re-attach fallback: a restarted daemon answers `attach_session` with
+/// `NotFound`, and only `resume_session` can reopen the session from its event log.
+fn transport_event(frame: WireFrame, io: &IoState) -> (Option<TransportEvent>, Option<String>) {
     match frame {
-        WireFrame::ViewUpdated(notification) => Some(TransportEvent::ViewUpdated {
-            view: notification.params.view,
-            is_header_only: notification.params.header_only,
-            view_seq: notification.params.view_seq,
-        }),
-        WireFrame::SessionStatus(notification) => Some(TransportEvent::SessionStatus {
-            busy: notification.params.busy,
-            view_seq: notification.params.view_seq,
-        }),
+        WireFrame::ViewUpdated(notification) => (
+            Some(TransportEvent::ViewUpdated {
+                view: notification.params.view,
+                is_header_only: notification.params.header_only,
+                view_seq: notification.params.view_seq,
+            }),
+            None,
+        ),
+        WireFrame::SessionStatus(notification) => (
+            Some(TransportEvent::SessionStatus {
+                busy: notification.params.busy,
+                view_seq: notification.params.view_seq,
+            }),
+            None,
+        ),
         WireFrame::Response(response) => response_event(response, io),
-        WireFrame::Notification(_) | WireFrame::Request(_) => None,
+        WireFrame::Notification(_) | WireFrame::Request(_) => (None, None),
     }
+}
+
+fn reconnect_resume_line(io: &IoState) -> Option<String> {
+    let session_id = io
+        .last_session
+        .lock()
+        .ok()
+        .and_then(|session| session.clone())?;
+    let id = RequestId::Number(io.next_id.fetch_add(1, Ordering::Relaxed));
+    io.pending
+        .lock()
+        .ok()?
+        .insert(id.clone(), PendingKind::ReconnectResume);
+    request_line(
+        id,
+        methods::RESUME_SESSION,
+        ResumeSessionParams {
+            session_id: Some(session_id),
+        },
+    )
 }
 
 fn response_event(
     response: JsonRpcResponse<serde_json::Value>,
     io: &IoState,
-) -> Option<TransportEvent> {
+) -> (Option<TransportEvent>, Option<String>) {
     if response.id == RequestId::Number(HELLO_REQUEST_ID) {
-        return hello_response_event(response);
+        return (hello_response_event(response), None);
     }
     let id = response.id;
-    let kind = io
+    let Some(kind) = io
         .pending
         .lock()
         .ok()
-        .and_then(|mut pending| pending.remove(&id))?;
+        .and_then(|mut pending| pending.remove(&id))
+    else {
+        return (None, None);
+    };
 
     if let Some(error) = response.error {
         let error = match error.data {
             Some(typed) => ResponseError::Typed(typed),
             None => ResponseError::Message(error.message),
         };
-        return Some(match kind {
-            PendingKind::Dispatch => TransportEvent::Response {
-                id,
-                error: Some(error),
-            },
-            PendingKind::ReconnectAttach => match &error {
-                ResponseError::Message(message) => {
-                    TransportEvent::Error(format!("could not re-attach the session: {message}"))
+        return match kind {
+            PendingKind::Dispatch => (
+                Some(TransportEvent::Response {
+                    id,
+                    error: Some(error),
+                }),
+                None,
+            ),
+            PendingKind::ReconnectAttach => {
+                if matches!(&error, ResponseError::Typed(RpcError::NotFound { .. }))
+                    && let Some(line) = reconnect_resume_line(io)
+                {
+                    return (None, Some(line));
                 }
-                ResponseError::Typed(error) => {
-                    TransportEvent::Error(format!("could not re-attach the session: {error}"))
-                }
-            },
-            _ => TransportEvent::RequestFailed(error),
-        });
+                (Some(reconnect_error("re-attach", &error)), None)
+            }
+            PendingKind::ReconnectResume => (Some(reconnect_error("reopen", &error)), None),
+            _ => (Some(TransportEvent::RequestFailed(error)), None),
+        };
     }
 
     let Some(result) = response.result else {
-        return Some(TransportEvent::Error(format!(
-            "daemon returned no result for request {id:?}"
-        )));
+        return (
+            Some(TransportEvent::Error(format!(
+                "daemon returned no result for request {id:?}"
+            ))),
+            None,
+        );
     };
 
     match kind {
-        PendingKind::Dispatch => Some(TransportEvent::Response { id, error: None }),
-        PendingKind::ReconnectAttach => {
+        PendingKind::Dispatch => (Some(TransportEvent::Response { id, error: None }), None),
+        PendingKind::ReconnectAttach | PendingKind::ReconnectResume => {
             if let Ok(accepted) = serde_json::from_value::<SessionAccepted>(result)
                 && let Ok(mut slot) = io.last_session.lock()
             {
                 *slot = Some(accepted.session_id);
             }
-            None
+            (None, None)
         }
         PendingKind::Attach
         | PendingKind::StartTrack
@@ -439,26 +479,46 @@ fn response_event(
                 if let Ok(mut slot) = io.last_session.lock() {
                     *slot = Some(accepted.session_id.clone());
                 }
-                Some(TransportEvent::SessionBound(accepted))
+                (Some(TransportEvent::SessionBound(accepted)), None)
             }
-            Err(error) => Some(TransportEvent::Error(format!(
-                "invalid session result: {error}"
-            ))),
+            Err(error) => (
+                Some(TransportEvent::Error(format!(
+                    "invalid session result: {error}"
+                ))),
+                None,
+            ),
         },
-        PendingKind::ListSessions => map_result(result, TransportEvent::SessionsListed),
-        PendingKind::ListCaptures => map_result(result, TransportEvent::CapturesListed),
-        PendingKind::ListTopics => map_result(result, TransportEvent::TopicsListed),
+        PendingKind::ListSessions => (map_result(result, TransportEvent::SessionsListed), None),
+        PendingKind::ListCaptures => (map_result(result, TransportEvent::CapturesListed), None),
+        PendingKind::ListTopics => (map_result(result, TransportEvent::TopicsListed), None),
         PendingKind::Detach => match serde_json::from_value::<DetachSessionResult>(result) {
             Ok(detached) => {
                 if let Ok(mut slot) = io.last_session.lock() {
                     *slot = None;
                 }
-                Some(TransportEvent::SessionDetached(detached.session_id))
+                (
+                    Some(TransportEvent::SessionDetached(detached.session_id)),
+                    None,
+                )
             }
-            Err(error) => Some(TransportEvent::Error(format!(
-                "invalid detach result: {error}"
-            ))),
+            Err(error) => (
+                Some(TransportEvent::Error(format!(
+                    "invalid detach result: {error}"
+                ))),
+                None,
+            ),
         },
+    }
+}
+
+fn reconnect_error(action: &str, error: &ResponseError) -> TransportEvent {
+    match error {
+        ResponseError::Message(message) => {
+            TransportEvent::Error(format!("could not {action} the session: {message}"))
+        }
+        ResponseError::Typed(error) => {
+            TransportEvent::Error(format!("could not {action} the session: {error}"))
+        }
     }
 }
 
@@ -500,13 +560,16 @@ fn hello_response_event(response: JsonRpcResponse<serde_json::Value>) -> Option<
     }
 }
 
-fn parse_ndjson_line(line: &str, io: &IoState) -> Option<TransportEvent> {
+fn parse_ndjson_line(line: &str, io: &IoState) -> (Option<TransportEvent>, Option<String>) {
     match decode_frame(line) {
         Ok(Some(frame)) => transport_event(frame, io),
-        Ok(None) => None,
-        Err(e) => Some(TransportEvent::Error(format!(
-            "invalid daemon NDJSON frame: {e}"
-        ))),
+        Ok(None) => (None, None),
+        Err(e) => (
+            Some(TransportEvent::Error(format!(
+                "invalid daemon NDJSON frame: {e}"
+            ))),
+            None,
+        ),
     }
 }
 
@@ -768,7 +831,16 @@ where
             read_res = reader.next_line() => {
                 match read_res {
                     Ok(Some(line)) => {
-                        if let Some(ev) = parse_ndjson_line(&line, io) {
+                        let (event, followup) = parse_ndjson_line(&line, io);
+                        if let Some(followup) = followup {
+                            if let Err(error) = writer.write_all(followup.as_bytes()).await {
+                                return ConnectionEnd::Lost(error.to_string());
+                            }
+                            if let Err(error) = writer.flush().await {
+                                return ConnectionEnd::Lost(error.to_string());
+                            }
+                        }
+                        if let Some(ev) = event {
                             emit_event(in_tx, waker, ev);
                         }
                     }
@@ -921,7 +993,10 @@ mod tests {
         else {
             panic!("not a response frame");
         };
-        assert_eq!(transport_event(WireFrame::Response(response), &io), None);
+        assert_eq!(
+            transport_event(WireFrame::Response(response), &io),
+            (None, None)
+        );
 
         io.pending
             .lock()
@@ -934,10 +1009,13 @@ mod tests {
         };
         assert_eq!(
             transport_event(WireFrame::Response(response), &io),
-            Some(TransportEvent::Response {
-                id: RequestId::Number(7),
-                error: None,
-            })
+            (
+                Some(TransportEvent::Response {
+                    id: RequestId::Number(7),
+                    error: None,
+                }),
+                None
+            )
         );
 
         let error_line = r#"{"jsonrpc":"2.0","id":8,"error":{"code":-32001,"message":"the session is busy with an in-flight command","data":{"kind":"busy"}}}"#;
@@ -951,11 +1029,37 @@ mod tests {
             .insert(RequestId::Number(8), PendingKind::Dispatch);
         assert_eq!(
             transport_event(WireFrame::Response(response), &io),
-            Some(TransportEvent::Response {
-                id: RequestId::Number(8),
-                error: Some(ResponseError::Typed(RpcError::Busy)),
-            })
+            (
+                Some(TransportEvent::Response {
+                    id: RequestId::Number(8),
+                    error: Some(ResponseError::Typed(RpcError::Busy)),
+                }),
+                None
+            )
         );
+    }
+
+    #[test]
+    fn a_restarted_daemon_falls_back_from_attach_to_resume() {
+        let io = IoState::new();
+        *io.last_session.lock().expect("last session lock") =
+            Some(SessionId::new("sess-00000001").expect("valid session id"));
+        io.pending
+            .lock()
+            .expect("pending lock")
+            .insert(RequestId::Number(2), PendingKind::ReconnectAttach);
+
+        let line = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32004,"message":"not found","data":{"kind":"not_found","what":"session sess-00000001"}}}"#;
+        let Some(WireFrame::Response(response)) =
+            decode_frame(line).expect("not-found response decodes")
+        else {
+            panic!("not a response frame");
+        };
+        let (event, followup) = transport_event(WireFrame::Response(response), &io);
+        assert_eq!(event, None);
+        let followup = followup.expect("attach NotFound must queue a resume");
+        assert!(followup.contains("\"method\":\"resume_session\""));
+        assert!(followup.contains("\"session_id\":\"sess-00000001\""));
     }
 
     #[test]
