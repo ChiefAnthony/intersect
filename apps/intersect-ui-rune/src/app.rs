@@ -237,6 +237,8 @@ impl UiAppState {
         self.validation_error = None;
         self.unsent_answer = None;
         self.show_shortcut_help = false;
+        self.draft = SurfaceDraft::None;
+        self.last_view_seq = None;
         if let Some(fixture) = launcher_fixture(name) {
             self.active_view = None;
             self.last_view_seq = None;
@@ -247,11 +249,10 @@ impl UiAppState {
             return;
         }
         let view = fixture_for_scene(name);
-        let view_seq = self.last_view_seq.map_or(1, |seq| seq.wrapping_add(1));
         self.apply_transport_event(TransportEvent::ViewUpdated {
             view,
             is_header_only: false,
-            view_seq,
+            view_seq: 1,
         });
     }
 
