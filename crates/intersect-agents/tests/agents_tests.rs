@@ -2,11 +2,10 @@ use std::collections::VecDeque;
 
 use intersect_agents::{
     AnthropicClient, CliHarnessClient, CompletionRequest, CurriculumArchitect, LiveSocraticTutor,
-    LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, TutorPromptParams, strip_json_fence,
+    LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, TutorPromptParams,
+    strip_json_fence,
 };
-use intersect_domain::{
-    DifficultyBias, MasteryLevel, SkillDag, TopicId, TrackPhase, TurnMode,
-};
+use intersect_domain::{DifficultyBias, MasteryLevel, SkillDag, TopicId, TrackPhase, TurnMode};
 use intersect_memory::{HarnessKind, VaultConfig, WireProtocol};
 
 #[test]
@@ -93,7 +92,9 @@ fn formats_anthropic_cache_control_and_openai_payloads() {
 
     let anth_body = AnthropicClient::build_request_body(&req);
     assert_eq!(
-        anth_body.pointer("/system/0/cache_control/type").and_then(|v| v.as_str()),
+        anth_body
+            .pointer("/system/0/cache_control/type")
+            .and_then(|v| v.as_str()),
         Some("ephemeral")
     );
     assert_eq!(
@@ -103,11 +104,15 @@ fn formats_anthropic_cache_control_and_openai_payloads() {
 
     let oai_body = OpenAiCompatibleClient::build_request_body(&req);
     assert_eq!(
-        oai_body.pointer("/response_format/type").and_then(|v| v.as_str()),
+        oai_body
+            .pointer("/response_format/type")
+            .and_then(|v| v.as_str()),
         Some("json_object")
     );
     assert_eq!(
-        oai_body.pointer("/messages/0/role").and_then(|v| v.as_str()),
+        oai_body
+            .pointer("/messages/0/role")
+            .and_then(|v| v.as_str()),
         Some("system")
     );
 }
@@ -188,7 +193,11 @@ fn default_model_is_resolved_per_provider() {
     let oc = CliHarnessClient::build_command_args(HarnessKind::Opencode, &req);
     assert_eq!(&oc[4..6], &["-m", "opencode/deepseek-v4.1-flash-free"]);
 
-    for harness in [HarnessKind::ClaudeCode, HarnessKind::Codex, HarnessKind::Agy] {
+    for harness in [
+        HarnessKind::ClaudeCode,
+        HarnessKind::Codex,
+        HarnessKind::Agy,
+    ] {
         let args = CliHarnessClient::build_command_args(harness, &req);
         assert!(
             !args.iter().any(|a| a == "-m" || a == "--model"),
@@ -203,7 +212,10 @@ fn default_model_is_resolved_per_provider() {
     let explicit = req_with_model("custom-model");
     let args = CliHarnessClient::build_command_args(HarnessKind::ClaudeCode, &explicit);
     assert!(args.windows(2).any(|w| w == ["--model", "custom-model"]));
-    assert_eq!(AnthropicClient::build_request_body(&explicit)["model"], "custom-model");
+    assert_eq!(
+        AnthropicClient::build_request_body(&explicit)["model"],
+        "custom-model"
+    );
 }
 
 #[tokio::test]
@@ -229,7 +241,10 @@ async fn hung_harness_times_out_with_a_clear_error() {
     let started = Instant::now();
     let err = client.complete(&req_with_model("")).await.unwrap_err();
 
-    assert!(started.elapsed() < Duration::from_secs(5), "did not time out promptly");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "did not time out promptly"
+    );
     let msg = err.to_string();
     assert!(msg.contains("timed out"), "{msg}");
     assert!(msg.contains("fake-harness"), "{msg}");

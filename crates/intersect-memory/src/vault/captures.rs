@@ -59,5 +59,4 @@ impl VaultStore {
         out.sort_by(|a, b| (a.captured_at, &a.id).cmp(&(b.captured_at, &b.id)));
         Ok(out)
     }
-
 }

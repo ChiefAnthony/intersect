@@ -3,10 +3,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::{Arc, Mutex};
 
+use intersect_agents::provider::BoxFuture;
 use intersect_agents::{
     AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider,
 };
-use intersect_agents::provider::BoxFuture;
 use intersect_cli::{RuntimeError, SessionRuntime};
 use intersect_domain::{
     Command, ConfidencePct, MasteryLevel, SemanticSurface, TrackPhase, TurnMode, TutorTurnOutput,
@@ -89,7 +89,11 @@ async fn runtime_retries_validation_failure_with_feedback_and_recovers() {
 
     // The belief worker also records its extractor calls; only tutor calls count here.
     let reqs = tutor_requests(&recorded);
-    assert_eq!(reqs.len(), 2, "expected initial attempt + 1 validation retry");
+    assert_eq!(
+        reqs.len(),
+        2,
+        "expected initial attempt + 1 validation retry"
+    );
     assert!(
         reqs[1].dynamic_prompt.contains("VALIDATION_RETRY_FEEDBACK"),
         "retry prompt must include structural validation feedback"
@@ -229,7 +233,11 @@ async fn runtime_exhausts_tutor_parse_retries_and_session_remains_replayable() {
         ),
         "unexpected error: {err:?}"
     );
-    assert_eq!(tutor_requests(&recorded).len(), 3, "initial attempt + 2 retries only");
+    assert_eq!(
+        tutor_requests(&recorded).len(),
+        3,
+        "initial attempt + 2 retries only"
+    );
     drop(resumed);
 
     let vault = VaultStore::open(tmp.path()).unwrap();
@@ -268,9 +276,7 @@ impl LlmProvider for FlakyFinalExam {
 }
 
 /// Submits answers until the runtime either reaches FinalAssessment or errors.
-async fn drive_until_final_exam(
-    rt: &mut SessionRuntime,
-) -> Result<(), RuntimeError> {
+async fn drive_until_final_exam(rt: &mut SessionRuntime) -> Result<(), RuntimeError> {
     for _ in 0..60 {
         if rt.state().phase == TrackPhase::PlacementReview {
             rt.dispatch(Command::ConfirmPlacement {
@@ -323,7 +329,11 @@ async fn runtime_exhausts_final_exam_retries_with_clean_error() {
         matches!(err, RuntimeError::Agent(AgentError::Parse(_))),
         "unexpected error: {err:?}"
     );
-    assert_eq!(*exam_calls.lock().unwrap(), 3, "initial attempt + 2 retries only");
+    assert_eq!(
+        *exam_calls.lock().unwrap(),
+        3,
+        "initial attempt + 2 retries only"
+    );
 }
 
 #[tokio::test]
@@ -499,7 +509,10 @@ fn cli_json_mock_end_to_end_with_pause_sqlite_delete_resume_and_final_assessment
         "phase2 failed: {}",
         String::from_utf8_lossy(&output2.stderr)
     );
-    assert!(sqlite_path.exists(), "SQLite index must be rebuilt on resume");
+    assert!(
+        sqlite_path.exists(),
+        "SQLite index must be rebuilt on resume"
+    );
     assert!(
         blocks_started >= 1,
         "pacer must pause for a block debrief between blocks"

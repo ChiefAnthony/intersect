@@ -80,7 +80,11 @@ fn evidence_kind(turn_mode: TurnMode, claimed: CheckKind) -> CheckKind {
     }
 }
 
-fn next_mode_for_level(level: MasteryLevel, target: MasteryLevel, evidence: &[EvidenceRecord]) -> TurnMode {
+fn next_mode_for_level(
+    level: MasteryLevel,
+    target: MasteryLevel,
+    evidence: &[EvidenceRecord],
+) -> TurnMode {
     if level == MasteryLevel::INDEPENDENT && target == MasteryLevel::CAN_TEACH {
         let has_edge = evidence
             .iter()
@@ -118,8 +122,11 @@ pub fn evaluate_mastery_step(
                 confidence_pct,
                 recorded_at: now,
             });
-            let promoted =
-                meets_promotion_gate(before_level, &subskill.evidence_at_current_level, &committed);
+            let promoted = meets_promotion_gate(
+                before_level,
+                &subskill.evidence_at_current_level,
+                &committed,
+            );
             let after_level = if promoted {
                 before_level.promote()
             } else {
@@ -189,8 +196,11 @@ pub fn evaluate_mastery_step(
             };
         }
 
-        let promoted =
-            meets_promotion_gate(before_level, &subskill.evidence_at_current_level, &candidate);
+        let promoted = meets_promotion_gate(
+            before_level,
+            &subskill.evidence_at_current_level,
+            &candidate,
+        );
         let after_level = if promoted {
             before_level.promote()
         } else {

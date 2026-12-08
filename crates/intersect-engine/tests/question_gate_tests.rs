@@ -74,9 +74,7 @@ fn allows_curly_quoted_literals() {
 #[test]
 fn rejects_two_real_questions_beside_curly_quotes() {
     assert_eq!(
-        validate_single_question(
-            "What is \u{201c}a term?\u{201d} Why does it matter? And how?"
-        ),
+        validate_single_question("What is \u{201c}a term?\u{201d} Why does it matter? And how?"),
         Err(ValidationError::MultipleQuestions(2))
     );
 }

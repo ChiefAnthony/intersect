@@ -286,21 +286,28 @@ fn bootstrap_deep_study(target: MasteryLevel) -> (SessionState, SkillDag, Vec<Ev
 #[test]
 fn single_question_validator_handles_imperatives_code_and_rejects_multi_questions() {
     // Imperative with zero `?` passes.
-    assert!(validate_single_question("Explain why a candidate increments its term before voting.").is_ok());
+    assert!(
+        validate_single_question("Explain why a candidate increments its term before voting.")
+            .is_ok()
+    );
 
     // Rust `?` operator and SQL `?` placeholders inside code spans pass.
-    assert!(validate_single_question(
-        "What happens when `let x = foo()?;` runs inside a function returning `Option<T>`?"
-    )
-    .is_ok());
+    assert!(
+        validate_single_question(
+            "What happens when `let x = foo()?;` runs inside a function returning `Option<T>`?"
+        )
+        .is_ok()
+    );
     assert!(validate_single_question(
         "Given ```sql\nSELECT * FROM t WHERE a = ? AND b = ?;\n```, why does this query avoid injection?"
     )
     .is_ok());
-    assert!(validate_single_question(
-        "When the log prints \"stale term?\", what state does the follower enter?"
-    )
-    .is_ok());
+    assert!(
+        validate_single_question(
+            "When the log prints \"stale term?\", what state does the follower enter?"
+        )
+        .is_ok()
+    );
 
     // Multiple questions fail.
     assert!(matches!(
@@ -382,20 +389,45 @@ fn diagnostic_blocks_scaffolds_explanations_and_strips_gap_feedback() {
     };
 
     assert!(matches!(
-        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0, false),
+        validate_turn_fields(
+            &mut output,
+            TrackPhase::Diagnostic,
+            TurnMode::Normal,
+            0,
+            2,
+            0,
+            false
+        ),
         Err(ValidationError::ScaffoldNotAllowed { .. })
     ));
 
     output.scaffold_markdown = None;
     output.explanation_markdown = Some("Direct answer".into());
     assert!(matches!(
-        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0, false),
+        validate_turn_fields(
+            &mut output,
+            TrackPhase::Diagnostic,
+            TurnMode::Normal,
+            0,
+            2,
+            0,
+            false
+        ),
         Err(ValidationError::ExplanationNotAllowed { .. })
     ));
 
     output.explanation_markdown = None;
     assert!(
-        validate_turn_fields(&mut output, TrackPhase::Diagnostic, TurnMode::Normal, 0, 2, 0, false).is_ok()
+        validate_turn_fields(
+            &mut output,
+            TrackPhase::Diagnostic,
+            TurnMode::Normal,
+            0,
+            2,
+            0,
+            false
+        )
+        .is_ok()
     );
     assert_eq!(output.verdict.unwrap().explanation_of_gap, None);
 }
@@ -413,14 +445,30 @@ fn field_allow_list_blocks_premature_explanation_and_retries_bounded() {
         surface: prompt_surface("What is a term?"),
     };
     assert!(matches!(
-        validate_turn_fields(&mut bad, TrackPhase::DeepStudySession, TurnMode::Normal, 1, 2, 0, false),
+        validate_turn_fields(
+            &mut bad,
+            TrackPhase::DeepStudySession,
+            TurnMode::Normal,
+            1,
+            2,
+            0,
+            false
+        ),
         Err(ValidationError::ExplanationNotAllowed { .. })
     ));
 
     // At threshold (failed_attempts == reveal_threshold), explanation_markdown is permitted.
     assert!(
-        validate_turn_fields(&mut bad, TrackPhase::DeepStudySession, TurnMode::Normal, 2, 2, 0, false)
-            .is_ok()
+        validate_turn_fields(
+            &mut bad,
+            TrackPhase::DeepStudySession,
+            TurnMode::Normal,
+            2,
+            2,
+            0,
+            false
+        )
+        .is_ok()
     );
 
     // Retry bound: attempt 1 retries, attempt 2 exhausts.
@@ -562,8 +610,11 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
                 }),
                 scaffold_markdown: None,
                 explanation_markdown: None,
-                question: "Could the old leader ignore the higher term if its log is longer?".into(),
-                surface: prompt_surface("Could the old leader ignore the higher term if its log is longer?"),
+                question: "Could the old leader ignore the higher term if its log is longer?"
+                    .into(),
+                surface: prompt_surface(
+                    "Could the old leader ignore the higher term if its log is longer?",
+                ),
             }),
         }),
         now,
@@ -681,7 +732,10 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     apply_mutations(&mut dag, &out.effects);
     state = out.state;
     assert_eq!(dag.subskills[&focus].evidence_at_current_level.len(), 1);
-    assert_eq!(dag.subskills[&focus].mastery_level, MasteryLevel::INDEPENDENT);
+    assert_eq!(
+        dag.subskills[&focus].mastery_level,
+        MasteryLevel::INDEPENDENT
+    );
 
     // 4) Second EdgeCase alone is NOT enough for Level 5 (needs TeachBack too).
     let out = reduce(
@@ -717,7 +771,10 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     .unwrap();
     apply_mutations(&mut dag, &out.effects);
     state = out.state;
-    assert_eq!(dag.subskills[&focus].mastery_level, MasteryLevel::INDEPENDENT);
+    assert_eq!(
+        dag.subskills[&focus].mastery_level,
+        MasteryLevel::INDEPENDENT
+    );
 
     // 5) Passing TeachBack promotes Level 4 -> Level 5 and clears evidence_at_current_level.
     let out = reduce(
@@ -850,7 +907,10 @@ fn final_assessment_failure_demotes_only_missed_subskills() {
     // Every exam answer is an unassisted recall of its targets, so each one is scheduled.
     for id in &state.topic_subskills {
         let fsrs = &dag.subskills[id].fsrs;
-        assert!(fsrs.stability > 0.0, "`{id}` was examined but never scheduled");
+        assert!(
+            fsrs.stability > 0.0,
+            "`{id}` was examined but never scheduled"
+        );
         assert_eq!(fsrs.last_reviewed, Some(now));
     }
 }
@@ -984,8 +1044,14 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
     // Diagnostic answers that show memory seed FSRS, so a placed-out skill still enters review.
     // An Incorrect answer leaves nothing to schedule.
     let stability = |id: &str| dag.subskills[&SubskillId::new(id).unwrap()].fsrs.stability;
-    assert!(stability("terms-and-clocks") > 0.0, "placed-out root must be scheduled");
-    assert!(stability("leader-election") > 0.0, "partial recall must be scheduled");
+    assert!(
+        stability("terms-and-clocks") > 0.0,
+        "placed-out root must be scheduled"
+    );
+    assert!(
+        stability("leader-election") > 0.0,
+        "partial recall must be scheduled"
+    );
     assert_eq!(stability("log-replication"), 0.0);
     assert_eq!(stability("safety-commit-rule"), 0.0);
 }
@@ -1081,7 +1147,9 @@ fn forced_retest_ignores_suspected_prereq_and_just_tell_me_clears_devils_advocat
             output: Box::new(TutorTurnOutput {
                 verdict: None,
                 scaffold_markdown: None,
-                explanation_markdown: Some("Majority intersection guarantees single leader.".into()),
+                explanation_markdown: Some(
+                    "Majority intersection guarantees single leader.".into(),
+                ),
                 question: "Apply majority intersection to a 5-node cluster.".into(),
                 surface: prompt_surface("Apply majority intersection to a 5-node cluster."),
             }),
@@ -1331,8 +1399,10 @@ impl Harness {
         // are single hint-locked turns that allow neither a scaffold nor an explanation.
         use intersect_domain::SessionStage;
         let hint_locked = st.turn_mode == TurnMode::SurpriseReview
-            || (matches!(st.stage, SessionStage::ColdRecall | SessionStage::CompressedSynthesis)
-                && st.turn_mode != TurnMode::PrereqCheck);
+            || (matches!(
+                st.stage,
+                SessionStage::ColdRecall | SessionStage::CompressedSynthesis
+            ) && st.turn_mode != TurnMode::PrereqCheck);
         let deep = st.phase == TrackPhase::DeepStudySession && !hint_locked;
         let verdict = (st.pending_submission.is_some() && st.turn_mode != TurnMode::JustTellMe)
             .then(|| AssessmentVerdict {
@@ -1351,8 +1421,7 @@ impl Harness {
             .then(|| "Foothold: focus on the single invariant.".to_owned());
         let explanation = (spec.explanation
             && deep
-            && (st.turn_mode == TurnMode::JustTellMe
-                || st.failed_attempts >= st.reveal_threshold))
+            && (st.turn_mode == TurnMode::JustTellMe || st.failed_attempts >= st.reveal_threshold))
             .then(|| "Direct explanation of the invariant.".to_owned());
         let question = format!(
             "Variant {}: why does the invariant hold under failure?",
@@ -1468,29 +1537,42 @@ impl Harness {
     }
 
     fn step(&mut self, action: &PropAction) -> Result<(), String> {
-        let subskill = |i: &usize, st: &SessionState| st.topic_subskills[*i % st.topic_subskills.len()].clone();
+        let subskill = |i: &usize, st: &SessionState| {
+            st.topic_subskills[*i % st.topic_subskills.len()].clone()
+        };
         match action {
             PropAction::ShowProgress => self.command(Command::ShowProgress).map(drop),
             PropAction::ReturnToStudy => self.command(Command::ReturnToStudy).map(drop),
             PropAction::Harder => self
-                .command(Command::SetDifficulty { direction: DifficultyDirection::Harder })
+                .command(Command::SetDifficulty {
+                    direction: DifficultyDirection::Harder,
+                })
                 .map(drop),
             PropAction::Easier => self
-                .command(Command::SetDifficulty { direction: DifficultyDirection::Easier })
+                .command(Command::SetDifficulty {
+                    direction: DifficultyDirection::Easier,
+                })
                 .map(drop),
             PropAction::Pause => self.command(Command::PauseSession).map(drop),
             PropAction::Resume => self.command(Command::ResumeSession).map(drop),
             PropAction::JustTellMe => self.command(Command::JustTellMe).map(drop),
             PropAction::OverrideFocus(i) => {
                 let subskill_id = subskill(i, &self.state);
-                self.command(Command::OverrideFocus { subskill_id }).map(drop)
+                self.command(Command::OverrideFocus { subskill_id })
+                    .map(drop)
             }
             PropAction::ConfirmPlacement => self
-                .command(Command::ConfirmPlacement { override_focus: None })
+                .command(Command::ConfirmPlacement {
+                    override_focus: None,
+                })
                 .map(drop),
             PropAction::StartNextBlock => self.command(Command::StartNextBlock).map(drop),
             PropAction::EndBlock => self.command(Command::EndBlock).map(drop),
-            PropAction::Submit { kind, confidence, reply } => {
+            PropAction::Submit {
+                kind,
+                confidence,
+                reply,
+            } => {
                 let accepted = self.command(Command::SubmitAnswer {
                     submission: varied_submission(*kind, *confidence),
                 })?;
@@ -1577,9 +1659,8 @@ fn replay_from_json_matches_live_state_for_mixed_command_and_runtime_sequences()
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect();
             prop_assert_eq!(&decoded, &h.log);
-            let replayed = SessionState::replay(&decoded).map_err(|e| {
-                TestCaseError::fail(format!("replay of JSON log failed: {e}"))
-            })?;
+            let replayed = SessionState::replay(&decoded)
+                .map_err(|e| TestCaseError::fail(format!("replay of JSON log failed: {e}")))?;
             prop_assert_eq!(replayed, h.state.clone());
 
             let mut t = totals.lock().unwrap();

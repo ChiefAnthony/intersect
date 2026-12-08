@@ -43,7 +43,9 @@ pub(super) fn handle_final_assessment_turn(
             record_fsrs_review(state, &work, &target, rating, now, eb, effects);
             // Later targets in the same item must see the reviews just recorded.
             for env in &eb.events[before..] {
-                if let DomainEvent::FsrsUpdated { subskill_id, after, .. } = &env.event
+                if let DomainEvent::FsrsUpdated {
+                    subskill_id, after, ..
+                } = &env.event
                     && let Some(sub) = work.subskills.get_mut(subskill_id)
                 {
                     sub.fsrs = after.clone();

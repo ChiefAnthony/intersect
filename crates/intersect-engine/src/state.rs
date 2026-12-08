@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use intersect_domain::{
     ActiveWorkspaceView, DifficultyBias, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope,
-    EventSeq, EvidenceRecord, FinalExamItem, FlawSpotterArtifact, MasteryLevel, SchedulerConfig,
-    ReviewCredit, SessionId, SessionStage, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode,
-    TurnNumber, UserSubmission, VerdictKind,
+    EventSeq, EvidenceRecord, FinalExamItem, FlawSpotterArtifact, MasteryLevel, ReviewCredit,
+    SchedulerConfig, SessionId, SessionStage, SubskillId, TopicId, TrackPhase, TurnExchange,
+    TurnMode, TurnNumber, UserSubmission, VerdictKind,
 };
 
 use crate::reducer::EngineError;
@@ -408,7 +408,10 @@ impl SessionState {
                 self.final_exam_missed.clear();
                 self.phase = *next_phase;
                 self.turn_mode = TurnMode::Normal;
-                self.active_subskill = items.first().and_then(|i| i.target_subskills.first()).cloned();
+                self.active_subskill = items
+                    .first()
+                    .and_then(|i| i.target_subskills.first())
+                    .cloned();
                 self.active_view = view.clone();
             }
             DomainEvent::FinalAssessmentItemScored {

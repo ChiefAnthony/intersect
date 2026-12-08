@@ -5,7 +5,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum DomainError {
-    #[error("invalid slug `{0}`: must be non-empty lowercase ascii [a-z0-9-] without leading, trailing, or consecutive hyphens")]
+    #[error(
+        "invalid slug `{0}`: must be non-empty lowercase ascii [a-z0-9-] without leading, trailing, or consecutive hyphens"
+    )]
     InvalidSlug(String),
     #[error("invalid mastery level {0}: must be in 0..=5")]
     InvalidMasteryLevel(u8),
@@ -130,7 +132,9 @@ define_slug_id!(BeliefId);
 define_slug_id!(SourceId);
 define_slug_id!(CaptureId);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct TurnNumber(u32);
 
@@ -156,7 +160,9 @@ impl fmt::Display for TurnNumber {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct EventSeq(u64);
 

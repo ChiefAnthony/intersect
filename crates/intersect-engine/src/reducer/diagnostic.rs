@@ -115,4 +115,3 @@ pub(super) fn handle_diagnostic_turn(
     effects.push(Effect::UpdateUiSurface { view });
     Ok(())
 }
-

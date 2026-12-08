@@ -490,14 +490,8 @@ async fn surprise_reviews_never_leak_into_the_banner_but_reach_the_tutor() {
             .collect();
         assert!(!post_surprise_extractors.is_empty());
         for p in post_surprise_extractors {
-            let sub = p
-                .lines()
-                .find_map(|l| l.strip_prefix("SUBSKILL="))
-                .unwrap();
-            let q = p
-                .lines()
-                .find_map(|l| l.strip_prefix("QUESTION="))
-                .unwrap();
+            let sub = p.lines().find_map(|l| l.strip_prefix("SUBSKILL=")).unwrap();
+            let q = p.lines().find_map(|l| l.strip_prefix("QUESTION=")).unwrap();
             assert!(
                 q.contains(sub) || q.contains("What is wrong") || q.contains("flaw"),
                 "extractor question did not match subskill `{sub}`: {q}"

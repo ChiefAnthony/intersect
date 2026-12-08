@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fs4::fs_std::FileExt;
 use chrono::{DateTime, Utc};
+use fs4::fs_std::FileExt;
 use intersect_domain::{
-    BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, DebriefSummary, DomainError, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope,
-    EventSeq, EvidenceRecord, FsrsState, MappedCurriculum, MasteryLevel, PrerequisiteWeight,
-    SessionId, SkillDag, Subskill, SubskillId, Topic, TopicId, VaultMutation,
+    BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, DebriefSummary, DomainError,
+    DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, EvidenceRecord, FsrsState,
+    MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, Subskill, SubskillId,
+    Topic, TopicId, VaultMutation,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -191,7 +192,9 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Hand-rolled FNV-1a (64-bit): stable across Rust releases, unlike `DefaultHasher`.
 fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(FNV_OFFSET, |h, b| (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME))
+    bytes.iter().fold(FNV_OFFSET, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME)
+    })
 }
 
 /// Deterministic belief id: `<subskill-slug>-<10 hex of FNV-1a(normalized proposition)>`.
@@ -203,8 +206,12 @@ pub fn belief_id_for(subskill: &SubskillId, proposition: &str) -> BeliefId {
         .join(" ")
         .to_lowercase();
     let hash = fnv1a64(normalized.as_bytes());
-    BeliefId::new(format!("{}-{:010x}", subskill.as_str(), hash & 0xff_ffff_ffff))
-        .expect("subskill slug plus hex is a valid slug")
+    BeliefId::new(format!(
+        "{}-{:010x}",
+        subskill.as_str(),
+        hash & 0xff_ffff_ffff
+    ))
+    .expect("subskill slug plus hex is a valid slug")
 }
 
 /// Deterministic capture id: slug of the concept (max 40 chars) plus a UTC timestamp.
@@ -261,9 +268,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     })?;
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id(),
         Uuid::new_v4()
     );
@@ -425,7 +430,10 @@ impl VaultStore {
             self.sessions_dir(),
             self.sources_dir(),
         ] {
-            fs::create_dir_all(&dir).map_err(|e| VaultError::Io { path: dir, source: e })?;
+            fs::create_dir_all(&dir).map_err(|e| VaultError::Io {
+                path: dir,
+                source: e,
+            })?;
         }
         let cfg_path = self.config_path();
         if !cfg_path.exists() {
@@ -598,9 +606,7 @@ impl VaultStore {
             };
             offset = next_offset;
 
-            let trimmed = line_bytes
-                .strip_suffix(b"\r")
-                .unwrap_or(line_bytes);
+            let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
             if trimmed.is_empty() {
                 continue;
             }
@@ -1075,7 +1081,11 @@ impl VaultStore {
         session_id: &SessionId,
         debrief: &DebriefSummary,
     ) -> Result<(), VaultError> {
-        let mut md = format!("# Session {}\n\n{}\n", session_id.as_str(), debrief.summary_markdown);
+        let mut md = format!(
+            "# Session {}\n\n{}\n",
+            session_id.as_str(),
+            debrief.summary_markdown
+        );
         if !debrief.frontier_gains.is_empty() {
             md.push_str("\n## Frontier gains\n");
             for g in &debrief.frontier_gains {
@@ -1090,7 +1100,6 @@ impl VaultStore {
         }
         atomic_write(&self.session_debrief_path(session_id), md.as_bytes())
     }
-
 }
 
 fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {

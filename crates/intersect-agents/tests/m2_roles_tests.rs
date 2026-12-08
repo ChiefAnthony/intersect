@@ -136,7 +136,11 @@ async fn mock_extractor_defaults() {
 async fn mock_author_artifact_validates_and_embedded_marker_does_not_hijack_role() {
     let mock = MockLlmProvider::new();
     let art = ExerciseAuthor::new(&mock, "m")
-        .author_flaw_spotter(&SkillDag::new(), &sub("borrowing"), DifficultyBias::Standard)
+        .author_flaw_spotter(
+            &SkillDag::new(),
+            &sub("borrowing"),
+            DifficultyBias::Standard,
+        )
         .await
         .unwrap();
     validate_flaw_artifact(&art).unwrap();
@@ -203,7 +207,11 @@ fn validate_flaw_artifact_cases() {
     }
     let mut a = good();
     a.flaw_spans.clear();
-    assert!(validate_flaw_artifact(&a).unwrap_err().contains("flaw_spans"));
+    assert!(
+        validate_flaw_artifact(&a)
+            .unwrap_err()
+            .contains("flaw_spans")
+    );
     let mut a = good();
     a.prompt_question = " ".into();
     assert!(validate_flaw_artifact(&a).is_err());

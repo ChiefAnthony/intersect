@@ -229,12 +229,8 @@ impl<'a> ExerciseAuthor<'a> {
         difficulty: DifficultyBias,
         validation_feedback: Option<&str>,
     ) -> Result<FlawSpotterArtifact, AgentError> {
-        let (static_system_prefix, dynamic_prompt) = assemble_author_prompt_with_feedback(
-            dag,
-            subskill_id,
-            difficulty,
-            validation_feedback,
-        );
+        let (static_system_prefix, dynamic_prompt) =
+            assemble_author_prompt_with_feedback(dag, subskill_id, difficulty, validation_feedback);
         let resp = self
             .provider
             .complete(&CompletionRequest {

@@ -219,7 +219,9 @@ impl ReviewSessionState {
                 self.active_view = view.clone();
             }
             DomainEvent::FsrsUpdated {
-                subskill_id, credit, ..
+                subskill_id,
+                credit,
+                ..
             } => {
                 self.fsrs_touched.insert(subskill_id.clone());
                 if matches!(credit, ReviewCredit::Implicit { .. })

@@ -4,9 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{EventSeq, SessionId, SubskillId, TopicId, TurnNumber};
-use crate::session::{
-    DifficultyBias, SessionStage, TrackPhase, TurnMode, TutorTurnOutput,
-};
+use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode, TutorTurnOutput};
 use crate::skill::{
     EvidenceRecord, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig,
 };
@@ -283,22 +281,11 @@ pub enum DifficultyDirection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEvent {
-    CurriculumMapped {
-        curriculum: MappedCurriculum,
-    },
-    TutorTurnGenerated {
-        output: Box<TutorTurnOutput>,
-    },
-    TutorValidationFailed {
-        reason: String,
-        attempt: u8,
-    },
-    FinalExamGenerated {
-        plan: FinalExamPlan,
-    },
-    ArtifactAuthored {
-        artifact: FlawSpotterArtifact,
-    },
+    CurriculumMapped { curriculum: MappedCurriculum },
+    TutorTurnGenerated { output: Box<TutorTurnOutput> },
+    TutorValidationFailed { reason: String, attempt: u8 },
+    FinalExamGenerated { plan: FinalExamPlan },
+    ArtifactAuthored { artifact: FlawSpotterArtifact },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

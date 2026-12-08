@@ -14,7 +14,8 @@ use crate::vault::{VaultError, VaultStore};
 const INDEX_SCHEMA_VERSION: i64 = 2;
 
 fn due_text(fsrs: &FsrsState) -> Option<String> {
-    fsrs.due.map(|d| d.to_rfc3339_opts(SecondsFormat::Micros, true))
+    fsrs.due
+        .map(|d| d.to_rfc3339_opts(SecondsFormat::Micros, true))
 }
 
 fn capture_status_text(status: &CaptureStatus) -> String {
@@ -121,14 +122,13 @@ impl SqliteIndex {
     }
 
     fn read_schema_version(&self) -> Result<i64, rusqlite::Error> {
-        self.conn.query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |row| row.get::<_, String>(0),
-        ).and_then(|v| {
-            v.parse::<i64>()
-                .map_err(|_| rusqlite::Error::InvalidQuery)
-        })
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .and_then(|v| v.parse::<i64>().map_err(|_| rusqlite::Error::InvalidQuery))
     }
 
     pub fn rebuild_from_vault(&mut self, vault: &VaultStore) -> Result<(), IndexError> {
@@ -335,9 +335,9 @@ impl SqliteIndex {
     }
 
     pub fn search_fts(&self, query: &str) -> Result<Vec<FtsHit>, IndexError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT kind, id, title FROM vault_fts WHERE vault_fts MATCH ?1 ORDER BY rank")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, id, title FROM vault_fts WHERE vault_fts MATCH ?1 ORDER BY rank",
+        )?;
         let rows = stmt
             .query_map(params![query], |row| {
                 Ok(FtsHit {
@@ -503,7 +503,11 @@ impl SqliteIndex {
         )?;
         tx.execute(
             "INSERT INTO vault_fts (kind, id, title, content) VALUES ('belief', ?1, ?2, ?3)",
-            params![belief.id.as_str(), belief.proposition, belief.reasoning_pattern],
+            params![
+                belief.id.as_str(),
+                belief.proposition,
+                belief.reasoning_pattern
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -619,12 +623,16 @@ impl SqliteIndex {
     }
 
     pub fn capture_count(&self) -> Result<usize, IndexError> {
-        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM captures", [], |r| r.get(0))?;
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM captures", [], |r| r.get(0))?;
         Ok(n as usize)
     }
 
     pub fn belief_count(&self) -> Result<usize, IndexError> {
-        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM beliefs", [], |r| r.get(0))?;
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM beliefs", [], |r| r.get(0))?;
         Ok(n as usize)
     }
 

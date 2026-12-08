@@ -819,7 +819,10 @@ fn fire_diagnostic_synchronized_study() {
     );
     // Regression for the queue-snapshot bug: before `ReviewItemSkipped`, the FIRe-on arm re-asked
     // ~6 refreshed items per run and every answer was discarded by the one-review-per-day rule.
-    assert_eq!(c.reasks_on, 0.0, "review re-asked items FIRe already refreshed");
+    assert_eq!(
+        c.reasks_on, 0.0,
+        "review re-asked items FIRe already refreshed"
+    );
     // When everything comes due together, FIRe's saving lands in the first week, before the
     // 8-week window opens, so the bar applies to total load. Retention must not pay for it.
     assert!(
