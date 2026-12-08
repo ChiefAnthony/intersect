@@ -5,7 +5,7 @@
 
 - **Branch:** merged into `master` (originally scaffolded on `ui-rune`)
 - **Pinned `anomalyco/rune` `dev` revision:** `db60aabee07a81cf388500394b7ba930c1611ea2`
-- **Zero-Pedagogical-Logic Invariant:** Depends strictly on `intersect-domain = { path = "../../crates/intersect-domain" }` (never `intersect-engine`, `intersect-memory`, or `intersect-agents`). Root `Cargo.toml` and `crates/*` remain untouched.
+- **Zero-Pedagogical-Logic Invariant:** Depends strictly on `intersect-domain = { path = "../../crates/intersect-domain" }` and `intersect-protocol = { path = "../../crates/intersect-protocol" }` (never `intersect-engine`, `intersect-memory`, or `intersect-agents`). Root `Cargo.toml` and `crates/*` remain untouched.
 
 ## What Was Built
 
@@ -18,7 +18,7 @@
 - `transport/`:
   - `mod.rs` — `WorkspaceTransport` trait, `TransportEvent`, `ConnectionStatus`, `TransportError`.
   - `fixture.rs` — Deterministic in-process fixture driver covering all 7 `SemanticSurface` variants, Placement Review, Paused state, and live command transitions.
-  - `daemon_rpc.rs` — JSON-RPC 2.0 + NDJSON event stream client over Unix socket or `--stdio`, waking Rune via `waker()` on inbound frames.
+  - `daemon_rpc.rs` — JSON-RPC 2.0 + NDJSON client over Unix socket or `--stdio`, built on the frozen `intersect-protocol` types. Sends `hello` first, decodes `view_updated`, `session_status`, responses, and errors, and wakes Rune on inbound frames.
 - `components/`:
   - `header.rs` — Persistent `WorkspaceHeader` bar (topic, phase, stage, stealth-safe `visible_focus` rendered verbatim, difficulty controls, Skill Map toggle, Pause button).
   - `confidence.rs` — Shared `0..=100%` `rune_kit::Slider` with calibration readout.
@@ -62,19 +62,27 @@ cargo run -- --stdio
 ```
 
 ## Verification Results
-- `cargo test`: **7 passed; 0 failed** (0 warnings).
+- `cargo test`: **9 passed; 0 failed** (0 warnings), including `every_golden_fixture_decodes_through_the_transport` and `hello_request_matches_the_golden_fixture`.
 - `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
+- `scripts/check-all.sh` runs fmt, clippy, and tests for the root workspace and then for `apps/intersect-ui-rune`.
 - `--list-scenes`: confirmed all 9 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`).
 - Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 9 scenes with `zero_rects=[]` (zero collapsed scroll viewports) and verified text wrapping via visual inspection of the rendered PNGs.
+
+## M3 protocol alignment (commit 1a)
+- The transport now decodes every inbound frame with `intersect-protocol` types. The hand-rolled `IncomingFrame`, `JsonRpcRequest`, `NotificationParams`, and `RpcErrorPayload` are gone, and the event-name `header_only` heuristic is deleted; `params.header_only` is trusted verbatim.
+- `hello` is sent as request id 1 on every connect, before any dispatch. Its shape matches `crates/intersect-protocol/tests/fixtures/hello.request.ndjson` exactly.
+- Successful responses are consumed without an "invalid frame" error. Error responses still surface `error.message`; typed `error.data.kind` mapping lands in commit 1b.
+- `session_status` notifications decode cleanly and are ignored until commit 1b consumes `busy`.
+- `EventEnvelope` and raw `ActiveWorkspaceView` frames are deleted; the frozen daemon never sends them.
+- A fixture that fails to decode fails `every_golden_fixture_decodes_through_the_transport`; unknown fixture names fail the test rather than skipping.
 
 ## Milestone 2 Compatibility
 - Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.
 - Deep-study block debriefs (`phase == DeepStudySession`, `stage == Debrief`, `track_completed: false`) dispatch `StartNextBlock` or `EndBlock`; completed tracks dispatch `ReturnToStudy`; completed standalone reviews (`phase == Completed`, `track_completed: false`) are terminal and dispatch no follow-up command.
 - `flaw_spotter.rs` strips M2 `"{n}: "` / `"{n}:"` line prefixes before rendering alongside its line-number gutter, and the `flaw_spotter` fixture conforms to `validate_flaw_artifact`.
 - `JustTellMe` is gated to `DeepStudySession` + `FrontierClimb`, and Skill Map / difficulty controls are disabled in `TrackPhase::Review`.
-- Live `intersect-daemon` RPC hookup remains deferred to M3 (see below).
+- The live `intersect-daemon` RPC hookup now uses the frozen `intersect-protocol` types; reconnect backoff remains an open item.
 
 ## Remaining M3 Daemon Hookup Items
-- Align exact JSON-RPC method/notification envelope names in `transport/daemon_rpc.rs` once M3 `intersect-daemon` freezes its wire schema (currently supports `EventEnvelope`, JSON-RPC notifications, and raw `ActiveWorkspaceView` NDJSON frames).
 - Add live reconnection backoff + live CLI sync verification (`intersect ui dispatch` updating the open Rune window in real time).
 - Add scripted headless interaction tests (`--script`) exercising `Cmd+M`, `Cmd+]`, `Cmd+Shift+P`, and `Cmd+Enter` end-to-end.
