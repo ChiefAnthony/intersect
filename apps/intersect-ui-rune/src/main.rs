@@ -73,7 +73,9 @@ fn main() {
     let transport: Arc<dyn WorkspaceTransport> = if cli.stdio {
         Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::Stdio))
     } else if let Some(path) = cli.daemon_socket {
-        Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket(path)))
+        Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket(
+            path,
+        )))
     } else {
         let scenario = cli.fixture.as_deref().unwrap_or("prompt_reason");
         Arc::new(FixtureTransport::new(scenario))

@@ -58,11 +58,20 @@ pub fn pause_overlay(k: &Kit) -> El {
 /// Keyboard shortcut cheat-sheet overlay toggled by `Cmd+/`.
 pub fn shortcut_help_overlay(k: &Kit) -> El {
     let entries = [
-        ("Cmd + Enter", "Submit active surface (or confirm placement / return)"),
-        ("Cmd + Shift + Enter", "Run sandbox tests without final submission"),
+        (
+            "Cmd + Enter",
+            "Submit active surface (or confirm placement / return)",
+        ),
+        (
+            "Cmd + Shift + Enter",
+            "Run sandbox tests without final submission",
+        ),
         ("Cmd + M", "Toggle Skill Map / Return to Study"),
         ("Cmd + ] / Cmd + [", "Adjust difficulty Harder / Easier"),
-        ("Cmd + Shift + T", "Just Tell Me (when unlocked outside Diagnostic)"),
+        (
+            "Cmd + Shift + T",
+            "Just Tell Me (when unlocked outside Diagnostic)",
+        ),
         ("Cmd + Shift + P", "Pause / Resume session"),
         ("Cmd + /", "Toggle this shortcut reference"),
     ];

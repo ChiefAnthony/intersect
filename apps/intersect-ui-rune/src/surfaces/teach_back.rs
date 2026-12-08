@@ -18,7 +18,11 @@ pub fn view_teach_back(
         confidence_pct,
     } = &s.draft
     else {
-        return col().key("teach-back-loading").w_full().grow(1.0).min_h(0.0);
+        return col()
+            .key("teach-back-loading")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0);
     };
 
     let invalid = s.validation_error.is_some() && structured_explanation.text.trim().is_empty();
