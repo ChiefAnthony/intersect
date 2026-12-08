@@ -10,7 +10,9 @@ use crate::transport::ConnectionStatus;
 pub fn status_bar(state: &UiAppState, k: &Kit) -> El {
     let conn_color = match &state.connection {
         ConnectionStatus::Connected | ConnectionStatus::Fixture => theme::success_color(),
-        ConnectionStatus::Connecting => theme::warning_color(),
+        ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. } => {
+            theme::warning_color()
+        }
         ConnectionStatus::Disconnected { .. } => theme::danger_color(),
     };
 

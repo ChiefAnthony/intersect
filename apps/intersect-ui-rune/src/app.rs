@@ -168,6 +168,13 @@ impl UiAppState {
         self.protocol_mismatch.is_none()
     }
 
+    pub fn transport_ready(&self) -> bool {
+        matches!(
+            self.connection,
+            ConnectionStatus::Connected | ConnectionStatus::Fixture
+        )
+    }
+
     pub fn dismiss_unsent_answer(&mut self) {
         self.unsent_answer = None;
     }
@@ -264,9 +271,18 @@ impl UiAppState {
                 });
             }
             TransportEvent::ConnectionChanged(status) => {
-                if matches!(status, ConnectionStatus::Disconnected { .. }) {
-                    self.pending_request = None;
-                    self.session_busy = false;
+                match &status {
+                    ConnectionStatus::Disconnected { reason } => {
+                        self.pending_request = None;
+                        self.session_busy = false;
+                        self.last_error = Some(reason.clone());
+                    }
+                    ConnectionStatus::Reconnecting { .. } => {
+                        self.pending_request = None;
+                        self.session_busy = false;
+                    }
+                    ConnectionStatus::Connected => self.last_error = None,
+                    ConnectionStatus::Connecting | ConnectionStatus::Fixture => {}
                 }
                 self.connection = status;
             }
@@ -319,6 +335,11 @@ impl UiAppState {
     /// Dispatch a domain `Command` to the active transport without computing pedagogy.
     pub fn dispatch_command(&mut self, cmd: Command) {
         if self.protocol_mismatch.is_some() {
+            return;
+        }
+        if !self.transport_ready() {
+            self.last_error =
+                Some("Waiting for the daemon connection — your draft is kept.".to_owned());
             return;
         }
         self.last_error = None;

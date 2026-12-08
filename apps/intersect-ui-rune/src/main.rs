@@ -4,6 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
+use intersect_ui_rune::launcher::{
+    DaemonCommand, LaunchEnv, LaunchFlags, ResolvedEndpoint, daemon_binary, resolve_endpoint,
+};
 use intersect_ui_rune::transport::WorkspaceTransport;
 use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
 use intersect_ui_rune::transport::fixture::FixtureTransport;
@@ -15,6 +18,10 @@ use intersect_ui_rune::{app_spec, configure_initial_transport};
     about = "Intersect native Rune desktop client (passes remaining flags to Rune tooling)"
 )]
 struct Cli {
+    /// Vault directory (default: $INTERSECT_VAULT, then ~/.intersect/vault)
+    #[arg(long)]
+    vault: Option<PathBuf>,
+
     /// Start with a deterministic in-process fixture scenario
     /// (prompt_reason, flaw_spotter, teach_back, skill_map, placement_review, debrief, sandbox_exercise, excerpt_interrogation, paused)
     #[arg(long)]
@@ -24,7 +31,7 @@ struct Cli {
     #[arg(long)]
     daemon_socket: Option<PathBuf>,
 
-    /// Connect to an intersect-daemon over stdin/stdout NDJSON
+    /// Spawn `intersect daemon --stdio` as a child process and talk over its pipes
     #[arg(long)]
     stdio: bool,
 
@@ -44,7 +51,7 @@ fn main() {
     while i < raw_args.len() {
         let arg = &raw_args[i];
         match arg.as_str() {
-            "--fixture" | "--daemon-socket" => {
+            "--fixture" | "--daemon-socket" | "--vault" => {
                 app_args.push(arg.clone());
                 if i + 1 < raw_args.len() {
                     app_args.push(raw_args[i + 1].clone());
@@ -57,7 +64,10 @@ fn main() {
                 app_args.push(arg.clone());
                 i += 1;
             }
-            s if s.starts_with("--fixture=") || s.starts_with("--daemon-socket=") => {
+            s if s.starts_with("--fixture=")
+                || s.starts_with("--daemon-socket=")
+                || s.starts_with("--vault=") =>
+            {
                 app_args.push(arg.clone());
                 i += 1;
             }
@@ -70,15 +80,33 @@ fn main() {
 
     let cli = Cli::parse_from(app_args);
 
-    let transport: Arc<dyn WorkspaceTransport> = if cli.stdio {
-        Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::Stdio))
-    } else if let Some(path) = cli.daemon_socket {
-        Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket(
+    let flags = LaunchFlags {
+        vault: cli.vault,
+        daemon_socket: cli.daemon_socket,
+        stdio: cli.stdio,
+        fixture: cli.fixture,
+    };
+    let env = LaunchEnv::from_process();
+
+    let transport: Arc<dyn WorkspaceTransport> = match resolve_endpoint(&flags, &env) {
+        ResolvedEndpoint::Fixture { scene } => Arc::new(FixtureTransport::new(&scene)),
+        ResolvedEndpoint::Socket {
             path,
-        )))
-    } else {
-        let scenario = cli.fixture.as_deref().unwrap_or("prompt_reason");
-        Arc::new(FixtureTransport::new(scenario))
+            vault,
+            auto_spawn,
+        } => {
+            let command = auto_spawn.then(|| DaemonCommand::socket(daemon_binary(&env), &vault));
+            Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+                path,
+                command,
+            }))
+        }
+        ResolvedEndpoint::Stdio { vault } => {
+            let command = DaemonCommand::stdio(daemon_binary(&env), &vault);
+            Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::Stdio {
+                command,
+            }))
+        }
     };
 
     configure_initial_transport(transport);
