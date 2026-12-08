@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use clap::Parser;
 use intersect_ui_rune::launcher::{
-    DaemonCommand, LaunchEnv, LaunchFlags, ResolvedEndpoint, daemon_binary, resolve_endpoint,
+    DaemonCommand, LaunchEnv, LaunchFlags, ResolvedEndpoint, daemon_binary, offline_scene,
+    resolve_endpoint,
 };
 use intersect_ui_rune::transport::WorkspaceTransport;
 use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
@@ -84,7 +85,7 @@ fn main() {
         vault: cli.vault,
         daemon_socket: cli.daemon_socket,
         stdio: cli.stdio,
-        fixture: cli.fixture,
+        fixture: cli.fixture.or_else(|| offline_scene(&rune_args)),
     };
     let env = LaunchEnv::from_process();
 

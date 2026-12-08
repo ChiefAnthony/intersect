@@ -57,6 +57,25 @@ pub enum ResolvedEndpoint {
 
 /// Resolve the transport endpoint. `--fixture` is the only way to select the fixture
 /// transport; a bare launch always resolves to a socket.
+/// Rune's offline tooling (`--list-scenes`, `--scene <name>`) renders fixtures, so it
+/// must never reach for a daemon. Returns the fixture scene those flags imply.
+pub fn offline_scene(rune_args: &[String]) -> Option<String> {
+    let mut args = rune_args.iter();
+    let mut listing = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--scene" => return args.next().cloned(),
+            "--list-scenes" => listing = true,
+            s => {
+                if let Some(scene) = s.strip_prefix("--scene=") {
+                    return Some(scene.to_owned());
+                }
+            }
+        }
+    }
+    listing.then(|| "launcher".to_owned())
+}
+
 pub fn resolve_endpoint(flags: &LaunchFlags, env: &LaunchEnv) -> ResolvedEndpoint {
     if let Some(scene) = &flags.fixture {
         return ResolvedEndpoint::Fixture {
@@ -238,6 +257,30 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn offline_tooling_flags_imply_a_fixture() {
+        assert_eq!(
+            offline_scene(&args(&["--list-scenes"])).as_deref(),
+            Some("launcher")
+        );
+        assert_eq!(
+            offline_scene(&args(&[
+                "--size", "1280x800", "--scene", "debrief", "--settle"
+            ]))
+            .as_deref(),
+            Some("debrief")
+        );
+        assert_eq!(
+            offline_scene(&args(&["--scene=paused"])).as_deref(),
+            Some("paused")
+        );
+        assert_eq!(offline_scene(&args(&["--size", "1280x800"])), None);
+    }
 
     fn env(home: Option<&str>, xdg: Option<&str>) -> LaunchEnv {
         LaunchEnv {
