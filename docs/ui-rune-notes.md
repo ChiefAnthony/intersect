@@ -80,7 +80,7 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 ```
 
 ## Verification Results
-- `cargo test`: **52 unit passed; 4 stub-daemon integration passed; 1 live daemon integration ignored; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello/reconnect-fallback tests, the `UiAppState` correlation/busy/error/draft tests, the primary-action-table row tests, the transition/draft tests, the skill-map scale test, and the stub kill/restart reconnect tests.
+- `cargo test`: **53 unit passed; 4 stub-daemon integration passed; 1 live daemon integration ignored; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello/reconnect-fallback tests, the `UiAppState` correlation/busy/error/draft tests, the primary-action-table row tests, the transition/draft tests, the skill-map scale test, and the stub kill/restart reconnect tests.
 - `cargo test -- --ignored` with `INTERSECT_BIN` set: **1 live end-to-end passed** against the real `intersect daemon --mock`. See "Live daemon verification" below.
 - `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
 - `scripts/check-all.sh` runs fmt, clippy, and tests for the root workspace, builds the root `intersect` binary, then runs fmt, clippy, tests, and the ignored live test for `apps/intersect-ui-rune`. It exports `INTERSECT_BIN`; the live test fails rather than skipping when the variable is unset.
@@ -218,7 +218,7 @@ The app resolves the vault from `--vault`, then `INTERSECT_VAULT`, then `~/.inte
 **Attach to a daemon you started:**
 
 ```sh
-intersect daemon --vault /tmp/intersect-demo --socket /tmp/intersect-demo.sock
+intersect daemon --mock --vault /tmp/intersect-demo --socket /tmp/intersect-demo.sock
 # in another terminal, from apps/intersect-ui-rune:
 INTERSECT_BIN=/path/to/intersect-h2/target/debug/intersect \
   cargo run -- --vault /tmp/intersect-demo --daemon-socket /tmp/intersect-demo.sock
