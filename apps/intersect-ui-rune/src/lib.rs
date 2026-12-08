@@ -1320,6 +1320,65 @@ mod tests {
     }
 
     #[test]
+    fn fixture_headers_match_their_content_and_engine_stages() {
+        let topic_of = |scene: &str| {
+            fixture_for_scene(scene)
+                .header
+                .topic_id
+                .as_ref()
+                .map(|topic| topic.as_str().to_owned())
+        };
+        for scene in [
+            "intent_guard",
+            "mapping_busy",
+            "skill_map_large",
+            "evaluating",
+        ] {
+            assert_eq!(
+                topic_of(scene).as_deref(),
+                Some("raft-consensus"),
+                "{scene}"
+            );
+        }
+        for scene in [
+            "prompt_reason",
+            "flaw_spotter",
+            "teach_back",
+            "skill_map",
+            "placement_review",
+            "debrief",
+            "sandbox_exercise",
+            "excerpt_interrogation",
+        ] {
+            assert_eq!(
+                topic_of(scene).as_deref(),
+                Some("rust-ownership"),
+                "{scene}"
+            );
+        }
+
+        // Stages mirror the reducer: StartTrack, CurriculumMapped, Diagnostic, the diagnostic
+        // PlacementReview hand-off, and FinalAssessment all stay on FrontierClimb; only the
+        // completed-track debrief moves to Debrief.
+        for scene in [
+            "intent_guard",
+            "mapping_busy",
+            "placement_review",
+            "evaluating",
+        ] {
+            assert_eq!(
+                fixture_for_scene(scene).header.stage,
+                SessionStage::FrontierClimb,
+                "{scene}"
+            );
+        }
+        assert_eq!(
+            fixture_for_scene("debrief").header.stage,
+            SessionStage::Debrief
+        );
+    }
+
+    #[test]
     fn skill_map_large_holds_the_curriculum_maximum_and_projected_misconceptions() {
         let view = fixture_for_scene("skill_map_large");
         let SemanticSurface::SkillMapSurface {

@@ -486,14 +486,15 @@ fn source(raw: &str) -> SourceId {
     SourceId::new(raw).expect("valid fixture source slug")
 }
 
-fn base_header(
+fn header_for(
+    topic_raw: &str,
     phase: TrackPhase,
     stage: SessionStage,
     focus: Option<&str>,
     turn_mode: TurnMode,
 ) -> WorkspaceHeader {
     WorkspaceHeader {
-        topic_id: Some(topic("rust-ownership")),
+        topic_id: Some(topic(topic_raw)),
         phase,
         stage,
         visible_focus: focus.map(subskill),
@@ -501,6 +502,24 @@ fn base_header(
         difficulty: DifficultyBias::Standard,
         paused: false,
     }
+}
+
+fn base_header(
+    phase: TrackPhase,
+    stage: SessionStage,
+    focus: Option<&str>,
+    turn_mode: TurnMode,
+) -> WorkspaceHeader {
+    header_for("rust-ownership", phase, stage, focus, turn_mode)
+}
+
+fn raft_header(
+    phase: TrackPhase,
+    stage: SessionStage,
+    focus: Option<&str>,
+    turn_mode: TurnMode,
+) -> WorkspaceHeader {
+    header_for("raft-consensus", phase, stage, focus, turn_mode)
 }
 
 /// Deterministic fixture views for all 7 `SemanticSurface` variants plus
@@ -553,7 +572,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
             surface: skill_map_surface(false),
         },
         "skill_map_large" => ActiveWorkspaceView {
-            header: base_header(
+            header: raft_header(
                 TrackPhase::DeepStudySession,
                 SessionStage::FrontierClimb,
                 Some("raft-consensus-mechanics"),
@@ -564,7 +583,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
         "placement_review" => ActiveWorkspaceView {
             header: base_header(
                 TrackPhase::PlacementReview,
-                SessionStage::ColdRecall,
+                SessionStage::FrontierClimb,
                 Some("aliasing-and-borrowing"),
                 TurnMode::Normal,
             ),
@@ -649,9 +668,9 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
             view
         }
         "intent_guard" => ActiveWorkspaceView {
-            header: base_header(
+            header: raft_header(
                 TrackPhase::IntentGuard,
-                SessionStage::ColdRecall,
+                SessionStage::FrontierClimb,
                 None,
                 TurnMode::Normal,
             ),
@@ -665,7 +684,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
         },
         "mapping_busy" => FixtureTransport::mapping_view(),
         "evaluating" => ActiveWorkspaceView {
-            header: base_header(
+            header: raft_header(
                 TrackPhase::FinalAssessment,
                 SessionStage::FrontierClimb,
                 Some("raft-consensus-mechanics"),
