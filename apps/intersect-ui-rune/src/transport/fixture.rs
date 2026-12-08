@@ -552,6 +552,15 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
             ),
             surface: skill_map_surface(false),
         },
+        "skill_map_large" => ActiveWorkspaceView {
+            header: base_header(
+                TrackPhase::DeepStudySession,
+                SessionStage::FrontierClimb,
+                Some("raft-consensus-mechanics"),
+                TurnMode::Normal,
+            ),
+            surface: skill_map_large_surface(),
+        },
         "placement_review" => ActiveWorkspaceView {
             header: base_header(
                 TrackPhase::PlacementReview,
@@ -580,6 +589,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                     ],
                     newly_recorded_misconceptions: vec![
                         "Assumed &mut borrows always end at lexical block close rather than last use (NLL).".to_owned(),
+                        "Treated a shared reference as permission to mutate through interior state.".to_owned(),
                     ],
                     summary_markdown: "### Session Debrief\n\n\
                         You resolved the borrow-reallocation conflict cleanly and articulated the \
@@ -770,6 +780,162 @@ fn skill_map_surface(placement_review: bool) -> SemanticSurface {
         ],
         proposed_focus: Some(subskill("aliasing-and-borrowing")),
         placement_review,
+    }
+}
+
+fn skill_map_large_surface() -> SemanticSurface {
+    SemanticSurface::SkillMapSurface {
+        nodes: vec![
+            SkillMapNode {
+                id: subskill("distributed-systems-basics"),
+                title: "Distributed Systems Basics".to_owned(),
+                mastery_level: MasteryLevel::INDEPENDENT,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.93,
+                on_frontier: false,
+                active_misconceptions: vec![],
+            },
+            SkillMapNode {
+                id: subskill("leader-election"),
+                title: "Leader Election".to_owned(),
+                mastery_level: MasteryLevel::GUIDED,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.71,
+                on_frontier: true,
+                active_misconceptions: vec![
+                    "Assumed any follower can become leader at any time".to_owned(),
+                ],
+            },
+            SkillMapNode {
+                id: subskill("raft-consensus-mechanics"),
+                title: "Raft Consensus Mechanics".to_owned(),
+                mastery_level: MasteryLevel::DEVELOPING,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.64,
+                on_frontier: true,
+                active_misconceptions: vec![
+                    "Confused a majority of the cluster with a majority of reachable nodes"
+                        .to_owned(),
+                ],
+            },
+            SkillMapNode {
+                id: subskill("log-replication"),
+                title: "Log Replication".to_owned(),
+                mastery_level: MasteryLevel::GUIDED,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.58,
+                on_frontier: true,
+                active_misconceptions: vec![
+                    "Believed followers persist an entry before the leader commits it".to_owned(),
+                ],
+            },
+            SkillMapNode {
+                id: subskill("log-compaction"),
+                title: "Log Compaction".to_owned(),
+                mastery_level: MasteryLevel::UNSEEN,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.0,
+                on_frontier: false,
+                active_misconceptions: vec![],
+            },
+            SkillMapNode {
+                id: subskill("term-and-election-safety"),
+                title: "Term & Election Safety".to_owned(),
+                mastery_level: MasteryLevel::NOVICE,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.42,
+                on_frontier: false,
+                active_misconceptions: vec![
+                    "Assumed a leader can commit an entry from a previous term immediately"
+                        .to_owned(),
+                ],
+            },
+            SkillMapNode {
+                id: subskill("commit-rules"),
+                title: "Commit Rules".to_owned(),
+                mastery_level: MasteryLevel::UNSEEN,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.0,
+                on_frontier: false,
+                active_misconceptions: vec![],
+            },
+            SkillMapNode {
+                id: subskill("cluster-membership"),
+                title: "Cluster Membership Changes".to_owned(),
+                mastery_level: MasteryLevel::GUIDED,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.67,
+                on_frontier: false,
+                active_misconceptions: vec![],
+            },
+            SkillMapNode {
+                id: subskill("network-partitions"),
+                title: "Network Partitions".to_owned(),
+                mastery_level: MasteryLevel::INDEPENDENT,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.86,
+                on_frontier: false,
+                active_misconceptions: vec![],
+            },
+            SkillMapNode {
+                id: subskill("snapshot-installation"),
+                title: "Snapshot Installation".to_owned(),
+                mastery_level: MasteryLevel::UNSEEN,
+                target_level: MasteryLevel::INDEPENDENT,
+                retrievability: 0.0,
+                on_frontier: false,
+                active_misconceptions: vec![],
+            },
+        ],
+        edges: vec![
+            SkillMapEdge {
+                from: subskill("distributed-systems-basics"),
+                to: subskill("leader-election"),
+                weight: 0.9,
+            },
+            SkillMapEdge {
+                from: subskill("distributed-systems-basics"),
+                to: subskill("network-partitions"),
+                weight: 0.7,
+            },
+            SkillMapEdge {
+                from: subskill("leader-election"),
+                to: subskill("raft-consensus-mechanics"),
+                weight: 1.0,
+            },
+            SkillMapEdge {
+                from: subskill("leader-election"),
+                to: subskill("term-and-election-safety"),
+                weight: 0.85,
+            },
+            SkillMapEdge {
+                from: subskill("raft-consensus-mechanics"),
+                to: subskill("log-replication"),
+                weight: 0.95,
+            },
+            SkillMapEdge {
+                from: subskill("log-replication"),
+                to: subskill("commit-rules"),
+                weight: 0.9,
+            },
+            SkillMapEdge {
+                from: subskill("log-replication"),
+                to: subskill("log-compaction"),
+                weight: 0.8,
+            },
+            SkillMapEdge {
+                from: subskill("log-compaction"),
+                to: subskill("snapshot-installation"),
+                weight: 0.75,
+            },
+            SkillMapEdge {
+                from: subskill("network-partitions"),
+                to: subskill("cluster-membership"),
+                weight: 0.65,
+            },
+        ],
+        proposed_focus: Some(subskill("raft-consensus-mechanics")),
+        placement_review: false,
     }
 }
 

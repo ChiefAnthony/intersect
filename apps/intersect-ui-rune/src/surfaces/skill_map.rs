@@ -5,6 +5,220 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use crate::app::{SurfaceDraft, UiAppState};
 use crate::theme;
 
+fn badge(label: impl Into<String>, border: rune::Color, ink: rune::Color, k: &Kit) -> El {
+    row()
+        .px(7.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(theme::code_bg())
+        .border(1.0, border)
+        .child(text(label).font(theme::caption_style(k)).color(ink))
+}
+
+fn node_card(
+    s: &UiAppState,
+    k: &Kit,
+    node: &SkillMapNode,
+    proposed_focus: Option<&SubskillId>,
+    disabled: bool,
+    in_grid: bool,
+) -> El {
+    let is_selected = match &s.draft {
+        SurfaceDraft::SkillMap { selected_subskill } => {
+            selected_subskill.as_ref() == Some(&node.id)
+        }
+        _ => false,
+    };
+    let is_proposed = proposed_focus == Some(&node.id);
+    let mastery_col = theme::mastery_color(node.mastery_level);
+    let freshness_col = theme::freshness_color(node.retrievability);
+    let freshness_pct = (node.retrievability * 100.0).round().clamp(0.0, 100.0) as u8;
+
+    let header_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(&node.title)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .font(theme::heading_style(k))
+                .color(theme::text_primary()),
+        )
+        .child(spacer())
+        .child(
+            text(format!("Freshness {freshness_pct}%"))
+                .font(theme::caption_style(k))
+                .color(freshness_col),
+        );
+
+    let mut badges = row().w_full().gap(6.0).center_y().child(badge(
+        format!(
+            "L{}/L{} {}",
+            node.mastery_level.as_u8(),
+            node.target_level.as_u8(),
+            node.mastery_level.label()
+        ),
+        mastery_col,
+        mastery_col,
+        k,
+    ));
+    if node.on_frontier {
+        badges = badges.child(badge(
+            "FRONTIER",
+            theme::accent_color(),
+            theme::accent_color(),
+            k,
+        ));
+    }
+    if is_proposed {
+        badges = badges.child(badge(
+            "PROPOSED FOCUS",
+            theme::success_color(),
+            theme::success_color(),
+            k,
+        ));
+    }
+
+    let mut card = col()
+        .key(format!("skill-node-{}", node.id.as_str()))
+        .role("button")
+        .label(format!("Select subskill {}", node.title))
+        .focusable(!disabled)
+        .padding(10.0)
+        .gap(4.0)
+        .radius(theme::layout::CARD_RADIUS)
+        .fill(if is_selected {
+            theme::elevated_bg()
+        } else {
+            theme::panel_bg()
+        })
+        .border(
+            if is_selected { 2.0 } else { 1.0 },
+            if is_selected {
+                theme::accent_color()
+            } else {
+                theme::border_subtle()
+            },
+        )
+        .child(header_row)
+        .child(badges);
+
+    if !node.active_misconceptions.is_empty() {
+        let mut mis_col = col().w_full().gap(3.0);
+        for mis in &node.active_misconceptions {
+            mis_col = mis_col.child(
+                text(format!("Misconception: {mis}"))
+                    .w_full()
+                    .wrap()
+                    .font(theme::caption_style(k))
+                    .color(theme::warning_color()),
+            );
+        }
+        card = card.child(mis_col);
+    }
+
+    if !disabled {
+        let id_clone = node.id.clone();
+        card = card.on_press(move |st: &mut UiAppState| {
+            st.draft = SurfaceDraft::SkillMap {
+                selected_subskill: Some(id_clone.clone()),
+            };
+        });
+    }
+
+    if in_grid {
+        card.grow(1.0).min_w(0.0)
+    } else {
+        card.w_full()
+    }
+}
+
+fn node_grid(
+    s: &UiAppState,
+    k: &Kit,
+    nodes: &[SkillMapNode],
+    proposed_focus: Option<&SubskillId>,
+    disabled: bool,
+) -> El {
+    let in_grid = nodes.len() > 5;
+    let cards: Vec<El> = nodes
+        .iter()
+        .map(|node| node_card(s, k, node, proposed_focus, disabled, in_grid))
+        .collect();
+
+    let mut list = col().key("skill-map-nodes").w_full().gap(10.0);
+    if !in_grid {
+        for card in cards {
+            list = list.child(card);
+        }
+        return list;
+    }
+
+    let mut cards = cards.into_iter();
+    while let Some(first) = cards.next() {
+        let mut grid_row = row().w_full().gap(10.0).items_start().child(first);
+        grid_row = match cards.next() {
+            Some(second) => grid_row.child(second),
+            None => grid_row.child(col().grow(1.0)),
+        };
+        list = list.child(grid_row);
+    }
+    list
+}
+
+fn edge_summary(edges: &[SkillMapEdge], k: &Kit) -> El {
+    let two_columns = edges.len() > 4;
+    let edge_line = |edge: &SkillMapEdge| {
+        text(format!(
+            "{} -> {} ({:.2})",
+            edge.from.as_str(),
+            edge.to.as_str(),
+            edge.weight
+        ))
+        .font(theme::caption_style(k))
+        .color(theme::text_secondary())
+    };
+
+    let mut body = col().w_full().gap(8.0);
+    if two_columns {
+        let mut edges = edges.iter();
+        while let Some(first) = edges.next() {
+            let mut edge_row = row()
+                .w_full()
+                .gap(16.0)
+                .items_start()
+                .child(edge_line(first).grow(1.0).min_w(0.0));
+            if let Some(second) = edges.next() {
+                edge_row = edge_row.child(edge_line(second).grow(1.0).min_w(0.0));
+            } else {
+                edge_row = edge_row.child(col().grow(1.0));
+            }
+            body = body.child(edge_row);
+        }
+    } else {
+        for edge in edges {
+            body = body.child(edge_line(edge));
+        }
+    }
+
+    col()
+        .key("skill-map-edges")
+        .w_full()
+        .padding(10.0)
+        .gap(4.0)
+        .radius(theme::layout::CARD_RADIUS)
+        .fill(theme::code_bg())
+        .border(1.0, theme::border_subtle())
+        .child(
+            text("PREREQUISITE DEPENDENCIES")
+                .font(theme::caption_style(k))
+                .color(theme::text_secondary()),
+        )
+        .child(body)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn view_skill_map(
     s: &UiAppState,
@@ -55,162 +269,10 @@ pub fn view_skill_map(
             ),
     );
 
-    // Skill nodes list
-    let mut node_list = col().key("skill-map-nodes").w_full().gap(10.0);
-    for node in nodes {
-        let is_selected = selected_subskill == Some(&node.id);
-        let is_proposed = proposed_focus == Some(&node.id);
-        let mastery_col = theme::mastery_color(node.mastery_level);
-        let freshness_col = theme::freshness_color(node.retrievability);
-        let freshness_pct = (node.retrievability * 100.0).round().clamp(0.0, 100.0) as u8;
+    content = content.child(node_grid(s, k, nodes, proposed_focus, disabled));
 
-        let mut header_row = row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(&node.title)
-                    .font(theme::heading_style(k))
-                    .color(theme::text_primary()),
-            )
-            .child(
-                row()
-                    .px(8.0)
-                    .py(2.0)
-                    .radius(5.0)
-                    .fill(theme::code_bg())
-                    .border(1.0, mastery_col)
-                    .child(
-                        text(format!(
-                            "L{}/L{} {}",
-                            node.mastery_level.as_u8(),
-                            node.target_level.as_u8(),
-                            node.mastery_level.label()
-                        ))
-                        .font(theme::caption_style(k))
-                        .color(mastery_col),
-                    ),
-            );
-
-        if node.on_frontier {
-            header_row = header_row.child(
-                row()
-                    .px(8.0)
-                    .py(2.0)
-                    .radius(5.0)
-                    .fill(theme::elevated_bg())
-                    .border(1.0, theme::accent_color())
-                    .child(
-                        text("FRONTIER")
-                            .font(theme::caption_style(k))
-                            .color(theme::accent_color()),
-                    ),
-            );
-        }
-
-        if is_proposed {
-            header_row = header_row.child(
-                row()
-                    .px(8.0)
-                    .py(2.0)
-                    .radius(5.0)
-                    .fill(theme::elevated_bg())
-                    .child(
-                        text("PROPOSED FOCUS")
-                            .font(theme::caption_style(k))
-                            .color(theme::success_color()),
-                    ),
-            );
-        }
-
-        header_row = header_row.child(spacer()).child(
-            text(format!("Freshness {freshness_pct}%"))
-                .font(theme::mono_style(k))
-                .color(freshness_col),
-        );
-
-        let mut card = col()
-            .key(format!("skill-node-{}", node.id.as_str()))
-            .role("button")
-            .label(format!("Select subskill {}", node.title))
-            .focusable(!disabled)
-            .w_full()
-            .padding(14.0)
-            .gap(8.0)
-            .radius(theme::layout::CARD_RADIUS)
-            .fill(if is_selected {
-                theme::elevated_bg()
-            } else {
-                theme::panel_bg()
-            })
-            .border(
-                if is_selected { 2.0 } else { 1.0 },
-                if is_selected {
-                    theme::accent_color()
-                } else {
-                    theme::border_subtle()
-                },
-            )
-            .child(header_row)
-            .child(
-                text(format!("id: {}", node.id.as_str()))
-                    .font(theme::mono_style(k))
-                    .color(theme::text_muted()),
-            );
-
-        if !node.active_misconceptions.is_empty() {
-            let mut mis_col = col().w_full().gap(4.0);
-            for mis in &node.active_misconceptions {
-                mis_col = mis_col.child(
-                    text(format!("Misconception: {mis}"))
-                        .font(theme::caption_style(k))
-                        .color(theme::warning_color()),
-                );
-            }
-            card = card.child(mis_col);
-        }
-
-        if !disabled {
-            let id_clone = node.id.clone();
-            card = card.on_press(move |st: &mut UiAppState| {
-                st.draft = SurfaceDraft::SkillMap {
-                    selected_subskill: Some(id_clone.clone()),
-                };
-            });
-        }
-
-        node_list = node_list.child(card);
-    }
-    content = content.child(node_list);
-
-    // Prerequisite edges summary
     if !edges.is_empty() {
-        let mut edge_card = col()
-            .key("skill-map-edges")
-            .w_full()
-            .padding(14.0)
-            .gap(6.0)
-            .radius(theme::layout::CARD_RADIUS)
-            .fill(theme::code_bg())
-            .border(1.0, theme::border_subtle())
-            .child(
-                text("PREREQUISITE DEPENDENCIES")
-                    .font(theme::caption_style(k))
-                    .color(theme::text_secondary()),
-            );
-        for edge in edges {
-            edge_card = edge_card.child(
-                text(format!(
-                    "{} -> {} (weight {:.2})",
-                    edge.from.as_str(),
-                    edge.to.as_str(),
-                    edge.weight
-                ))
-                .font(theme::mono_style(k))
-                .color(theme::text_secondary()),
-            );
-        }
-        content = content.child(edge_card);
+        content = content.child(edge_summary(edges, k));
     }
 
     // Action bar

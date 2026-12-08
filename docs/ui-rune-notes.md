@@ -40,7 +40,7 @@
 1. `prompt_reason.rs` — Optional countdown timer badge, optional `explanation_card` & `scaffold_card`, Markdown prompt, separate `reasoning_scratchpad` and `final_answer` `TextArea`s, `confidence_slider`, `Just Tell Me` + `Submit Answer`.
 2. `flaw_spotter.rs` — Domain badge, prompt question, clickable 1-indexed artifact lines with Shift-range extend, coalesced `CodeSpan` preview chips, `explanation` `TextArea`, `confidence_slider`, `Submit Flaw Diagnosis`.
 3. `teach_back.rs` — Target concept card, numbered `evaluation_criteria` checklist, multiline `structured_explanation` `TextArea`, `confidence_slider`, `Submit Teach-Back`.
-4. `skill_map.rs` — Placement Review vs Knowledge Frontier view, clickable `SkillMapNode` cards (`L{m}/L{t}` mastery badge, FSRS freshness readout, `FRONTIER` / `PROPOSED FOCUS` badges, active misconceptions), prerequisite dependency edges, `ConfirmPlacement` or `OverrideFocus` + `ReturnToStudy`.
+4. `skill_map.rs` — Placement Review vs Knowledge Frontier view, clickable `SkillMapNode` cards (`L{m}/L{t}` mastery badge, FSRS freshness readout, `FRONTIER` / `PROPOSED FOCUS` badges, active misconceptions), prerequisite dependency edges, `ConfirmPlacement` or `OverrideFocus` + `ReturnToStudy`. A DAG above five subskills lays the cards out in two columns and the edges in two columns; the 10-subskill `skill_map_large` scene fits 1280x800.
 5. `debrief.rs` — Completion badge, `summary_markdown`, `frontier_gains`, `implicit_fire_refreshes` chips, `newly_recorded_misconceptions` callout. Deep-study block debriefs offer `Start Next Block` (`Command::StartNextBlock`) and `End Block` (`Command::EndBlock`), completed tracks offer `Continue` (`Command::ReturnToStudy`), and completed standalone reviews render a read-only `REVIEW COMPLETED` state.
 6. `sandbox_exercise.rs` — Language badge, exercise prompt, `test_specs` checklist, `artifact_draft` `TextArea` with `line_home_end(true)`, `last_runner_output` console, `confidence_slider`, `Run Tests` (`submit_final: false`) + `Submit Final`.
 7. `excerpt_interrogation.rs` — Two-column split layout (`source_id`, `citation`, `highlighted_anchor` callout, and `excerpt_markdown` on the left; interrogation `question`, separate `scratchpad` & `final_answer` `TextArea`s, `confidence_slider`, and `Submit Answer` on the right).
@@ -166,6 +166,12 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - While the daemon is not ready and a session is open, a calm `connection-strip` shows `ConnectionStatus::label()` above the surface. `UiAppState::input_disabled()` now covers paused, in-flight, and not-connected, so every surface's controls disable together while the draft stays visible.
 - `Busy` keeps the draft and maps to "Tutor is still thinking…"; `StaleView` keeps it as the "unsent answer" note. Both are covered by tests.
 - Scenes: `mapping_busy`, `evaluating`, `stale_view_note`, and `reconnecting`.
+
+## Skill map scale and misconceptions (commit 3)
+- `SkillMapSurface` switches to a two-column node grid when the DAG holds more than five subskills (the curriculum maximum is ten). Titles wrap, the mastery / `FRONTIER` / `PROPOSED FOCUS` badges share their own row, and freshness stays right-aligned. The dependency list uses two columns above four edges.
+- Scene `skill_map_large` carries 10 subskills, 9 edges, 4 active misconceptions, and proposed focus `raft-consensus-mechanics`. The whole map and its action row fit 1280x800; the five-node `skill_map` scene also fits with its actions visible.
+- `active_misconceptions` render per node exactly as the daemon projects them. `newly_recorded_misconceptions` render in the debrief's recorded-misconceptions callout.
+- Live belief updates between turns remain a seam: the daemon does not re-project when beliefs or misconceptions change, so the UI shows the latest `SkillMapSurface` / `SessionDebriefSurface` snapshot and waits for the next view.
 
 ## Milestone 2 Compatibility
 - Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.
