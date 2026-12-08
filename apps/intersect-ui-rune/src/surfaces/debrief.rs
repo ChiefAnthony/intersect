@@ -26,7 +26,8 @@ pub fn view_debrief(
 
     let mut content = col()
         .key("debrief-content")
-        .w(theme::layout::MAX_SURFACE_WIDTH)
+        .w_full()
+        .max_w(theme::layout::MAX_SURFACE_WIDTH)
         .self_center()
         .gap(theme::layout::SECTION_GAP);
 
