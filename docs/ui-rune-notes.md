@@ -1,0 +1,73 @@
+# Intersect Native Rune Desktop UI (`apps/intersect-ui-rune`)
+
+## Overview
+`intersect-ui-rune` is an isolated, native GPU-rendered Rust desktop UI built on `anomalyco/rune` and `rune-kit` inside its own standalone Cargo workspace (`apps/intersect-ui-rune/`).
+
+- **Branch / Worktree:** `ui-rune` (branched from `master`)
+- **Pinned `anomalyco/rune` `dev` revision:** `db60aabee07a81cf388500394b7ba930c1611ea2`
+- **Zero-Pedagogical-Logic Invariant:** Depends strictly on `intersect-domain = { path = "../../crates/intersect-domain" }` (never `intersect-engine`, `intersect-memory`, or `intersect-agents`). Root `Cargo.toml` and `crates/*` remain untouched.
+
+## What Was Built
+
+### Core Foundation (`apps/intersect-ui-rune/src/`)
+- `main.rs` — CLI parser (`--fixture <scenario>`, `--daemon-socket <path>`, `--stdio`) that forwards all remaining Rune tooling flags (`--snap`, `--tree`, `--scene`, `--size`, `--theme`, `--settle`, `--list-scenes`) to `rune::App::new(app_spec()).args(rune_args).run()`.
+- `lib.rs` — Exports all modules and unit tests covering `CodeSpan` line-coalescing, `view_revision` draft reset vs header-only draft preservation, empty-draft validation, and shortcut routing/guards.
+- `theme.rs` — Dark-first study desk palette (`Kit::neutral(true)`), mastery `0..=5` OKLCH color ladder, FSRS retrievability freshness color bands, typography helpers, and layout constants.
+- `app.rs` — `UiAppState`, `SurfaceDraft` (backed by `rune::TextEdit` for all text fields), `coalesce_line_spans`, `apply_transport_event`, `dispatch_command`, `submit_active_surface`, `run_sandbox_tests`, `AppSpec::setup` (installs `rune::Waker`), `AppSpec::poll` (drains transport events + ticks optional countdown timer), and 9 named `AppSpec::scenes`.
+- `shortcuts.rs` — Pure `route_key_event` + `handle_key_event` covering `Cmd+Enter`, `Cmd+Shift+Enter`, `Cmd+M`, `Cmd+]`, `Cmd+[`, `Cmd+Shift+T`, `Cmd+Shift+P`, and `Cmd+/`, enforcing `paused`, `PlacementReview`, and `hint_locked` guards.
+- `transport/`:
+  - `mod.rs` — `WorkspaceTransport` trait, `TransportEvent`, `ConnectionStatus`, `TransportError`.
+  - `fixture.rs` — Deterministic in-process fixture driver covering all 7 `SemanticSurface` variants, Placement Review, Paused state, and live command transitions.
+  - `daemon_rpc.rs` — JSON-RPC 2.0 + NDJSON event stream client over Unix socket or `--stdio`, waking Rune via `waker()` on inbound frames.
+- `components/`:
+  - `header.rs` — Persistent `WorkspaceHeader` bar (topic, phase, stage, stealth-safe `visible_focus` rendered verbatim, difficulty controls, Skill Map toggle, Pause button).
+  - `confidence.rs` — Shared `0..=100%` `rune_kit::Slider` with calibration readout.
+  - `markdown_view.rs` — Wrapping block Markdown renderer (headings, bullet lists, fenced code blocks, paragraphs).
+  - `status_bar.rs` — Connection indicator, awaiting indicator, validation/transport error readout, and shortcut overlay trigger.
+  - `mod.rs` — Pause curtain overlay (`pause_overlay`) and shortcut cheat-sheet overlay (`shortcut_help_overlay`).
+
+### All 7 Semantic Surfaces (`apps/intersect-ui-rune/src/surfaces/`)
+1. `prompt_reason.rs` — Optional countdown timer badge, optional `explanation_card` & `scaffold_card`, Markdown prompt, separate `reasoning_scratchpad` and `final_answer` `TextArea`s, `confidence_slider`, `Just Tell Me` + `Submit Answer`.
+2. `flaw_spotter.rs` — Domain badge, prompt question, clickable 1-indexed artifact lines with Shift-range extend, coalesced `CodeSpan` preview chips, `explanation` `TextArea`, `confidence_slider`, `Submit Flaw Diagnosis`.
+3. `teach_back.rs` — Target concept card, numbered `evaluation_criteria` checklist, multiline `structured_explanation` `TextArea`, `confidence_slider`, `Submit Teach-Back`.
+4. `skill_map.rs` — Placement Review vs Knowledge Frontier view, clickable `SkillMapNode` cards (`L{m}/L{t}` mastery badge, FSRS freshness readout, `FRONTIER` / `PROPOSED FOCUS` badges, active misconceptions), prerequisite dependency edges, `ConfirmPlacement` or `OverrideFocus` + `ReturnToStudy`.
+5. `debrief.rs` — Completion badge, `summary_markdown`, `frontier_gains`, `implicit_fire_refreshes` chips, `newly_recorded_misconceptions` callout, `ReturnToStudy`.
+6. `sandbox_exercise.rs` — Language badge, exercise prompt, `test_specs` checklist, `artifact_draft` `TextArea` with `line_home_end(true)`, `last_runner_output` console, `confidence_slider`, `Run Tests` (`submit_final: false`) + `Submit Final`.
+7. `excerpt_interrogation.rs` — Two-column split layout (`source_id`, `citation`, `highlighted_anchor` callout, and `excerpt_markdown` on the left; interrogation `question`, separate `scratchpad` & `final_answer` `TextArea`s, `confidence_slider`, and `Submit Answer` on the right).
+
+## Run, Test & Headless Verification Commands
+
+```sh
+cd apps/intersect-ui-rune
+
+# Run unit tests
+cargo test
+
+# Lint with clippy
+cargo clippy --all-targets -- -D warnings
+
+# Launch interactive desktop window (fixture mode)
+cargo run -- --fixture prompt_reason
+
+# List all registered headless scenes
+cargo run -- --list-scenes
+
+# Render any scene headlessly to PNG + AccessKit element tree JSON
+cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
+  --snap /tmp/snap-prompt_reason.png --tree /tmp/tree-prompt_reason.json
+
+# Connect to M3 intersect-daemon (when available)
+cargo run -- --daemon-socket /tmp/intersect.sock
+cargo run -- --stdio
+```
+
+## Verification Results
+- `cargo test`: **4 passed; 0 failed** (0 warnings).
+- `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
+- `--list-scenes`: confirmed all 9 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`).
+- Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 9 scenes with `zero_rects=[]` (zero collapsed scroll viewports) and verified text wrapping via visual inspection of the rendered PNGs.
+
+## Remaining M3 Daemon Hookup Items
+- Align exact JSON-RPC method/notification envelope names in `transport/daemon_rpc.rs` once M3 `intersect-daemon` freezes its wire schema (currently supports `EventEnvelope`, JSON-RPC notifications, and raw `ActiveWorkspaceView` NDJSON frames).
+- Add live reconnection backoff + live CLI sync verification (`intersect ui dispatch` updating the open Rune window in real time).
+- Add scripted headless interaction tests (`--script`) exercising `Cmd+M`, `Cmd+]`, `Cmd+Shift+P`, and `Cmd+Enter` end-to-end.
