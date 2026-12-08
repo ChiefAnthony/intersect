@@ -8,6 +8,7 @@ use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use crate::app::{ProtocolMismatchInfo, UiAppState, UnsentAnswer};
+use crate::shortcuts;
 use crate::theme;
 
 /// Full-viewport pause curtain blocking submission until the learner resumes.
@@ -63,51 +64,107 @@ pub fn pause_overlay(k: &Kit) -> El {
         )
 }
 
-/// Keyboard shortcut cheat-sheet overlay toggled by `Cmd+/`.
-pub fn shortcut_help_overlay(k: &Kit) -> El {
-    let entries = [
-        (
-            "Cmd + Enter",
-            "Submit active surface (or confirm placement / return)",
-        ),
-        (
-            "Cmd + Shift + Enter",
-            "Run sandbox tests without final submission",
-        ),
-        ("Cmd + M", "Toggle Skill Map / Return to Study"),
-        ("Cmd + ] / Cmd + [", "Adjust difficulty Harder / Easier"),
-        (
-            "Cmd + Shift + T",
-            "Just Tell Me (when unlocked outside Diagnostic)",
-        ),
-        ("Cmd + Shift + P", "Pause / Resume session"),
-        ("Cmd + /", "Toggle this shortcut reference"),
-        ("Cmd + L", "Back to the Study Desk"),
-        ("Enter / Cmd + Enter", "Study Desk: open the focused row"),
-    ];
+/// Keyboard shortcut cheat-sheet overlay toggled by `Cmd+/`. Its primary-action section is
+/// generated from `shortcuts::PRIMARY_ACTIONS`, so the chords cannot drift from the router.
+pub fn shortcut_help_overlay(state: &UiAppState, k: &Kit) -> El {
+    fn section(label: &str, k: &Kit) -> El {
+        text(label)
+            .font(theme::caption_style(k))
+            .color(theme::text_secondary())
+    }
+
+    fn chord_line(chord: &str, width: f32, description: &str, k: &Kit) -> El {
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(
+                text(chord)
+                    .w(width)
+                    .font(theme::mono_style(k))
+                    .color(theme::accent_color()),
+            )
+            .child(
+                text(description)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .font(theme::caption_style(k))
+                    .color(theme::text_secondary()),
+            )
+    }
+
+    fn action_block(row: &shortcuts::CheatSheetRow, k: &Kit) -> El {
+        let mut block = col()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .child(
+                text(row.label)
+                    .font(theme::caption_style(k))
+                    .color(theme::text_secondary()),
+            )
+            .child(chord_line(row.primary.0, 108.0, row.primary.1, k));
+        if let Some((chord, description)) = row.secondary {
+            block = block.child(chord_line(chord, 156.0, description, k));
+        }
+        block
+    }
 
     let mut list = col().w_full().gap(8.0);
-    for (chord, desc) in entries {
-        list = list.child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text(chord)
-                        .w(170.0)
-                        .font(theme::mono_style(k))
-                        .color(theme::accent_color()),
-                )
-                .child(
-                    text(desc)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .font(theme::body_style(k))
-                        .color(theme::text_secondary()),
-                ),
-        );
+
+    if let Some(row) = shortcuts::primary_action_row(state) {
+        let mut here = col()
+            .key("shortcut-help-here")
+            .w_full()
+            .gap(2.0)
+            .child(
+                text("HERE")
+                    .font(theme::caption_style(k))
+                    .color(theme::accent_color()),
+            )
+            .child(
+                text(format!("{} · {}", row.label, row.primary_description))
+                    .w_full()
+                    .wrap()
+                    .font(theme::body_style(k))
+                    .color(theme::text_primary()),
+            );
+        if let Some((_, description)) = row.secondary {
+            here = here.child(
+                text(description)
+                    .w_full()
+                    .wrap()
+                    .font(theme::body_style(k))
+                    .color(theme::text_secondary()),
+            );
+        }
+        list = list.child(here);
+    }
+
+    list = list.child(section("PRIMARY ACTIONS", k));
+    let rows: Vec<_> = shortcuts::cheat_sheet_rows().collect();
+    let mut grid = col().key("shortcut-help-primary").w_full().gap(8.0);
+    for (index, pair) in rows.chunks(2).enumerate() {
+        let mut grid_row = row()
+            .key(format!("shortcut-help-row-{index}"))
+            .w_full()
+            .gap(18.0)
+            .items_start();
+        grid_row = grid_row.child(action_block(&pair[0], k));
+        if let Some(second) = pair.get(1) {
+            grid_row = grid_row.child(action_block(second, k));
+        } else {
+            grid_row = grid_row.child(col().grow(1.0));
+        }
+        grid = grid.child(grid_row);
+    }
+    list = list.child(grid);
+
+    list = list.child(section("OTHER SHORTCUTS", k));
+    for (chord, description) in shortcuts::OTHER_SHORTCUTS {
+        list = list.child(chord_line(chord, 170.0, description, k));
     }
 
     col()
@@ -122,9 +179,9 @@ pub fn shortcut_help_overlay(k: &Kit) -> El {
         .child(
             col()
                 .key("shortcut-help-card")
-                .w(540.0)
-                .padding(24.0)
-                .gap(16.0)
+                .w(780.0)
+                .padding(20.0)
+                .gap(12.0)
                 .radius(theme::layout::CARD_RADIUS)
                 .fill(theme::panel_bg())
                 .border(1.0, theme::border_subtle())
@@ -133,7 +190,14 @@ pub fn shortcut_help_overlay(k: &Kit) -> El {
                         .font(theme::title_style(k))
                         .color(theme::text_primary()),
                 )
-                .child(list)
+                .child(
+                    col()
+                        .key("shortcut-help-list")
+                        .w_full()
+                        .max_h(620.0)
+                        .scroll(rune::ScrollSpec::default())
+                        .child(list),
+                )
                 .child(
                     row().w_full().child(rune::spacer()).child(
                         Button::new("Close")

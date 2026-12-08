@@ -15,7 +15,7 @@
 - `lib.rs` — Exports all modules and unit tests covering `CodeSpan` line-coalescing, `view_seq` draft rules, correlation, typed errors, reconnect refusal, empty-draft validation, debrief dispatch splits, `FlawSpotter` M2 line-prefix stripping, and shortcut routing/guards.
 - `theme.rs` — Dark-first study desk palette (`Kit::neutral(true)`), mastery `0..=5` OKLCH color ladder, FSRS retrievability freshness color bands, typography helpers, and layout constants.
 - `app.rs` — `UiAppState`, `LauncherState`/`LauncherRow`, `SurfaceDraft` (backed by `rune::TextEdit` for all text fields), `coalesce_line_spans`, `apply_transport_event`, `dispatch_command`, `submit_active_surface`, `run_sandbox_tests`, `AppSpec::setup` (installs `rune::Waker`), `AppSpec::poll` (drains transport events + ticks optional countdown timer), and 12 named `AppSpec::scenes`.
-- `shortcuts.rs` — Pure `route_key_event` + `handle_key_event` covering `Cmd+Enter`, `Cmd+Shift+Enter`, `Cmd+M`, `Cmd+]`, `Cmd+[`, `Cmd+Shift+T`, `Cmd+Shift+P`, and `Cmd+/`, enforcing `paused`, `PlacementReview`, and `hint_locked` guards.
+- `shortcuts.rs` — One `PRIMARY_ACTIONS` table drives `Cmd+Enter` / `Cmd+Shift+Enter` routing, the status-bar hint, and the cheat sheet. Other chords (`Cmd+M`, `Cmd+]`/`Cmd+[`, `Cmd+Shift+T`, `Cmd+Shift+P`, `Cmd+L`, `Cmd+/`) stay beside it. Guards cover pause, placement review, hint lock, and phases that do not take study shortcuts.
 - `transport/`:
   - `mod.rs` — `WorkspaceTransport` trait (dispatch, list, start/resume/review, attach, detach), `TransportEvent` (views, status, typed list/bound/detached results), `ConnectionStatus` (including reconnect attempts), `ResponseError`, `TransportError`.
   - `fixture.rs` — Deterministic in-process fixture driver covering all 7 `SemanticSurface` variants, Placement Review, Paused state, and live command transitions.
@@ -138,6 +138,27 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - Keyboard: Up/Down or Tab/Shift+Tab moves the launcher focus; Enter or Cmd+Enter activates the focused row; the first row is focused on open.
 - Fixture/headless scenes: `launcher`, `launcher_empty`, `launcher_connecting`, and `launcher_nothing_due`. `--fixture launcher*` seeds the same data without a daemon; `launcher_connecting` also selects the calm connecting status.
 - The stub daemon now answers every list and lifecycle method from the golden fixtures, so the launcher and reconnect paths run end to end in the UI suite.
+
+## Primary actions, intent guard, and cheat sheet (commit 3)
+- `shortcuts::PRIMARY_ACTIONS` is the single table for `Cmd+Enter` / `Cmd+Shift+Enter`:
+
+  | Context | `Cmd+Enter` | `Cmd+Shift+Enter` |
+  | :--- | :--- | :--- |
+  | Intent guard | `ConfirmIntent { mastery_track: true }` | `ConfirmIntent { mastery_track: false }` |
+  | Answer surfaces (PromptAndReason, FlawSpotter, TeachBack, ExcerptInterrogation) | Submit | — |
+  | Sandbox exercise | Submit Final | Run Tests (`submit_final: false`) |
+  | Placement review | `ConfirmPlacement` (override only when a different subskill is selected) | — |
+  | Skill map | `ReturnToStudy` | — |
+  | Block debrief | `StartNextBlock` | `EndBlock` |
+  | Track debrief | `ReturnToStudy` | — |
+  | Completed review | Return to the study desk (`detach_session`) | — |
+  | Study desk | Open the focused row | — |
+
+- `ActionContext` is derived only from `header.phase`, the projected surface, and the debrief mode. `primary_action_row` finds the table row; the key router, the status-bar hint, and the cheat sheet all read the same table.
+- `header.phase == IntentGuard` renders `surfaces/intent_guard.rs` instead of the generic answer form. Two action cards dispatch `ConfirmIntent { mastery_track: true/false }`; `submit_active_surface` now routes through the table, so the old `SubmitAnswer` path is gone.
+- Phases that are not a study block (IntentGuard, CurriculumMapping, Diagnostic, FinalAssessment, Review, Completed) no longer offer `Cmd+M` or difficulty chords. The status-bar hint drops the chords that are unavailable.
+- The `Cmd+/` cheat sheet has a `HERE` line for the current context plus a two-column `PRIMARY ACTIONS` grid generated from the table, then the other chords. Scene `shortcut_help` renders it.
+- Scenes: `intent_guard` and `shortcut_help`.
 
 ## Milestone 2 Compatibility
 - Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.

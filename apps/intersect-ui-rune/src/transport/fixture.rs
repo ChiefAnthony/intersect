@@ -142,6 +142,44 @@ impl FixtureTransport {
         fixture_for_scene("prompt_reason")
     }
 
+    fn mapping_view() -> ActiveWorkspaceView {
+        let mut view = fixture_for_scene("intent_guard");
+        view.header.phase = TrackPhase::CurriculumMapping;
+        if let SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown,
+            hint_locked,
+            ..
+        } = &mut view.surface
+        {
+            *prompt_markdown =
+                "Mapping prerequisite curriculum for \"Raft Consensus\"...".to_owned();
+            *hint_locked = true;
+        }
+        view
+    }
+
+    fn quick_answer_view() -> ActiveWorkspaceView {
+        let mut view = fixture_for_scene("debrief");
+        view.header.phase = TrackPhase::Completed;
+        view.header.stage = SessionStage::Debrief;
+        view.header.visible_focus = None;
+        if let SemanticSurface::SessionDebriefSurface {
+            debrief,
+            track_completed,
+        } = &mut view.surface
+        {
+            *track_completed = true;
+            *debrief = DebriefSummary {
+                frontier_gains: Vec::new(),
+                implicit_fire_refreshes: Vec::new(),
+                newly_recorded_misconceptions: Vec::new(),
+                summary_markdown:
+                    "Exited before mastery track initialization (quick answer selected).".to_owned(),
+            };
+        }
+        view
+    }
+
     fn review_view() -> ActiveWorkspaceView {
         let mut next = fixture_for_scene("prompt_reason");
         next.header.phase = TrackPhase::Review;
@@ -418,7 +456,17 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
             inner.current = next.clone();
             inner.emit(next, false)
         }
-        Command::StartTrack { .. } | Command::ConfirmIntent { .. } => {
+        Command::ConfirmIntent { mastery_track } => {
+            let mut next = if mastery_track {
+                FixtureTransport::mapping_view()
+            } else {
+                FixtureTransport::quick_answer_view()
+            };
+            next.header.difficulty = inner.current.header.difficulty;
+            inner.current = next.clone();
+            inner.emit(next, false)
+        }
+        Command::StartTrack { .. } => {
             let next = fixture_for_scene("prompt_reason");
             inner.current = next.clone();
             inner.emit(next, false)
@@ -590,6 +638,21 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
             view.header.paused = true;
             view
         }
+        "intent_guard" => ActiveWorkspaceView {
+            header: base_header(
+                TrackPhase::IntentGuard,
+                SessionStage::ColdRecall,
+                None,
+                TurnMode::Normal,
+            ),
+            surface: SemanticSurface::PromptAndReasonSurface {
+                prompt_markdown: "Do you want a quick direct answer about \"Raft Consensus\", or a full mastery track?".to_owned(),
+                scaffold_card: None,
+                explanation_card: None,
+                timer_seconds: None,
+                hint_locked: true,
+            },
+        },
         _ => ActiveWorkspaceView {
             header: base_header(
                 TrackPhase::DeepStudySession,

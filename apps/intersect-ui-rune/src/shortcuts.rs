@@ -1,12 +1,193 @@
-use intersect_domain::{Command, DifficultyDirection, SemanticSurface};
+use intersect_domain::{DifficultyDirection, SemanticSurface, TrackPhase};
 use rune::{Key, KeyEvent, Tx};
 
-use crate::app::UiAppState;
+use crate::app::{DebriefMode, UiAppState, debrief_mode};
+
+/// One study-desk context in the `Cmd+Enter` / `Cmd+Shift+Enter` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionContext {
+    Launcher,
+    IntentGuard,
+    Answering,
+    SandboxExercise,
+    PlacementReview,
+    SkillMap,
+    BlockDebrief,
+    TrackDebrief,
+    CompletedReview,
+}
+
+/// The action a table row runs. `SubmitAnswer` and `SubmitFinal` both go through the
+/// surface's syntactic validation; only the sandbox flag differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryCommand {
+    ActivateLauncherRow,
+    ConfirmIntent { mastery_track: bool },
+    SubmitAnswer,
+    SubmitFinal,
+    RunTests,
+    ConfirmPlacement,
+    ReturnToStudy,
+    StartNextBlock,
+    EndBlock,
+    ReturnToLauncher,
+}
+
+impl PrimaryCommand {
+    /// A short verb for the status bar.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::ActivateLauncherRow => "Open",
+            Self::ConfirmIntent {
+                mastery_track: true,
+            } => "Full track",
+            Self::ConfirmIntent {
+                mastery_track: false,
+            } => "Quick answer",
+            Self::SubmitAnswer => "Submit",
+            Self::SubmitFinal => "Submit Final",
+            Self::RunTests => "Run Tests",
+            Self::ConfirmPlacement => "Confirm",
+            Self::ReturnToStudy => "Return",
+            Self::StartNextBlock => "Next Block",
+            Self::EndBlock => "End Block",
+            Self::ReturnToLauncher => "Study Desk",
+        }
+    }
+}
+
+/// A row of the primary-action table. The cheat sheet and the key router both read this
+/// one table, so the documented chords cannot drift from the dispatched commands.
+#[derive(Debug)]
+pub struct PrimaryActionRow {
+    pub context: ActionContext,
+    pub label: &'static str,
+    pub primary: PrimaryCommand,
+    pub primary_description: &'static str,
+    pub secondary: Option<(PrimaryCommand, &'static str)>,
+}
+
+pub const PRIMARY_ACTIONS: &[PrimaryActionRow] = &[
+    PrimaryActionRow {
+        context: ActionContext::IntentGuard,
+        label: "Intent guard",
+        primary: PrimaryCommand::ConfirmIntent {
+            mastery_track: true,
+        },
+        primary_description: "Confirm the full mastery track",
+        secondary: Some((
+            PrimaryCommand::ConfirmIntent {
+                mastery_track: false,
+            },
+            "Answer quickly without a track",
+        )),
+    },
+    PrimaryActionRow {
+        context: ActionContext::Answering,
+        label: "Answer surfaces",
+        primary: PrimaryCommand::SubmitAnswer,
+        primary_description: "Submit your answer",
+        secondary: None,
+    },
+    PrimaryActionRow {
+        context: ActionContext::SandboxExercise,
+        label: "Sandbox exercise",
+        primary: PrimaryCommand::SubmitFinal,
+        primary_description: "Submit the final solution",
+        secondary: Some((PrimaryCommand::RunTests, "Run the tests without submitting")),
+    },
+    PrimaryActionRow {
+        context: ActionContext::PlacementReview,
+        label: "Placement review",
+        primary: PrimaryCommand::ConfirmPlacement,
+        primary_description: "Confirm the placement focus",
+        secondary: None,
+    },
+    PrimaryActionRow {
+        context: ActionContext::SkillMap,
+        label: "Skill map",
+        primary: PrimaryCommand::ReturnToStudy,
+        primary_description: "Return to study",
+        secondary: None,
+    },
+    PrimaryActionRow {
+        context: ActionContext::BlockDebrief,
+        label: "Block debrief",
+        primary: PrimaryCommand::StartNextBlock,
+        primary_description: "Start the next block",
+        secondary: Some((PrimaryCommand::EndBlock, "End the block")),
+    },
+    PrimaryActionRow {
+        context: ActionContext::TrackDebrief,
+        label: "Track debrief",
+        primary: PrimaryCommand::ReturnToStudy,
+        primary_description: "Continue in this track",
+        secondary: None,
+    },
+    PrimaryActionRow {
+        context: ActionContext::CompletedReview,
+        label: "Completed review",
+        primary: PrimaryCommand::ReturnToLauncher,
+        primary_description: "Return to the study desk",
+        secondary: None,
+    },
+    PrimaryActionRow {
+        context: ActionContext::Launcher,
+        label: "Study desk",
+        primary: PrimaryCommand::ActivateLauncherRow,
+        primary_description: "Open the focused row",
+        secondary: None,
+    },
+];
+
+/// The active context, or `None` when no surface is bound.
+pub fn action_context(state: &UiAppState) -> Option<ActionContext> {
+    if state.shows_launcher() {
+        return Some(ActionContext::Launcher);
+    }
+    let view = state.active_view.as_ref()?;
+    if view.header.phase == TrackPhase::IntentGuard {
+        return Some(ActionContext::IntentGuard);
+    }
+    match &view.surface {
+        SemanticSurface::SkillMapSurface {
+            placement_review, ..
+        } => {
+            if *placement_review || view.header.phase == TrackPhase::PlacementReview {
+                Some(ActionContext::PlacementReview)
+            } else {
+                Some(ActionContext::SkillMap)
+            }
+        }
+        SemanticSurface::SessionDebriefSurface {
+            track_completed, ..
+        } => Some(
+            match debrief_mode(view.header.phase, view.header.stage, *track_completed) {
+                DebriefMode::BlockDebrief => ActionContext::BlockDebrief,
+                DebriefMode::TrackCompleted => ActionContext::TrackDebrief,
+                DebriefMode::ReviewCompleted => ActionContext::CompletedReview,
+            },
+        ),
+        SemanticSurface::SandboxExerciseSurface { .. } => Some(ActionContext::SandboxExercise),
+        SemanticSurface::PromptAndReasonSurface { .. }
+        | SemanticSurface::FlawSpotterSurface { .. }
+        | SemanticSurface::TeachBackSurface { .. }
+        | SemanticSurface::ExcerptInterrogationSurface { .. } => Some(ActionContext::Answering),
+    }
+}
+
+/// The table row for the current context.
+pub fn primary_action_row(state: &UiAppState) -> Option<&'static PrimaryActionRow> {
+    let context = action_context(state)?;
+    PRIMARY_ACTIONS.iter().find(|row| row.context == context)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
-    Submit,
-    RunSandboxTests,
+    /// Run the table row's `Cmd+Enter` action.
+    Primary,
+    /// Run the table row's `Cmd+Shift+Enter` action.
+    Secondary,
     ToggleProgress,
     DifficultyHarder,
     DifficultyEasier,
@@ -15,7 +196,6 @@ pub enum ShortcutAction {
     ToggleShortcutHelp,
     LauncherNext,
     LauncherPrev,
-    LauncherActivate,
     ReturnToLauncher,
 }
 
@@ -33,12 +213,13 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
             return Some(ShortcutAction::LauncherPrev);
         }
         if ev.key == Key::Enter {
-            return Some(ShortcutAction::LauncherActivate);
+            // The launcher's table row has no secondary action.
+            return (!ev.mods.shift).then_some(ShortcutAction::Primary);
         }
         return None;
     }
 
-    let view = state.active_view.as_ref()?;
+    let _view = state.active_view.as_ref()?;
 
     if ev.is_command('l') && !ev.mods.shift {
         return Some(ShortcutAction::ReturnToLauncher);
@@ -56,11 +237,11 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
         if state.awaiting_response() {
             return None;
         }
+        let row = primary_action_row(state)?;
         if ev.mods.shift {
-            return matches!(view.surface, SemanticSurface::SandboxExerciseSurface { .. })
-                .then_some(ShortcutAction::RunSandboxTests);
+            return row.secondary.is_some().then_some(ShortcutAction::Secondary);
         }
-        return Some(ShortcutAction::Submit);
+        return Some(ShortcutAction::Primary);
     }
 
     if ev.is_command('m') && !ev.mods.shift {
@@ -101,31 +282,35 @@ pub fn handle_key_event(state: &mut UiAppState, ev: &KeyEvent, _tx: &mut Tx) -> 
     };
 
     match action {
-        ShortcutAction::Submit => state.submit_active_surface(),
-        ShortcutAction::RunSandboxTests => state.run_sandbox_tests(),
+        ShortcutAction::Primary => state.run_primary_action(),
+        ShortcutAction::Secondary => state.run_secondary_action(),
         ShortcutAction::ToggleProgress => {
             let on_skill_map = state
                 .active_view
                 .as_ref()
                 .is_some_and(|v| matches!(v.surface, SemanticSurface::SkillMapSurface { .. }));
             if on_skill_map {
-                state.dispatch_command(Command::ReturnToStudy);
+                state.dispatch_command(intersect_domain::Command::ReturnToStudy);
             } else {
-                state.dispatch_command(Command::ShowProgress);
+                state.dispatch_command(intersect_domain::Command::ShowProgress);
             }
         }
-        ShortcutAction::DifficultyHarder => state.dispatch_command(Command::SetDifficulty {
-            direction: DifficultyDirection::Harder,
-        }),
-        ShortcutAction::DifficultyEasier => state.dispatch_command(Command::SetDifficulty {
-            direction: DifficultyDirection::Easier,
-        }),
-        ShortcutAction::JustTellMe => state.dispatch_command(Command::JustTellMe),
+        ShortcutAction::DifficultyHarder => {
+            state.dispatch_command(intersect_domain::Command::SetDifficulty {
+                direction: DifficultyDirection::Harder,
+            })
+        }
+        ShortcutAction::DifficultyEasier => {
+            state.dispatch_command(intersect_domain::Command::SetDifficulty {
+                direction: DifficultyDirection::Easier,
+            })
+        }
+        ShortcutAction::JustTellMe => state.dispatch_command(intersect_domain::Command::JustTellMe),
         ShortcutAction::TogglePause => {
             if state.is_paused() {
-                state.dispatch_command(Command::ResumeSession);
+                state.dispatch_command(intersect_domain::Command::ResumeSession);
             } else {
-                state.dispatch_command(Command::PauseSession);
+                state.dispatch_command(intersect_domain::Command::PauseSession);
             }
         }
         ShortcutAction::ToggleShortcutHelp => {
@@ -133,9 +318,35 @@ pub fn handle_key_event(state: &mut UiAppState, ev: &KeyEvent, _tx: &mut Tx) -> 
         }
         ShortcutAction::LauncherNext => state.launcher_focus_next(),
         ShortcutAction::LauncherPrev => state.launcher_focus_prev(),
-        ShortcutAction::LauncherActivate => state.activate_launcher_row(),
         ShortcutAction::ReturnToLauncher => state.return_to_launcher(),
     }
 
     true
+}
+
+/// Quick-access chord hints for the non-table shortcuts shown above the primary-action table.
+pub const OTHER_SHORTCUTS: &[(&str, &str)] = &[
+    ("Cmd + M", "Toggle Skill Map / Return to Study"),
+    ("Cmd + ] / Cmd + [", "Adjust difficulty Harder / Easier"),
+    ("Cmd + Shift + T", "Just Tell Me (when unlocked)"),
+    ("Cmd + Shift + P", "Pause / Resume session"),
+    ("Cmd + /", "Toggle this shortcut reference"),
+    ("Cmd + L", "Back to the Study Desk"),
+];
+
+/// One line of the cheat sheet's primary-action section, generated from the table.
+pub struct CheatSheetRow {
+    pub label: &'static str,
+    pub primary: (&'static str, &'static str),
+    pub secondary: Option<(&'static str, &'static str)>,
+}
+
+pub fn cheat_sheet_rows() -> impl Iterator<Item = CheatSheetRow> {
+    PRIMARY_ACTIONS.iter().map(|row| CheatSheetRow {
+        label: row.label,
+        primary: ("Cmd + Enter", row.primary_description),
+        secondary: row
+            .secondary
+            .map(|(_, description)| ("Cmd + Shift + Enter", description)),
+    })
 }

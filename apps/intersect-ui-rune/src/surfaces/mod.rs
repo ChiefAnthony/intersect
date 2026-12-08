@@ -1,13 +1,14 @@
 pub mod debrief;
 pub mod excerpt_interrogation;
 pub mod flaw_spotter;
+pub mod intent_guard;
 pub mod launcher;
 pub mod prompt_reason;
 pub mod sandbox_exercise;
 pub mod skill_map;
 pub mod teach_back;
 
-use intersect_domain::SemanticSurface;
+use intersect_domain::{SemanticSurface, TrackPhase};
 use rune::{Cx, El};
 use rune_kit::Kit;
 
@@ -18,6 +19,14 @@ pub fn view_surface(s: &UiAppState, k: &Kit, cx: &mut Cx<UiAppState>) -> El {
     let Some(view) = &s.active_view else {
         return launcher::view_launcher(s, k, cx);
     };
+
+    if view.header.phase == TrackPhase::IntentGuard
+        && let SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown, ..
+        } = &view.surface
+    {
+        return intent_guard::view_intent_guard(s, k, cx, prompt_markdown);
+    }
 
     match &view.surface {
         SemanticSurface::PromptAndReasonSurface {
