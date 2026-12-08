@@ -8,12 +8,12 @@ use intersect_agents::{LlmProvider, MockLlmProvider, ProviderRegistry};
 use intersect_cli::capture::{create_capture, parse_source};
 use intersect_cli::input::{DebriefChoice, parse_debrief_choice, parse_spans};
 use intersect_cli::render::render_view;
-use intersect_cli::{ReviewRuntime, RuntimeError, SessionRuntime};
+use intersect_daemon::{Driver, ReviewRuntime, SessionRuntime, spawn_vault_watcher};
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureId, CaptureItem, Command, ConfidencePct, DifficultyDirection,
-    MasteryLevel, SemanticSurface, SessionId, SubskillId, TopicId, TrackPhase, UserSubmission,
+    ActiveWorkspaceView, CaptureId, Command, ConfidencePct, DifficultyDirection, MasteryLevel,
+    SemanticSurface, SessionId, SubskillId, TopicId, TrackPhase, UserSubmission,
 };
-use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher, WatcherHandle};
+use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher};
 use serde_json::json;
 
 type BoxError = Box<dyn std::error::Error>;
@@ -116,66 +116,6 @@ fn build_provider(
         &cfg,
         provider_override,
     )?)
-}
-
-/// What the input loops need from a running session, study or review.
-trait Driver {
-    fn session_id(&self) -> &SessionId;
-    fn view(&self) -> &ActiveWorkspaceView;
-    fn finished(&self) -> bool;
-    fn pending_captures(&self) -> Vec<CaptureItem>;
-    async fn dispatch(&mut self, cmd: Command) -> Result<(), RuntimeError>;
-    async fn retry(&mut self) -> Result<(), RuntimeError>;
-    /// A step is still owed by the tutor, so `retry` has something to do.
-    fn tutor_owed(&self) -> bool;
-}
-
-impl Driver for SessionRuntime {
-    fn session_id(&self) -> &SessionId {
-        SessionRuntime::session_id(self)
-    }
-    fn view(&self) -> &ActiveWorkspaceView {
-        self.active_view()
-    }
-    fn finished(&self) -> bool {
-        self.state().phase == TrackPhase::Completed
-    }
-    fn pending_captures(&self) -> Vec<CaptureItem> {
-        SessionRuntime::pending_captures(self).unwrap_or_default()
-    }
-    async fn dispatch(&mut self, cmd: Command) -> Result<(), RuntimeError> {
-        SessionRuntime::dispatch(self, cmd).await.map(|_| ())
-    }
-    async fn retry(&mut self) -> Result<(), RuntimeError> {
-        self.retry_pending().await
-    }
-    fn tutor_owed(&self) -> bool {
-        self.state().awaiting_tutor_turn || self.state().pending_submission.is_some()
-    }
-}
-
-impl Driver for ReviewRuntime {
-    fn session_id(&self) -> &SessionId {
-        ReviewRuntime::session_id(self)
-    }
-    fn view(&self) -> &ActiveWorkspaceView {
-        self.active_view()
-    }
-    fn finished(&self) -> bool {
-        self.is_complete()
-    }
-    fn pending_captures(&self) -> Vec<CaptureItem> {
-        ReviewRuntime::pending_captures(self).unwrap_or_default()
-    }
-    async fn dispatch(&mut self, cmd: Command) -> Result<(), RuntimeError> {
-        ReviewRuntime::dispatch(self, cmd).await.map(|_| ())
-    }
-    async fn retry(&mut self) -> Result<(), RuntimeError> {
-        self.retry_pending().await
-    }
-    fn tutor_owed(&self) -> bool {
-        self.state().awaiting_tutor_turn || self.state().pending_submission.is_some()
-    }
 }
 
 fn is_debrief(view: &ActiveWorkspaceView) -> bool {
@@ -592,17 +532,6 @@ async fn run_review_interactive(rt: &mut ReviewRuntime) -> Result<(), BoxError> 
     Ok(())
 }
 
-/// Keeps the SQLite index in step with Obsidian edits while an interactive session is open.
-fn spawn_background_watcher(vault_path: &Path) -> Option<WatcherHandle> {
-    match VaultWatcher::spawn(vault_path.to_path_buf()) {
-        Ok(handle) => Some(handle),
-        Err(err) => {
-            eprintln!("intersect: vault watcher not started: {err}");
-            None
-        }
-    }
-}
-
 /// Runs the input loop for a study session, then drains the belief queue and releases the lock.
 async fn drive_study(
     mut rt: SessionRuntime,
@@ -612,7 +541,7 @@ async fn drive_study(
     let result = if json {
         run_json_loop(&mut rt).await
     } else {
-        let _watcher = spawn_background_watcher(vault_path);
+        let _watcher = spawn_vault_watcher(vault_path);
         run_interactive_loop(&mut rt).await
     };
     rt.shutdown().await;
@@ -628,7 +557,7 @@ async fn drive_review(
     let result = if json {
         run_json_loop(&mut rt).await
     } else {
-        let _watcher = spawn_background_watcher(vault_path);
+        let _watcher = spawn_vault_watcher(vault_path);
         run_review_interactive(&mut rt).await
     };
     rt.shutdown().await;

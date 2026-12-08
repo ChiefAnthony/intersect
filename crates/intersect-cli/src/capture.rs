@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use intersect_domain::{CaptureItem, CaptureStatus, SourceRef};
 use intersect_memory::{SqliteIndex, VaultStore, new_capture_id};
 
-use crate::runtime::RuntimeError;
+use intersect_daemon::RuntimeError;
 
 /// Splits `path:line` into a [`SourceRef`]. A non-numeric suffix stays part of the path, so
 /// `C:\notes.md` and `notes.md` both parse as a path with no line.
@@ -25,6 +25,8 @@ pub fn parse_source(raw: &str) -> SourceRef {
 }
 
 /// Writes a pending capture to `captures/<id>.md` and the index, and returns it.
+// The error type is the shared runtime error; boxing it here would churn every caller.
+#[allow(clippy::result_large_err)]
 pub fn create_capture(
     vault: &VaultStore,
     index: &mut SqliteIndex,
