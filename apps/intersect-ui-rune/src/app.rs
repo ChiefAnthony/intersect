@@ -119,6 +119,11 @@ pub struct LauncherState {
     pub focus: usize,
     pub notice: Option<String>,
     pub binding: bool,
+    /// Set while a row activation is trying `attach_session`; a `NotFound` falls back to
+    /// `resume_session`, because the daemon only restores a closed session through resume.
+    attach_fallback: Option<SessionId>,
+    /// A paused row attaches to an open session, then resumes it so the row does what it says.
+    resume_after_bind: bool,
 }
 
 impl LauncherState {
@@ -385,6 +390,7 @@ impl UiAppState {
             target_level: self.launcher.target_level,
             ambiguous: self.launcher.ambiguous,
         };
+        self.clear_row_activation();
         let result = self.transport.start_track(params);
         self.begin_request(result);
     }
@@ -399,6 +405,7 @@ impl UiAppState {
             target_level: self.launcher.target_level,
             ambiguous: false,
         };
+        self.clear_row_activation();
         let result = self.transport.start_track(params);
         self.begin_request(result);
     }
@@ -407,10 +414,14 @@ impl UiAppState {
         if self.launcher.binding || !self.can_launch() {
             return;
         }
+        self.clear_row_activation();
         let result = self.transport.start_review(quick);
         self.begin_request(result);
     }
 
+    /// Attach to any open session; an attach that returns `NotFound` falls back to
+    /// `resume_session`, which is the only call that can reopen a session after the daemon
+    /// restarted. `resume_after_bind` makes a paused row deliver the resume it advertises.
     fn resume_launcher_session(&mut self, index: usize) {
         if self.launcher.binding || !self.can_launch() {
             return;
@@ -418,12 +429,15 @@ impl UiAppState {
         let Some(summary) = self.launcher.sessions.get(index).cloned() else {
             return;
         };
-        let result = if summary.attached_clients > 0 && !summary.paused {
-            self.transport.attach_session(summary.session_id)
-        } else {
-            self.transport.resume_session(Some(summary.session_id))
-        };
+        self.launcher.attach_fallback = Some(summary.session_id.clone());
+        self.launcher.resume_after_bind = summary.paused;
+        let result = self.transport.attach_session(summary.session_id);
         self.begin_request(result);
+    }
+
+    fn clear_row_activation(&mut self) {
+        self.launcher.attach_fallback = None;
+        self.launcher.resume_after_bind = false;
     }
 
     /// Unbind without pausing. The daemon keeps the session resumable from the list.
@@ -471,6 +485,7 @@ impl UiAppState {
             }
             Err(error) => {
                 self.launcher.binding = false;
+                self.clear_row_activation();
                 self.last_error = Some(error.to_string());
             }
         }
@@ -495,8 +510,16 @@ impl UiAppState {
         self.launcher.binding = false;
         self.launcher.notice = None;
         self.launcher.focus = 0;
+        self.clear_row_activation();
         self.session_busy = false;
         self.refresh_launcher();
+    }
+
+    /// The engine rejects pause in `Completed`; its controls are hidden there.
+    pub fn can_pause(&self) -> bool {
+        self.active_view
+            .as_ref()
+            .is_some_and(|view| view.header.phase != TrackPhase::Completed)
     }
 
     pub fn is_paused(&self) -> bool {
@@ -594,10 +617,24 @@ impl UiAppState {
                 self.launcher.binding = false;
                 self.launcher.notice = None;
                 self.launcher.topic_input = TextEdit::default();
+                let resume = std::mem::take(&mut self.launcher.resume_after_bind);
+                self.clear_row_activation();
+                if resume {
+                    self.dispatch_command(Command::ResumeSession);
+                }
             }
             TransportEvent::SessionDetached(_) => self.show_launcher(),
             TransportEvent::RequestFailed(error) => {
                 self.launcher.binding = false;
+                if let Some(session_id) = self.launcher.attach_fallback.take()
+                    && matches!(&error, ResponseError::Typed(RpcError::NotFound { .. }))
+                {
+                    self.launcher.resume_after_bind = false;
+                    let result = self.transport.resume_session(Some(session_id));
+                    self.begin_request(result);
+                    return;
+                }
+                self.clear_row_activation();
                 self.apply_response_error(error);
             }
             TransportEvent::ProtocolMismatch {

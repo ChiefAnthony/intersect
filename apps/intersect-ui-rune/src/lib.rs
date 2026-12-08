@@ -985,10 +985,66 @@ mod tests {
         state.launcher.focus = 1;
         state.activate_launcher_row();
         let paused = state.launcher.sessions[1].session_id.clone();
+        // Attach works on any session the daemon still holds, paused or not.
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::ResumeSession(Some(paused))]
+            vec![RecordedRequest::Attach(paused.clone())]
         );
+        // A paused row then resumes once the bind lands, so the row does what it says.
+        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
+            session_id: paused,
+            view_seq: 9,
+        }));
+        assert_eq!(
+            recorder.dispatched(),
+            vec![Command::ResumeSession],
+            "a paused row must resume after attaching"
+        );
+    }
+
+    #[test]
+    fn a_closed_session_falls_back_from_attach_to_resume() {
+        let (mut state, recorder) = launcher_state();
+        state.launcher.focus = 1;
+        let paused = state.launcher.sessions[1].session_id.clone();
+        state.activate_launcher_row();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::Attach(paused.clone())]
+        );
+
+        state.apply_transport_event(TransportEvent::RequestFailed(ResponseError::Typed(
+            RpcError::NotFound {
+                what: format!("session {paused}"),
+            },
+        )));
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::ResumeSession(Some(paused))],
+            "a restarted daemon only restores a closed session through resume"
+        );
+        assert!(state.launcher.binding);
+        assert!(state.shows_launcher());
+    }
+
+    #[test]
+    fn completed_sessions_hide_controls_the_engine_rejects() {
+        let (state, _) = state_with_view("quick_exit_debrief");
+        assert_eq!(
+            state
+                .active_view
+                .as_ref()
+                .expect("completed view")
+                .header
+                .phase,
+            TrackPhase::Completed
+        );
+        assert!(!state.can_adjust_difficulty());
+        assert!(!state.can_pause());
+
+        let (deep_study, _) = state_with_view("debrief");
+        assert!(deep_study.can_adjust_difficulty());
+        assert!(deep_study.can_pause());
     }
 
     #[test]
