@@ -158,25 +158,22 @@ impl FixtureTransport {
         view
     }
 
-    fn quick_answer_view() -> ActiveWorkspaceView {
-        let mut view = fixture_for_scene("debrief");
+    /// The reducer's `ConfirmIntent { mastery_track: false }` result: phase `Completed`,
+    /// stage left at the initial `FrontierClimb`, and a track-completed debrief that says the
+    /// track was never initialized. No answer is generated.
+    fn quick_exit_view() -> ActiveWorkspaceView {
+        let mut view = fixture_for_scene("intent_guard");
         view.header.phase = TrackPhase::Completed;
-        view.header.stage = SessionStage::Debrief;
-        view.header.visible_focus = None;
-        if let SemanticSurface::SessionDebriefSurface {
-            debrief,
-            track_completed,
-        } = &mut view.surface
-        {
-            *track_completed = true;
-            *debrief = DebriefSummary {
+        view.surface = SemanticSurface::SessionDebriefSurface {
+            debrief: DebriefSummary {
                 frontier_gains: Vec::new(),
                 implicit_fire_refreshes: Vec::new(),
                 newly_recorded_misconceptions: Vec::new(),
                 summary_markdown:
                     "Exited before mastery track initialization (quick answer selected).".to_owned(),
-            };
-        }
+            },
+            track_completed: true,
+        };
         view
     }
 
@@ -460,7 +457,7 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
             let mut next = if mastery_track {
                 FixtureTransport::mapping_view()
             } else {
-                FixtureTransport::quick_answer_view()
+                FixtureTransport::quick_exit_view()
             };
             next.header.difficulty = inner.current.header.difficulty;
             inner.current = next.clone();
@@ -698,6 +695,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 hint_locked: true,
             },
         },
+        "quick_exit_debrief" => FixtureTransport::quick_exit_view(),
         "stale_view_note" => fixture_for_scene("teach_back"),
         "reconnecting" => fixture_for_scene("prompt_reason"),
         _ => ActiveWorkspaceView {

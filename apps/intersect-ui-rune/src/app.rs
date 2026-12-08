@@ -1212,6 +1212,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             }),
             ("mapping_busy", |s| s.scene_mapping_busy()),
             ("evaluating", |s| s.scene_evaluating()),
+            ("quick_exit_debrief", |s| s.set_scene("quick_exit_debrief")),
             ("stale_view_note", |s| s.scene_stale_view_note()),
             ("reconnecting", |s| s.scene_reconnecting()),
             ("launcher", |s| s.set_scene("launcher")),

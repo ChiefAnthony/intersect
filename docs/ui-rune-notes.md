@@ -79,11 +79,11 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 ```
 
 ## Verification Results
-- `cargo test`: **47 unit passed; 4 stub-daemon integration passed; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello tests, the `UiAppState` correlation/busy/error/draft tests, the primary-action-table row tests, the transition/draft tests, the skill-map scale test, and the live kill/restart reconnect tests.
+- `cargo test`: **49 unit passed; 4 stub-daemon integration passed; 0 failed**, including the launcher action/binding/detach tests, the transport fixture/hello tests, the `UiAppState` correlation/busy/error/draft tests, the primary-action-table row tests, the transition/draft tests, the skill-map scale test, and the live kill/restart reconnect tests.
 - `cargo clippy --all-targets -- -D warnings`: **0 errors, 0 warnings**.
 - `scripts/check-all.sh` runs fmt, clippy, and tests for the root workspace and then for `apps/intersect-ui-rune`.
-- `--list-scenes`: confirmed all 20 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `skill_map_large`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`, `intent_guard`, `shortcut_help`, `mapping_busy`, `evaluating`, `stale_view_note`, `reconnecting`, `launcher`, `launcher_empty`, `launcher_connecting`, `launcher_nothing_due`).
-- Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 20 scenes with no collapsed viewports. Every zero-height tree node is an anonymous group (flex spacer or text-input internals), the same pattern as the earlier scenes. The populated, empty, connecting, and nothing-due desks fit without scrolling.
+- `--list-scenes`: confirmed all 21 scenes (`prompt_reason`, `flaw_spotter`, `teach_back`, `skill_map`, `skill_map_large`, `placement_review`, `debrief`, `sandbox_exercise`, `excerpt_interrogation`, `paused`, `intent_guard`, `shortcut_help`, `mapping_busy`, `evaluating`, `quick_exit_debrief`, `stale_view_note`, `reconnecting`, `launcher`, `launcher_empty`, `launcher_connecting`, `launcher_nothing_due`).
+- Headless `--snap` + `--tree` at `1280x800` dark theme (`--settle`) passed for all 21 scenes with no collapsed viewports. Every zero-height tree node is an anonymous group (flex spacer or text-input internals), the same pattern as the earlier scenes. The populated, empty, connecting, and nothing-due desks fit without scrolling.
 - Fixture headers mirror the reducer: the Raft scenes (`intent_guard`, `mapping_busy`, `skill_map_large`, `evaluating`) carry topic `raft-consensus`; the Rust scenes carry `rust-ownership`. `IntentGuard`, `CurriculumMapping`, `PlacementReview`, and `FinalAssessment` keep `FrontierClimb` because the reducer keeps the initial stage there; only the completed-track debrief uses `Debrief`.
 
 ## M3 protocol alignment (commit 1a)
@@ -145,13 +145,13 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 
   | Context | `Cmd+Enter` | `Cmd+Shift+Enter` |
   | :--- | :--- | :--- |
-  | Intent guard | `ConfirmIntent { mastery_track: true }` | `ConfirmIntent { mastery_track: false }` |
+  | Intent guard | `ConfirmIntent { mastery_track: true }` (full track) | `ConfirmIntent { mastery_track: false }` (skip the track) |
   | Answer surfaces (PromptAndReason, FlawSpotter, TeachBack, ExcerptInterrogation) | Submit | — |
   | Sandbox exercise | Submit Final | Run Tests (`submit_final: false`) |
   | Placement review | `ConfirmPlacement` (override only when a different subskill is selected) | — |
   | Skill map | `ReturnToStudy` | — |
   | Block debrief | `StartNextBlock` | `EndBlock` |
-  | Track debrief | `ReturnToStudy` | — |
+  | Completed track (quick exit or finished track) | Return to the study desk (`detach_session`) | — |
   | Completed review | Return to the study desk (`detach_session`) | — |
   | Study desk | Open the focused row | — |
 
@@ -160,6 +160,9 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - Phases that are not a study block (IntentGuard, CurriculumMapping, Diagnostic, FinalAssessment, Review, Completed) no longer offer `Cmd+M` or difficulty chords. The status-bar hint drops the chords that are unavailable.
 - The `Cmd+/` cheat sheet has a `HERE` line for the current context plus a two-column `PRIMARY ACTIONS` grid generated from the table, then the other chords. Scene `shortcut_help` renders it.
 - Scenes: `intent_guard` and `shortcut_help`.
+- `ConfirmIntent { mastery_track: false }` does not answer the question. `reducer/mod.rs:420-455` moves to `TrackPhase::Completed` with a track-completed `SessionDebriefSurface` whose summary is "Exited before mastery track initialization (quick answer selected)." The card now says "Skip the mastery track" and "End this session without building a curriculum." Selecting it still ends the session; scene `quick_exit_debrief` shows that debrief.
+- `ReturnToStudy` is accepted in `TrackPhase::Completed` (`reducer/mod.rs:856-867`) but restores `previous_study_view` or, when that is `None`, the current debrief. `state.rs:267` (the `TutorTurnCommitted` arm) clears `previous_study_view` on every turn, and `state.rs:434-438` (`TrackCompleted`) does not repopulate it, so at completion the command re-emits the same debrief. Both completed-track and completed-review `Cmd+Enter` therefore detach to the study desk instead. The debrief's button and shortcut both do this.
+- Open product question for the human: "skip the mastery track" currently produces no answer at all. If the quick path should answer the question, that is engine scope, not UI scope.
 
 ## Transition and connection states (commit 3)
 - `CurriculumMapping` renders `surfaces/transition.rs`: a calm "Mapping your curriculum…" card driven by `session_status { busy }`, with the daemon's own mapping line as quiet detail. It accepts no input; `primary_action_row` returns `None` for the phase, so `Cmd+Enter` dispatches nothing.
@@ -176,7 +179,7 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 
 ## Milestone 2 Compatibility
 - Covers the M2 `intersect-domain` additions: `TrackPhase::Review`, `Command::StartNextBlock`, `Command::EndBlock`, and `Command::StartReview`.
-- Deep-study block debriefs (`phase == DeepStudySession`, `stage == Debrief`, `track_completed: false`) dispatch `StartNextBlock` or `EndBlock`; completed tracks dispatch `ReturnToStudy`; completed standalone reviews return to the study desk on `Cmd+Enter` (a `detach_session`, no domain command).
+- Deep-study block debriefs (`phase == DeepStudySession`, `stage == Debrief`, `track_completed: false`) dispatch `StartNextBlock` or `EndBlock`; completed tracks and completed standalone reviews return to the study desk on `Cmd+Enter` (a `detach_session`, no domain command), because `ReturnToStudy` would only re-emit the debrief.
 - `flaw_spotter.rs` strips M2 `"{n}: "` / `"{n}:"` line prefixes before rendering alongside its line-number gutter, and the `flaw_spotter` fixture conforms to `validate_flaw_artifact`.
 - `JustTellMe` is gated to `DeepStudySession` + `FrontierClimb`, and Skill Map / difficulty controls are disabled in `TrackPhase::Review`.
 - The live `intersect-daemon` RPC hookup uses the frozen `intersect-protocol` types, and the client now discovers, spawns, and reconnects to the daemon.

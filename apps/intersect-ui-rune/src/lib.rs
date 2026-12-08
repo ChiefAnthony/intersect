@@ -436,10 +436,12 @@ mod tests {
         );
 
         let (mut terminal, terminal_transport) = debrief_state(TrackPhase::Completed, true);
+        let _ = terminal_transport.take_requests();
         terminal.submit_active_surface();
+        assert!(terminal_transport.dispatched().is_empty());
         assert_eq!(
-            terminal_transport.dispatched(),
-            vec![Command::ReturnToStudy]
+            terminal_transport.take_requests(),
+            vec![RecordedRequest::Detach]
         );
 
         let (mut review_done, review_transport) = debrief_state(TrackPhase::Completed, false);
@@ -1320,6 +1322,32 @@ mod tests {
     }
 
     #[test]
+    fn quick_exit_debrief_returns_to_the_study_desk_without_a_domain_command() {
+        let (mut state, recorder) = state_with_view("quick_exit_debrief");
+        let view = state.active_view.as_ref().expect("quick-exit scene");
+        assert_eq!(view.header.phase, TrackPhase::Completed);
+        assert_eq!(view.header.stage, SessionStage::FrontierClimb);
+        let SemanticSurface::SessionDebriefSurface {
+            debrief,
+            track_completed,
+        } = &view.surface
+        else {
+            panic!("expected the quick-exit debrief");
+        };
+        assert!(*track_completed);
+        assert!(
+            debrief
+                .summary_markdown
+                .contains("Exited before mastery track initialization")
+        );
+
+        let _ = recorder.take_requests();
+        state.submit_active_surface();
+        assert!(recorder.dispatched().is_empty());
+        assert_eq!(recorder.take_requests(), vec![RecordedRequest::Detach]);
+    }
+
+    #[test]
     fn fixture_headers_match_their_content_and_engine_stages() {
         let topic_of = |scene: &str| {
             fixture_for_scene(scene)
@@ -1333,6 +1361,7 @@ mod tests {
             "mapping_busy",
             "skill_map_large",
             "evaluating",
+            "quick_exit_debrief",
         ] {
             assert_eq!(
                 topic_of(scene).as_deref(),
@@ -1365,6 +1394,7 @@ mod tests {
             "mapping_busy",
             "placement_review",
             "evaluating",
+            "quick_exit_debrief",
         ] {
             assert_eq!(
                 fixture_for_scene(scene).header.stage,

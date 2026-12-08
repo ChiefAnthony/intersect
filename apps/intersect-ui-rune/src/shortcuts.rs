@@ -43,7 +43,7 @@ impl PrimaryCommand {
             } => "Full track",
             Self::ConfirmIntent {
                 mastery_track: false,
-            } => "Quick answer",
+            } => "Skip track",
             Self::SubmitAnswer => "Submit",
             Self::SubmitFinal => "Submit Final",
             Self::RunTests => "Run Tests",
@@ -79,7 +79,7 @@ pub const PRIMARY_ACTIONS: &[PrimaryActionRow] = &[
             PrimaryCommand::ConfirmIntent {
                 mastery_track: false,
             },
-            "Answer quickly without a track",
+            "Skip the mastery track",
         )),
     },
     PrimaryActionRow {
@@ -119,9 +119,9 @@ pub const PRIMARY_ACTIONS: &[PrimaryActionRow] = &[
     },
     PrimaryActionRow {
         context: ActionContext::TrackDebrief,
-        label: "Track debrief",
-        primary: PrimaryCommand::ReturnToStudy,
-        primary_description: "Continue in this track",
+        label: "Completed track",
+        primary: PrimaryCommand::ReturnToLauncher,
+        primary_description: "Return to the study desk",
         secondary: None,
     },
     PrimaryActionRow {

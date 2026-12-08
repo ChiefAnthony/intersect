@@ -124,8 +124,8 @@ pub fn view_intent_guard(
             .child(action_card(
                 k,
                 "intent-quick-answer",
-                "Quick answer",
-                "Answer this one question and stop. No mastery track is created.",
+                "Skip the mastery track",
+                "End this session without building a curriculum.",
                 false,
                 disabled,
                 |state: &mut UiAppState| state.confirm_intent(false),

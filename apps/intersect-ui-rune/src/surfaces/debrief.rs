@@ -197,17 +197,15 @@ pub fn view_debrief(
                     .gap(8.0)
                     .child(spacer())
                     .child(
-                        Button::new("Continue")
+                        Button::new("Back to Study Desk")
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Large)
                             .shortcut("cmd+enter")
                             .show_shortcut()
                             .disabled(disabled)
-                            .on_press(|st: &mut UiAppState| {
-                                st.dispatch_command(Command::ReturnToStudy)
-                            })
+                            .on_press(|st: &mut UiAppState| st.return_to_launcher())
                             .build(k)
-                            .key("btn-debrief-continue"),
+                            .key("btn-debrief-study-desk"),
                     ),
             );
         }
