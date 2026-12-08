@@ -53,20 +53,21 @@ Not yet proven, carried forward:
 
 ---
 
-## Milestone 3: Local daemon and semantic UI API
+## Milestone 3: Local daemon and semantic UI API (DONE)
 
-- [ ] New crate `crates/intersect-daemon` wiring `engine`, `memory`, and `agents`.
-- [ ] JSON-RPC 2.0 command transport plus persistent `StatePatch` / `UiSurfaceChanged` event stream over Unix Domain Socket (macOS/Linux), Named Pipe (Windows), and `--stdio`.
-- [ ] Authoritative `ActiveWorkspaceView` projection covering all 7 Semantic Surfaces.
-- [ ] Refactor `intersect-cli` into a thin daemon client (keeping `--embedded` for single-shot tests).
-- [ ] Add `intersect ui inspect` and `intersect ui dispatch payload.json`.
-- [ ] Verification: two concurrent CLI clients (or CLI + `--json` driver) stay synchronized on live state updates and drive every surface via identical RPC payloads.
+- [x] New crate `crates/intersect-protocol` (frozen wire types, JSON-RPC framing, typed errors, socket path) and `crates/intersect-daemon` wiring `engine`, `memory`, and `agents`.
+- [x] JSON-RPC 2.0 command transport with `ActiveWorkspaceView` snapshot notifications (`view_updated`, `header_only`, `view_seq`) and `session_status { busy }` over Unix Domain Socket (macOS/Linux) and `--stdio`, plus an in-memory duplex transport for `--embedded` and tests. Windows Named Pipes are deferred behind the `Transport` trait. The old `StatePatch` / `UiSurfaceChanged` split was replaced by full snapshots.
+- [x] One daemon per vault (vault-level `fs4` lock), one shared `BeliefWorker` and `VaultWatcher`, one actor per session, early-return lifecycle methods, `Busy`/`StaleView`, and reconnect hydration from an authoritative `ActiveWorkspaceView`.
+- [x] Refactor `intersect-cli` into a thin daemon client (auto-spawn over the socket; `--embedded` runs the same daemon core over duplex; the legacy direct runtime path is gone from the binary).
+- [x] Add `intersect daemon` (`--vault`, `--socket`/`INTERSECT_SOCKET`, `--stdio`, `--idle-timeout`, `--mock`/`--provider`/`--model`), `intersect ui inspect`, and `intersect ui dispatch payload.json`.
+- [x] Verification: real Unix-socket end-to-end tests with two concurrent clients prove synchronized views and `view_seq`, `ui dispatch` propagation, reconnect hydration without releasing the session lock, `header_only: true` for `PauseSession`/`ResumeSession`/surface-preserving `SetDifficulty`, exactly one accepted concurrent conflicting command (`Busy`/`StaleView`, never a double-applied turn), a second daemon failing fast, and an `--embedded` CLI opening a daemon-held session failing with `SessionHeld`. A wire no-leak test covers a passing surprise review and a FlawSpotter turn. Clients drive every surface the engine produces today via identical RPC payloads: `PromptAndReasonSurface`, `FlawSpotterSurface`, `SkillMapSurface`, `SessionDebriefSurface`, and the diagnostic/placement variants. `SandboxExerciseSurface` and `ExcerptInterrogationSurface` have no engine producer yet and are M5 and M6 items.
+- Live provider end-to-end was not re-run in M3. "Live FlawSpotter authoring is unexercised" remains open from M2.
 
 ---
 
 ## Milestone 4: Native Rune desktop client
 
-- [ ] New crate `crates/intersect-ui-rune` pinned to a specific `anomalyco/rune` (`dev` branch) `rev` with required workspace `[patch.crates-io]` entries.
+- [ ] `apps/intersect-ui-rune` pinned to a specific `anomalyco/rune` (`dev` branch) `rev` with required workspace `[patch.crates-io]` entries.
 - [ ] Pure `fn view(state, cx)` mirroring `ActiveWorkspaceView` with zero pedagogical logic.
 - [ ] Render `PromptAndReasonSurface` (separate scratchpad, final answer, 0 to 100% confidence slider), `FlawSpotterSurface`, `TeachBackSurface`, `SkillMapSurface` (DAG mastery 0 to 5, FSRS freshness, frontier badge, belief highlights, focus override), and `SessionDebriefSurface`.
 - [ ] Global keyboard shortcuts for submit, `show_progress`, `harder`/`easier`, `just_tell_me`, and sandbox run.

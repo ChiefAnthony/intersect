@@ -882,7 +882,17 @@ async fn run_daemon(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), BoxError> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), BoxError> {
     let cli = Cli::parse();
     let vault_path = cli.vault.clone().unwrap_or_else(default_vault_path);
     let config = ClientConfig {
