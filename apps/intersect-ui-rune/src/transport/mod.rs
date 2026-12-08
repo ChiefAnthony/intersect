@@ -28,16 +28,34 @@ pub enum ConnectionStatus {
 }
 
 impl ConnectionStatus {
+    /// Learner-facing text. It never includes a socket path, OS error, or command line.
     pub fn label(&self) -> String {
         match self {
             Self::Fixture => "Fixture".to_owned(),
-            Self::Connecting => "Connecting…".to_owned(),
-            Self::Connected => "Daemon Connected".to_owned(),
-            Self::Reconnecting { attempt, delay_ms } => {
-                format!("Reconnecting (attempt {attempt}, {delay_ms}ms)…")
-            }
-            Self::Disconnected { reason } => format!("Disconnected ({reason})"),
+            Self::Connecting => "Starting the study daemon…".to_owned(),
+            Self::Connected => "Daemon connected".to_owned(),
+            Self::Reconnecting { attempt, delay_ms } => format!(
+                "Daemon not reachable, retrying in {} (attempt {attempt})…",
+                human_delay(*delay_ms)
+            ),
+            Self::Disconnected { .. } => "Study daemon not reachable".to_owned(),
         }
+    }
+
+    /// Raw transport detail for a log or a future "details" affordance. Never rendered by default.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Disconnected { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+fn human_delay(delay_ms: u64) -> String {
+    if delay_ms >= 1000 && delay_ms.is_multiple_of(1000) {
+        format!("{} s", delay_ms / 1000)
+    } else {
+        format!("{delay_ms} ms")
     }
 }
 

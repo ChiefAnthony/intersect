@@ -130,9 +130,13 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - The target level defaults to `None`, letting the daemon apply the vault's `default_target_level`. No RPC reports that default to the client, so the UI labels the choice "Default" rather than showing a number.
 - Session rows render `visible_focus` verbatim and nothing else as focus. The topic id is mapped to its `list_topics` title for display; the hidden focus field does not exist on the wire.
 - `NothingDue` and `NotAttached` are handled by typed `data.kind`: the first stays on the launcher with "Nothing is due for review.", the second clears the session and returns to the launcher (keeping any non-empty draft as the "unsent answer" note).
+- The desk is a two-column layout at 1280x800: Continue and the new-track form on the left, Review (Quick / Full side by side) and Captured Concepts on the right. The populated, empty, nothing-due, and connecting desks all fit the 712 pt viewport without scrolling.
+- A calm connection card shows `Starting the study daemon…` or `Daemon not reachable, retrying in N s…` while the desk is not ready. `ConnectionStatus::label()` never renders a socket path, OS error, or command line; the raw detail goes to stderr and stays available through `ConnectionStatus::detail()`.
+- The ambiguous-intent control is a `rune_kit::Switch` with a label and description, not a text button.
+- A session row's `Focus:` is a quiet caption, not monospace code; the slug itself stays verbatim.
 - Returning to the study desk is available from every session through `Cmd+L`, the header "Study Desk" button, and the pause curtain. It calls `detach_session` and refreshes the lists.
 - Keyboard: Up/Down or Tab/Shift+Tab moves the launcher focus; Enter or Cmd+Enter activates the focused row; the first row is focused on open.
-- Fixture/headless scenes: `launcher`, `launcher_empty`, and `launcher_nothing_due`. `--fixture launcher*` seeds the same data without a daemon.
+- Fixture/headless scenes: `launcher`, `launcher_empty`, `launcher_connecting`, and `launcher_nothing_due`. `--fixture launcher*` seeds the same data without a daemon; `launcher_connecting` also selects the calm connecting status.
 - The stub daemon now answers every list and lifecycle method from the golden fixtures, so the launcher and reconnect paths run end to end in the UI suite.
 
 ## Milestone 2 Compatibility

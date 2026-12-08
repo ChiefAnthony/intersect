@@ -767,6 +767,7 @@ pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
     match name {
         "launcher" => Some(populated()),
         "launcher_empty" => Some(LauncherFixture::default()),
+        "launcher_connecting" => Some(LauncherFixture::default()),
         "launcher_nothing_due" => {
             let mut fixture = populated();
             fixture.notice = Some("Nothing is due for review.".to_owned());

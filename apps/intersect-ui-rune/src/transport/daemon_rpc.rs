@@ -574,11 +574,14 @@ async fn run_socket(
             if let Err(reason) =
                 ensure_daemon(&path, command, &ProcessDaemonSystem, SpawnWait::default())
             {
+                log_connection_detail("could not start the study daemon", &reason);
                 emit_status(
                     &in_tx,
                     &status,
                     &waker,
-                    ConnectionStatus::Disconnected { reason },
+                    ConnectionStatus::Disconnected {
+                        reason: "the study daemon did not start".to_owned(),
+                    },
                 );
             }
         }
@@ -606,20 +609,32 @@ async fn run_socket(
                 let ConnectionEnd::Lost(reason) = end else {
                     return;
                 };
-                emit_status(
-                    &in_tx,
-                    &status,
-                    &waker,
-                    ConnectionStatus::Disconnected { reason },
-                );
-            }
-            Err(error) => {
+                log_connection_detail("daemon connection ended", &reason);
                 emit_status(
                     &in_tx,
                     &status,
                     &waker,
                     ConnectionStatus::Disconnected {
-                        reason: format!("{}: {error}", path.display()),
+                        reason: "the connection to the study daemon ended".to_owned(),
+                    },
+                );
+            }
+            Err(error) => {
+                log_connection_detail(
+                    &format!("daemon connect failed at {}", path.display()),
+                    &error.to_string(),
+                );
+                let reason = if spawn_attempted {
+                    "waiting for the study daemon to start"
+                } else {
+                    "the study daemon is not reachable"
+                };
+                emit_status(
+                    &in_tx,
+                    &status,
+                    &waker,
+                    ConnectionStatus::Disconnected {
+                        reason: reason.to_owned(),
                     },
                 );
             }
@@ -657,12 +672,16 @@ async fn run_stdio(
     {
         Ok(child) => child,
         Err(error) => {
+            log_connection_detail(
+                &format!("could not start `{}`", command.display()),
+                &error.to_string(),
+            );
             emit_status(
                 &in_tx,
                 &status,
                 &waker,
                 ConnectionStatus::Disconnected {
-                    reason: format!("could not start `{}`: {error}", command.display()),
+                    reason: "the study daemon did not start".to_owned(),
                 },
             );
             return;
@@ -670,12 +689,13 @@ async fn run_stdio(
     };
 
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        log_connection_detail("the daemon child did not expose pipes", &command.display());
         emit_status(
             &in_tx,
             &status,
             &waker,
             ConnectionStatus::Disconnected {
-                reason: "the daemon child did not expose pipes".to_owned(),
+                reason: "the study daemon did not expose a stream".to_owned(),
             },
         );
         let _ = child.kill().await;
@@ -689,13 +709,21 @@ async fn run_stdio(
     let _ = child.kill().await;
     let _ = child.wait().await;
     if let ConnectionEnd::Lost(reason) = end {
+        log_connection_detail("daemon connection ended", &reason);
         emit_status(
             &in_tx,
             &status,
             &waker,
-            ConnectionStatus::Disconnected { reason },
+            ConnectionStatus::Disconnected {
+                reason: "the connection to the study daemon ended".to_owned(),
+            },
         );
     }
+}
+
+/// Raw transport detail goes to stderr so support can still read it; the status bar stays calm.
+fn log_connection_detail(context: &str, detail: &str) {
+    eprintln!("[intersect-ui-rune] {context}: {detail}");
 }
 
 enum ConnectionEnd {
