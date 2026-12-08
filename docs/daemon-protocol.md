@@ -322,5 +322,32 @@ handle `Busy`, `StaleView`, and `NotAttached` by `data.kind`; use `session_statu
 
 ## 10. Changes since freeze
 
-**None yet.** After the freeze commit, every protocol change is additive and gets a row here
-with the message shape and the reason.
+No request, result, notification, or error shape has changed since the freeze. The following
+CLI invocation contract is additive for Handoff 2 and does not alter the wire schema.
+
+### `intersect daemon` CLI contract (Handoff 2)
+
+1. **Vault flag placement.** `intersect daemon` accepts `--vault <path>` and honors
+   `INTERSECT_VAULT`. `--vault` is a global clap argument, so both
+   `intersect daemon --vault <v>` and `intersect daemon --stdio --vault <v>` parse.
+2. **Socket selection.** `intersect daemon --socket <path>` (or `INTERSECT_SOCKET`) overrides
+   the protocol `socket_path` default. Client commands accept `--daemon-socket <path>` (or
+   `INTERSECT_SOCKET`); when omitted they use `default_socket_path(vault)`.
+3. **`--stdio` lifecycle.** `intersect daemon --stdio` serves one NDJSON connection on
+   stdin/stdout, and on stdin EOF drains `BeliefWorker` within `DRAIN_TIMEOUT`, stops
+   `VaultWatcher`, releases the vault lock, and exits with status 0. A dead client cannot leave
+   an orphan daemon.
+4. **Provider flags after the subcommand.** `--mock`, `--provider`, and `--model` are global
+   and are accepted after `daemon` as well as before it. `--idle-timeout <secs>` configures the
+   Unix-socket idle-exit grace (default 1800 s); `--stdio` ignores it.
+
+Two implementation notes that use the existing wire contract:
+
+- `intersect --embedded` starts the same daemon core over the in-memory duplex transport. It
+  deliberately does **not** take `<vault>/.intersect-daemon.lock`, so it can coexist with a live
+  daemon; it still takes the per-session `fs4` lock and reports
+  `SessionHeld { socket_path }` (reading the daemon lock file for the live socket) when that
+  session is already open.
+- `intersect review` with nothing due renders the protocol's `NothingDue` error as the
+  historical "Nothing is due for review right now." debrief instead of opening an empty session.
+

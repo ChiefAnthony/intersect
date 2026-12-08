@@ -404,6 +404,7 @@ fn cli_json_mock_end_to_end_with_pause_sqlite_delete_resume_and_final_assessment
             tmp.path().to_str().unwrap(),
             "--mock",
             "--json",
+            "--embedded",
             "start",
             "Raft Consensus",
             "--target",
@@ -457,6 +458,7 @@ fn cli_json_mock_end_to_end_with_pause_sqlite_delete_resume_and_final_assessment
             tmp.path().to_str().unwrap(),
             "--mock",
             "--json",
+            "--embedded",
             "resume",
             &session_id,
         ])

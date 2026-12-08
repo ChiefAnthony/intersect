@@ -68,3 +68,24 @@ fn read_holder(path: &Path) -> Option<String> {
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
 }
+
+/// The socket path recorded by the live vault daemon, if any. An embedded CLI uses this to
+/// report `SessionHeld { socket_path }` when a session lock is already taken.
+pub fn daemon_lock_socket(vault: &Path) -> Option<String> {
+    read_holder(&vault.join(".intersect-daemon.lock"))
+}
+
+/// True when a live process holds `<vault>/.intersect-daemon.lock`. Does not write the file.
+pub fn daemon_lock_is_held(vault: &Path) -> bool {
+    let path = vault.join(".intersect-daemon.lock");
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+        return false;
+    };
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(true) => {
+            let _ = FileExt::unlock(&file);
+            false
+        }
+        _ => true,
+    }
+}

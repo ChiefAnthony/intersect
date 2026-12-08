@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod client;
 pub mod input;
 pub mod render;
 
