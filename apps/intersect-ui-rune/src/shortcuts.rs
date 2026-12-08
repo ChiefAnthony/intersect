@@ -83,9 +83,10 @@ pub fn handle_key_event(state: &mut UiAppState, ev: &KeyEvent, _tx: &mut Tx) -> 
         ShortcutAction::Submit => state.submit_active_surface(),
         ShortcutAction::RunSandboxTests => state.run_sandbox_tests(),
         ShortcutAction::ToggleProgress => {
-            let on_skill_map = state.active_view.as_ref().is_some_and(|v| {
-                matches!(v.surface, SemanticSurface::SkillMapSurface { .. })
-            });
+            let on_skill_map = state
+                .active_view
+                .as_ref()
+                .is_some_and(|v| matches!(v.surface, SemanticSurface::SkillMapSurface { .. }));
             if on_skill_map {
                 state.dispatch_command(Command::ReturnToStudy);
             } else {

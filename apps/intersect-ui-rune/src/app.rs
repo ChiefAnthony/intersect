@@ -137,9 +137,7 @@ impl UiAppState {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.active_view
-            .as_ref()
-            .is_some_and(|v| v.header.paused)
+        self.active_view.as_ref().is_some_and(|v| v.header.paused)
     }
 
     pub fn can_just_tell_me(&self) -> bool {
@@ -188,9 +186,7 @@ impl UiAppState {
             } => {
                 self.last_error = None;
                 self.awaiting_response = false;
-                if is_header_only
-                    && let Some(existing) = &mut self.active_view
-                {
+                if is_header_only && let Some(existing) = &mut self.active_view {
                     existing.header = view.header;
                     return;
                 }
@@ -281,7 +277,8 @@ impl UiAppState {
             return;
         };
         if artifact_draft.text.trim().is_empty() {
-            self.validation_error = Some("Artifact code cannot be empty before running tests.".to_owned());
+            self.validation_error =
+                Some("Artifact code cannot be empty before running tests.".to_owned());
             return;
         }
         let confidence = ConfidencePct::new((*confidence_pct).min(100))
@@ -313,7 +310,8 @@ impl UiAppState {
                 },
             ) => {
                 if final_answer.text.trim().is_empty() {
-                    self.validation_error = Some("Enter a final answer before submitting.".to_owned());
+                    self.validation_error =
+                        Some("Enter a final answer before submitting.".to_owned());
                     return;
                 }
                 let confidence = ConfidencePct::new((*confidence_pct).min(100))
@@ -340,8 +338,9 @@ impl UiAppState {
                     return;
                 }
                 if explanation.text.trim().is_empty() {
-                    self.validation_error =
-                        Some("Explain the flaw in the selected lines before submitting.".to_owned());
+                    self.validation_error = Some(
+                        "Explain the flaw in the selected lines before submitting.".to_owned(),
+                    );
                     return;
                 }
                 let confidence = ConfidencePct::new((*confidence_pct).min(100))
@@ -403,7 +402,8 @@ impl UiAppState {
                 },
             ) => {
                 if final_answer.text.trim().is_empty() {
-                    self.validation_error = Some("Enter a final answer before submitting.".to_owned());
+                    self.validation_error =
+                        Some("Enter a final answer before submitting.".to_owned());
                     return;
                 }
                 let confidence = ConfidencePct::new((*confidence_pct).min(100))

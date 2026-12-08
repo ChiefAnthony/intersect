@@ -116,8 +116,8 @@ impl WorkspaceTransport for DaemonRpcTransport {
             method: "dispatch_command",
             params: &cmd,
         };
-        let mut line =
-            serde_json::to_string(&req).map_err(|e| TransportError::Serialization(e.to_string()))?;
+        let mut line = serde_json::to_string(&req)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
         line.push('\n');
         self.outbound
             .send(line)

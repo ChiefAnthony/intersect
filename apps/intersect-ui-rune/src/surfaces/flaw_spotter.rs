@@ -31,7 +31,11 @@ pub fn view_flaw_spotter(
         ..
     } = &s.draft
     else {
-        return col().key("flaw-spotter-loading").w_full().grow(1.0).min_h(0.0);
+        return col()
+            .key("flaw-spotter-loading")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0);
     };
 
     let spans = coalesce_line_spans(selected_lines);

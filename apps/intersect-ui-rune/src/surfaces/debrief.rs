@@ -31,16 +31,12 @@ pub fn view_debrief(
         .gap(theme::layout::SECTION_GAP);
 
     // Header + optional track completed badge
-    let mut header_row = row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            text("Session Debrief")
-                .key("debrief-title")
-                .font(theme::title_style(k))
-                .color(theme::text_primary()),
-        );
+    let mut header_row = row().w_full().gap(12.0).center_y().child(
+        text("Session Debrief")
+            .key("debrief-title")
+            .font(theme::title_style(k))
+            .color(theme::text_primary()),
+    );
 
     match mode {
         DebriefMode::TrackCompleted => {

@@ -146,7 +146,10 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
             }
         }
         Command::ShowProgress => {
-            if !matches!(inner.current.surface, SemanticSurface::SkillMapSurface { .. }) {
+            if !matches!(
+                inner.current.surface,
+                SemanticSurface::SkillMapSurface { .. }
+            ) {
                 inner.saved_study_view = Some(inner.current.clone());
             }
             let mut next = fixture_for_scene("skill_map");
@@ -487,7 +490,9 @@ fn skill_map_surface(placement_review: bool) -> SemanticSurface {
                 target_level: MasteryLevel::INDEPENDENT,
                 retrievability: 0.72,
                 on_frontier: true,
-                active_misconceptions: vec!["Conflated lexical scope with NLL live region".to_owned()],
+                active_misconceptions: vec![
+                    "Conflated lexical scope with NLL live region".to_owned(),
+                ],
             },
             SkillMapNode {
                 id: subskill("lifetime-elision"),

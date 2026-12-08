@@ -27,7 +27,11 @@ pub fn view_prompt_reason(
         ..
     } = &s.draft
     else {
-        return col().key("prompt-reason-loading").w_full().grow(1.0).min_h(0.0);
+        return col()
+            .key("prompt-reason-loading")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0);
     };
 
     let answer_invalid = s.validation_error.is_some() && final_answer.text.trim().is_empty();

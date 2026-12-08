@@ -38,7 +38,11 @@ pub fn status_bar(state: &UiAppState, k: &Kit) -> El {
         );
     }
 
-    if let Some(err) = state.validation_error.as_deref().or(state.last_error.as_deref()) {
+    if let Some(err) = state
+        .validation_error
+        .as_deref()
+        .or(state.last_error.as_deref())
+    {
         bar = bar.child(
             text(err)
                 .key("status-error")

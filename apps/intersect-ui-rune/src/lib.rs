@@ -7,7 +7,9 @@ pub mod surfaces;
 pub mod theme;
 pub mod transport;
 
-pub use app::{SurfaceDraft, UiAppState, app_spec, coalesce_line_spans, configure_initial_transport};
+pub use app::{
+    SurfaceDraft, UiAppState, app_spec, coalesce_line_spans, configure_initial_transport,
+};
 
 #[cfg(test)]
 mod tests {
@@ -342,17 +344,11 @@ mod tests {
             Some(ShortcutAction::ToggleShortcutHelp)
         );
         // Cmd+Shift+Enter only fires on SandboxExercise.
-        assert_eq!(
-            route_key_event(&state, &cmd_event(Key::Enter, true)),
-            None
-        );
+        assert_eq!(route_key_event(&state, &cmd_event(Key::Enter, true)), None);
 
         // When paused, only TogglePause and ToggleShortcutHelp remain active.
         state.dispatch_command(Command::PauseSession);
-        assert_eq!(
-            route_key_event(&state, &cmd_event(Key::Enter, false)),
-            None
-        );
+        assert_eq!(route_key_event(&state, &cmd_event(Key::Enter, false)), None);
         assert_eq!(
             route_key_event(&state, &cmd_event(Key::Command('p'), true)),
             Some(ShortcutAction::TogglePause)
