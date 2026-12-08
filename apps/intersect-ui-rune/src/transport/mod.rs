@@ -1,7 +1,7 @@
 pub mod daemon_rpc;
 pub mod fixture;
 
-use intersect_domain::{ActiveWorkspaceView, Command};
+use intersect_domain::{ActiveWorkspaceView, Command, SessionId};
 use intersect_protocol::{RequestId, RpcError};
 use thiserror::Error;
 
@@ -20,6 +20,7 @@ pub enum ConnectionStatus {
     Fixture,
     Connecting,
     Connected,
+    Reconnecting { attempt: u32, delay_ms: u64 },
     Disconnected { reason: String },
 }
 
@@ -29,6 +30,9 @@ impl ConnectionStatus {
             Self::Fixture => "Fixture".to_owned(),
             Self::Connecting => "Connecting…".to_owned(),
             Self::Connected => "Daemon Connected".to_owned(),
+            Self::Reconnecting { attempt, delay_ms } => {
+                format!("Reconnecting (attempt {attempt}, {delay_ms}ms)…")
+            }
             Self::Disconnected { reason } => format!("Disconnected ({reason})"),
         }
     }
@@ -76,6 +80,14 @@ pub enum TransportEvent {
 pub trait WorkspaceTransport: Send + Sync {
     /// Send `cmd` and return the request id whose response will resolve it.
     fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError>;
+
+    /// Bind this connection to `session_id`; a reconnect re-attaches to the last bound id.
+    fn attach_session(&self, _session_id: SessionId) -> Result<RequestId, TransportError> {
+        Err(TransportError::Disconnected(
+            "this transport cannot bind a daemon session".to_owned(),
+        ))
+    }
+
     fn try_recv(&self) -> Option<TransportEvent>;
     fn set_waker(&self, waker: rune::Waker);
     fn status(&self) -> ConnectionStatus;

@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod components;
+pub mod launcher;
 pub mod shortcuts;
 pub mod surfaces;
 pub mod theme;
@@ -635,5 +636,49 @@ mod tests {
             view_seq: 2,
         });
         assert!(!state.session_busy);
+    }
+
+    #[test]
+    fn dispatch_while_reconnecting_is_refused_with_a_visible_reason() {
+        let reconnecting = ConnectionStatus::Reconnecting {
+            attempt: 2,
+            delay_ms: 500,
+        };
+        assert!(reconnecting.label().contains("attempt 2"));
+        assert!(reconnecting.label().contains("500ms"));
+
+        let (mut state, recorder) = state_with_view("prompt_reason");
+        state.apply_transport_event(TransportEvent::ConnectionChanged(reconnecting));
+        state.dispatch_command(Command::PauseSession);
+
+        assert!(recorder.dispatched().is_empty());
+        assert!(!state.awaiting_response());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Waiting for the daemon connection")
+        );
+
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Disconnected {
+                reason: "daemon closed the socket".to_owned(),
+            },
+        ));
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("daemon closed the socket")
+        );
+
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Connected,
+        ));
+        assert!(state.last_error.is_none());
+        state.dispatch_command(Command::PauseSession);
+        assert_eq!(recorder.dispatched(), vec![Command::PauseSession]);
     }
 }

@@ -1,26 +1,54 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use intersect_domain::Command;
+use intersect_domain::{Command, SessionId};
 use intersect_protocol::{
-    DispatchCommandParams, HelloParams, HelloResult, JSONRPC_VERSION, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION, RequestId, RpcError, SessionStatusParams,
-    ViewUpdatedParams, methods,
+    AttachSessionParams, DispatchCommandParams, HelloParams, HelloResult, JSONRPC_VERSION,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION, RequestId, RpcError,
+    SessionStatusParams, ViewUpdatedParams, methods,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use super::{ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport};
+use crate::launcher::{
+    DaemonCommand, ProcessDaemonSystem, SpawnWait, backoff_delay, ensure_daemon,
+};
 
 /// `hello` must be the first request on a connection, so it owns the lowest id.
 const HELLO_REQUEST_ID: u64 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonEndpoint {
-    UnixSocket(PathBuf),
-    Stdio,
+    /// Connect to a Unix socket, auto-spawning `command` when nothing answers.
+    UnixSocket {
+        path: PathBuf,
+        command: Option<DaemonCommand>,
+    },
+    /// Spawn the daemon as a child process and talk over its pipes.
+    Stdio { command: DaemonCommand },
+}
+
+/// Request bookkeeping shared by the UI-facing transport and its I/O thread.
+struct IoState {
+    next_id: AtomicU64,
+    pending: Mutex<HashSet<RequestId>>,
+    attach_requests: Mutex<HashMap<RequestId, SessionId>>,
+    last_session: Mutex<Option<SessionId>>,
+}
+
+impl IoState {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(HELLO_REQUEST_ID + 1),
+            pending: Mutex::new(HashSet::new()),
+            attach_requests: Mutex::new(HashMap::new()),
+            last_session: Mutex::new(None),
+        }
+    }
 }
 
 /// A frame decoded with the shared `intersect-protocol` types. The transport never
@@ -45,32 +73,34 @@ fn hello_request() -> JsonRpcRequest<HelloParams> {
     )
 }
 
-/// JSON-RPC 2.0 + NDJSON event stream client over Unix socket or `--stdio`,
-/// ready to drop in against M3 `intersect-daemon`.
+fn request_line<P: serde::Serialize>(id: RequestId, method: &str, params: P) -> Option<String> {
+    let request = JsonRpcRequest::new(id, method, params);
+    let mut line = serde_json::to_string(&request).ok()?;
+    line.push('\n');
+    Some(line)
+}
+
+/// JSON-RPC 2.0 + NDJSON client over a Unix socket or a child daemon's pipes. Reconnects with
+/// capped backoff and re-runs `hello` + `attach_session` for the last bound session.
 pub struct DaemonRpcTransport {
     outbound: tokio_mpsc::UnboundedSender<String>,
     inbound: Mutex<mpsc::Receiver<TransportEvent>>,
     waker: Arc<Mutex<Option<rune::Waker>>>,
     status: Arc<Mutex<ConnectionStatus>>,
-    next_id: AtomicU64,
-    pending: Arc<Mutex<HashSet<RequestId>>>,
+    io: Arc<IoState>,
 }
 
 impl DaemonRpcTransport {
     pub fn connect(endpoint: DaemonEndpoint) -> Self {
         let (out_tx, out_rx) = tokio_mpsc::unbounded_channel::<String>();
         let (in_tx, in_rx) = mpsc::channel::<TransportEvent>();
-        let mut hello_line =
-            serde_json::to_string(&hello_request()).expect("hello request is serializable");
-        hello_line.push('\n');
-        let _ = out_tx.send(hello_line);
         let waker: Arc<Mutex<Option<rune::Waker>>> = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(ConnectionStatus::Connecting));
-        let pending: Arc<Mutex<HashSet<RequestId>>> = Arc::new(Mutex::new(HashSet::new()));
+        let io = Arc::new(IoState::new());
 
         let waker_bg = Arc::clone(&waker);
         let status_bg = Arc::clone(&status);
-        let pending_bg = Arc::clone(&pending);
+        let io_bg = Arc::clone(&io);
 
         std::thread::Builder::new()
             .name("intersect-daemon-rpc".to_owned())
@@ -93,7 +123,7 @@ impl DaemonRpcTransport {
                     }
                 };
                 rt.block_on(run_io_loop(
-                    endpoint, out_rx, in_tx, status_bg, waker_bg, pending_bg,
+                    endpoint, out_rx, in_tx, status_bg, waker_bg, io_bg,
                 ));
             })
             .expect("spawn daemon rpc thread");
@@ -103,37 +133,71 @@ impl DaemonRpcTransport {
             inbound: Mutex::new(in_rx),
             waker,
             status,
-            next_id: AtomicU64::new(HELLO_REQUEST_ID + 1),
-            pending,
+            io,
         }
     }
-}
 
-impl WorkspaceTransport for DaemonRpcTransport {
-    fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError> {
-        let id = RequestId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let req = JsonRpcRequest::new(
-            id.clone(),
-            methods::DISPATCH_COMMAND,
-            DispatchCommandParams::Bare(cmd),
-        );
-        let mut line = serde_json::to_string(&req)
-            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+    fn require_connected(&self) -> Result<(), TransportError> {
+        match self.status() {
+            ConnectionStatus::Connected => Ok(()),
+            other => Err(TransportError::Disconnected(other.label())),
+        }
+    }
+
+    fn send_request<P: serde::Serialize>(
+        &self,
+        method: &str,
+        params: P,
+        attach_session: Option<SessionId>,
+    ) -> Result<RequestId, TransportError> {
+        self.require_connected()?;
+        let id = RequestId::Number(self.io.next_id.fetch_add(1, Ordering::Relaxed));
+        let mut line = request_line(id.clone(), method, params).ok_or_else(|| {
+            TransportError::Serialization("request is not serializable".to_owned())
+        })?;
         line.push('\n');
-        if let Ok(mut pending) = self.pending.lock() {
+        if let Ok(mut pending) = self.io.pending.lock() {
             pending.insert(id.clone());
+        }
+        if let Some(session) = attach_session
+            && let Ok(mut requests) = self.io.attach_requests.lock()
+        {
+            requests.insert(id.clone(), session);
         }
         match self.outbound.send(line) {
             Ok(()) => Ok(id),
             Err(_) => {
-                if let Ok(mut pending) = self.pending.lock() {
+                if let Ok(mut pending) = self.io.pending.lock() {
                     pending.remove(&id);
+                }
+                if let Ok(mut requests) = self.io.attach_requests.lock() {
+                    requests.remove(&id);
                 }
                 Err(TransportError::Disconnected(
                     "daemon writer closed".to_owned(),
                 ))
             }
         }
+    }
+}
+
+impl WorkspaceTransport for DaemonRpcTransport {
+    fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::DISPATCH_COMMAND,
+            DispatchCommandParams::Bare(cmd),
+            None,
+        )
+    }
+
+    fn attach_session(&self, session_id: SessionId) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::ATTACH_SESSION,
+            AttachSessionParams {
+                session_id: session_id.clone(),
+            },
+            Some(session_id),
+        )
     }
 
     fn try_recv(&self) -> Option<TransportEvent> {
@@ -244,10 +308,7 @@ fn decode_frame(line: &str) -> Result<Option<WireFrame>, String> {
     Err("frame is neither a request, a response, nor a notification".to_owned())
 }
 
-fn transport_event(
-    frame: WireFrame,
-    pending: &Mutex<HashSet<RequestId>>,
-) -> Option<TransportEvent> {
+fn transport_event(frame: WireFrame, io: &IoState) -> Option<TransportEvent> {
     match frame {
         WireFrame::ViewUpdated(notification) => Some(TransportEvent::ViewUpdated {
             view: notification.params.view,
@@ -258,28 +319,49 @@ fn transport_event(
             busy: notification.params.busy,
             view_seq: notification.params.view_seq,
         }),
-        WireFrame::Response(response) => response_event(response, pending),
+        WireFrame::Response(response) => response_event(response, io),
         WireFrame::Notification(_) | WireFrame::Request(_) => None,
     }
 }
 
 fn response_event(
     response: JsonRpcResponse<serde_json::Value>,
-    pending: &Mutex<HashSet<RequestId>>,
+    io: &IoState,
 ) -> Option<TransportEvent> {
     if response.id == RequestId::Number(HELLO_REQUEST_ID) {
         return hello_response_event(response);
     }
     let id = response.id;
-    let was_pending = pending
+    let attach_session = io
+        .attach_requests
+        .lock()
+        .ok()
+        .and_then(|mut requests| requests.remove(&id));
+    let was_pending = io
+        .pending
         .lock()
         .map(|mut pending| pending.remove(&id))
         .unwrap_or(false);
+    let error = response.error;
+    if let Some(session) = attach_session.as_ref()
+        && error.is_none()
+        && let Ok(mut slot) = io.last_session.lock()
+    {
+        *slot = Some(session.clone());
+    }
     if !was_pending {
+        if attach_session.is_some()
+            && let Some(error) = error
+        {
+            return Some(TransportEvent::Error(format!(
+                "could not re-attach the session: {}",
+                error.message
+            )));
+        }
         return None;
     }
-    let error = response.error.map(|error| match error.data {
-        Some(error) => ResponseError::Typed(error),
+    let error = error.map(|error| match error.data {
+        Some(typed) => ResponseError::Typed(typed),
         None => ResponseError::Message(error.message),
     });
     Some(TransportEvent::Response { id, error })
@@ -311,9 +393,9 @@ fn hello_response_event(response: JsonRpcResponse<serde_json::Value>) -> Option<
     }
 }
 
-fn parse_ndjson_line(line: &str, pending: &Mutex<HashSet<RequestId>>) -> Option<TransportEvent> {
+fn parse_ndjson_line(line: &str, io: &IoState) -> Option<TransportEvent> {
     match decode_frame(line) {
-        Ok(Some(frame)) => transport_event(frame, pending),
+        Ok(Some(frame)) => transport_event(frame, io),
         Ok(None) => None,
         Err(e) => Some(TransportEvent::Error(format!(
             "invalid daemon NDJSON frame: {e}"
@@ -321,110 +403,246 @@ fn parse_ndjson_line(line: &str, pending: &Mutex<HashSet<RequestId>>) -> Option<
     }
 }
 
+fn handshake_lines(io: &IoState) -> Vec<String> {
+    let mut lines = Vec::with_capacity(2);
+    if let Ok(mut line) = serde_json::to_string(&hello_request()) {
+        line.push('\n');
+        lines.push(line);
+    }
+    let last_session = io
+        .last_session
+        .lock()
+        .ok()
+        .and_then(|session| session.clone());
+    if let Some(session_id) = last_session {
+        let id = RequestId::Number(io.next_id.fetch_add(1, Ordering::Relaxed));
+        if let Ok(mut requests) = io.attach_requests.lock() {
+            requests.insert(id.clone(), session_id.clone());
+        }
+        if let Some(line) = request_line(
+            id,
+            methods::ATTACH_SESSION,
+            AttachSessionParams { session_id },
+        ) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
 async fn run_io_loop(
     endpoint: DaemonEndpoint,
+    out_rx: tokio_mpsc::UnboundedReceiver<String>,
+    in_tx: mpsc::Sender<TransportEvent>,
+    status: Arc<Mutex<ConnectionStatus>>,
+    waker: Arc<Mutex<Option<rune::Waker>>>,
+    io: Arc<IoState>,
+) {
+    match endpoint {
+        DaemonEndpoint::UnixSocket { path, command } => {
+            run_socket(path, command, out_rx, in_tx, status, waker, io).await;
+        }
+        DaemonEndpoint::Stdio { command } => {
+            run_stdio(command, out_rx, in_tx, status, waker, io).await;
+        }
+    }
+}
+
+async fn run_socket(
+    path: PathBuf,
+    command: Option<DaemonCommand>,
     mut out_rx: tokio_mpsc::UnboundedReceiver<String>,
     in_tx: mpsc::Sender<TransportEvent>,
     status: Arc<Mutex<ConnectionStatus>>,
     waker: Arc<Mutex<Option<rune::Waker>>>,
-    pending: Arc<Mutex<HashSet<RequestId>>>,
+    io: Arc<IoState>,
 ) {
-    match endpoint {
-        DaemonEndpoint::Stdio => {
-            emit_status(&in_tx, &status, &waker, ConnectionStatus::Connected);
-            let mut reader = BufReader::new(tokio::io::stdin()).lines();
-            let mut writer = tokio::io::stdout();
-            loop {
-                tokio::select! {
-                    maybe_line = out_rx.recv() => {
-                        let Some(line) = maybe_line else { break };
-                        if let Err(e) = writer.write_all(line.as_bytes()).await {
-                            emit_status(&in_tx, &status, &waker, ConnectionStatus::Disconnected { reason: e.to_string() });
-                            break;
-                        }
-                        let _ = writer.flush().await;
-                    }
-                    read_res = reader.next_line() => {
-                        match read_res {
-                            Ok(Some(line)) => {
-                                if let Some(ev) = parse_ndjson_line(&line, &pending) {
-                                    emit_event(&in_tx, &waker, ev);
-                                }
-                            }
-                            Ok(None) => {
-                                emit_status(&in_tx, &status, &waker, ConnectionStatus::Disconnected { reason: "stdin closed".to_owned() });
-                                break;
-                            }
-                            Err(e) => {
-                                emit_status(&in_tx, &status, &waker, ConnectionStatus::Disconnected { reason: e.to_string() });
-                                break;
-                            }
-                        }
-                    }
-                }
+    let mut attempt = 0u32;
+    let mut spawn_attempted = false;
+    loop {
+        if let Some(command) = command.as_ref()
+            && !spawn_attempted
+        {
+            spawn_attempted = true;
+            if let Err(reason) =
+                ensure_daemon(&path, command, &ProcessDaemonSystem, SpawnWait::default())
+            {
+                emit_status(
+                    &in_tx,
+                    &status,
+                    &waker,
+                    ConnectionStatus::Disconnected { reason },
+                );
             }
         }
-        DaemonEndpoint::UnixSocket(path) => {
-            #[cfg(unix)]
-            {
-                let stream = match tokio::net::UnixStream::connect(&path).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        emit_status(
-                            &in_tx,
-                            &status,
-                            &waker,
-                            ConnectionStatus::Disconnected {
-                                reason: format!("{}: {e}", path.display()),
-                            },
-                        );
-                        return;
-                    }
-                };
+
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(stream) => {
+                attempt = 0;
+                let handshake = handshake_lines(&io);
                 emit_status(&in_tx, &status, &waker, ConnectionStatus::Connected);
-                let (read_half, mut write_half) = stream.into_split();
-                let mut reader = BufReader::new(read_half).lines();
-                loop {
-                    tokio::select! {
-                        maybe_line = out_rx.recv() => {
-                            let Some(line) = maybe_line else { break };
-                            if let Err(e) = write_half.write_all(line.as_bytes()).await {
-                                emit_status(&in_tx, &status, &waker, ConnectionStatus::Disconnected { reason: e.to_string() });
-                                break;
-                            }
-                            let _ = write_half.flush().await;
-                        }
-                        read_res = reader.next_line() => {
-                            match read_res {
-                                Ok(Some(line)) => {
-                                    if let Some(ev) = parse_ndjson_line(&line, &pending) {
-                                        emit_event(&in_tx, &waker, ev);
-                                    }
-                                }
-                                Ok(None) => {
-                                    emit_status(&in_tx, &status, &waker, ConnectionStatus::Disconnected { reason: "daemon closed socket".to_owned() });
-                                    break;
-                                }
-                                Err(e) => {
-                                    emit_status(&in_tx, &status, &waker, ConnectionStatus::Disconnected { reason: e.to_string() });
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                let (read_half, write_half) = stream.into_split();
+                let end = run_connection(
+                    write_half,
+                    read_half,
+                    handshake,
+                    &mut out_rx,
+                    &in_tx,
+                    &waker,
+                    &io,
+                )
+                .await;
+                if let Ok(mut pending) = io.pending.lock() {
+                    pending.clear();
                 }
+                if let Ok(mut requests) = io.attach_requests.lock() {
+                    requests.clear();
+                }
+                while out_rx.try_recv().is_ok() {}
+                let ConnectionEnd::Lost(reason) = end else {
+                    return;
+                };
+                emit_status(
+                    &in_tx,
+                    &status,
+                    &waker,
+                    ConnectionStatus::Disconnected { reason },
+                );
             }
-            #[cfg(not(unix))]
-            {
-                let _ = path;
+            Err(error) => {
                 emit_status(
                     &in_tx,
                     &status,
                     &waker,
                     ConnectionStatus::Disconnected {
-                        reason: "unix sockets unsupported on this platform".to_owned(),
+                        reason: format!("{}: {error}", path.display()),
                     },
                 );
+            }
+        }
+
+        let delay = backoff_delay(attempt);
+        attempt = attempt.saturating_add(1);
+        emit_status(
+            &in_tx,
+            &status,
+            &waker,
+            ConnectionStatus::Reconnecting {
+                attempt,
+                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            },
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn run_stdio(
+    command: DaemonCommand,
+    mut out_rx: tokio_mpsc::UnboundedReceiver<String>,
+    in_tx: mpsc::Sender<TransportEvent>,
+    status: Arc<Mutex<ConnectionStatus>>,
+    waker: Arc<Mutex<Option<rune::Waker>>>,
+    io: Arc<IoState>,
+) {
+    let mut child = match tokio::process::Command::new(&command.program)
+        .args(&command.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            emit_status(
+                &in_tx,
+                &status,
+                &waker,
+                ConnectionStatus::Disconnected {
+                    reason: format!("could not start `{}`: {error}", command.display()),
+                },
+            );
+            return;
+        }
+    };
+
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        emit_status(
+            &in_tx,
+            &status,
+            &waker,
+            ConnectionStatus::Disconnected {
+                reason: "the daemon child did not expose pipes".to_owned(),
+            },
+        );
+        let _ = child.kill().await;
+        return;
+    };
+
+    let handshake = handshake_lines(&io);
+    emit_status(&in_tx, &status, &waker, ConnectionStatus::Connected);
+    let end = run_connection(stdin, stdout, handshake, &mut out_rx, &in_tx, &waker, &io).await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    if let ConnectionEnd::Lost(reason) = end {
+        emit_status(
+            &in_tx,
+            &status,
+            &waker,
+            ConnectionStatus::Disconnected { reason },
+        );
+    }
+}
+
+enum ConnectionEnd {
+    Lost(String),
+    Shutdown,
+}
+
+async fn run_connection<R, W>(
+    mut writer: W,
+    reader: R,
+    handshake: Vec<String>,
+    out_rx: &mut tokio_mpsc::UnboundedReceiver<String>,
+    in_tx: &mpsc::Sender<TransportEvent>,
+    waker: &Arc<Mutex<Option<rune::Waker>>>,
+    io: &IoState,
+) -> ConnectionEnd
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    for line in handshake {
+        if let Err(error) = writer.write_all(line.as_bytes()).await {
+            return ConnectionEnd::Lost(error.to_string());
+        }
+    }
+    if let Err(error) = writer.flush().await {
+        return ConnectionEnd::Lost(error.to_string());
+    }
+
+    let mut reader = BufReader::new(reader).lines();
+    loop {
+        tokio::select! {
+            maybe_line = out_rx.recv() => {
+                let Some(line) = maybe_line else { return ConnectionEnd::Shutdown };
+                if let Err(error) = writer.write_all(line.as_bytes()).await {
+                    return ConnectionEnd::Lost(error.to_string());
+                }
+                if let Err(error) = writer.flush().await {
+                    return ConnectionEnd::Lost(error.to_string());
+                }
+            }
+            read_res = reader.next_line() => {
+                match read_res {
+                    Ok(Some(line)) => {
+                        if let Some(ev) = parse_ndjson_line(&line, io) {
+                            emit_event(in_tx, waker, ev);
+                        }
+                    }
+                    Ok(None) => return ConnectionEnd::Lost("daemon closed the connection".to_owned()),
+                    Err(error) => return ConnectionEnd::Lost(error.to_string()),
+                }
             }
         }
     }
@@ -564,19 +782,16 @@ mod tests {
 
     #[test]
     fn responses_only_surface_for_pending_request_ids() {
-        let pending = Mutex::new(HashSet::new());
+        let io = IoState::new();
         let response_line = r#"{"jsonrpc":"2.0","id":7,"result":{"accepted":true,"view_seq":42}}"#;
         let Some(WireFrame::Response(response)) =
             decode_frame(response_line).expect("response decodes")
         else {
             panic!("not a response frame");
         };
-        assert_eq!(
-            transport_event(WireFrame::Response(response), &pending),
-            None
-        );
+        assert_eq!(transport_event(WireFrame::Response(response), &io), None);
 
-        pending
+        io.pending
             .lock()
             .expect("pending lock")
             .insert(RequestId::Number(7));
@@ -586,7 +801,7 @@ mod tests {
             panic!("not a response frame");
         };
         assert_eq!(
-            transport_event(WireFrame::Response(response), &pending),
+            transport_event(WireFrame::Response(response), &io),
             Some(TransportEvent::Response {
                 id: RequestId::Number(7),
                 error: None,
@@ -598,16 +813,30 @@ mod tests {
         else {
             panic!("not an error response frame");
         };
-        pending
+        io.pending
             .lock()
             .expect("pending lock")
             .insert(RequestId::Number(8));
         assert_eq!(
-            transport_event(WireFrame::Response(response), &pending),
+            transport_event(WireFrame::Response(response), &io),
             Some(TransportEvent::Response {
                 id: RequestId::Number(8),
                 error: Some(ResponseError::Typed(RpcError::Busy)),
             })
         );
+    }
+
+    #[test]
+    fn handshake_re_hellos_and_re_attaches_the_last_session() {
+        let io = IoState::new();
+        assert_eq!(handshake_lines(&io).len(), 1);
+
+        *io.last_session.lock().expect("last session lock") =
+            Some(SessionId::new("sess-00000001").expect("valid session id"));
+        let lines = handshake_lines(&io);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"method\":\"hello\""));
+        assert!(lines[1].contains("\"method\":\"attach_session\""));
+        assert!(lines[1].contains("\"session_id\":\"sess-00000001\""));
     }
 }

@@ -17,7 +17,10 @@ serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2.0"
 clap = { version = "4.5", features = ["derive"] }
-tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "time", "net"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "time", "net", "process"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2" }

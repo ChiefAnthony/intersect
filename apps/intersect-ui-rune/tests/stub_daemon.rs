@@ -1,0 +1,346 @@
+//! End-to-end discovery/reconnect test against a scripted stub daemon.
+//!
+//! The stub speaks the frozen `intersect-protocol` types over a real Unix socket. It can be
+//! stopped and restarted at the same path, so the test exercises the transport's actual
+//! reconnect loop rather than a mocked one.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use intersect_domain::{ActiveWorkspaceView, Command, SessionId};
+use intersect_protocol::{
+    AttachSessionParams, AttachSessionResult, DispatchCommandResult, HelloResult,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION, RpcError,
+    ViewUpdatedParams, methods,
+};
+use intersect_ui_rune::SurfaceDraft;
+use intersect_ui_rune::UiAppState;
+use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
+use intersect_ui_rune::transport::{ConnectionStatus, TransportEvent, WorkspaceTransport};
+use rune::TextEdit;
+
+struct StubState {
+    session_id: SessionId,
+    view: ActiveWorkspaceView,
+    view_seq: u64,
+    hellos: AtomicU32,
+    attaches: Mutex<Vec<SessionId>>,
+    dispatches: AtomicU32,
+}
+
+struct StubDaemon {
+    path: PathBuf,
+    state: Arc<StubState>,
+    stop: Arc<AtomicBool>,
+    connections: Arc<Mutex<Vec<UnixStream>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StubDaemon {
+    fn start(
+        path: PathBuf,
+        session_id: SessionId,
+        view: ActiveWorkspaceView,
+        view_seq: u64,
+    ) -> Self {
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind stub socket");
+        listener
+            .set_nonblocking(true)
+            .expect("stub listener is nonblocking");
+        let state = Arc::new(StubState {
+            session_id,
+            view,
+            view_seq,
+            hellos: AtomicU32::new(0),
+            attaches: Mutex::new(Vec::new()),
+            dispatches: AtomicU32::new(0),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let state_bg = Arc::clone(&state);
+        let stop_bg = Arc::clone(&stop);
+        let connections_bg = Arc::clone(&connections);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        if let Ok(clone) = stream.try_clone() {
+                            connections_bg
+                                .lock()
+                                .expect("connection list lock")
+                                .push(clone);
+                        }
+                        let state = Arc::clone(&state_bg);
+                        let stop = Arc::clone(&stop_bg);
+                        thread::spawn(move || serve(stream, state, stop));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            path,
+            state,
+            stop,
+            connections,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for stream in self
+            .connections
+            .lock()
+            .expect("connection list lock")
+            .drain(..)
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        let _ = UnixStream::connect(&self.path);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for StubDaemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn serve(stream: UnixStream, state: Arc<StubState>, stop: Arc<AtomicBool>) {
+    let mut writer = match stream.try_clone() {
+        Ok(writer) => writer,
+        Err(_) => return,
+    };
+    for line in BufReader::new(stream).lines() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(request) = serde_json::from_str::<JsonRpcRequest<serde_json::Value>>(line.trim())
+        else {
+            continue;
+        };
+        match request.method.as_str() {
+            methods::HELLO => {
+                state.hellos.fetch_add(1, Ordering::Relaxed);
+                write_line(
+                    &mut writer,
+                    &JsonRpcResponse::success(
+                        request.id,
+                        HelloResult {
+                            protocol_version: PROTOCOL_VERSION,
+                            daemon_version: "stub".to_owned(),
+                            vault: "/tmp/stub-vault".to_owned(),
+                        },
+                    ),
+                );
+            }
+            methods::ATTACH_SESSION => {
+                let params: AttachSessionParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("attach params");
+                state
+                    .attaches
+                    .lock()
+                    .expect("attach list lock")
+                    .push(params.session_id.clone());
+                write_line(
+                    &mut writer,
+                    &JsonRpcResponse::success(
+                        request.id,
+                        AttachSessionResult {
+                            session_id: params.session_id,
+                            view_seq: state.view_seq,
+                        },
+                    ),
+                );
+                write_line(
+                    &mut writer,
+                    &JsonRpcNotification::new(
+                        methods::VIEW_UPDATED,
+                        ViewUpdatedParams {
+                            session_id: state.session_id.clone(),
+                            view_seq: state.view_seq,
+                            view: state.view.clone(),
+                            header_only: false,
+                        },
+                    ),
+                );
+            }
+            methods::DISPATCH_COMMAND => {
+                state.dispatches.fetch_add(1, Ordering::Relaxed);
+                write_line(
+                    &mut writer,
+                    &JsonRpcResponse::success(
+                        request.id,
+                        DispatchCommandResult {
+                            accepted: true,
+                            view_seq: state.view_seq,
+                        },
+                    ),
+                );
+            }
+            other => {
+                write_line(
+                    &mut writer,
+                    &JsonRpcResponse::<serde_json::Value>::failure(
+                        request.id,
+                        &RpcError::NotFound {
+                            what: other.to_owned(),
+                        },
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn write_line(writer: &mut UnixStream, value: &impl serde::Serialize) {
+    if let Ok(mut line) = serde_json::to_string(value) {
+        line.push('\n');
+        let _ = writer.write_all(line.as_bytes());
+        let _ = writer.flush();
+    }
+}
+
+fn golden_view() -> ActiveWorkspaceView {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/intersect-protocol/tests/fixtures/view_updated.notification.ndjson");
+    let line = std::fs::read_to_string(path).expect("view_updated fixture");
+    let notification: JsonRpcNotification<ViewUpdatedParams> =
+        serde_json::from_str(line.trim()).expect("view notification");
+    notification.params.view
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for the stub daemon");
+}
+
+fn pump(state: &mut UiAppState, transport: &DaemonRpcTransport) {
+    while let Some(event) = transport.try_recv() {
+        state.apply_transport_event(event);
+    }
+}
+
+#[test]
+fn reconnect_re_hellos_re_attaches_and_keeps_the_draft() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("daemon.sock");
+    let session_id = SessionId::new("sess-00000001").expect("valid session id");
+    let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+
+    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+        path: path.clone(),
+        command: None,
+    }));
+    let mut state = UiAppState::new(Arc::clone(&transport) as Arc<dyn WorkspaceTransport>);
+
+    wait_until(|| {
+        pump(&mut state, &transport);
+        transport.status() == ConnectionStatus::Connected
+    });
+    assert_eq!(daemon.state.hellos.load(Ordering::Relaxed), 1);
+
+    transport
+        .attach_session(session_id.clone())
+        .expect("attach the stub session");
+    wait_until(|| {
+        pump(&mut state, &transport);
+        state.active_view.is_some()
+    });
+    assert_eq!(
+        daemon
+            .state
+            .attaches
+            .lock()
+            .expect("attach list lock")
+            .len(),
+        1
+    );
+
+    let SurfaceDraft::PromptAndReason { final_answer, .. } = &mut state.draft else {
+        panic!("expected the fixture's PromptAndReason draft");
+    };
+    *final_answer = TextEdit::new("survive the reconnect");
+    let revision = state.view_revision;
+
+    daemon.stop();
+    wait_until(|| {
+        pump(&mut state, &transport);
+        !matches!(transport.status(), ConnectionStatus::Connected)
+    });
+    assert!(
+        transport.dispatch(Command::PauseSession).is_err(),
+        "dispatch must be refused while the daemon is gone"
+    );
+
+    let restarted = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+    let mut hydrated = false;
+    wait_until(|| {
+        while let Some(event) = transport.try_recv() {
+            if let TransportEvent::ViewUpdated { view_seq, .. } = &event
+                && *view_seq == 7
+            {
+                hydrated = true;
+            }
+            state.apply_transport_event(event);
+        }
+        hydrated
+            && restarted.state.hellos.load(Ordering::Relaxed) >= 1
+            && !restarted
+                .state
+                .attaches
+                .lock()
+                .expect("attach list lock")
+                .is_empty()
+    });
+
+    assert_eq!(daemon.state.hellos.load(Ordering::Relaxed), 1);
+    assert!(restarted.state.hellos.load(Ordering::Relaxed) >= 1);
+    assert_eq!(
+        restarted
+            .state
+            .attaches
+            .lock()
+            .expect("attach list lock")
+            .as_slice(),
+        &[session_id]
+    );
+    assert_eq!(state.view_revision, revision);
+    let SurfaceDraft::PromptAndReason { final_answer, .. } = &state.draft else {
+        panic!("the re-attach hydration must keep the PromptAndReason draft");
+    };
+    assert_eq!(final_answer.text, "survive the reconnect");
+    assert_eq!(
+        restarted.state.dispatches.load(Ordering::Relaxed),
+        0,
+        "the refused dispatch must never reach the restarted daemon"
+    );
+}
