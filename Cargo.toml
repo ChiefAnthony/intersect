@@ -5,6 +5,7 @@ members = [
     "crates/intersect-engine",
     "crates/intersect-memory",
     "crates/intersect-agents",
+    "crates/intersect-protocol",
     "crates/intersect-cli",
 ]
 

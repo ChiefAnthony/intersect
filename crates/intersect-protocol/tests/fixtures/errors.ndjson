@@ -1,0 +1,10 @@
+{"jsonrpc":"2.0","id":100,"error":{"code":-32001,"message":"the session is busy with an in-flight command","data":{"kind":"busy"}}}
+{"jsonrpc":"2.0","id":101,"error":{"code":-32002,"message":"stale view: the current view_seq is 41","data":{"kind":"stale_view","current_seq":41}}}
+{"jsonrpc":"2.0","id":102,"error":{"code":-32003,"message":"no session is attached to this connection","data":{"kind":"not_attached"}}}
+{"jsonrpc":"2.0","id":103,"error":{"code":-32004,"message":"the session is held by another process at `/run/user/501/intersect/0123456789ab.sock`","data":{"kind":"session_held","socket_path":"/run/user/501/intersect/0123456789ab.sock"}}}
+{"jsonrpc":"2.0","id":104,"error":{"code":-32005,"message":"protocol version mismatch: client 0, daemon 1","data":{"kind":"protocol_mismatch","client_version":0,"server_version":1}}}
+{"jsonrpc":"2.0","id":105,"error":{"code":-32006,"message":"nothing is due for review","data":{"kind":"nothing_due"}}}
+{"jsonrpc":"2.0","id":106,"error":{"code":-32007,"message":"not found: session sess-00000009","data":{"kind":"not_found","what":"session sess-00000009"}}}
+{"jsonrpc":"2.0","id":107,"error":{"code":-32602,"message":"invalid params: missing field `command`","data":{"kind":"invalid_params","message":"missing field `command`"}}}
+{"jsonrpc":"2.0","id":108,"error":{"code":-32010,"message":"engine error: session is paused","data":{"kind":"engine","message":"session is paused"}}}
+{"jsonrpc":"2.0","id":109,"error":{"code":-32603,"message":"internal error: index connection closed","data":{"kind":"internal","message":"index connection closed"}}}

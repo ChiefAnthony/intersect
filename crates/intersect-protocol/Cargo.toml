@@ -1,0 +1,12 @@
+[package]
+name = "intersect-protocol"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+intersect-domain = { path = "../intersect-domain" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

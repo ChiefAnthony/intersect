@@ -1,0 +1,49 @@
+//! Versioned wire contract for the Intersect local daemon.
+//!
+//! The crate is the single source of truth for request, result, notification, and error
+//! shapes shared by `intersect-daemon`, `intersect-cli`, and the Rune desktop client. It
+//! depends only on `intersect-domain` and serde, so a client can depend on it by path
+//! without pulling in the engine, memory, agents, or an async runtime.
+//!
+//! Wire changes after [`PROTOCOL_VERSION`] 1 are additive only and must be announced in
+//! `docs/daemon-protocol.md` under "Changes since freeze".
+
+pub mod error;
+pub mod rpc;
+pub mod socket;
+pub mod wire;
+
+pub use error::{
+    BUSY, ENGINE_ERROR, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
+    NOT_ATTACHED, NOT_FOUND, NOTHING_DUE, PARSE_ERROR, PROTOCOL_MISMATCH, RpcError, SESSION_HELD,
+    STALE_VIEW,
+};
+pub use rpc::{
+    JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, RequestId,
+};
+pub use socket::{SocketEnv, default_socket_path, socket_path};
+pub use wire::*;
+
+/// Wire protocol version. A client that sends a different version in `hello` gets a typed
+/// `ProtocolMismatch` error.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// JSON-RPC method names. The values are part of the frozen contract.
+pub mod methods {
+    pub const HELLO: &str = "hello";
+    pub const DISPATCH_COMMAND: &str = "dispatch_command";
+    pub const LIST_TOPICS: &str = "list_topics";
+    pub const LIST_SESSIONS: &str = "list_sessions";
+    pub const LIST_CAPTURES: &str = "list_captures";
+    pub const START_TRACK: &str = "start_track";
+    pub const RESUME_SESSION: &str = "resume_session";
+    pub const START_REVIEW: &str = "start_review";
+    pub const ATTACH_SESSION: &str = "attach_session";
+    pub const DETACH_SESSION: &str = "detach_session";
+    pub const INSPECT_WORKSPACE: &str = "inspect_workspace";
+
+    /// Id-less notification carrying a full `ActiveWorkspaceView` snapshot.
+    pub const VIEW_UPDATED: &str = "view_updated";
+    /// Id-less notification carrying the busy/idle state of a session actor.
+    pub const SESSION_STATUS: &str = "session_status";
+}
