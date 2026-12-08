@@ -402,14 +402,21 @@ fn start_requires_a_topic_or_a_capture() {
     let out = std::process::Command::new(BIN)
         .arg("--vault")
         .arg(tmp.path())
-        .args(["--mock", "--json", "start"])
+        .args(["--mock", "--json", "--embedded", "start"])
         .output()
         .unwrap();
     assert!(!out.status.success());
     let missing = std::process::Command::new(BIN)
         .arg("--vault")
         .arg(tmp.path())
-        .args(["--mock", "--json", "start", "--capture", "no-such-capture"])
+        .args([
+            "--mock",
+            "--json",
+            "--embedded",
+            "start",
+            "--capture",
+            "no-such-capture",
+        ])
         .output()
         .unwrap();
     assert!(!missing.status.success());

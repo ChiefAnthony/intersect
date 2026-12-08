@@ -133,7 +133,7 @@ impl JsonSession {
         let mut child = Process::new(BIN)
             .arg("--vault")
             .arg(vault)
-            .args(["--mock", "--json"])
+            .args(["--mock", "--json", "--embedded"])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

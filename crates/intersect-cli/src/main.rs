@@ -1,19 +1,28 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use intersect_agents::{LlmProvider, MockLlmProvider, ProviderRegistry};
 use intersect_cli::capture::{create_capture, parse_source};
+use intersect_cli::client::{DaemonClient, SpawnOptions};
 use intersect_cli::input::{DebriefChoice, parse_debrief_choice, parse_spans};
 use intersect_cli::render::render_view;
-use intersect_daemon::{Driver, ReviewRuntime, SessionRuntime, spawn_vault_watcher};
+#[cfg(unix)]
+use intersect_daemon::serve_unix;
+use intersect_daemon::{Daemon, DaemonOptions, serve_stdio};
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureId, Command, ConfidencePct, DifficultyDirection, MasteryLevel,
-    SemanticSurface, SessionId, SubskillId, TopicId, TrackPhase, UserSubmission,
+    ActiveWorkspaceView, CaptureId, Command, ConfidencePct, DebriefSummary, DifficultyBias,
+    DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage, SubskillId,
+    TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
 use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher};
+use intersect_protocol::{
+    InspectWorkspaceParams, ResumeSessionParams, SessionKind, StartReviewParams, StartTrackParams,
+    default_socket_path,
+};
 use serde_json::json;
 
 type BoxError = Box<dyn std::error::Error>;
@@ -25,21 +34,29 @@ struct Cli {
     #[arg(long, env = "INTERSECT_VAULT", global = true)]
     vault: Option<PathBuf>,
 
-    /// Provider preset from config.toml (opencode-cli, agy, claude-code, codex, anthropic, openai, opencode, openrouter)
+    /// Provider preset from config.toml
     #[arg(long, global = true)]
     provider: Option<String>,
 
-    /// Override the model passed to the provider or CLI harness (e.g. opencode/deepseek-v4.1-flash-free)
+    /// Override the model passed to the provider or CLI harness
     #[arg(long, global = true)]
     model: Option<String>,
 
-    /// Run with deterministic MockLlmProvider (no API keys required)
+    /// Run with the deterministic MockLlmProvider (no API keys required)
     #[arg(long, global = true)]
     mock: bool,
 
     /// Machine-readable newline-delimited JSON mode
     #[arg(long, global = true)]
     json: bool,
+
+    /// Run the daemon core in-process over the in-memory transport
+    #[arg(long, global = true)]
+    embedded: bool,
+
+    /// Daemon socket for client commands (default: the protocol socket for the vault)
+    #[arg(long, env = "INTERSECT_SOCKET", global = true)]
+    daemon_socket: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -58,8 +75,7 @@ enum Commands {
         /// Trigger Intent Guard disambiguation before mapping curriculum
         #[arg(long)]
         ambiguous: bool,
-        /// Start from a pending capture: its concept becomes the topic, and the capture is
-        /// marked mapped once the track starts
+        /// Start from a pending capture: its concept becomes the topic
         #[arg(long)]
         capture: Option<String>,
     },
@@ -85,6 +101,40 @@ enum Commands {
         #[command(subcommand)]
         action: VaultAction,
     },
+    /// Run the local daemon (Unix socket by default, or --stdio)
+    Daemon {
+        /// Socket path (default: the protocol socket for the vault)
+        #[arg(long, env = "INTERSECT_SOCKET")]
+        socket: Option<PathBuf>,
+        /// Serve one NDJSON connection on stdin/stdout and exit on EOF
+        #[arg(long)]
+        stdio: bool,
+        /// Idle-exit grace in seconds for the Unix socket server
+        #[arg(long)]
+        idle_timeout: Option<u64>,
+    },
+    /// Inspect or command an open daemon session
+    Ui {
+        #[command(subcommand)]
+        action: UiAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UiAction {
+    /// Print the authoritative view and session metadata
+    Inspect {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Dispatch a typed Command JSON file to an open session
+    Dispatch {
+        payload: PathBuf,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        expected_seq: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -93,6 +143,16 @@ enum VaultAction {
     Rebuild,
     /// Keep the SQLite index in sync with edits made in Obsidian, until Ctrl-C
     Watch,
+}
+
+#[derive(Debug, Clone)]
+struct ClientConfig {
+    embedded: bool,
+    json: bool,
+    mock: bool,
+    provider: Option<String>,
+    model: Option<String>,
+    daemon_socket: Option<PathBuf>,
 }
 
 fn default_vault_path() -> PathBuf {
@@ -118,20 +178,70 @@ fn build_provider(
     )?)
 }
 
+fn socket_for(config: &ClientConfig, vault_path: &Path) -> PathBuf {
+    config
+        .daemon_socket
+        .clone()
+        .unwrap_or_else(|| default_socket_path(vault_path))
+}
+
+async fn client_for(config: &ClientConfig, vault_path: &Path) -> Result<DaemonClient, BoxError> {
+    let socket = socket_for(config, vault_path);
+    if config.embedded {
+        // Read the provider config without reconciling: the daemon core decides whether
+        // reconciliation is safe (it is skipped while a live daemon holds the vault).
+        let vault = VaultStore::open_without_reconcile(vault_path)?;
+        let provider = build_provider(&vault, config.provider.as_deref(), config.mock)?;
+        drop(vault);
+        Ok(DaemonClient::connect_embedded(
+            vault_path,
+            socket,
+            provider,
+            config.model.clone(),
+            !config.json,
+        )
+        .await?)
+    } else {
+        #[cfg(unix)]
+        {
+            Ok(DaemonClient::connect_or_spawn(
+                vault_path,
+                &socket,
+                &SpawnOptions {
+                    mock: config.mock,
+                    provider: config.provider.clone(),
+                    model: config.model.clone(),
+                },
+            )
+            .await?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            Err("the daemon's Unix socket transport is not available on this platform".into())
+        }
+    }
+}
+
 fn is_debrief(view: &ActiveWorkspaceView) -> bool {
     matches!(view.surface, SemanticSurface::SessionDebriefSurface { .. })
 }
 
-fn print_json_frame(rt: &impl Driver) {
+async fn print_json_frame(client: &mut DaemonClient) -> Result<(), BoxError> {
+    let view = client
+        .view()
+        .cloned()
+        .ok_or("the daemon returned no view")?;
     let mut frame = json!({
-        "session_id": rt.session_id(),
-        "view": rt.view(),
+        "session_id": client.session_id().map(|id| id.as_str().to_owned()),
+        "view": view,
     });
-    if is_debrief(rt.view()) {
-        frame["pending_captures"] = json!(rt.pending_captures());
+    if is_debrief(&view) {
+        frame["pending_captures"] = json!(client.pending_captures().await?);
     }
-    println!("{}", serde_json::to_string(&frame).unwrap());
+    println!("{}", serde_json::to_string(&frame)?);
     let _ = io::stdout().flush();
+    Ok(())
 }
 
 fn print_json_error(err: &dyn std::fmt::Display) {
@@ -139,13 +249,18 @@ fn print_json_error(err: &dyn std::fmt::Display) {
     let _ = io::stdout().flush();
 }
 
-fn render_interactive_view(rt: &impl Driver) {
-    let captures = if is_debrief(rt.view()) {
-        rt.pending_captures()
+async fn render_interactive_view(client: &mut DaemonClient) -> Result<(), BoxError> {
+    let view = client
+        .view()
+        .cloned()
+        .ok_or("the daemon returned no view")?;
+    let captures = if is_debrief(&view) {
+        client.pending_captures().await?
     } else {
         Vec::new()
     };
-    println!("{}", render_view(rt.view(), &captures));
+    println!("{}", render_view(&view, &captures));
+    Ok(())
 }
 
 fn read_line(prompt: &str) -> io::Result<Option<String>> {
@@ -176,18 +291,20 @@ fn is_retry_request(line: &str) -> bool {
         .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("retry"))
 }
 
-/// Printed after a failed step so the learner knows how to continue without restarting.
-fn report_step_error(err: &dyn std::fmt::Display, rt: &impl Driver) {
-    eprintln!("Error: {err}");
-    if rt.tutor_owed() {
-        eprintln!("The tutor's reply is still owed. Type `retry` to try again.");
+async fn dispatch_or_report(client: &mut DaemonClient, cmd: Command) -> bool {
+    let expected_seq = client.view_seq();
+    match client.dispatch(cmd, Some(expected_seq)).await {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            false
+        }
     }
 }
 
-/// Newline-delimited JSON on stdin and stdout. Works for study and review sessions alike.
-async fn run_json_loop(rt: &mut impl Driver) -> Result<(), BoxError> {
-    print_json_frame(rt);
-    if rt.finished() {
+async fn run_json_loop(client: &mut DaemonClient) -> Result<(), BoxError> {
+    print_json_frame(client).await?;
+    if client.is_finished() {
         return Ok(());
     }
     let stdin = io::stdin();
@@ -197,28 +314,23 @@ async fn run_json_loop(rt: &mut impl Driver) -> Result<(), BoxError> {
         if trimmed.is_empty() {
             continue;
         }
-        // `{"type":"retry"}` re-runs the step a failed LLM call left owed. It is a runtime
-        // request, not a domain command, so it is handled before Command deserialization.
         if is_retry_request(trimmed) {
-            match rt.retry().await {
-                Ok(()) => print_json_frame(rt),
-                Err(err) => print_json_error(&err),
-            }
+            print_json_error(&"retry is not available over the daemon protocol");
             continue;
         }
         let cmd: Command = match serde_json::from_str(trimmed) {
-            Ok(c) => c,
+            Ok(cmd) => cmd,
             Err(err) => {
                 print_json_error(&err);
                 continue;
             }
         };
-        // Pausing and ending a block both park the session, so the loop stops after them.
         let parks = matches!(cmd, Command::PauseSession | Command::EndBlock);
-        match rt.dispatch(cmd).await {
-            Ok(()) => {
-                print_json_frame(rt);
-                if parks || rt.finished() {
+        let expected_seq = client.view_seq();
+        match client.dispatch(cmd, Some(expected_seq)).await {
+            Ok(_) => {
+                print_json_frame(client).await?;
+                if parks || client.is_finished() {
                     break;
                 }
             }
@@ -228,48 +340,51 @@ async fn run_json_loop(rt: &mut impl Driver) -> Result<(), BoxError> {
     Ok(())
 }
 
-async fn dispatch_or_report(rt: &mut impl Driver, cmd: Command) -> bool {
-    match rt.dispatch(cmd).await {
-        Ok(()) => true,
-        Err(err) => {
-            report_step_error(&err, rt);
-            false
-        }
-    }
-}
+const COMMAND_HELP: &str = "Commands at any prompt: `show progress`, `return`, `harder`, `easier`, `just tell me`, `pause`, `quit`";
 
-async fn pause_and_report(rt: &mut impl Driver) -> bool {
-    if !dispatch_or_report(rt, Command::PauseSession).await {
+async fn pause_and_report(client: &mut DaemonClient) -> bool {
+    if !dispatch_or_report(client, Command::PauseSession).await {
         return false;
     }
     println!(
         "Session paused. Resume with: intersect resume {}",
-        rt.session_id()
+        client.session_id().map(|id| id.as_str()).unwrap_or("-")
     );
     true
 }
 
-const COMMAND_HELP: &str = "Commands at any prompt: `show progress`, `return`, `harder`, `easier`, `just tell me`, `pause`, `retry` (re-run a failed tutor step), `quit`";
-
-async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), BoxError> {
-    println!("Session ID: {}", rt.session_id());
+async fn run_interactive_loop(client: &mut DaemonClient) -> Result<(), BoxError> {
+    println!(
+        "Session ID: {}",
+        client.session_id().map(|id| id.as_str()).unwrap_or("-")
+    );
     println!("{COMMAND_HELP}");
 
     loop {
-        render_interactive_view(rt);
-        if rt.state().phase == TrackPhase::Completed {
+        render_interactive_view(client).await?;
+        if client.is_finished() {
             break;
         }
+        let view = client
+            .view()
+            .cloned()
+            .ok_or("the daemon returned no view")?;
 
-        match rt.state().phase {
+        match view.header.phase {
             TrackPhase::IntentGuard => {
                 let Some(input) = read_line("Start full mastery track? [y/n]: ")? else {
                     break;
                 };
                 let mastery_track =
                     !matches!(input.to_ascii_lowercase().as_str(), "n" | "no" | "quick");
-                if let Err(err) = rt.dispatch(Command::ConfirmIntent { mastery_track }).await {
-                    report_step_error(&err, rt);
+                if let Err(err) = client
+                    .dispatch(
+                        Command::ConfirmIntent { mastery_track },
+                        Some(client.view_seq()),
+                    )
+                    .await
+                {
+                    eprintln!("Error: {err}");
                 }
             }
             TrackPhase::PlacementReview => {
@@ -290,14 +405,17 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), BoxError> {
                         }
                     }
                 };
-                if let Err(err) = rt
-                    .dispatch(Command::ConfirmPlacement { override_focus })
+                if let Err(err) = client
+                    .dispatch(
+                        Command::ConfirmPlacement { override_focus },
+                        Some(client.view_seq()),
+                    )
                     .await
                 {
-                    report_step_error(&err, rt);
+                    eprintln!("Error: {err}");
                 }
             }
-            _ => match rt.active_view().surface.clone() {
+            _ => match view.surface {
                 SemanticSurface::SkillMapSurface {
                     placement_review: false,
                     ..
@@ -309,15 +427,15 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), BoxError> {
                         break;
                     };
                     if input.is_empty() || input.eq_ignore_ascii_case("return") {
-                        dispatch_or_report(rt, Command::ReturnToStudy).await;
+                        dispatch_or_report(client, Command::ReturnToStudy).await;
                     } else if input.eq_ignore_ascii_case("pause") {
-                        if pause_and_report(rt).await {
+                        if pause_and_report(client).await {
                             break;
                         }
                     } else {
                         match SubskillId::new(input) {
                             Ok(subskill_id) => {
-                                dispatch_or_report(rt, Command::OverrideFocus { subskill_id })
+                                dispatch_or_report(client, Command::OverrideFocus { subskill_id })
                                     .await;
                             }
                             Err(err) => eprintln!("Invalid subskill slug: {err}"),
@@ -336,13 +454,13 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), BoxError> {
                     };
                     match parse_debrief_choice(&input) {
                         Some(DebriefChoice::NextBlock) => {
-                            dispatch_or_report(rt, Command::StartNextBlock).await;
+                            dispatch_or_report(client, Command::StartNextBlock).await;
                         }
                         Some(DebriefChoice::EndBlock) => {
-                            if dispatch_or_report(rt, Command::EndBlock).await {
+                            if dispatch_or_report(client, Command::EndBlock).await {
                                 println!(
                                     "Block ended. Resume with: intersect resume {}",
-                                    rt.session_id()
+                                    client.session_id().map(|id| id.as_str()).unwrap_or("-")
                                 );
                                 break;
                             }
@@ -351,12 +469,12 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), BoxError> {
                     }
                 }
                 SemanticSurface::FlawSpotterSurface { .. } => {
-                    if !flaw_spotter_step(rt).await? {
+                    if !flaw_spotter_step(client).await? {
                         break;
                     }
                 }
                 _ => {
-                    if !prompt_step(rt).await? {
+                    if !prompt_step(client).await? {
                         break;
                     }
                 }
@@ -367,15 +485,13 @@ async fn run_interactive_loop(rt: &mut SessionRuntime) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// One FlawSpotter turn: the learner marks lines, explains the flaw, and states confidence.
-/// Returns false when the session should stop.
-async fn flaw_spotter_step(rt: &mut SessionRuntime) -> Result<bool, BoxError> {
+async fn flaw_spotter_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
     let Some(raw) =
         read_line("Flawed line(s), e.g. `3` or `3-4,7` (or a command such as `pause`): ")?
     else {
         return Ok(false);
     };
-    if let Some(keep_going) = handle_command_word(rt, &raw).await {
+    if let Some(keep_going) = handle_command_word(client, &raw).await {
         return Ok(keep_going);
     }
     let selected_spans = match parse_spans(&raw) {
@@ -392,7 +508,7 @@ async fn flaw_spotter_step(rt: &mut SessionRuntime) -> Result<bool, BoxError> {
         return Ok(false);
     };
     dispatch_or_report(
-        rt,
+        client,
         Command::SubmitAnswer {
             submission: UserSubmission::FlawSpotter {
                 selected_spans,
@@ -405,12 +521,11 @@ async fn flaw_spotter_step(rt: &mut SessionRuntime) -> Result<bool, BoxError> {
     Ok(true)
 }
 
-/// One prompt-and-reason turn. Returns false when the session should stop.
-async fn prompt_step(rt: &mut SessionRuntime) -> Result<bool, BoxError> {
+async fn prompt_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
     let Some(reasoning) = read_line("Reasoning scratchpad (or command): ")? else {
         return Ok(false);
     };
-    if let Some(keep_going) = handle_command_word(rt, &reasoning).await {
+    if let Some(keep_going) = handle_command_word(client, &reasoning).await {
         return Ok(keep_going);
     }
     let Some(final_answer) = read_line("Final answer: ")? else {
@@ -420,7 +535,7 @@ async fn prompt_step(rt: &mut SessionRuntime) -> Result<bool, BoxError> {
         return Ok(false);
     };
     dispatch_or_report(
-        rt,
+        client,
         Command::SubmitAnswer {
             submission: UserSubmission::PromptAndReason {
                 reasoning_scratchpad: reasoning,
@@ -433,29 +548,25 @@ async fn prompt_step(rt: &mut SessionRuntime) -> Result<bool, BoxError> {
     Ok(true)
 }
 
-/// Runs a slash-free command word typed at an answer prompt. `Some(keep_going)` when `input`
-/// was a command, `None` when it is an ordinary answer.
-async fn handle_command_word(rt: &mut SessionRuntime, input: &str) -> Option<bool> {
+async fn handle_command_word(client: &mut DaemonClient, input: &str) -> Option<bool> {
     match input.to_ascii_lowercase().as_str() {
         "quit" | "exit" => Some(false),
-        "pause" => Some(!pause_and_report(rt).await),
+        "pause" => Some(!pause_and_report(client).await),
         "retry" => {
-            if let Err(err) = rt.retry_pending().await {
-                report_step_error(&err, rt);
-            }
+            eprintln!("retry is not available over the daemon protocol");
             Some(true)
         }
         "show progress" => {
-            dispatch_or_report(rt, Command::ShowProgress).await;
+            dispatch_or_report(client, Command::ShowProgress).await;
             Some(true)
         }
         "return" => {
-            dispatch_or_report(rt, Command::ReturnToStudy).await;
+            dispatch_or_report(client, Command::ReturnToStudy).await;
             Some(true)
         }
         "harder" => {
             dispatch_or_report(
-                rt,
+                client,
                 Command::SetDifficulty {
                     direction: DifficultyDirection::Harder,
                 },
@@ -465,7 +576,7 @@ async fn handle_command_word(rt: &mut SessionRuntime, input: &str) -> Option<boo
         }
         "easier" => {
             dispatch_or_report(
-                rt,
+                client,
                 Command::SetDifficulty {
                     direction: DifficultyDirection::Easier,
                 },
@@ -474,19 +585,22 @@ async fn handle_command_word(rt: &mut SessionRuntime, input: &str) -> Option<boo
             Some(true)
         }
         "just tell me" => {
-            dispatch_or_report(rt, Command::JustTellMe).await;
+            dispatch_or_report(client, Command::JustTellMe).await;
             Some(true)
         }
         _ => None,
     }
 }
 
-async fn run_review_interactive(rt: &mut ReviewRuntime) -> Result<(), BoxError> {
-    println!("Review session: {}", rt.session_id());
-    println!("Commands at any prompt: `retry` (re-run a failed tutor step), `pause`, `quit`");
+async fn run_review_interactive(client: &mut DaemonClient) -> Result<(), BoxError> {
+    println!(
+        "Review session: {}",
+        client.session_id().map(|id| id.as_str()).unwrap_or("-")
+    );
+    println!("Commands at any prompt: `pause`, `quit`");
     loop {
-        render_interactive_view(rt);
-        if rt.is_complete() {
+        render_interactive_view(client).await?;
+        if client.is_finished() {
             break;
         }
         let Some(reasoning) = read_line("Reasoning scratchpad (or command): ")? else {
@@ -495,18 +609,16 @@ async fn run_review_interactive(rt: &mut ReviewRuntime) -> Result<(), BoxError> 
         match reasoning.to_ascii_lowercase().as_str() {
             "quit" | "exit" => break,
             "pause" => {
-                if dispatch_or_report(rt, Command::PauseSession).await {
+                if dispatch_or_report(client, Command::PauseSession).await {
                     println!(
                         "Review paused. Resume with: intersect resume {}",
-                        rt.session_id()
+                        client.session_id().map(|id| id.as_str()).unwrap_or("-")
                     );
                 }
                 break;
             }
             "retry" => {
-                if let Err(err) = rt.retry_pending().await {
-                    report_step_error(&err, rt);
-                }
+                eprintln!("retry is not available over the daemon protocol");
                 continue;
             }
             _ => {}
@@ -518,7 +630,7 @@ async fn run_review_interactive(rt: &mut ReviewRuntime) -> Result<(), BoxError> 
             break;
         };
         dispatch_or_report(
-            rt,
+            client,
             Command::SubmitAnswer {
                 submission: UserSubmission::PromptAndReason {
                     reasoning_scratchpad: reasoning,
@@ -532,52 +644,265 @@ async fn run_review_interactive(rt: &mut ReviewRuntime) -> Result<(), BoxError> 
     Ok(())
 }
 
-/// Runs the input loop for a study session, then drains the belief queue and releases the lock.
-async fn drive_study(
-    mut rt: SessionRuntime,
-    json: bool,
-    vault_path: &Path,
-) -> Result<(), BoxError> {
+async fn drive_session(mut client: DaemonClient, json: bool) -> Result<(), BoxError> {
     let result = if json {
-        run_json_loop(&mut rt).await
+        run_json_loop(&mut client).await
     } else {
-        let _watcher = spawn_vault_watcher(vault_path);
-        run_interactive_loop(&mut rt).await
+        run_interactive_loop(&mut client).await
     };
-    rt.shutdown().await;
-    result
+    let shutdown = client.shutdown().await;
+    result?;
+    shutdown?;
+    Ok(())
 }
 
-/// Runs the input loop for a standalone review session, then drains and releases the lock.
-async fn drive_review(
-    mut rt: ReviewRuntime,
-    json: bool,
-    vault_path: &Path,
-) -> Result<(), BoxError> {
+async fn drive_review_session(mut client: DaemonClient, json: bool) -> Result<(), BoxError> {
     let result = if json {
-        run_json_loop(&mut rt).await
+        run_json_loop(&mut client).await
     } else {
-        let _watcher = spawn_vault_watcher(vault_path);
-        run_review_interactive(&mut rt).await
+        run_review_interactive(&mut client).await
     };
-    rt.shutdown().await;
-    result
+    let shutdown = client.shutdown().await;
+    result?;
+    shutdown?;
+    Ok(())
+}
+
+async fn find_session(
+    client: &mut DaemonClient,
+    topic: Option<&str>,
+    only_study: bool,
+) -> Result<Option<SessionId>, BoxError> {
+    let sessions = client.list_sessions().await?;
+    let filter = topic.map(TopicId::from_title).transpose()?;
+    let mut candidates: Vec<_> = sessions
+        .sessions
+        .into_iter()
+        .filter(|session| {
+            session.phase != TrackPhase::Completed
+                && (!only_study || session.kind == SessionKind::Study)
+                && filter
+                    .as_ref()
+                    .is_none_or(|topic| session.topic.as_ref() == Some(topic))
+        })
+        .collect();
+    candidates.sort_by_key(|session| session.last_activity_at);
+    Ok(candidates.pop().map(|session| session.session_id))
+}
+
+fn nothing_due_view() -> ActiveWorkspaceView {
+    ActiveWorkspaceView {
+        header: WorkspaceHeader {
+            topic_id: None,
+            phase: TrackPhase::Completed,
+            stage: SessionStage::Debrief,
+            visible_focus: None,
+            turn_mode: TurnMode::Normal,
+            difficulty: DifficultyBias::Standard,
+            paused: false,
+        },
+        surface: SemanticSurface::SessionDebriefSurface {
+            debrief: DebriefSummary {
+                frontier_gains: Vec::new(),
+                implicit_fire_refreshes: Vec::new(),
+                newly_recorded_misconceptions: Vec::new(),
+                summary_markdown: "Nothing is due for review right now.".into(),
+            },
+            track_completed: false,
+        },
+    }
+}
+
+fn print_nothing_due(json_mode: bool) -> Result<(), BoxError> {
+    let view = nothing_due_view();
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "session_id": "rev-00000000",
+                "view": view,
+            }))?
+        );
+    } else {
+        println!("{}", render_view(&view, &[]));
+    }
+    Ok(())
+}
+
+async fn resolve_session(
+    client: &mut DaemonClient,
+    explicit: Option<String>,
+) -> Result<SessionId, BoxError> {
+    if let Some(raw) = explicit {
+        return Ok(SessionId::new(raw)?);
+    }
+    let sessions = client.list_sessions().await?;
+    match sessions.sessions.len() {
+        0 => Err("no open sessions; start one with `intersect start`".into()),
+        1 => Ok(sessions.sessions[0].session_id.clone()),
+        _ => {
+            let list = sessions
+                .sessions
+                .iter()
+                .map(|session| {
+                    format!(
+                        "  {} ({:?}, {:?})",
+                        session.session_id, session.kind, session.phase
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(format!("several sessions are open; pass --session <id>:\n{list}").into())
+        }
+    }
+}
+
+async fn run_ui(
+    config: &ClientConfig,
+    vault_path: &Path,
+    action: UiAction,
+) -> Result<(), BoxError> {
+    let mut client = client_for(config, vault_path).await?;
+    let result: Result<(), BoxError> = match action {
+        UiAction::Inspect { session } => {
+            let session_id = resolve_session(&mut client, session).await?;
+            let inspected = client
+                .inspect_workspace(InspectWorkspaceParams {
+                    session_id: Some(session_id),
+                })
+                .await?;
+            if config.json {
+                println!("{}", serde_json::to_string_pretty(&inspected)?);
+            } else {
+                println!("Session: {}", inspected.session_id);
+                println!("Kind: {:?}", inspected.kind);
+                println!(
+                    "Topic: {}",
+                    inspected
+                        .topic
+                        .as_ref()
+                        .map(|topic| topic.as_str())
+                        .unwrap_or("-")
+                );
+                println!("Phase: {:?}", inspected.phase);
+                println!("Stage: {:?}", inspected.stage);
+                println!("View seq: {}", inspected.view_seq);
+                println!("Paused: {}", inspected.paused);
+                println!("Attached clients: {}", inspected.attached_clients);
+                println!("Busy: {}", inspected.busy);
+                println!("{}", render_view(&inspected.view, &[]));
+            }
+            Ok(())
+        }
+        UiAction::Dispatch {
+            payload,
+            session,
+            expected_seq,
+        } => {
+            let raw = std::fs::read_to_string(&payload)?;
+            let command: Command = serde_json::from_str(&raw)
+                .map_err(|err| format!("invalid command JSON in {}: {err}", payload.display()))?;
+            let session_id = resolve_session(&mut client, session).await?;
+            client.attach_session(session_id.clone()).await?;
+            let accepted = client.dispatch(command, expected_seq).await?;
+            let view = client
+                .view()
+                .cloned()
+                .ok_or("the daemon returned no view")?;
+            if config.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "session_id": session_id,
+                        "accepted": accepted,
+                        "view": view,
+                    }))?
+                );
+            } else {
+                println!("Accepted (view_seq {}).", accepted.view_seq);
+                println!("{}", render_view(&view, &[]));
+            }
+            Ok(())
+        }
+    };
+    let shutdown = client.shutdown().await;
+    result?;
+    shutdown?;
+    Ok(())
+}
+
+async fn run_daemon(
+    config: &ClientConfig,
+    vault_path: PathBuf,
+    socket: Option<PathBuf>,
+    stdio: bool,
+    idle_timeout: Option<u64>,
+) -> Result<(), BoxError> {
+    // Read the provider config without reconciling; Daemon::start takes the vault lock
+    // before it opens (and reconciles) the vault.
+    let vault = VaultStore::open_without_reconcile(&vault_path)?;
+    let provider = build_provider(&vault, config.provider.as_deref(), config.mock)?;
+    drop(vault);
+
+    let socket_path = socket.unwrap_or_else(|| default_socket_path(&vault_path));
+    let mut options = DaemonOptions::new(&vault_path, provider);
+    options.socket_path = socket_path;
+    options.model_override = config.model.clone();
+    options.start_watcher = true;
+    options.acquire_vault_lock = true;
+
+    if stdio {
+        let daemon = Daemon::start(options).await?;
+        serve_stdio(daemon).await?;
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        let daemon = Daemon::start(options).await?;
+        let grace = Some(Duration::from_secs(idle_timeout.unwrap_or(1800)));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut server = tokio::spawn(serve_unix(daemon, grace, rx));
+        tokio::select! {
+            result = &mut server => {
+                result??;
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let _ = tx.send(true);
+                server.await??;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (options, idle_timeout);
+        Err("the daemon's Unix socket transport is not available on this platform".into())
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let cli = Cli::parse();
-    let vault_path = cli.vault.unwrap_or_else(default_vault_path);
-    let vault = VaultStore::open(&vault_path)?;
+    let vault_path = cli.vault.clone().unwrap_or_else(default_vault_path);
+    let config = ClientConfig {
+        embedded: cli.embedded,
+        json: cli.json,
+        mock: cli.mock,
+        provider: cli.provider.clone(),
+        model: cli.model.clone(),
+        daemon_socket: cli.daemon_socket.clone(),
+    };
 
     match cli.command {
         Commands::Vault {
             action: VaultAction::Rebuild,
         } => {
+            let vault = VaultStore::open(&vault_path)?;
             let mut idx = SqliteIndex::open_or_rebuild(&vault)?;
             idx.rebuild_from_vault(&vault)?;
             let dag = vault.load_dag()?;
-            if cli.json {
+            if config.json {
                 println!(
                     "{}",
                     serde_json::to_string(&json!({
@@ -601,15 +926,15 @@ async fn main() -> Result<(), BoxError> {
             action: VaultAction::Watch,
         } => {
             let mut watcher = VaultWatcher::spawn(vault_path.clone())?;
-            if cli.json {
+            if config.json {
                 println!(
                     "{}",
-                    json!({ "status": "watching", "vault": vault.root().display().to_string() })
+                    json!({ "status": "watching", "vault": vault_path.display().to_string() })
                 );
             } else {
                 println!(
                     "Watching {} for edits. Press Ctrl-C to stop.",
-                    vault.root().display()
+                    vault_path.display()
                 );
             }
             io::stdout().flush()?;
@@ -617,6 +942,7 @@ async fn main() -> Result<(), BoxError> {
             watcher.stop();
         }
         Commands::Capture { concept, source } => {
+            let vault = VaultStore::open(&vault_path)?;
             let mut idx = SqliteIndex::open_or_rebuild(&vault)?;
             let item = create_capture(
                 &vault,
@@ -625,7 +951,7 @@ async fn main() -> Result<(), BoxError> {
                 source.as_deref().map(parse_source),
                 Utc::now(),
             )?;
-            if cli.json {
+            if config.json {
                 println!(
                     "{}",
                     serde_json::to_string(&json!({
@@ -644,70 +970,102 @@ async fn main() -> Result<(), BoxError> {
             ambiguous,
             capture,
         } => {
-            let capture_id = capture.map(CaptureId::new).transpose()?;
-            let topic_prompt = match (&capture_id, topic) {
-                (Some(id), _) => {
-                    vault
-                        .load_capture(id)
-                        .map_err(|_| format!("no capture `{id}` in this vault"))?
-                        .concept
-                }
-                (None, Some(topic)) => topic,
-                (None, None) => return Err("give a topic or --capture <id>".into()),
-            };
-            let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
-            let target_level = MasteryLevel::new(target)?;
-            let mut rt = SessionRuntime::start_track_with_model(
-                vault,
-                provider,
-                topic_prompt,
-                Some(target_level),
-                ambiguous,
-                cli.model,
-            )
-            .await?;
-            if let Some(id) = &capture_id {
-                rt.mark_capture_mapped(id)?;
+            if topic.is_none() && capture.is_none() {
+                return Err("give a topic or --capture <id>".into());
             }
-            drive_study(rt, cli.json, &vault_path).await?;
+            let capture_id = capture.map(CaptureId::new).transpose()?;
+            let target_level = MasteryLevel::new(target)?;
+            let mut client = client_for(&config, &vault_path).await?;
+            client
+                .start_track(StartTrackParams {
+                    topic,
+                    capture_id,
+                    target_level: Some(target_level),
+                    ambiguous,
+                })
+                .await?;
+            drive_session(client, config.json).await?;
         }
         Commands::Study { topic } => {
-            let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
-            let filter = topic.as_deref().map(TopicId::from_title).transpose()?;
-            let rt = match SessionRuntime::find_latest_session(&vault, filter.as_ref()) {
-                Ok(sid) => {
-                    SessionRuntime::resume_session_with_model(vault, provider, sid, cli.model)
-                        .await?
+            let mut client = client_for(&config, &vault_path).await?;
+            let existing = find_session(&mut client, topic.as_deref(), true).await?;
+            match existing {
+                Some(session_id) => {
+                    client.attach_session(session_id).await?;
+                    if client.is_paused() {
+                        client
+                            .dispatch(Command::ResumeSession, Some(client.view_seq()))
+                            .await?;
+                    }
                 }
-                Err(_) => {
-                    let topic_name = topic.unwrap_or_else(|| "General Study".into());
-                    SessionRuntime::start_track_with_model(
-                        vault, provider, topic_name, None, false, cli.model,
-                    )
-                    .await?
+                None => {
+                    let topic_prompt = topic.unwrap_or_else(|| "General Study".into());
+                    client
+                        .start_track(StartTrackParams {
+                            topic: Some(topic_prompt),
+                            capture_id: None,
+                            target_level: None,
+                            ambiguous: false,
+                        })
+                        .await?;
                 }
-            };
-            drive_study(rt, cli.json, &vault_path).await?;
+            }
+            drive_session(client, config.json).await?;
         }
         Commands::Resume { session_id } => {
-            let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
-            let sid = match session_id {
+            let mut client = client_for(&config, &vault_path).await?;
+            let session_id = match session_id {
                 Some(raw) => SessionId::new(raw)?,
-                None => SessionRuntime::find_latest_session(&vault, None)?,
+                None => find_session(&mut client, None, true)
+                    .await?
+                    .ok_or("no active sessions found in vault")?,
             };
-            if sid.as_str().starts_with("rev-") {
-                let rt = ReviewRuntime::resume_with_model(vault, provider, sid, cli.model).await?;
-                drive_review(rt, cli.json, &vault_path).await?;
+            let is_open = client
+                .list_sessions()
+                .await?
+                .sessions
+                .iter()
+                .any(|session| session.session_id == session_id);
+            if is_open {
+                client.attach_session(session_id.clone()).await?;
             } else {
-                let rt = SessionRuntime::resume_session_with_model(vault, provider, sid, cli.model)
+                client
+                    .resume_session(ResumeSessionParams {
+                        session_id: Some(session_id.clone()),
+                    })
                     .await?;
-                drive_study(rt, cli.json, &vault_path).await?;
+            }
+            if client.is_paused() {
+                client
+                    .dispatch(Command::ResumeSession, Some(client.view_seq()))
+                    .await?;
+            }
+            if session_id.as_str().starts_with("rev-") {
+                drive_review_session(client, config.json).await?;
+            } else {
+                drive_session(client, config.json).await?;
             }
         }
         Commands::Review { quick } => {
-            let provider = build_provider(&vault, cli.provider.as_deref(), cli.mock)?;
-            let rt = ReviewRuntime::start(vault, provider, quick, cli.model).await?;
-            drive_review(rt, cli.json, &vault_path).await?;
+            let mut client = client_for(&config, &vault_path).await?;
+            match client.start_review(StartReviewParams { quick }).await {
+                Ok(_) => drive_review_session(client, config.json).await?,
+                Err(error) if error.data_kind() == Some("nothing_due") => {
+                    print_nothing_due(config.json)?;
+                    client.shutdown().await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Commands::Daemon {
+            socket,
+            stdio,
+            idle_timeout,
+        } => {
+            run_daemon(&config, vault_path, socket, stdio, idle_timeout).await?;
+        }
+        Commands::Ui { action } => {
+            run_ui(&config, &vault_path, action).await?;
         }
     }
 

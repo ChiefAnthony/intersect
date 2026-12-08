@@ -51,6 +51,12 @@ pub struct DaemonOptions {
     pub socket_path: PathBuf,
     pub model_override: Option<String>,
     pub start_watcher: bool,
+    /// A full daemon takes `<vault>/.intersect-daemon.lock`. An `--embedded` CLI sets this to
+    /// false so it can coexist with a live daemon while still taking per-session locks.
+    pub acquire_vault_lock: bool,
+    /// Run `VaultStore::open` reconciliation. An embedded CLI with a live daemon sets this to
+    /// false so it never rewrites session logs the daemon is appending to.
+    pub reconcile: bool,
 }
 
 impl DaemonOptions {
@@ -63,6 +69,8 @@ impl DaemonOptions {
             socket_path,
             model_override: None,
             start_watcher: true,
+            acquire_vault_lock: true,
+            reconcile: true,
         }
     }
 }
@@ -70,7 +78,7 @@ impl DaemonOptions {
 /// The daemon lives for one vault. Dropping it releases the vault-level lock.
 pub struct Daemon {
     inner: Arc<DaemonInner>,
-    _vault_lock: VaultDaemonLock,
+    _vault_lock: Option<VaultDaemonLock>,
 }
 
 impl Daemon {
@@ -81,8 +89,19 @@ impl Daemon {
             path: options.vault_path.clone(),
             source,
         })?;
-        let vault_lock = VaultDaemonLock::acquire(&options.vault_path, &options.socket_path)?;
-        let vault = VaultStore::open(&options.vault_path)?;
+        let vault_lock = if options.acquire_vault_lock {
+            Some(VaultDaemonLock::acquire(
+                &options.vault_path,
+                &options.socket_path,
+            )?)
+        } else {
+            None
+        };
+        let vault = if options.reconcile {
+            VaultStore::open(&options.vault_path)?
+        } else {
+            VaultStore::open_without_reconcile(&options.vault_path)?
+        };
         let mut config = vault.load_config()?;
         if let Some(model) = &options.model_override {
             Core::override_models(&mut config, model);
@@ -730,7 +749,8 @@ impl DaemonInner {
     fn map_runtime_error(&self, err: RuntimeError) -> RpcError {
         match err {
             RuntimeError::Vault(VaultError::SessionLocked(_)) => RpcError::SessionHeld {
-                socket_path: self.socket_path.display().to_string(),
+                socket_path: crate::lock::daemon_lock_socket(self.vault.root())
+                    .unwrap_or_else(|| self.socket_path.display().to_string()),
             },
             RuntimeError::Vault(err) => RpcError::Internal {
                 message: err.to_string(),

@@ -15,7 +15,7 @@ pub mod watcher;
 pub use beliefs::BeliefWorker;
 pub use core::{IntoSharedProvider, ViewObserver};
 pub use driver::Driver;
-pub use lock::{VaultDaemonLock, VaultLockError};
+pub use lock::{VaultDaemonLock, VaultLockError, daemon_lock_is_held};
 pub use review::ReviewRuntime;
 pub use rpc::serve_connection;
 pub use runtime::{RuntimeError, SessionRuntime};
