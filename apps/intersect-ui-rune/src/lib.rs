@@ -1318,4 +1318,35 @@ mod tests {
         );
         assert!(!draft_final_answer(&state).is_empty());
     }
+
+    #[test]
+    fn skill_map_large_holds_the_curriculum_maximum_and_projected_misconceptions() {
+        let view = fixture_for_scene("skill_map_large");
+        let SemanticSurface::SkillMapSurface {
+            nodes,
+            edges,
+            proposed_focus,
+            placement_review,
+        } = view.surface
+        else {
+            panic!("expected SkillMapSurface");
+        };
+        assert_eq!(nodes.len(), 10, "the curriculum maximum");
+        assert_eq!(edges.len(), 9);
+        assert!(!placement_review);
+        assert_eq!(
+            proposed_focus.as_ref().map(|focus| focus.as_str()),
+            Some("raft-consensus-mechanics")
+        );
+        let ids: BTreeSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(ids.len(), nodes.len(), "node ids are unique");
+        let misconceptions: Vec<&str> = nodes
+            .iter()
+            .flat_map(|node| node.active_misconceptions.iter().map(String::as_str))
+            .collect();
+        assert!(
+            misconceptions.len() >= 4,
+            "the large map projects active misconceptions"
+        );
+    }
 }

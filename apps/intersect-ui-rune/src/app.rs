@@ -1196,6 +1196,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("flaw_spotter", |s| s.set_scene("flaw_spotter")),
             ("teach_back", |s| s.set_scene("teach_back")),
             ("skill_map", |s| s.set_scene("skill_map")),
+            ("skill_map_large", |s| s.set_scene("skill_map_large")),
             ("placement_review", |s| s.set_scene("placement_review")),
             ("debrief", |s| s.set_scene("debrief")),
             ("sandbox_exercise", |s| s.set_scene("sandbox_exercise")),
