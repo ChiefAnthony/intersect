@@ -1,0 +1,592 @@
+//! Live end-to-end test against the real `intersect daemon --mock`.
+//!
+//! This is `#[ignore]` only so plain `cargo test` stays offline. `scripts/check-all.sh`
+//! builds the root binary, exports `INTERSECT_BIN`, and runs it with `--ignored`. When the
+//! variable is unset the test fails instead of skipping, so a green suite always means the
+//! real integration ran.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use intersect_domain::{ActiveWorkspaceView, Command, SemanticSurface, SessionId, TrackPhase};
+use intersect_ui_rune::SurfaceDraft;
+use intersect_ui_rune::UiAppState;
+use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
+use intersect_ui_rune::transport::{ConnectionStatus, TransportEvent, WorkspaceTransport};
+use rune::TextEdit;
+use tempfile::TempDir;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+struct DaemonGuard {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl DaemonGuard {
+    fn spawn(bin: &Path, vault: &Path, socket: &Path) -> Self {
+        let child = ProcessCommand::new(bin)
+            .args([
+                "daemon",
+                "--mock",
+                "--vault",
+                vault.to_str().expect("utf-8 vault path"),
+                "--socket",
+                socket.to_str().expect("utf-8 socket path"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn the real intersect daemon");
+        Self {
+            child,
+            socket: socket.to_owned(),
+        }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Default)]
+struct PumpReport {
+    busy_started: bool,
+}
+
+struct Harness {
+    state: UiAppState,
+    transport: Arc<DaemonRpcTransport>,
+    busy_transitions: Vec<bool>,
+    view_seqs: Vec<u64>,
+    phases: Vec<TrackPhase>,
+    app_events: Arc<AtomicUsize>,
+}
+
+impl Harness {
+    fn connect(socket: &Path) -> Self {
+        let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+            path: socket.to_owned(),
+            command: None,
+        }));
+        let state = UiAppState::new(Arc::clone(&transport) as Arc<dyn WorkspaceTransport>);
+        Self {
+            state,
+            transport,
+            busy_transitions: Vec::new(),
+            view_seqs: Vec::new(),
+            phases: Vec::new(),
+            app_events: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn pump(&mut self) -> PumpReport {
+        let mut report = PumpReport::default();
+        while let Some(event) = self.transport.try_recv() {
+            match &event {
+                TransportEvent::SessionStatus { busy, .. } => {
+                    report.busy_started |= *busy;
+                    self.busy_transitions.push(*busy);
+                    self.app_events.fetch_add(1, Ordering::Relaxed);
+                }
+                TransportEvent::ViewUpdated { view, view_seq, .. } => {
+                    self.view_seqs.push(*view_seq);
+                    self.phases.push(view.header.phase);
+                    self.app_events.fetch_add(1, Ordering::Relaxed);
+                }
+                TransportEvent::SessionBound(_) => {
+                    self.app_events.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            self.state.apply_transport_event(event);
+        }
+        report
+    }
+
+    fn wait_for(&mut self, what: &str, mut predicate: impl FnMut(&UiAppState) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.pump();
+            if predicate(&self.state) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; connection={:?} error={:?}",
+                self.state.connection,
+                self.state.last_error
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Wait until the command dispatched just before this call has produced its busy
+    /// bracket and returned to idle. `before_seq` proves a view actually arrived. Returns
+    /// false when the daemon answered `Busy`, so the caller can retry with the same draft.
+    fn settle(&mut self, what: &str, before_seq: u64) -> bool {
+        let deadline = Instant::now() + WAIT;
+        let mut saw_busy = false;
+        loop {
+            let report = self.pump();
+            saw_busy |= report.busy_started;
+            if self.state.last_error.as_deref() == Some("Tutor is still thinking…") {
+                return false;
+            }
+            let advanced = self.state.last_view_seq.unwrap_or(0) > before_seq;
+            if (saw_busy || advanced)
+                && !self.state.session_busy
+                && self.state.pending_request.is_none()
+            {
+                return true;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out settling {what}; busy={} pending={:?} seq={:?} error={:?}",
+                self.state.session_busy,
+                self.state.pending_request,
+                self.state.last_view_seq,
+                self.state.last_error
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn seq(&self) -> u64 {
+        self.state.last_view_seq.unwrap_or(0)
+    }
+
+    fn view(&self) -> &ActiveWorkspaceView {
+        self.state.active_view.as_ref().expect("an active view")
+    }
+}
+
+fn surface_kind(view: &ActiveWorkspaceView) -> &'static str {
+    match &view.surface {
+        SemanticSurface::PromptAndReasonSurface { .. } => "prompt",
+        SemanticSurface::FlawSpotterSurface { .. } => "flaw",
+        SemanticSurface::TeachBackSurface { .. } => "teach_back",
+        SemanticSurface::SkillMapSurface { .. } => "skill_map",
+        SemanticSurface::SessionDebriefSurface { .. } => "debrief",
+        SemanticSurface::SandboxExerciseSurface { .. } => "sandbox",
+        SemanticSurface::ExcerptInterrogationSurface { .. } => "excerpt",
+    }
+}
+
+fn is_block_debrief(view: &ActiveWorkspaceView) -> bool {
+    matches!(
+        view.surface,
+        SemanticSurface::SessionDebriefSurface {
+            track_completed: false,
+            ..
+        }
+    )
+}
+
+/// Fill the active surface's draft and run its primary action through `UiAppState`.
+/// Returns false for a surface this driver does not answer.
+fn answer_active_surface(state: &mut UiAppState, diagnostic: bool) -> bool {
+    let Some(view) = state.active_view.clone() else {
+        return false;
+    };
+    match &view.surface {
+        SemanticSurface::PromptAndReasonSurface { .. } => {
+            let SurfaceDraft::PromptAndReason {
+                scratchpad,
+                final_answer,
+                ..
+            } = &mut state.draft
+            else {
+                return false;
+            };
+            *scratchpad = TextEdit::new(if diagnostic {
+                "not sure"
+            } else {
+                "quorum intersection and term monotonicity"
+            });
+            *final_answer = TextEdit::new(if diagnostic {
+                "idk"
+            } else {
+                "a considered answer"
+            });
+            state.set_confidence_pct(if diagnostic { 20 } else { 85 });
+        }
+        SemanticSurface::FlawSpotterSurface { .. } => {
+            state.toggle_line_selection(3, false);
+            let SurfaceDraft::FlawSpotter { explanation, .. } = &mut state.draft else {
+                return false;
+            };
+            *explanation = TextEdit::new("the inclusive range reads one element past the end");
+            state.set_confidence_pct(80);
+        }
+        SemanticSurface::TeachBackSurface { .. } => {
+            let SurfaceDraft::TeachBack {
+                structured_explanation,
+                ..
+            } = &mut state.draft
+            else {
+                return false;
+            };
+            *structured_explanation = TextEdit::new(
+                "The candidate explains the rule, its precondition, and one counterexample.",
+            );
+            state.set_confidence_pct(85);
+        }
+        SemanticSurface::SandboxExerciseSurface {
+            starter_artifact, ..
+        } => {
+            let starter = starter_artifact.clone();
+            let SurfaceDraft::SandboxExercise { artifact_draft, .. } = &mut state.draft else {
+                return false;
+            };
+            *artifact_draft = TextEdit::new(starter);
+            state.set_confidence_pct(80);
+        }
+        SemanticSurface::ExcerptInterrogationSurface { .. } => {
+            let SurfaceDraft::ExcerptInterrogation { final_answer, .. } = &mut state.draft else {
+                return false;
+            };
+            *final_answer = TextEdit::new("the excerpt claims the invariant without its premise");
+            state.set_confidence_pct(80);
+        }
+        _ => return false,
+    }
+    state.submit_active_surface();
+    true
+}
+
+#[test]
+#[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
+fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
+    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+        panic!(
+            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(
+        bin.is_file(),
+        "INTERSECT_BIN does not point at a file: {}",
+        bin.display()
+    );
+
+    let tmp = TempDir::new().expect("temp vault");
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    let socket = tmp.path().join("daemon.sock");
+    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+
+    let mut ui = Harness::connect(&socket);
+    ui.wait_for("the daemon connection", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+
+    // A fresh mock vault has nothing due: the launcher stays put with the calm message.
+    ui.state.start_review(false);
+    ui.wait_for("the nothing-due notice", |s| {
+        s.launcher.notice.as_deref() == Some("Nothing is due for review.")
+    });
+    assert!(ui.state.shows_launcher());
+    assert!(ui.state.bound_session.is_none());
+    assert_eq!(
+        ui.state.last_error.as_deref(),
+        Some("Nothing is due for review.")
+    );
+
+    // Launch through the study desk with an ambiguous topic so the intent guard appears.
+    ui.state.launcher.topic_input = TextEdit::new("Raft Consensus");
+    ui.state.launcher.ambiguous = true;
+    ui.state.start_track_from_form();
+    ui.wait_for("the intent guard", |s| {
+        s.bound_session.is_some()
+            && s.active_view
+                .as_ref()
+                .is_some_and(|v| v.header.phase == TrackPhase::IntentGuard)
+    });
+    let session_id = ui.state.bound_session.clone().expect("bound session");
+    assert_eq!(
+        surface_kind(ui.view()),
+        "prompt",
+        "the intent guard asks its question on the answer surface"
+    );
+
+    loop {
+        let before = ui.seq();
+        ui.state.confirm_intent(true);
+        if ui.settle("intent confirmation and curriculum mapping", before) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    ui.wait_for("the first diagnostic question", |s| {
+        s.active_view
+            .as_ref()
+            .is_some_and(|v| v.header.phase == TrackPhase::Diagnostic)
+    });
+    assert!(
+        ui.busy_transitions.contains(&true) && ui.busy_transitions.contains(&false),
+        "the mapping cascade must bracket session_status {{ busy }}"
+    );
+
+    // Diagnostic -> placement -> at least one study block -> its debrief.
+    let mut saw_external_dispatch = false;
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        assert!(steps < 200, "the session never reached a block debrief");
+        ui.pump();
+        let view = ui.view().clone();
+        if is_block_debrief(&view) {
+            break;
+        }
+        if ui.state.session_busy || ui.state.awaiting_response() {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        match view.header.phase {
+            TrackPhase::IntentGuard => {
+                let before = ui.seq();
+                ui.state.confirm_intent(true);
+                if !ui.settle("intent confirmation", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::CurriculumMapping => thread::sleep(Duration::from_millis(10)),
+            TrackPhase::Diagnostic => {
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, true),
+                    "diagnostic surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a diagnostic answer", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::PlacementReview => {
+                let before = ui.seq();
+                ui.state.confirm_placement();
+                if !ui.settle("placement confirmation", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::DeepStudySession => {
+                if !saw_external_dispatch && surface_kind(&view) != "skill_map" {
+                    ui.wait_for("an idle daemon before the external dispatch", |s| {
+                        !s.session_busy
+                    });
+                    thread::sleep(Duration::from_millis(100));
+                    ui.pump();
+                    run_external_dispatch(&bin, &vault, &socket, &session_id, "show_progress");
+                    ui.wait_for("the external show_progress view", |s| {
+                        s.active_view.as_ref().is_some_and(|v| {
+                            matches!(v.surface, SemanticSurface::SkillMapSurface { .. })
+                        })
+                    });
+                    run_external_dispatch(&bin, &vault, &socket, &session_id, "return_to_study");
+                    ui.wait_for("the external return_to_study view", |s| {
+                        s.active_view.as_ref().is_some_and(|v| {
+                            !matches!(v.surface, SemanticSurface::SkillMapSurface { .. })
+                        })
+                    });
+                    saw_external_dispatch = true;
+                    continue;
+                }
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, false),
+                    "study surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a study turn", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::FinalAssessment => {
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, false),
+                    "final assessment surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a final-assessment turn", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::Completed | TrackPhase::Review => break,
+        }
+    }
+    assert!(saw_external_dispatch, "the external dispatch never ran");
+    assert!(is_block_debrief(ui.view()));
+    assert!(ui.phases.contains(&TrackPhase::Diagnostic));
+    assert!(ui.phases.contains(&TrackPhase::PlacementReview));
+    assert!(ui.phases.contains(&TrackPhase::DeepStudySession));
+    assert!(ui.busy_transitions.iter().filter(|busy| **busy).count() >= 2);
+
+    // A second client on the same session sees the same broadcast sequence.
+    let mut other = Harness::connect(&socket);
+    other.wait_for("the second client", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+    other
+        .transport
+        .attach_session(session_id.clone())
+        .expect("second client attaches");
+    other.wait_for("the second client's view", |s| s.active_view.is_some());
+    let mut paused = false;
+    for _ in 0..20 {
+        let before = other.seq();
+        other.state.dispatch_command(Command::PauseSession);
+        if other.settle("the second client's pause", before) {
+            paused = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(paused, "the second client never paused the session");
+    ui.wait_for("the first client's pause broadcast", |s| s.is_paused());
+    assert_eq!(
+        ui.seq(),
+        other.seq(),
+        "both clients must see the same view_seq"
+    );
+
+    // A real broadcast from the second client must not clear a real in-flight request on the
+    // first client. The first client dispatches for real, then we replay the broadcast the
+    // second client just observed while that request is still outstanding.
+    let in_flight = ui
+        .transport
+        .dispatch(Command::SetDifficulty {
+            direction: intersect_domain::DifficultyDirection::Harder,
+        })
+        .expect("a real dispatch");
+    ui.state.pending_request = Some(in_flight.clone());
+    let broadcast = TransportEvent::ViewUpdated {
+        view: other.view().clone(),
+        is_header_only: true,
+        view_seq: other.seq(),
+    };
+    ui.state.apply_transport_event(broadcast);
+    assert_eq!(
+        ui.state.pending_request,
+        Some(in_flight),
+        "another client's broadcast must not clear this client's pending request"
+    );
+    ui.wait_for("the first client's own response", |s| {
+        s.pending_request.is_none()
+    });
+
+    let mut resumed = false;
+    for _ in 0..20 {
+        let before = other.seq();
+        other.state.dispatch_command(Command::ResumeSession);
+        if other.settle("the second client's resume", before) {
+            resumed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(resumed, "the second client never resumed the session");
+    ui.wait_for("the first client's resume broadcast", |s| !s.is_paused());
+
+    // Kill the daemon mid-session, restart it on the same vault, and prove the client
+    // reconnects and reopens the session from its event log (attach NotFound -> resume).
+    let events_before_restart = ui.app_events.load(Ordering::Relaxed);
+    let app_events = Arc::clone(&ui.app_events);
+    daemon.stop();
+    ui.wait_for("the disconnect", |s| {
+        !matches!(s.connection, ConnectionStatus::Connected)
+    });
+    let _restarted = DaemonGuard::spawn(&bin, &vault, &socket);
+    ui.wait_for("the reconnect and session reopen", move |s| {
+        s.connection == ConnectionStatus::Connected
+            && app_events.load(Ordering::Relaxed) > events_before_restart
+    });
+    ui.wait_for("the rehydrated view", |s| s.active_view.is_some());
+
+    // The session is drivable again after the restart: End Block pauses the debrief. The
+    // resumed actor may still be replaying its log, so a Busy answer is retried.
+    let mut ended = false;
+    for _ in 0..40 {
+        let before = ui.seq();
+        ui.state.dispatch_command(Command::EndBlock);
+        if ui.settle("End Block after the reconnect", before) {
+            ended = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ended, "Open resume must have bound the session");
+    assert!(ui.state.is_paused(), "End Block must pause the debrief");
+
+    // Return to the desk, then open the paused row. The launcher attaches to the open
+    // session and resumes it, rather than calling resume_session on a session it holds.
+    ui.state.return_to_launcher();
+    ui.wait_for("the study desk after detaching", |s| {
+        s.shows_launcher() && !s.launcher.binding
+    });
+    ui.wait_for("the paused session row", |s| {
+        s.launcher
+            .sessions
+            .iter()
+            .any(|row| row.session_id == session_id && row.paused)
+    });
+    let row = ui
+        .state
+        .launcher
+        .sessions
+        .iter()
+        .position(|row| row.session_id == session_id)
+        .expect("the session row");
+    ui.state.launcher.focus = row;
+    ui.state.activate_launcher_row();
+    ui.wait_for("the paused row to reopen unpaused", |s| {
+        s.active_view.as_ref().is_some_and(|v| !v.header.paused)
+    });
+    assert_eq!(ui.state.bound_session.as_ref(), Some(&session_id));
+}
+
+fn run_external_dispatch(
+    bin: &Path,
+    vault: &Path,
+    socket: &Path,
+    session_id: &SessionId,
+    command: &str,
+) {
+    let payload = vault.join(format!("{command}.json"));
+    std::fs::write(&payload, format!("{{\"type\":\"{command}\"}}")).expect("write the payload");
+    let output = ProcessCommand::new(bin)
+        .args([
+            "--daemon-socket",
+            socket.to_str().expect("utf-8 socket path"),
+            "--vault",
+            vault.to_str().expect("utf-8 vault path"),
+            "--mock",
+            "--json",
+            "ui",
+            "dispatch",
+            payload.to_str().expect("utf-8 payload path"),
+            "--session",
+            session_id.as_str(),
+        ])
+        .output()
+        .expect("run intersect ui dispatch");
+    assert!(
+        output.status.success(),
+        "intersect ui dispatch {command} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
