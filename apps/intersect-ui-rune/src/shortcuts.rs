@@ -13,6 +13,10 @@ pub enum ShortcutAction {
     JustTellMe,
     TogglePause,
     ToggleShortcutHelp,
+    LauncherNext,
+    LauncherPrev,
+    LauncherActivate,
+    ReturnToLauncher,
 }
 
 /// Pure key-event-to-action router enforcing pause, placement-review, and hint_locked guards.
@@ -21,7 +25,24 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
         return Some(ShortcutAction::ToggleShortcutHelp);
     }
 
+    if state.shows_launcher() {
+        if ev.key == Key::Down || (ev.key == Key::Tab && !ev.mods.shift) {
+            return Some(ShortcutAction::LauncherNext);
+        }
+        if ev.key == Key::Up || (ev.key == Key::Tab && ev.mods.shift) {
+            return Some(ShortcutAction::LauncherPrev);
+        }
+        if ev.key == Key::Enter {
+            return Some(ShortcutAction::LauncherActivate);
+        }
+        return None;
+    }
+
     let view = state.active_view.as_ref()?;
+
+    if ev.is_command('l') && !ev.mods.shift {
+        return Some(ShortcutAction::ReturnToLauncher);
+    }
 
     if ev.is_command('p') && ev.mods.shift {
         return Some(ShortcutAction::TogglePause);
@@ -110,6 +131,10 @@ pub fn handle_key_event(state: &mut UiAppState, ev: &KeyEvent, _tx: &mut Tx) -> 
         ShortcutAction::ToggleShortcutHelp => {
             state.show_shortcut_help = !state.show_shortcut_help;
         }
+        ShortcutAction::LauncherNext => state.launcher_focus_next(),
+        ShortcutAction::LauncherPrev => state.launcher_focus_prev(),
+        ShortcutAction::LauncherActivate => state.activate_launcher_row(),
+        ShortcutAction::ReturnToLauncher => state.return_to_launcher(),
     }
 
     true

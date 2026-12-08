@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 
 use intersect_domain::{ActiveWorkspaceView, Command, SessionId};
 use intersect_protocol::{
-    AttachSessionParams, AttachSessionResult, DispatchCommandResult, HelloResult,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION, RpcError,
-    ViewUpdatedParams, methods,
+    AttachSessionParams, DetachSessionResult, DispatchCommandResult, HelloResult,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListCapturesResult, ListSessionsResult,
+    ListTopicsResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted,
+    StartReviewParams, StartTrackParams, ViewUpdatedParams, methods,
 };
 use intersect_ui_rune::SurfaceDraft;
 use intersect_ui_rune::UiAppState;
@@ -31,6 +32,7 @@ struct StubState {
     hellos: AtomicU32,
     attaches: Mutex<Vec<SessionId>>,
     dispatches: AtomicU32,
+    bound: Mutex<Option<SessionId>>,
 }
 
 struct StubDaemon {
@@ -60,6 +62,7 @@ impl StubDaemon {
             hellos: AtomicU32::new(0),
             attaches: Mutex::new(Vec::new()),
             dispatches: AtomicU32::new(0),
+            bound: Mutex::new(None),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let connections: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
@@ -164,25 +167,60 @@ fn serve(stream: UnixStream, state: Arc<StubState>, stop: Arc<AtomicBool>) {
                     .lock()
                     .expect("attach list lock")
                     .push(params.session_id.clone());
+                *state.bound.lock().expect("bound lock") = Some(params.session_id.clone());
+                send_bound(&mut writer, &state, request.id, params.session_id);
+            }
+            methods::LIST_SESSIONS => {
+                let result: ListSessionsResult = golden_result("list_sessions.response.ndjson");
+                write_line(&mut writer, &JsonRpcResponse::success(request.id, result));
+            }
+            methods::LIST_CAPTURES => {
+                let result: ListCapturesResult = golden_result("list_captures.response.ndjson");
+                write_line(&mut writer, &JsonRpcResponse::success(request.id, result));
+            }
+            methods::LIST_TOPICS => {
+                let result: ListTopicsResult = golden_result("list_topics.response.ndjson");
+                write_line(&mut writer, &JsonRpcResponse::success(request.id, result));
+            }
+            methods::START_TRACK => {
+                let _params: StartTrackParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("start_track params");
+                let session = SessionId::new("sess-stub-track").expect("stub session id");
+                *state.bound.lock().expect("bound lock") = Some(session.clone());
+                send_bound(&mut writer, &state, request.id, session);
+            }
+            methods::RESUME_SESSION => {
+                let params: ResumeSessionParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("resume params");
+                let session = params.session_id.unwrap_or_else(|| {
+                    SessionId::new("sess-stub-resume").expect("stub session id")
+                });
+                *state.bound.lock().expect("bound lock") = Some(session.clone());
+                send_bound(&mut writer, &state, request.id, session);
+            }
+            methods::START_REVIEW => {
+                let _params: StartReviewParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("start_review params");
+                let session = SessionId::new("rev-stub-review").expect("stub review id");
+                *state.bound.lock().expect("bound lock") = Some(session.clone());
+                send_bound(&mut writer, &state, request.id, session);
+            }
+            methods::DETACH_SESSION => {
+                let session = state
+                    .bound
+                    .lock()
+                    .expect("bound lock")
+                    .take()
+                    .unwrap_or_else(|| state.session_id.clone());
                 write_line(
                     &mut writer,
                     &JsonRpcResponse::success(
                         request.id,
-                        AttachSessionResult {
-                            session_id: params.session_id,
-                            view_seq: state.view_seq,
-                        },
-                    ),
-                );
-                write_line(
-                    &mut writer,
-                    &JsonRpcNotification::new(
-                        methods::VIEW_UPDATED,
-                        ViewUpdatedParams {
-                            session_id: state.session_id.clone(),
-                            view_seq: state.view_seq,
-                            view: state.view.clone(),
-                            header_only: false,
+                        DetachSessionResult {
+                            session_id: session,
                         },
                     ),
                 );
@@ -213,6 +251,45 @@ fn serve(stream: UnixStream, state: Arc<StubState>, stop: Arc<AtomicBool>) {
             }
         }
     }
+}
+
+fn send_bound(
+    writer: &mut UnixStream,
+    state: &StubState,
+    id: intersect_protocol::RequestId,
+    session: SessionId,
+) {
+    write_line(
+        writer,
+        &JsonRpcResponse::success(
+            id,
+            SessionAccepted {
+                session_id: session.clone(),
+                view_seq: state.view_seq,
+            },
+        ),
+    );
+    write_line(
+        writer,
+        &JsonRpcNotification::new(
+            methods::VIEW_UPDATED,
+            ViewUpdatedParams {
+                session_id: session,
+                view_seq: state.view_seq,
+                view: state.view.clone(),
+                header_only: false,
+            },
+        ),
+    );
+}
+
+fn golden_result<T: serde::de::DeserializeOwned>(name: &str) -> T {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/intersect-protocol/tests/fixtures")
+        .join(name);
+    let line = std::fs::read_to_string(path).expect("golden fixture");
+    let response: JsonRpcResponse<T> = serde_json::from_str(line.trim()).expect("golden response");
+    response.result.expect("golden response result")
 }
 
 fn write_line(writer: &mut UnixStream, value: &impl serde::Serialize) {
@@ -343,4 +420,191 @@ fn reconnect_re_hellos_re_attaches_and_keeps_the_draft() {
         0,
         "the refused dispatch must never reach the restarted daemon"
     );
+}
+
+fn wait_connected(transport: &DaemonRpcTransport) {
+    wait_until(|| transport.status() == ConnectionStatus::Connected);
+}
+
+fn wait_for_bound(transport: &DaemonRpcTransport) -> SessionAccepted {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        while let Some(event) = transport.try_recv() {
+            if let TransportEvent::SessionBound(accepted) = event {
+                return accepted;
+            }
+        }
+        if Instant::now() > deadline {
+            panic!("timed out waiting for SessionBound");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_detached(transport: &DaemonRpcTransport) -> SessionId {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        while let Some(event) = transport.try_recv() {
+            if let TransportEvent::SessionDetached(session) = event {
+                return session;
+            }
+        }
+        if Instant::now() > deadline {
+            panic!("timed out waiting for SessionDetached");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn start_track_resume_and_review_feed_the_reconnect_session() {
+    let session_id = SessionId::new("sess-00000001").expect("valid session id");
+    let cases = [
+        (
+            "start_track",
+            SessionId::new("sess-stub-track").expect("valid session id"),
+        ),
+        (
+            "resume_session",
+            SessionId::new("rev-00000002").expect("valid review id"),
+        ),
+        (
+            "start_review",
+            SessionId::new("rev-stub-review").expect("valid review id"),
+        ),
+    ];
+
+    for (method, expected) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.sock");
+        let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+        let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+            path: path.clone(),
+            command: None,
+        }));
+        wait_connected(&transport);
+
+        match method {
+            "start_track" => {
+                transport
+                    .start_track(StartTrackParams {
+                        topic: Some("Raft Consensus".to_owned()),
+                        capture_id: None,
+                        target_level: None,
+                        ambiguous: false,
+                    })
+                    .expect("start_track request");
+            }
+            "resume_session" => {
+                transport
+                    .resume_session(Some(expected.clone()))
+                    .expect("resume_session request");
+            }
+            "start_review" => {
+                transport.start_review(true).expect("start_review request");
+            }
+            other => panic!("unknown case {other}"),
+        }
+
+        let bound = wait_for_bound(&transport);
+        assert_eq!(
+            bound.session_id, expected,
+            "{method} bound the wrong session"
+        );
+
+        daemon.stop();
+        wait_until(|| !matches!(transport.status(), ConnectionStatus::Connected));
+
+        let restarted = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+        wait_until(|| {
+            restarted
+                .state
+                .attaches
+                .lock()
+                .expect("attach list lock")
+                .contains(&expected)
+        });
+    }
+}
+
+#[test]
+fn detach_clears_the_bound_session_and_prevents_reattach() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("daemon.sock");
+    let session_id = SessionId::new("sess-00000001").expect("valid session id");
+    let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+        path: path.clone(),
+        command: None,
+    }));
+    wait_connected(&transport);
+
+    transport
+        .attach_session(session_id.clone())
+        .expect("attach request");
+    assert_eq!(wait_for_bound(&transport).session_id, session_id);
+
+    transport.detach_session().expect("detach request");
+    assert_eq!(wait_for_detached(&transport), session_id);
+
+    daemon.stop();
+    wait_until(|| !matches!(transport.status(), ConnectionStatus::Connected));
+
+    let restarted = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+    wait_until(|| restarted.state.hellos.load(Ordering::Relaxed) >= 1);
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        restarted
+            .state
+            .attaches
+            .lock()
+            .expect("attach list lock")
+            .is_empty(),
+        "a detached session must not be re-attached after reconnect"
+    );
+}
+
+#[test]
+fn ui_launcher_starts_a_track_and_reconnects_to_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("daemon.sock");
+    let session_id = SessionId::new("sess-00000001").expect("valid session id");
+    let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+        path: path.clone(),
+        command: None,
+    }));
+    let mut state = UiAppState::new(Arc::clone(&transport) as Arc<dyn WorkspaceTransport>);
+
+    wait_until(|| {
+        pump(&mut state, &transport);
+        !state.launcher.sessions.is_empty()
+    });
+    assert!(state.shows_launcher());
+
+    state.launcher.topic_input = TextEdit::new("Raft Consensus");
+    state.start_track_from_form();
+    wait_until(|| {
+        pump(&mut state, &transport);
+        state.bound_session.is_some()
+    });
+    let bound = SessionId::new("sess-stub-track").expect("valid session id");
+    assert_eq!(state.bound_session, Some(bound.clone()));
+
+    daemon.stop();
+    wait_until(|| {
+        pump(&mut state, &transport);
+        !matches!(transport.status(), ConnectionStatus::Connected)
+    });
+
+    let restarted = StubDaemon::start(path.clone(), session_id, golden_view(), 7);
+    wait_until(|| {
+        pump(&mut state, &transport);
+        restarted
+            .state
+            .attaches
+            .lock()
+            .expect("attach list lock")
+            .contains(&bound)
+    });
 }

@@ -53,9 +53,14 @@ pub fn status_bar(state: &UiAppState, k: &Kit) -> El {
         );
     }
 
+    let shortcut_hint = if state.shows_launcher() {
+        "Enter Open · Up/Down Move · Cmd+/ Shortcuts"
+    } else {
+        "Cmd+Enter Submit · Cmd+M Skill Map · Cmd+[ / ] Difficulty"
+    };
     bar.child(spacer())
         .child(
-            text("Cmd+Enter Submit · Cmd+M Skill Map · Cmd+[ / ] Difficulty")
+            text(shortcut_hint)
                 .font(theme::caption_style(k))
                 .color(theme::text_muted()),
         )

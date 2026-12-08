@@ -7,7 +7,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use crate::app::UiAppState;
 use crate::theme;
 
-fn phase_label(phase: TrackPhase) -> &'static str {
+pub(crate) fn phase_label(phase: TrackPhase) -> &'static str {
     match phase {
         TrackPhase::IntentGuard => "Intent",
         TrackPhase::CurriculumMapping => "Mapping",
@@ -20,7 +20,7 @@ fn phase_label(phase: TrackPhase) -> &'static str {
     }
 }
 
-fn stage_label(stage: SessionStage) -> &'static str {
+pub(crate) fn stage_label(stage: SessionStage) -> &'static str {
     match stage {
         SessionStage::ColdRecall => "Cold Recall",
         SessionStage::FrontierClimb => "Frontier Climb",
@@ -175,6 +175,17 @@ pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
                 .key("btn-toggle-skill-map"),
         );
     }
+
+    right = right.child(
+        Button::new("Study Desk")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .shortcut("cmd+l")
+            .disabled(state.launcher.binding)
+            .on_press(|s: &mut UiAppState| s.return_to_launcher())
+            .build(k)
+            .key("btn-study-desk"),
+    );
 
     right = right.child(
         Button::new(if h.paused { "Resume" } else { "Pause" })

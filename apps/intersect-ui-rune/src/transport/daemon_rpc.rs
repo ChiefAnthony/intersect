@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use intersect_domain::{Command, SessionId};
 use intersect_protocol::{
-    AttachSessionParams, DispatchCommandParams, HelloParams, HelloResult, JSONRPC_VERSION,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION, RequestId, RpcError,
-    SessionStatusParams, ViewUpdatedParams, methods,
+    AttachSessionParams, DetachSessionParams, DetachSessionResult, DispatchCommandParams,
+    HelloParams, HelloResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, ListParams, PROTOCOL_VERSION, RequestId, ResumeSessionParams, RpcError,
+    SessionAccepted, SessionStatusParams, StartReviewParams, StartTrackParams, ViewUpdatedParams,
+    methods,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -35,17 +37,29 @@ pub enum DaemonEndpoint {
 /// Request bookkeeping shared by the UI-facing transport and its I/O thread.
 struct IoState {
     next_id: AtomicU64,
-    pending: Mutex<HashSet<RequestId>>,
-    attach_requests: Mutex<HashMap<RequestId, SessionId>>,
+    pending: Mutex<HashMap<RequestId, PendingKind>>,
     last_session: Mutex<Option<SessionId>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    Dispatch,
+    Attach,
+    StartTrack,
+    ResumeSession,
+    StartReview,
+    ListSessions,
+    ListCaptures,
+    ListTopics,
+    Detach,
+    ReconnectAttach,
 }
 
 impl IoState {
     fn new() -> Self {
         Self {
             next_id: AtomicU64::new(HELLO_REQUEST_ID + 1),
-            pending: Mutex::new(HashSet::new()),
-            attach_requests: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
             last_session: Mutex::new(None),
         }
     }
@@ -148,7 +162,7 @@ impl DaemonRpcTransport {
         &self,
         method: &str,
         params: P,
-        attach_session: Option<SessionId>,
+        kind: PendingKind,
     ) -> Result<RequestId, TransportError> {
         self.require_connected()?;
         let id = RequestId::Number(self.io.next_id.fetch_add(1, Ordering::Relaxed));
@@ -157,21 +171,13 @@ impl DaemonRpcTransport {
         })?;
         line.push('\n');
         if let Ok(mut pending) = self.io.pending.lock() {
-            pending.insert(id.clone());
-        }
-        if let Some(session) = attach_session
-            && let Ok(mut requests) = self.io.attach_requests.lock()
-        {
-            requests.insert(id.clone(), session);
+            pending.insert(id.clone(), kind);
         }
         match self.outbound.send(line) {
             Ok(()) => Ok(id),
             Err(_) => {
                 if let Ok(mut pending) = self.io.pending.lock() {
                     pending.remove(&id);
-                }
-                if let Ok(mut requests) = self.io.attach_requests.lock() {
-                    requests.remove(&id);
                 }
                 Err(TransportError::Disconnected(
                     "daemon writer closed".to_owned(),
@@ -186,17 +192,66 @@ impl WorkspaceTransport for DaemonRpcTransport {
         self.send_request(
             methods::DISPATCH_COMMAND,
             DispatchCommandParams::Bare(cmd),
-            None,
+            PendingKind::Dispatch,
         )
     }
 
     fn attach_session(&self, session_id: SessionId) -> Result<RequestId, TransportError> {
         self.send_request(
             methods::ATTACH_SESSION,
-            AttachSessionParams {
-                session_id: session_id.clone(),
-            },
-            Some(session_id),
+            AttachSessionParams { session_id },
+            PendingKind::Attach,
+        )
+    }
+
+    fn list_sessions(&self) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::LIST_SESSIONS,
+            ListParams {},
+            PendingKind::ListSessions,
+        )
+    }
+
+    fn list_captures(&self) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::LIST_CAPTURES,
+            ListParams {},
+            PendingKind::ListCaptures,
+        )
+    }
+
+    fn list_topics(&self) -> Result<RequestId, TransportError> {
+        self.send_request(methods::LIST_TOPICS, ListParams {}, PendingKind::ListTopics)
+    }
+
+    fn start_track(&self, params: StartTrackParams) -> Result<RequestId, TransportError> {
+        self.send_request(methods::START_TRACK, params, PendingKind::StartTrack)
+    }
+
+    fn resume_session(&self, session_id: Option<SessionId>) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::RESUME_SESSION,
+            ResumeSessionParams { session_id },
+            PendingKind::ResumeSession,
+        )
+    }
+
+    fn start_review(&self, quick: bool) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::START_REVIEW,
+            StartReviewParams { quick },
+            PendingKind::StartReview,
+        )
+    }
+
+    fn detach_session(&self) -> Result<RequestId, TransportError> {
+        if let Ok(mut slot) = self.io.last_session.lock() {
+            *slot = None;
+        }
+        self.send_request(
+            methods::DETACH_SESSION,
+            DetachSessionParams {},
+            PendingKind::Detach,
         )
     }
 
@@ -332,39 +387,91 @@ fn response_event(
         return hello_response_event(response);
     }
     let id = response.id;
-    let attach_session = io
-        .attach_requests
-        .lock()
-        .ok()
-        .and_then(|mut requests| requests.remove(&id));
-    let was_pending = io
+    let kind = io
         .pending
         .lock()
-        .map(|mut pending| pending.remove(&id))
-        .unwrap_or(false);
-    let error = response.error;
-    if let Some(session) = attach_session.as_ref()
-        && error.is_none()
-        && let Ok(mut slot) = io.last_session.lock()
-    {
-        *slot = Some(session.clone());
+        .ok()
+        .and_then(|mut pending| pending.remove(&id))?;
+
+    if let Some(error) = response.error {
+        let error = match error.data {
+            Some(typed) => ResponseError::Typed(typed),
+            None => ResponseError::Message(error.message),
+        };
+        return Some(match kind {
+            PendingKind::Dispatch => TransportEvent::Response {
+                id,
+                error: Some(error),
+            },
+            PendingKind::ReconnectAttach => match &error {
+                ResponseError::Message(message) => {
+                    TransportEvent::Error(format!("could not re-attach the session: {message}"))
+                }
+                ResponseError::Typed(error) => {
+                    TransportEvent::Error(format!("could not re-attach the session: {error}"))
+                }
+            },
+            _ => TransportEvent::RequestFailed(error),
+        });
     }
-    if !was_pending {
-        if attach_session.is_some()
-            && let Some(error) = error
-        {
-            return Some(TransportEvent::Error(format!(
-                "could not re-attach the session: {}",
-                error.message
-            )));
+
+    let Some(result) = response.result else {
+        return Some(TransportEvent::Error(format!(
+            "daemon returned no result for request {id:?}"
+        )));
+    };
+
+    match kind {
+        PendingKind::Dispatch => Some(TransportEvent::Response { id, error: None }),
+        PendingKind::ReconnectAttach => {
+            if let Ok(accepted) = serde_json::from_value::<SessionAccepted>(result)
+                && let Ok(mut slot) = io.last_session.lock()
+            {
+                *slot = Some(accepted.session_id);
+            }
+            None
         }
-        return None;
+        PendingKind::Attach
+        | PendingKind::StartTrack
+        | PendingKind::ResumeSession
+        | PendingKind::StartReview => match serde_json::from_value::<SessionAccepted>(result) {
+            Ok(accepted) => {
+                if let Ok(mut slot) = io.last_session.lock() {
+                    *slot = Some(accepted.session_id.clone());
+                }
+                Some(TransportEvent::SessionBound(accepted))
+            }
+            Err(error) => Some(TransportEvent::Error(format!(
+                "invalid session result: {error}"
+            ))),
+        },
+        PendingKind::ListSessions => map_result(result, TransportEvent::SessionsListed),
+        PendingKind::ListCaptures => map_result(result, TransportEvent::CapturesListed),
+        PendingKind::ListTopics => map_result(result, TransportEvent::TopicsListed),
+        PendingKind::Detach => match serde_json::from_value::<DetachSessionResult>(result) {
+            Ok(detached) => {
+                if let Ok(mut slot) = io.last_session.lock() {
+                    *slot = None;
+                }
+                Some(TransportEvent::SessionDetached(detached.session_id))
+            }
+            Err(error) => Some(TransportEvent::Error(format!(
+                "invalid detach result: {error}"
+            ))),
+        },
     }
-    let error = error.map(|error| match error.data {
-        Some(typed) => ResponseError::Typed(typed),
-        None => ResponseError::Message(error.message),
-    });
-    Some(TransportEvent::Response { id, error })
+}
+
+fn map_result<T: serde::de::DeserializeOwned>(
+    result: serde_json::Value,
+    map: impl FnOnce(T) -> TransportEvent,
+) -> Option<TransportEvent> {
+    match serde_json::from_value(result) {
+        Ok(value) => Some(map(value)),
+        Err(error) => Some(TransportEvent::Error(format!(
+            "invalid daemon result: {error}"
+        ))),
+    }
 }
 
 fn hello_response_event(response: JsonRpcResponse<serde_json::Value>) -> Option<TransportEvent> {
@@ -416,8 +523,8 @@ fn handshake_lines(io: &IoState) -> Vec<String> {
         .and_then(|session| session.clone());
     if let Some(session_id) = last_session {
         let id = RequestId::Number(io.next_id.fetch_add(1, Ordering::Relaxed));
-        if let Ok(mut requests) = io.attach_requests.lock() {
-            requests.insert(id.clone(), session_id.clone());
+        if let Ok(mut pending) = io.pending.lock() {
+            pending.insert(id.clone(), PendingKind::ReconnectAttach);
         }
         if let Some(line) = request_line(
             id,
@@ -494,9 +601,6 @@ async fn run_socket(
                 .await;
                 if let Ok(mut pending) = io.pending.lock() {
                     pending.clear();
-                }
-                if let Ok(mut requests) = io.attach_requests.lock() {
-                    requests.clear();
                 }
                 while out_rx.try_recv().is_ok() {}
                 let ConnectionEnd::Lost(reason) = end else {
@@ -794,7 +898,7 @@ mod tests {
         io.pending
             .lock()
             .expect("pending lock")
-            .insert(RequestId::Number(7));
+            .insert(RequestId::Number(7), PendingKind::Dispatch);
         let Some(WireFrame::Response(response)) =
             decode_frame(response_line).expect("response decodes")
         else {
@@ -816,7 +920,7 @@ mod tests {
         io.pending
             .lock()
             .expect("pending lock")
-            .insert(RequestId::Number(8));
+            .insert(RequestId::Number(8), PendingKind::Dispatch);
         assert_eq!(
             transport_event(WireFrame::Response(response), &io),
             Some(TransportEvent::Response {
