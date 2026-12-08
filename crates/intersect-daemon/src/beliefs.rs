@@ -5,6 +5,7 @@
 //! stderr and never reach the learner. A crash loses queued jobs; verdict misconceptions stay in
 //! the event log (decision 8).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,8 +40,9 @@ enum Msg {
 }
 
 pub struct BeliefWorker {
-    tx: Option<mpsc::UnboundedSender<Msg>>,
-    task: Option<JoinHandle<()>>,
+    id: u64,
+    tx: Mutex<Option<mpsc::UnboundedSender<Msg>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
     model: Arc<Mutex<String>>,
 }
 
@@ -52,6 +54,8 @@ impl BeliefWorker {
         provider: Arc<dyn LlmProvider>,
         model: String,
     ) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
         let model = Arc::new(Mutex::new(model));
         let worker_model = Arc::clone(&model);
@@ -78,10 +82,16 @@ impl BeliefWorker {
             }
         });
         Self {
-            tx: Some(tx),
-            task: Some(task),
+            id,
+            tx: Mutex::new(Some(tx)),
+            task: Mutex::new(Some(task)),
             model,
         }
+    }
+
+    /// Stable identity of this worker. A daemon starts exactly one; every session shares it.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn set_model(&self, model: String) {
@@ -91,7 +101,8 @@ impl BeliefWorker {
     }
 
     pub fn submit(&self, job: BeliefJob) {
-        if let Some(tx) = &self.tx
+        let guard = self.tx.lock().ok();
+        if let Some(tx) = guard.as_ref().and_then(|guard| guard.as_ref())
             && tx.send(Msg::Job(job)).is_err()
         {
             eprintln!("intersect: belief worker is gone; dropping an extraction job");
@@ -100,7 +111,8 @@ impl BeliefWorker {
 
     /// Resolves once every job submitted before this call has finished.
     pub async fn flush(&self) {
-        let Some(tx) = &self.tx else { return };
+        let tx = self.tx.lock().ok().and_then(|tx| tx.clone());
+        let Some(tx) = tx else { return };
         let (ack, done) = oneshot::channel();
         if tx.send(Msg::Flush(ack)).is_ok() {
             let _ = done.await;
@@ -109,9 +121,14 @@ impl BeliefWorker {
 
     /// Closes the queue and waits up to `timeout` for the worker to finish. Returns false when
     /// the wait timed out and the remaining jobs were abandoned.
-    pub async fn shutdown(&mut self, timeout: Duration) -> bool {
-        self.tx = None;
-        let Some(task) = self.task.take() else {
+    pub async fn shutdown(&self, timeout: Duration) -> bool {
+        let task = {
+            if let Ok(mut tx) = self.tx.lock() {
+                tx.take();
+            }
+            self.task.lock().ok().and_then(|mut task| task.take())
+        };
+        let Some(task) = task else {
             return true;
         };
         let abort = task.abort_handle();

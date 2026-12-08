@@ -17,7 +17,7 @@ use intersect_memory::{VaultError, VaultStore};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::core::{Core, IntoSharedProvider, TutorInvocation};
+use crate::core::{Core, IntoSharedProvider, TutorInvocation, ViewObserver};
 
 /// Hard stop for one effect cascade, so a reducer bug cannot spin forever.
 const MAX_EFFECT_STEPS: usize = 32;
@@ -44,6 +44,7 @@ pub struct SessionRuntime {
     core: Core,
     lock: intersect_memory::SessionLock,
     state: SessionState,
+    view_observer: Option<ViewObserver>,
 }
 
 impl SessionRuntime {
@@ -59,15 +60,30 @@ impl SessionRuntime {
         if let Some(model) = model_override {
             Core::override_models(&mut config, &model);
         }
+        let core = Core::open(vault, provider.into_shared(), config)?;
+        let (mut rt, effects) =
+            Self::start_track_pending(core, topic_prompt, target_level, ambiguous_intent)?;
+        rt.drain_effects(effects).await?;
+        Ok(rt)
+    }
+
+    /// Accepts a new study session without running its effect cascade. The caller owns the
+    /// returned effects, so a daemon actor can return early and drain them in its task.
+    pub(crate) fn start_track_pending(
+        core: Core,
+        topic_prompt: String,
+        target_level: Option<MasteryLevel>,
+        ambiguous_intent: bool,
+    ) -> Result<(Self, Vec<Effect>), RuntimeError> {
         let session_id = SessionId::new(format!(
             "sess-{}",
             &Uuid::new_v4().simple().to_string()[..8]
         ))?;
-        let lock = vault.acquire_session_lock(&session_id)?;
-        let target = target_level.unwrap_or(config.default_target_level);
-        let dag = vault.load_dag()?;
+        let lock = core.vault.acquire_session_lock(&session_id)?;
+        let target = target_level.unwrap_or(core.config.default_target_level);
+        let dag = core.vault.load_dag()?;
         let scheduler = SchedulerConfig {
-            desired_retention: config.desired_retention,
+            desired_retention: core.config.desired_retention,
             ..Default::default()
         };
 
@@ -78,23 +94,22 @@ impl SessionRuntime {
                 session_id: session_id.clone(),
                 topic_prompt,
                 target_level: target,
-                reveal_threshold: config.reveal_threshold,
+                reveal_threshold: core.config.reveal_threshold,
                 ambiguous_intent,
                 scheduler,
             }),
             Utc::now(),
         )?;
 
-        let core = Core::open(vault, provider.into_shared(), config)?;
         core.vault.append_events(&lock, &out.events)?;
         let mut rt = Self {
             core,
             lock,
             state: out.state,
+            view_observer: None,
         };
         rt.core.index.upsert_events(&session_id, &out.events)?;
-        rt.drain_effects(out.effects).await?;
-        Ok(rt)
+        Ok((rt, out.effects))
     }
 
     pub async fn start_track(
@@ -125,17 +140,37 @@ impl SessionRuntime {
         if let Some(model) = model_override {
             Core::override_models(&mut config, &model);
         }
-        let lock = vault.acquire_session_lock(&session_id)?;
-        let events = vault.load_session_events(&session_id)?;
-        let state = SessionState::replay(&events)?;
-
         let core = Core::open(vault, provider.into_shared(), config)?;
-        let mut rt = Self { core, lock, state };
-        if rt.state.paused {
-            rt.dispatch(Command::ResumeSession).await?;
-        }
-        rt.retry_pending().await?;
+        let mut rt = Self::resume_pending(core, session_id)?;
+        rt.recover().await?;
         Ok(rt)
+    }
+
+    /// Replays an existing study log without running resume recovery. The caller owns the
+    /// returned runtime and can run [`Self::recover`] in its own task.
+    pub(crate) fn resume_pending(core: Core, session_id: SessionId) -> Result<Self, RuntimeError> {
+        let lock = core.vault.acquire_session_lock(&session_id)?;
+        let events = core.vault.load_session_events(&session_id)?;
+        let state = SessionState::replay(&events)?;
+        Ok(Self {
+            core,
+            lock,
+            state,
+            view_observer: None,
+        })
+    }
+
+    /// Auto-resumes a paused session and reruns any step an earlier crash left owed.
+    pub(crate) async fn recover(&mut self) -> Result<(), RuntimeError> {
+        if self.state.paused {
+            self.dispatch(Command::ResumeSession).await?;
+        }
+        self.retry_pending().await
+    }
+
+    /// Sets the view observer notified after every committed reduce step.
+    pub(crate) fn set_view_observer(&mut self, observer: ViewObserver) {
+        self.view_observer = Some(observer);
     }
 
     pub async fn resume_session(
@@ -273,6 +308,14 @@ impl SessionRuntime {
     }
 
     pub async fn dispatch(&mut self, cmd: Command) -> Result<ActiveWorkspaceView, RuntimeError> {
+        let effects = self.dispatch_pending(cmd)?;
+        self.drain_effects(effects).await?;
+        Ok(self.state.active_view.clone())
+    }
+
+    /// Reduces and commits `cmd`, returning the effects still to run. A daemon actor replies
+    /// to the client after this acceptance step and drains the returned effects in its task.
+    pub(crate) fn dispatch_pending(&mut self, cmd: Command) -> Result<Vec<Effect>, RuntimeError> {
         let dag = self.core.vault.load_dag()?;
         let out = reduce(
             Some(&self.state),
@@ -281,8 +324,7 @@ impl SessionRuntime {
             Utc::now(),
         )?;
         self.commit_step(out.state, &out.events, &out.effects)?;
-        self.drain_effects(out.effects).await?;
-        Ok(self.state.active_view.clone())
+        Ok(out.effects)
     }
 
     fn commit_step(
@@ -298,7 +340,15 @@ impl SessionRuntime {
             events,
             effects,
             self.state.target_level,
-        )
+        )?;
+        self.notify_view();
+        Ok(())
+    }
+
+    fn notify_view(&self) {
+        if let Some(observer) = &self.view_observer {
+            observer(&self.state.active_view, self.state.last_seq.as_u64());
+        }
     }
 
     /// Commits a reducer output and returns the effects still to run. Belief extractions are
@@ -314,7 +364,7 @@ impl SessionRuntime {
             .dispatch_extractions(out.effects, answered_question))
     }
 
-    async fn drain_effects(&mut self, initial: Vec<Effect>) -> Result<(), RuntimeError> {
+    pub(crate) async fn drain_effects(&mut self, initial: Vec<Effect>) -> Result<(), RuntimeError> {
         let mut queue: VecDeque<Effect> = initial.into();
         let mut steps = 0usize;
 
