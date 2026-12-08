@@ -200,6 +200,24 @@ impl DaemonHandle {
             .ok()
             .and_then(|sessions| sessions.get(session_id).map(|s| Arc::clone(&s.beliefs)))
     }
+
+    /// True while any session actor is inside an effect cascade.
+    pub fn has_in_flight_work(&self) -> bool {
+        self.inner
+            .sessions
+            .lock()
+            .ok()
+            .map(|sessions| {
+                sessions.values().any(|handle| {
+                    handle
+                        .shared
+                        .lock()
+                        .map(|shared| shared.busy)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    }
 }
 
 /// One in-process client connection. Binds to at most one session at a time.
@@ -212,6 +230,21 @@ pub struct Connection {
 impl Connection {
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The daemon behind this connection, for subscriptions and read methods.
+    pub fn daemon_handle(&self) -> DaemonHandle {
+        self.daemon.clone()
+    }
+
+    /// The session this connection is bound to, if any.
+    pub fn bound_session(&self) -> Option<SessionId> {
+        self.daemon
+            .inner
+            .bindings
+            .lock()
+            .ok()
+            .and_then(|bindings| bindings.get(&self.id).cloned())
     }
 
     pub fn hello(&self, params: HelloParams) -> Result<HelloResult, RpcError> {
