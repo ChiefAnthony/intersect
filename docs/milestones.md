@@ -4,14 +4,19 @@ Use this checklist to resume work cleanly in a new session. Read [roadmap.md](ro
 
 ## Quick start for the next agent
 
-1. Verify the current baseline:
+1. Verify the current baseline (root workspace, the Rune UI workspace, and the live daemon test):
    ```sh
-   cargo test --workspace
-   cargo clippy --workspace --all-targets -- -D warnings
+   scripts/check-all.sh
    ```
-2. Optional live smoke test with zero API keys (uses free `opencode/deepseek-v4.1-flash-free`):
+2. Optional smoke tests with zero API keys. The CLI uses the free `opencode/deepseek-v4.1-flash-free`; the desktop client below runs against a `--mock` daemon:
    ```sh
    cargo run -p intersect-cli -- --vault /tmp/intersect-smoke start "Binary search invariants"
+
+   cargo build -p intersect-cli --bin intersect
+   target/debug/intersect daemon --mock --vault /tmp/intersect-demo --socket /tmp/intersect-demo.sock
+   # in another terminal, from apps/intersect-ui-rune:
+   INTERSECT_BIN=$PWD/../../target/debug/intersect \
+     cargo run -- --vault /tmp/intersect-demo --daemon-socket /tmp/intersect-demo.sock
    ```
 3. Pick up at **Milestone 5** below. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M2 plan and its settled decisions live in [m2-plan.md](m2-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
 
@@ -48,7 +53,7 @@ Not yet proven, carried forward:
 - A live provider run reached deep study (curriculum, diagnostic, placement, 4 study turns) and wrote real beliefs, but at about 12 s per turn it did not reach a block debrief. Live FlawSpotter authoring is unexercised.
 - Attribution and repair are covered by engine and simulation tests, not by a CLI end-to-end run.
 - A standalone `review` session cannot be resumed after it is paused.
-- The repo is not `cargo fmt` clean. New files are formatted, older files were left alone to keep merges small.
+- ~~The repo is not `cargo fmt` clean.~~ Resolved in M3: the workspace is `cargo fmt` clean and `scripts/check-all.sh` enforces it.
 - During a surprise review, `just_tell_me` and `override_focus` are refused with a generic "not available right now" error, which slightly undercuts the stealth.
 
 ---
@@ -75,7 +80,14 @@ The client is `apps/intersect-ui-rune`, a **standalone Cargo workspace** with it
 - [x] Global keyboard shortcuts for submit, `show_progress`, `harder`/`easier`, `just_tell_me`, sandbox run, pause, and study desk. One `PRIMARY_ACTIONS` table drives `Cmd+Enter` / `Cmd+Shift+Enter`, the status hint, and the generated cheat sheet.
 - [x] Study-desk launcher driven by `list_sessions`, `list_captures`, and `list_topics`: attach/resume a session, start a mastery track, start a Quick/Full review, and start from a capture. Nothing-due and not-attached stay calm.
 - [x] Daemon transport over the frozen `intersect-protocol`: `hello`, request correlation, typed errors, `session_status { busy }`, the `view_seq` draft rule, endpoint resolution, detached auto-spawn, `--stdio` child daemon, and capped-backoff reconnect with re-hello/re-attach plus a resume fallback when a restarted daemon no longer holds the session.
-- [x] Verification: 21 headless scenes at 1280x800 dark with `--snap` / `--tree`; 52 UI unit tests; 4 scripted stub-daemon integration tests; and one live end-to-end test against the real `intersect daemon --mock` that drives launcher -> intent -> mapping -> diagnostic -> placement -> a study block -> the block debrief, opens a second client, runs an external `intersect ui dispatch`, and kills/restarts the daemon to prove reconnect and session reopen. `scripts/check-all.sh` fails if `INTERSECT_BIN` is unset instead of skipping.
+- [x] Verification: 21 headless scenes at 1280x800 dark with `--snap` / `--tree`; 53 UI unit tests; 4 scripted stub-daemon integration tests; and one live end-to-end test against the real `intersect daemon --mock` that drives launcher -> intent -> mapping -> diagnostic -> placement -> a study block -> the block debrief, opens a second client, runs an external `intersect ui dispatch`, and kills/restarts the daemon to prove reconnect and session reopen. `scripts/check-all.sh` fails if `INTERSECT_BIN` is unset instead of skipping.
+
+Not yet proven, carried forward:
+- The intent question offers a "quick direct answer", but `ConfirmIntent { mastery_track: false }` ends the session without answering. The UI labels it "Skip the mastery track" until the engine either answers or the option is dropped. Product decision open.
+- `resume_session` on a session the daemon already holds fails with an untyped `Internal "already open"`, and a successful resume pushes no snapshot. The client works around both (attach first, then `inspect_workspace`). A typed `AlreadyOpen` error and a resume snapshot would let it drop the workaround.
+- Headless `--scene` / `--snap` captures render fixtures only. There is no daemon-backed headless capture, so live rendering is covered by the live data-path test, not by screenshots.
+- Belief and misconception changes between turns are not re-projected live; the client shows them at the next view.
+- The header clips at window widths below about 1000 px.
 
 ---
 
