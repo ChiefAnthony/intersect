@@ -1,0 +1,371 @@
+//! M7 Wave 2b: source outline, book planning, and session-start inheritance over JSON-RPC.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use intersect_agents::MockLlmProvider;
+use intersect_daemon::{Daemon, DaemonHandle, DaemonOptions, spawn_duplex_connection};
+use intersect_domain::{DomainEvent, SessionId, SourceId, TopicId};
+use intersect_memory::{SqliteIndex, VaultStore};
+use intersect_protocol::methods;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::time::timeout;
+
+const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn options(tmp: &TempDir) -> DaemonOptions {
+    let mut options = DaemonOptions::new(tmp.path(), Arc::new(MockLlmProvider::new()));
+    options.socket_path = tmp.path().join("intersect.sock");
+    options.start_watcher = false;
+    options.mock = true;
+    options
+}
+
+async fn start(tmp: &TempDir) -> (Daemon, RpcClient) {
+    let daemon = Daemon::start(options(tmp)).await.unwrap();
+    let client = connect(&daemon.handle()).await;
+    (daemon, client)
+}
+
+struct RpcClient {
+    reader: BufReader<ReadHalf<DuplexStream>>,
+    writer: WriteHalf<DuplexStream>,
+    next_id: u64,
+}
+
+impl RpcClient {
+    fn new(stream: DuplexStream) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            next_id: 1,
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut line = serde_json::to_string(&frame).unwrap();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await.unwrap();
+        self.writer.flush().await.unwrap();
+        loop {
+            let mut response = String::new();
+            let read = timeout(FRAME_TIMEOUT, self.reader.read_line(&mut response))
+                .await
+                .expect("timed out waiting for a daemon frame")
+                .unwrap();
+            assert!(read > 0, "the daemon closed the connection");
+            let value: Value = serde_json::from_str(response.trim()).unwrap();
+            if value.get("id") == Some(&json!(id)) {
+                return value;
+            }
+        }
+    }
+
+    async fn call_ok(&mut self, method: &str, params: Value) -> Value {
+        let frame = self.call(method, params).await;
+        if let Some(error) = frame.get("error") {
+            panic!("request `{method}` failed: {error}");
+        }
+        frame["result"].clone()
+    }
+
+    async fn call_error(&mut self, method: &str, params: Value) -> Value {
+        let frame = self.call(method, params).await;
+        frame
+            .get("error")
+            .cloned()
+            .unwrap_or_else(|| panic!("request `{method}` unexpectedly succeeded: {frame}"))
+    }
+}
+
+async fn connect(handle: &DaemonHandle) -> RpcClient {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    spawn_duplex_connection(handle, server);
+    RpcClient::new(client)
+}
+
+fn write_book(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("distributed-systems.md");
+    std::fs::write(
+        &path,
+        "# Introduction\n\nConsensus begins with a shared problem statement.\n\n\
+         # Methods\n\nLeaders replicate a log to a quorum.\n\n\
+         # Introduction\n\nA second introduction keeps the duplicate-title case honest.\n",
+    )
+    .unwrap();
+    path
+}
+
+async fn ingest_book(client: &mut RpcClient, path: &Path) -> String {
+    let result = client
+        .call_ok(
+            methods::INGEST_SOURCE,
+            json!({
+                "path": path.to_string_lossy(),
+                "title": "Distributed Systems",
+            }),
+        )
+        .await;
+    result["source"]["source_id"].as_str().unwrap().to_owned()
+}
+
+fn open_vault(daemon: &Daemon) -> VaultStore {
+    VaultStore::open_without_reconcile(daemon.vault_path()).unwrap()
+}
+
+fn source_counts(vault: &VaultStore, source_id: &SourceId) -> (usize, usize) {
+    let index = SqliteIndex::open_or_rebuild(vault).unwrap();
+    (
+        index.list_source_chunks(source_id, 10_000).unwrap().len(),
+        index.source_vector_count().unwrap(),
+    )
+}
+
+fn session_started(vault: &VaultStore, session_id: &str) -> DomainEvent {
+    let session_id = SessionId::new(session_id).unwrap();
+    let events = vault.load_session_events(&session_id).unwrap();
+    events
+        .into_iter()
+        .find_map(|envelope| match envelope.event {
+            event @ DomainEvent::SessionStarted { .. } => Some(event),
+            _ => None,
+        })
+        .expect("session_started event")
+}
+
+#[tokio::test]
+async fn get_source_outline_returns_ordered_sections_and_not_found() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_id = ingest_book(&mut client, &write_book(dir.path())).await;
+
+    let outline = client
+        .call_ok(
+            methods::GET_SOURCE_OUTLINE,
+            json!({ "source_id": source_id }),
+        )
+        .await;
+    assert_eq!(outline["source"]["source_id"], json!(source_id));
+    let sections = outline["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 3, "{sections:?}");
+    assert_eq!(sections[0]["title"], json!("Introduction"));
+    assert_eq!(sections[1]["title"], json!("Methods"));
+    assert_eq!(sections[2]["title"], json!("Introduction"));
+    assert_eq!(sections[0]["section_index"], json!(0));
+    assert_eq!(sections[2]["section_index"], json!(2));
+
+    let missing = client
+        .call_error(
+            methods::GET_SOURCE_OUTLINE,
+            json!({ "source_id": "missing-source" }),
+        )
+        .await;
+    assert_eq!(missing["data"]["kind"], json!("not_found"), "{missing}");
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn plan_book_creates_container_and_distinct_chapter_ids_without_losing_chunks() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_id = ingest_book(&mut client, &write_book(dir.path())).await;
+    let source = SourceId::new(source_id.clone()).unwrap();
+    let before = source_counts(&open_vault(&daemon), &source);
+    assert!(before.0 > 0);
+
+    let plan = client
+        .call_ok(methods::PLAN_BOOK, json!({ "source_id": source_id }))
+        .await;
+    assert_eq!(plan["parent_topic"]["is_book_container"], json!(true));
+    assert_eq!(plan["parent_topic"]["subskill_count"], json!(0));
+    assert_eq!(plan["parent_topic"]["sources"], json!([source_id.clone()]));
+    let parent_id = plan["parent_topic"]["topic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(parent_id, "distributed-systems");
+
+    let chapters = plan["chapter_topics"].as_array().unwrap();
+    let ids: Vec<&str> = chapters
+        .iter()
+        .map(|chapter| chapter["topic_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3, "{chapters:?}");
+    assert!(
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len() == 3,
+        "chapter ids must be distinct, including duplicate Introduction sections: {ids:?}"
+    );
+    assert_eq!(ids[0], "distributed-systems-ch01-introduction");
+    assert_eq!(ids[1], "distributed-systems-ch02-methods");
+    assert_eq!(ids[2], "distributed-systems-ch03-introduction");
+    for chapter in chapters {
+        assert_eq!(chapter["parent_topic"], json!(parent_id));
+        assert_ne!(chapter["is_book_container"], json!(true));
+        assert_eq!(chapter["sources"], json!([source_id.clone()]));
+    }
+
+    let again = client
+        .call_ok(methods::PLAN_BOOK, json!({ "source_id": source_id }))
+        .await;
+    let again_ids: Vec<&str> = again["chapter_topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| chapter["topic_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        again_ids, ids,
+        "re-planning must reuse the same chapter ids"
+    );
+
+    let topics = client.call_ok(methods::LIST_TOPICS, json!({})).await;
+    let topics = topics["topics"].as_array().unwrap();
+    let parent = topics
+        .iter()
+        .find(|topic| topic["topic_id"] == json!(parent_id))
+        .expect("parent in list_topics");
+    assert_eq!(parent["is_book_container"], json!(true));
+    assert_eq!(parent["sources"], json!([source_id.clone()]));
+    for child in &ids {
+        let summary = topics
+            .iter()
+            .find(|topic| topic["topic_id"] == json!(child))
+            .unwrap_or_else(|| panic!("{child} in list_topics"));
+        assert_eq!(summary["parent_topic"], json!(parent_id));
+        assert_eq!(summary["sources"], json!([source_id.clone()]));
+    }
+
+    let after = source_counts(&open_vault(&daemon), &source);
+    assert_eq!(after, before, "plan_book must not wipe chunks or vectors");
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn direct_start_on_book_container_lists_its_chapters() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_id = ingest_book(&mut client, &write_book(dir.path())).await;
+    let plan = client
+        .call_ok(methods::PLAN_BOOK, json!({ "source_id": source_id }))
+        .await;
+    let parent_id = plan["parent_topic"]["topic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let error = client
+        .call_error(
+            methods::START_TRACK,
+            json!({ "topic_id": parent_id, "ambiguous": false }),
+        )
+        .await;
+    assert_eq!(error["data"]["kind"], json!("invalid_params"), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("cannot start book container"), "{message}");
+    assert!(
+        message.contains("distributed-systems-ch01-introduction"),
+        "{message}"
+    );
+    assert!(message.contains("Introduction"), "{message}");
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn explicit_topic_id_inherits_scopes_and_parent() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_id = ingest_book(&mut client, &write_book(dir.path())).await;
+    let plan = client
+        .call_ok(methods::PLAN_BOOK, json!({ "source_id": source_id }))
+        .await;
+    let parent_id = plan["parent_topic"]["topic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let child = &plan["chapter_topics"][0];
+    let child_id = child["topic_id"].as_str().unwrap().to_owned();
+
+    let accepted = client
+        .call_ok(
+            methods::START_TRACK,
+            json!({
+                "topic_id": child_id,
+                "topic": null,
+                "source_ids": [],
+                "ambiguous": false,
+            }),
+        )
+        .await;
+    let session_id = accepted["session_id"].as_str().unwrap().to_owned();
+
+    match session_started(&open_vault(&daemon), &session_id) {
+        DomainEvent::SessionStarted {
+            topic_id,
+            source_ids,
+            source_scopes,
+            parent_topic,
+            ..
+        } => {
+            assert_eq!(topic_id.as_str(), child_id);
+            assert_eq!(source_ids, vec![SourceId::new(source_id.clone()).unwrap()]);
+            assert_eq!(parent_topic, Some(TopicId::new(parent_id).unwrap()));
+            assert_eq!(source_scopes.len(), 1);
+            assert_eq!(source_scopes[0].source_id.as_str(), source_id);
+            assert_eq!(source_scopes[0].section_indices, vec![0]);
+            assert!(!source_scopes[0].source_content_hash.is_empty());
+        }
+        other => panic!("expected SessionStarted, got {other:?}"),
+    }
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn drifted_source_scope_fails_fast() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_id = ingest_book(&mut client, &write_book(dir.path())).await;
+    let plan = client
+        .call_ok(methods::PLAN_BOOK, json!({ "source_id": source_id }))
+        .await;
+    let child_id = plan["chapter_topics"][0]["topic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let error = client
+        .call_error(
+            methods::START_TRACK,
+            json!({
+                "topic_id": child_id,
+                "topic": null,
+                "source_scopes": [{
+                    "source_id": source_id,
+                    "source_content_hash": "drifted-revision",
+                    "section_indices": [0]
+                }],
+                "ambiguous": false,
+            }),
+        )
+        .await;
+    assert_eq!(error["data"]["kind"], json!("invalid_params"), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("changed since it was scoped"), "{message}");
+
+    assert!(daemon.shutdown().await);
+}

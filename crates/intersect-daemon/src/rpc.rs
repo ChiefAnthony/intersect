@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use intersect_domain::SessionId;
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, DetachSessionParams, DispatchCommandParams,
-    GetKnowledgeFrontierParams, HelloParams, INVALID_REQUEST, IngestSourceParams,
-    InspectWorkspaceParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    ListParams, LogMisconceptionParams, METHOD_NOT_FOUND, OpenSurfaceParams, PARSE_ERROR,
-    ResumeSessionParams, RpcError, StartReviewParams, StartTrackParams, methods,
+    GetKnowledgeFrontierParams, GetSourceOutlineParams, HelloParams, INVALID_REQUEST,
+    IngestSourceParams, InspectWorkspaceParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, ListParams, LogMisconceptionParams, METHOD_NOT_FOUND, OpenSurfaceParams,
+    PARSE_ERROR, PlanBookParams, ResumeSessionParams, RpcError, StartReviewParams,
+    StartTrackParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -314,6 +315,26 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
                 return failure(error);
             }
             success(connection.list_sources().await, BindingChange::None)
+        }
+        methods::GET_SOURCE_OUTLINE => {
+            let params = match parse_required::<GetSourceOutlineParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().get_source_outline(params),
+                BindingChange::None,
+            )
+        }
+        methods::PLAN_BOOK => {
+            let params = match parse_required::<PlanBookParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().plan_book(params),
+                BindingChange::None,
+            )
         }
         methods::RESUME_SESSION => {
             let params = match parse_params_or_empty::<ResumeSessionParams>(params) {
