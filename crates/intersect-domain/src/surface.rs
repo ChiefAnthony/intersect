@@ -83,6 +83,97 @@ pub struct TestSpec {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxLanguage {
+    Rust,
+    Python,
+    Sql,
+    Math,
+}
+
+impl SandboxLanguage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::Sql => "sql",
+            Self::Math => "math",
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxLanguage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SandboxLanguage {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" => Ok(Self::Rust),
+            "python" | "py" => Ok(Self::Python),
+            "sql" | "sqlite" => Ok(Self::Sql),
+            "math" => Ok(Self::Math),
+            other => Err(format!("unsupported sandbox language `{other}`")),
+        }
+    }
+}
+
+/// Engine-held sandbox exercise including hidden tests and reference solution.
+/// Hidden fields live only in session events and state, never in `ActiveWorkspaceView`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxExerciseArtifact {
+    pub language: SandboxLanguage,
+    pub starter_artifact: String,
+    pub exercise_prompt: String,
+    pub test_specs: Vec<TestSpec>,
+    pub test_code: String,
+    pub reference_solution: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxRunResult {
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub summary: String,
+}
+
+/// Pure structural check of a [`SandboxExerciseArtifact`].
+pub fn validate_sandbox_artifact(artifact: &SandboxExerciseArtifact) -> Result<(), String> {
+    if artifact.starter_artifact.trim().is_empty() {
+        return Err("starter_artifact is empty".into());
+    }
+    if artifact.exercise_prompt.trim().is_empty() {
+        return Err("exercise_prompt is empty".into());
+    }
+    if artifact.test_specs.is_empty() {
+        return Err("test_specs is empty".into());
+    }
+    for (idx, spec) in artifact.test_specs.iter().enumerate() {
+        if spec.name.trim().is_empty() {
+            return Err(format!("test_specs[{idx}].name is empty"));
+        }
+        if spec.description.trim().is_empty() {
+            return Err(format!("test_specs[{idx}].description is empty"));
+        }
+    }
+    if artifact.test_code.trim().is_empty() {
+        return Err("test_code is empty".into());
+    }
+    if artifact.reference_solution.trim().is_empty() {
+        return Err("reference_solution is empty".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkillMapNode {
     pub id: SubskillId,

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":14,"result":{"belief":{"id":"bel-raft-0001","subskills":["raft-consensus-mechanics"],"proposition":"A leader can commit entries from prior terms directly","reasoning_pattern":"Assumed replication to a majority is sufficient regardless of term","status":"active_misconception","updated_at":"2026-12-08T12:00:00Z"}}}
