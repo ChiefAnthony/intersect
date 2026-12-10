@@ -328,7 +328,7 @@ impl UiAppState {
     /// Close the menu, open the confirm card and ask the daemon what would change.
     pub fn ask_removal(&mut self, item: RemovalItem, action: RemovalAction) {
         self.removal.menu = None;
-        if !self.can_remove() || self.removal.confirm.is_some() {
+        if !self.can_remove() || self.removal.confirm.is_some() || self.settings.open {
             return;
         }
         if action == RemovalAction::StartOver && !item.can_start_over() {

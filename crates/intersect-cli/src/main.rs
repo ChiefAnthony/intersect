@@ -29,9 +29,9 @@ use intersect_domain::{
 };
 use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher};
 use intersect_protocol::{
-    IngestSourceParams, InspectWorkspaceParams, PartialRoleModels, PlanBookParams, RemovalTarget,
-    ResumeSessionParams, SessionKind, StartReviewParams, StartTrackParams, UpdateSettingsParams,
-    default_socket_path,
+    IngestSourceParams, InspectWorkspaceParams, PartialRoleEfforts, PartialRoleModels,
+    PlanBookParams, RemovalTarget, ResumeSessionParams, SessionKind, StartReviewParams,
+    StartTrackParams, UpdateSettingsParams, default_socket_path,
 };
 use serde_json::json;
 
@@ -201,6 +201,32 @@ async fn run_removal(
     Ok(())
 }
 
+/// An effort for one role, or for every role that has one. `default` (or empty) clears it.
+/// `ingestion` makes no model call, so it has no effort.
+fn partial_efforts(level: &str, role: Option<ModelRole>) -> Result<PartialRoleEfforts, BoxError> {
+    let level = match level.trim() {
+        "default" => String::new(),
+        other => other.to_owned(),
+    };
+    let mut efforts = PartialRoleEfforts::default();
+    match role {
+        None => {
+            efforts.tutor = Some(level.clone());
+            efforts.architect = Some(level.clone());
+            efforts.extractor = Some(level.clone());
+            efforts.author = Some(level);
+        }
+        Some(ModelRole::Tutor) => efforts.tutor = Some(level),
+        Some(ModelRole::Architect) => efforts.architect = Some(level),
+        Some(ModelRole::Extractor) => efforts.extractor = Some(level),
+        Some(ModelRole::Author) => efforts.author = Some(level),
+        Some(ModelRole::Ingestion) => {
+            return Err("ingestion makes no model call, so it has no effort to set".into());
+        }
+    }
+    Ok(efforts)
+}
+
 async fn run_config(
     config: &ClientConfig,
     vault_path: &Path,
@@ -215,10 +241,15 @@ async fn run_config(
                 default_provider: Some(provider.clone()),
                 model: config.model.clone(),
                 models: None,
+                efforts: None,
             };
             (client.update_settings(params).await?, Some(provider))
         }
-        ConfigAction::Model { model, role } => {
+        ConfigAction::Model {
+            model,
+            role,
+            effort,
+        } => {
             let mut params = UpdateSettingsParams::default();
             match role {
                 None => params.model = Some(model),
@@ -235,6 +266,50 @@ async fn run_config(
                     params.models = Some(models);
                 }
             }
+            if let Some(level) = effort {
+                params.efforts = Some(partial_efforts(&level, role)?);
+            }
+            (client.update_settings(params).await?, None)
+        }
+        ConfigAction::Effort { level, role } => {
+            let params = UpdateSettingsParams {
+                efforts: Some(partial_efforts(&level, role)?),
+                ..UpdateSettingsParams::default()
+            };
+            (client.update_settings(params).await?, None)
+        }
+        ConfigAction::Recommended => {
+            let current = client.get_settings().await?;
+            let provider = current
+                .providers
+                .iter()
+                .find(|info| info.id == current.default_provider);
+            let models = provider.and_then(|info| info.recommended_models.clone());
+            let efforts = provider.and_then(|info| info.recommended_efforts.clone());
+            if models.is_none() && efforts.is_none() {
+                client.shutdown().await?;
+                return Err(format!(
+                    "no recommended split for `{}`: it has no known models and takes no effort setting",
+                    current.default_provider
+                )
+                .into());
+            }
+            let params = UpdateSettingsParams {
+                models: models.map(|models| PartialRoleModels {
+                    tutor: Some(models.tutor),
+                    architect: Some(models.architect),
+                    extractor: Some(models.extractor),
+                    ingestion: Some(models.ingestion),
+                    author: Some(models.author),
+                }),
+                efforts: efforts.map(|efforts| PartialRoleEfforts {
+                    tutor: Some(efforts.tutor),
+                    architect: Some(efforts.architect),
+                    extractor: Some(efforts.extractor),
+                    author: Some(efforts.author),
+                }),
+                ..UpdateSettingsParams::default()
+            };
             (client.update_settings(params).await?, None)
         }
     };

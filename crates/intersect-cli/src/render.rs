@@ -268,7 +268,8 @@ pub fn render_plan_book(result: &PlanBookResult) -> String {
     out
 }
 
-/// Shows the default provider, the model per role, and every provider with its availability.
+/// Shows the default provider, the model and effort per job, and every provider with its
+/// availability.
 pub fn render_settings(settings: &SettingsResult) -> String {
     let model = |value: &str| {
         if value.is_empty() {
@@ -277,19 +278,52 @@ pub fn render_settings(settings: &SettingsResult) -> String {
             value.to_owned()
         }
     };
-    let mut out = format!(
-        "Default provider: {}\n\nModels\n",
-        settings.default_provider
-    );
-    for (role, value) in [
-        ("tutor", &settings.models.tutor),
-        ("architect", &settings.models.architect),
-        ("extractor", &settings.models.extractor),
-        ("ingestion", &settings.models.ingestion),
-        ("author", &settings.models.author),
+    let effort = |value: &str| {
+        if value.is_empty() {
+            String::new()
+        } else {
+            format!("effort {value}")
+        }
+    };
+    let mut out = format!("Default provider: {}\n\nJobs\n", settings.default_provider);
+    for (name, model_value, effort_value, does) in [
+        (
+            "Tutor",
+            &settings.models.tutor,
+            &settings.efforts.tutor,
+            "asks the questions and judges your answers",
+        ),
+        (
+            "Course planner",
+            &settings.models.architect,
+            &settings.efforts.architect,
+            "plans the course and its skills",
+        ),
+        (
+            "Exercise writer",
+            &settings.models.author,
+            &settings.efforts.author,
+            "writes the exercises",
+        ),
+        (
+            "Note-taker",
+            &settings.models.extractor,
+            &settings.efforts.extractor,
+            "tracks what you understand after each answer",
+        ),
     ] {
-        out.push_str(&format!("  {role:<10} {}\n", model(value)));
+        out.push_str(&format!(
+            "  {name:<16} {:<22} {:<12} {does}\n",
+            model(model_value),
+            effort(effort_value)
+        ));
     }
+    out.push_str(&format!(
+        "  {:<16} {:<22} {:<12} unused: it makes no model call\n",
+        "Ingestion",
+        model(&settings.models.ingestion),
+        ""
+    ));
     out.push_str("\nProviders\n");
     for provider in &settings.providers {
         let marker = if provider.id == settings.default_provider {
@@ -314,6 +348,12 @@ pub fn render_settings(settings: &SettingsResult) -> String {
             out.push_str(&format!(
                 "    models: {}\n",
                 provider.suggested_models.join(", ")
+            ));
+        }
+        if !provider.effort_levels.is_empty() {
+            out.push_str(&format!(
+                "    efforts: {}\n",
+                provider.effort_levels.join(", ")
             ));
         }
     }

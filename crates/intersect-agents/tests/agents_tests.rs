@@ -54,6 +54,7 @@ fn builds_harness_args_and_parses_opencode_and_claude_json_output() {
         static_system_prefix: "System".into(),
         dynamic_prompt: "Prompt".into(),
         max_tokens: 512,
+        effort: None,
     };
 
     let oc_args = CliHarnessClient::build_command_args(HarnessKind::Opencode, &req);
@@ -133,6 +134,7 @@ fn formats_anthropic_cache_control_and_openai_payloads() {
         static_system_prefix: "Socratic rules prefix".into(),
         dynamic_prompt: "Turn tail".into(),
         max_tokens: 512,
+        effort: None,
     };
 
     let anth_body = AnthropicClient::build_request_body(&req);
@@ -222,6 +224,7 @@ fn req_with_model(model: &str) -> CompletionRequest {
         static_system_prefix: "System".into(),
         dynamic_prompt: "Prompt".into(),
         max_tokens: 512,
+        effort: None,
     }
 }
 

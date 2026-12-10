@@ -1540,6 +1540,16 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                 s.set_scene("launcher");
                 s.open_settings();
             }),
+            ("launcher_one_model", |s| {
+                // Every job on one model: the Study Desk line names it without "+ helpers".
+                s.set_scene("launcher");
+                let mut settings = fixture_settings();
+                let tutor = settings.models.tutor.clone();
+                settings.models.architect = tutor.clone();
+                settings.models.author = tutor.clone();
+                settings.models.extractor = tutor;
+                s.settings_loaded(settings);
+            }),
             ("launcher_add_source", |s| {
                 s.set_scene("launcher_add_source");
             }),

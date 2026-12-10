@@ -184,7 +184,8 @@ pub enum ModelRole {
 pub enum ConfigAction {
     /// Show the default provider, the model per role, and which providers can run
     Show,
-    /// Make a provider the default. With --model, every role switches to that model.
+    /// Make a provider the default. Without --model its recommended split is applied (or the
+    /// provider default when it has none); with --model, every role switches to that model.
     Use {
         /// Provider id from config.toml (see `intersect config show`)
         provider: String,
@@ -196,7 +197,21 @@ pub enum ConfigAction {
         /// Change only this role
         #[arg(long, value_enum)]
         role: Option<ModelRole>,
+        /// Also set the reasoning effort for that role (or every role); `default` clears it
+        #[arg(long)]
+        effort: Option<String>,
     },
+    /// Set the reasoning effort for every role, or for one role with --role
+    Effort {
+        /// A level the provider accepts (see `config show`), or `default`
+        level: String,
+        /// Change only this role
+        #[arg(long, value_enum)]
+        role: Option<ModelRole>,
+    },
+    /// Apply the recommended split for the current provider: the strong model on the tutor
+    /// and planner, cheaper ones on the rest
+    Recommended,
 }
 
 #[derive(Debug, Subcommand)]

@@ -31,6 +31,7 @@ fn req(dynamic: &str) -> CompletionRequest {
         static_system_prefix: String::new(),
         dynamic_prompt: dynamic.into(),
         max_tokens: 256,
+        effort: None,
     }
 }
 

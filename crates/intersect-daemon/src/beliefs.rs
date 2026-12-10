@@ -51,7 +51,9 @@ pub struct BeliefWorker {
     id: u64,
     tx: Mutex<Option<mpsc::UnboundedSender<Msg>>>,
     task: Mutex<Option<JoinHandle<()>>>,
-    model: Arc<Mutex<String>>,
+    /// The extractor's `(model, effort)`, read before every job so a settings change reaches
+    /// the next extraction.
+    target: Arc<Mutex<(String, String)>>,
     /// Sessions a delete or start-over closed. Their results, queued or still in flight, are
     /// dropped instead of recreating beliefs for skills that were removed or reset.
     revoked: Arc<Mutex<BTreeSet<SessionId>>>,
@@ -73,12 +75,13 @@ impl BeliefWorker {
         index: SqliteIndex,
         provider: Arc<dyn LlmProvider>,
         model: String,
+        effort: String,
     ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
-        let model = Arc::new(Mutex::new(model));
-        let worker_model = Arc::clone(&model);
+        let target = Arc::new(Mutex::new((model, effort)));
+        let worker_target = Arc::clone(&target);
         let revoked = Arc::new(Mutex::new(BTreeSet::new()));
         let worker_revoked = Arc::clone(&revoked);
         let task = tokio::spawn(async move {
@@ -89,12 +92,16 @@ impl BeliefWorker {
                         if is_revoked(&worker_revoked, &job.session_id) {
                             continue;
                         }
-                        let model = worker_model.lock().map(|m| m.clone()).unwrap_or_default();
+                        let (model, effort) = worker_target
+                            .lock()
+                            .map(|target| target.clone())
+                            .unwrap_or_default();
                         if let Err(err) = process(
                             &vault,
                             &mut index,
                             provider.as_ref(),
                             &model,
+                            &effort,
                             &job,
                             &worker_revoked,
                         )
@@ -135,7 +142,7 @@ impl BeliefWorker {
             id,
             tx: Mutex::new(Some(tx)),
             task: Mutex::new(Some(task)),
-            model,
+            target,
             revoked,
         }
     }
@@ -154,8 +161,15 @@ impl BeliefWorker {
     }
 
     pub fn set_model(&self, model: String) {
-        if let Ok(mut m) = self.model.lock() {
-            *m = model;
+        if let Ok(mut target) = self.target.lock() {
+            target.0 = model;
+        }
+    }
+
+    /// Switches the extractor's model and effort together.
+    pub fn set_target(&self, model: String, effort: String) {
+        if let Ok(mut target) = self.target.lock() {
+            *target = (model, effort);
         }
     }
 
@@ -238,6 +252,7 @@ async fn process(
     index: &mut SqliteIndex,
     provider: &dyn LlmProvider,
     model: &str,
+    effort: &str,
     job: &BeliefJob,
     revoked: &Mutex<BTreeSet<SessionId>>,
 ) -> Result<(), WorkerError> {
@@ -263,6 +278,7 @@ async fn process(
         })
         .unwrap_or_default();
     let extraction = MemoryBeliefExtractor::new(provider, model)
+        .with_effort(effort)
         .with_study_language(study_language)
         .extract(
             &job.subskill_id,

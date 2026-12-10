@@ -593,8 +593,10 @@ impl SessionRuntime {
                         })
                         .unwrap_or_default();
                     let architect_model = self.core.models().architect;
+                    let architect_effort = self.core.efforts().architect;
                     let architect =
                         CurriculumArchitect::new(self.core.provider.as_ref(), &architect_model)
+                            .with_effort(&architect_effort)
                             .with_study_language(study_language);
                     let state = &self.state;
                     let architect = &architect;
@@ -699,8 +701,10 @@ impl SessionRuntime {
                         })
                         .unwrap_or_default();
                     let architect_model = self.core.models().architect;
+                    let architect_effort = self.core.efforts().architect;
                     let architect =
                         CurriculumArchitect::new(self.core.provider.as_ref(), &architect_model)
+                            .with_effort(&architect_effort)
                             .with_study_language(study_language);
                     let state = &self.state;
                     let architect = &architect;
@@ -956,7 +960,9 @@ impl SessionRuntime {
             None => GroundingPolicy::Unsourced,
         };
         let author_model = self.core.models().author;
+        let author_effort = self.core.efforts().author;
         let author = ExerciseAuthor::new(self.core.provider.as_ref(), &author_model)
+            .with_effort(&author_effort)
             .with_study_language(study_language_for_subskill(&dag, subskill_id));
         let mut last_error: Option<String> = None;
         let mut authored: Option<FlawSpotterArtifact> = None;
@@ -1051,11 +1057,13 @@ impl SessionRuntime {
         let limits = self.core.execution_limits();
         let provider = Arc::clone(&self.core.provider);
         let model = self.core.models().author;
+        let effort = self.core.efforts().author;
 
         let mut last_error: Option<String> = None;
         let mut authored: Option<SandboxExerciseArtifact> = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
             let author = ExerciseAuthor::new(provider.as_ref(), &model)
+                .with_effort(&effort)
                 .with_study_language(study_language_for_subskill(&dag, subskill_id));
             match author
                 .author_sandbox_exercise_with_grounding_and_feedback(
@@ -1159,11 +1167,13 @@ impl SessionRuntime {
 
         let provider = Arc::clone(&self.core.provider);
         let model = self.core.models().author;
+        let effort = self.core.efforts().author;
         let topic_id = self.state.topic_id.clone();
         let mut last_error: Option<String> = None;
         let mut authored = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
             let author = ExerciseAuthor::new(provider.as_ref(), &model)
+                .with_effort(&effort)
                 .with_study_language(study_language_for_subskill(&dag, subskill_id));
             match author
                 .author_excerpt_interrogation_with_feedback(

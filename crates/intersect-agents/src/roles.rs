@@ -119,14 +119,23 @@ pub fn strip_json_fence(raw: &str) -> &str {
 pub struct CurriculumArchitect<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
+    effort: Option<String>,
     study_language: StudyLanguage,
 }
 
 impl<'a> CurriculumArchitect<'a> {
+    /// Reasoning effort for every call this role makes; blank leaves the provider default.
+    pub fn with_effort(mut self, effort: &str) -> Self {
+        let effort = effort.trim();
+        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
+        self
+    }
+
     pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
         Self {
             provider,
             model: model.into(),
+            effort: None,
             study_language: StudyLanguage::English,
         }
     }
@@ -211,6 +220,7 @@ impl<'a> CurriculumArchitect<'a> {
                 static_system_prefix,
                 dynamic_prompt,
                 max_tokens: 2048,
+                effort: self.effort.clone(),
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
@@ -266,6 +276,7 @@ impl<'a> CurriculumArchitect<'a> {
                 static_system_prefix,
                 dynamic_prompt,
                 max_tokens: 2048,
+                effort: self.effort.clone(),
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
@@ -278,14 +289,23 @@ impl<'a> CurriculumArchitect<'a> {
 pub struct LiveSocraticTutor<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
+    effort: Option<String>,
     study_language: StudyLanguage,
 }
 
 impl<'a> LiveSocraticTutor<'a> {
+    /// Reasoning effort for every call this role makes; blank leaves the provider default.
+    pub fn with_effort(mut self, effort: &str) -> Self {
+        let effort = effort.trim();
+        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
+        self
+    }
+
     pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
         Self {
             provider,
             model: model.into(),
+            effort: None,
             study_language: StudyLanguage::English,
         }
     }
@@ -323,6 +343,7 @@ impl<'a> LiveSocraticTutor<'a> {
                 static_system_prefix,
                 dynamic_prompt,
                 max_tokens: 1024,
+                effort: self.effort.clone(),
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
@@ -354,14 +375,23 @@ pub struct BeliefExtraction {
 pub struct MemoryBeliefExtractor<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
+    effort: Option<String>,
     study_language: StudyLanguage,
 }
 
 impl<'a> MemoryBeliefExtractor<'a> {
+    /// Reasoning effort for every call this role makes; blank leaves the provider default.
+    pub fn with_effort(mut self, effort: &str) -> Self {
+        let effort = effort.trim();
+        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
+        self
+    }
+
     pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
         Self {
             provider,
             model: model.into(),
+            effort: None,
             study_language: StudyLanguage::English,
         }
     }
@@ -396,6 +426,7 @@ impl<'a> MemoryBeliefExtractor<'a> {
                 static_system_prefix,
                 dynamic_prompt,
                 max_tokens: 1024,
+                effort: self.effort.clone(),
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
@@ -414,14 +445,23 @@ impl<'a> MemoryBeliefExtractor<'a> {
 pub struct ExerciseAuthor<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
+    effort: Option<String>,
     study_language: StudyLanguage,
 }
 
 impl<'a> ExerciseAuthor<'a> {
+    /// Reasoning effort for every call this role makes; blank leaves the provider default.
+    pub fn with_effort(mut self, effort: &str) -> Self {
+        let effort = effort.trim();
+        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
+        self
+    }
+
     pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
         Self {
             provider,
             model: model.into(),
+            effort: None,
             study_language: StudyLanguage::English,
         }
     }
@@ -508,6 +548,7 @@ impl<'a> ExerciseAuthor<'a> {
                 static_system_prefix,
                 dynamic_prompt,
                 max_tokens: 2048,
+                effort: self.effort.clone(),
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
@@ -595,6 +636,7 @@ impl<'a> ExerciseAuthor<'a> {
                 static_system_prefix,
                 dynamic_prompt,
                 max_tokens: 2048,
+                effort: self.effort.clone(),
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
@@ -655,6 +697,7 @@ impl<'a> ExerciseAuthor<'a> {
                 static_system_prefix,
                 dynamic_prompt,
                 max_tokens: 1024,
+                effort: self.effort.clone(),
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);

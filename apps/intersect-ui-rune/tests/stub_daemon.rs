@@ -755,6 +755,7 @@ fn update_settings_round_trips_and_a_rejection_arrives_as_its_own_event() {
             default_provider: Some("opencode-cli".to_owned()),
             model: Some("opus".to_owned()),
             models: None,
+            efforts: None,
         })
         .expect("update_settings request");
     let updated = wait_for_event(&transport, |event| match event {
