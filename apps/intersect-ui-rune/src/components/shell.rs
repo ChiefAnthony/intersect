@@ -1,8 +1,11 @@
 //! The window shell: the glass sidebar beside a scrolling lesson column, with the answer card
 //! floating over the column's end. Every surface hands the shell a [`SurfaceLayout`].
 
-use intersect_domain::{Command, DifficultyBias, DifficultyDirection, SessionStage, TrackPhase};
-use rune::{Align, El, ScrollSpec, col, row, spacer, text};
+use intersect_domain::{
+    Command, DifficultyBias, DifficultyDirection, SessionStage, TrackPhase, TurnFeedback,
+    VerdictKind,
+};
+use rune::{Align, Color, El, ScrollSpec, Span, col, el, rich, row, spacer, text};
 use rune_kit::Kit;
 
 use super::ds::{self, QuietButton, Severity};
@@ -194,6 +197,44 @@ fn status_row(state: &UiAppState, items: &[String], right: Option<El>, k: &Kit) 
     line
 }
 
+/// The verdict line under the status line: a calm dot plus the verdict word and the tutor's
+/// gap line. Correct stays muted; partial and vague warn; incorrect uses the danger token.
+fn feedback_line(feedback: &TurnFeedback, k: &Kit) -> El {
+    const DOT: f32 = 6.0;
+    let (verdict, color): (&str, Color) = match feedback.verdict {
+        VerdictKind::Correct => ("Correct", theme::ink_muted()),
+        VerdictKind::Partial => ("Partial", theme::warning_color()),
+        VerdictKind::Vague => ("Vague", theme::warning_color()),
+        VerdictKind::Incorrect => ("Incorrect", theme::danger_color()),
+    };
+    let font = theme::ui_small_style(k);
+    let content = format!("{verdict}. {}", feedback.summary);
+    let words = rich(
+        content.clone(),
+        vec![Span::new(0, verdict.len()).color(color)],
+    )
+    .font(font)
+    .color(theme::ink_secondary())
+    .grow(1.0)
+    .min_w(0.0)
+    .a11y_hidden();
+    let dot = el()
+        .size(DOT, DOT)
+        .radius(layout::RADIUS_FULL)
+        .fill(color)
+        .mt((font.line_height - DOT) / 2.0)
+        .a11y_hidden();
+    row()
+        .key("turn-feedback")
+        .role("status")
+        .label(content)
+        .w_full()
+        .gap(layout::SPACE_2)
+        .items_start()
+        .child(dot)
+        .child(words)
+}
+
 /// Leading space that keeps content clear of the macOS traffic lights, which the window draws
 /// over the content (`titlebar_inset` is 0 where nothing is drawn there).
 pub(crate) fn leading_inset(titlebar_inset: f32) -> f32 {
@@ -245,6 +286,13 @@ fn main_area(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_inset
         .child(heading);
     if let Some(notice) = active_notice(state, k) {
         column = column.child(notice);
+    }
+    if let Some(feedback) = state
+        .active_view
+        .as_ref()
+        .and_then(|view| view.last_feedback.as_ref())
+    {
+        column = column.child(feedback_line(feedback, k));
     }
     column = column.child(body);
 

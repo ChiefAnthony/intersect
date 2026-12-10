@@ -307,8 +307,6 @@ pub struct UiAppState {
     /// UI-only: the answer card's Scratchpad chip is on (its field sits beside the answer).
     /// Reset when the view revision changes and by `set_scene`.
     pub scratchpad_open: bool,
-    /// UI-only: the "Show hint" chip is expanded. Reset like `scratchpad_open`.
-    pub hint_open: bool,
     /// UI-only: the Skill Map's "Show prerequisites" chip is expanded. Kept across views so
     /// the choice sticks; reset by `set_scene`.
     pub prerequisites_open: bool,
@@ -345,7 +343,6 @@ impl UiAppState {
             sidebar_open: true,
             difficulty_controls: false,
             scratchpad_open: false,
-            hint_open: false,
             prerequisites_open: false,
             ds_gallery: false,
             markdown_gallery: false,
@@ -382,7 +379,6 @@ impl UiAppState {
         self.sidebar_open = true;
         self.difficulty_controls = false;
         self.scratchpad_open = false;
-        self.hint_open = false;
         self.prerequisites_open = false;
         self.ds_gallery = false;
         self.markdown_gallery = false;
@@ -479,10 +475,6 @@ impl UiAppState {
 
     pub fn toggle_scratchpad(&mut self) {
         self.scratchpad_open = !self.scratchpad_open;
-    }
-
-    pub fn toggle_hint(&mut self) {
-        self.hint_open = !self.hint_open;
     }
 
     pub fn toggle_prerequisites(&mut self) {
@@ -860,7 +852,6 @@ impl UiAppState {
                 self.keep_draft_as_note();
                 self.view_revision = self.view_revision.wrapping_add(1);
                 self.scratchpad_open = false;
-                self.hint_open = false;
                 self.draft = seed_draft_for_surface(&view.surface);
                 self.validation_error = None;
                 self.active_view = Some(view);
@@ -1510,6 +1501,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("prompt_reason", |s| s.set_scene("prompt_reason")),
             ("flaw_spotter", |s| s.set_scene("flaw_spotter")),
             ("teach_back", |s| s.set_scene("teach_back")),
+            ("feedback", |s| s.set_scene("feedback")),
             ("skill_map", |s| s.set_scene("skill_map")),
             ("skill_map_large", |s| s.set_scene("skill_map_large")),
             ("skill_map_prerequisites", |s| {

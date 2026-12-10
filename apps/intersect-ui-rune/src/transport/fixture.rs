@@ -6,7 +6,8 @@ use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DebriefSummary,
     DifficultyBias, DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage,
     SkillMapEdge, SkillMapNode, SourceId, SourceKind, SourceRef, SourceSection, SubskillId,
-    TestSpec, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
+    TestSpec, TopicId, TrackPhase, TurnFeedback, TurnMode, UserSubmission, VerdictKind,
+    WorkspaceHeader,
 };
 use intersect_protocol::{
     GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListSourcesResult,
@@ -585,6 +586,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 language_or_domain: "rust".to_owned(),
                 prompt_question: "Select the exact lines that create a borrow-checker conflict and explain why reallocation invalidates the borrow.".to_owned(),
             },
+            last_feedback: None,
         },
         "teach_back" => ActiveWorkspaceView {
             header: base_header(
@@ -601,7 +603,17 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                     "Give a concrete counterexample with two input references where explicit annotations are required.".to_owned(),
                 ],
             },
+            last_feedback: None,
         },
+        "feedback" => {
+            let mut view = fixture_for_scene("prompt_reason");
+            view.last_feedback = Some(TurnFeedback {
+                verdict: VerdictKind::Partial,
+                summary: "You named the reallocation but not the dangling reference it leaves behind."
+                    .to_owned(),
+            });
+            view
+        }
         "skill_map" => ActiveWorkspaceView {
             header: base_header(
                 TrackPhase::DeepStudySession,
@@ -610,6 +622,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 TurnMode::Normal,
             ),
             surface: skill_map_surface(false),
+            last_feedback: None,
         },
         "skill_map_large" => ActiveWorkspaceView {
             header: raft_header(
@@ -619,6 +632,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 TurnMode::Normal,
             ),
             surface: skill_map_large_surface(),
+            last_feedback: None,
         },
         "placement_review" => ActiveWorkspaceView {
             header: base_header(
@@ -628,6 +642,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 TurnMode::Normal,
             ),
             surface: skill_map_surface(true),
+            last_feedback: None,
         },
         "debrief" => ActiveWorkspaceView {
             header: base_header(
@@ -659,6 +674,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 },
                 track_completed: false,
             },
+            last_feedback: None,
         },
         "sandbox_exercise" => ActiveWorkspaceView {
             header: base_header(
@@ -683,6 +699,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 ],
                 last_runner_output: None,
             },
+            last_feedback: None,
         },
         "excerpt_interrogation" => ActiveWorkspaceView {
             header: base_header(
@@ -701,6 +718,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 highlighted_anchor: "Knowing that a `&mut` reference cannot alias lets the compiler keep values in registers".to_owned(),
                 question: "How does this guarantee prevent iterator invalidation in safe Rust without a garbage collector?".to_owned(),
             },
+            last_feedback: None,
         },
         "paused" => {
             let mut view = fixture_for_scene("prompt_reason");
@@ -721,6 +739,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 timer_seconds: None,
                 hint_locked: true,
             },
+            last_feedback: None,
         },
         "mapping_busy" => FixtureTransport::mapping_view(),
         "evaluating" => ActiveWorkspaceView {
@@ -737,6 +756,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 timer_seconds: None,
                 hint_locked: true,
             },
+            last_feedback: None,
         },
         "quick_exit_debrief" => FixtureTransport::quick_exit_view(),
         "stale_view_note" => fixture_for_scene("teach_back"),
@@ -761,6 +781,7 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
                 timer_seconds: Some(120),
                 hint_locked: false,
             },
+            last_feedback: None,
         },
     }
 }

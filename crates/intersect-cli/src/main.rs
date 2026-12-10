@@ -403,6 +403,11 @@ async fn run_interactive_loop(client: &mut DaemonClient) -> Result<(), BoxError>
                         break;
                     }
                 }
+                SemanticSurface::TeachBackSurface { .. } => {
+                    if !teach_back_step(client).await? {
+                        break;
+                    }
+                }
                 _ => {
                     if !prompt_step(client).await? {
                         break;
@@ -578,6 +583,33 @@ async fn excerpt_interrogation_step(client: &mut DaemonClient) -> Result<bool, B
     Ok(true)
 }
 
+async fn teach_back_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
+    let Some(explanation) = read_line("Structured explanation (or command): ")? else {
+        return Ok(false);
+    };
+    if let Some(keep_going) = handle_command_word(client, &explanation).await {
+        return Ok(keep_going);
+    }
+    if explanation.trim().is_empty() {
+        eprintln!("Explanation cannot be empty.");
+        return Ok(true);
+    }
+    let Some(confidence_pct) = read_confidence()? else {
+        return Ok(false);
+    };
+    dispatch_or_report(
+        client,
+        Command::SubmitAnswer {
+            submission: UserSubmission::TeachBack {
+                structured_explanation: explanation,
+                confidence_pct,
+            },
+        },
+    )
+    .await;
+    Ok(true)
+}
+
 async fn handle_command_word(client: &mut DaemonClient, input: &str) -> Option<bool> {
     match input.to_ascii_lowercase().as_str() {
         "quit" | "exit" => Some(false),
@@ -740,6 +772,7 @@ fn nothing_due_view() -> ActiveWorkspaceView {
             },
             track_completed: false,
         },
+        last_feedback: None,
     }
 }
 

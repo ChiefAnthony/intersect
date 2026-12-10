@@ -127,7 +127,13 @@ pub(crate) fn extract_view_question(view: &ActiveWorkspaceView) -> Option<String
             exercise_prompt, ..
         } => exercise_prompt,
         SemanticSurface::ExcerptInterrogationSurface { question, .. } => question,
-        SemanticSurface::TeachBackSurface { target_concept, .. } => target_concept,
+        SemanticSurface::TeachBackSurface {
+            target_concept,
+            evaluation_criteria,
+        } => evaluation_criteria
+            .first()
+            .filter(|criterion| !criterion.trim().is_empty())
+            .unwrap_or(target_concept),
         SemanticSurface::SkillMapSurface { .. } | SemanticSurface::SessionDebriefSurface { .. } => {
             return None;
         }

@@ -12,14 +12,14 @@ use intersect_daemon::{
     Connection, Daemon, DaemonError, DaemonHandle, DaemonOptions, SessionEvent, VaultLockError,
 };
 use intersect_domain::{
-    CaptureId, CaptureItem, CaptureStatus, Command, ConfidencePct, DifficultyDirection, SessionId,
-    TopicId, TrackPhase, UserSubmission,
+    CaptureId, CaptureItem, CaptureStatus, Command, ConfidencePct, DifficultyDirection,
+    SemanticSurface, SessionId, TopicId, TrackPhase, UserSubmission,
 };
 use intersect_memory::VaultStore;
 use intersect_protocol::{
     AttachSessionParams, DispatchCommandEnvelope, DispatchCommandParams, HelloParams,
-    InspectWorkspaceParams, PROTOCOL_VERSION, RpcError, StartReviewParams, StartTrackParams,
-    ViewUpdatedParams,
+    InspectWorkspaceParams, LogMisconceptionParams, PROTOCOL_VERSION, ResumeSessionParams,
+    RpcError, StartReviewParams, StartTrackParams, ViewUpdatedParams,
 };
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, broadcast};
@@ -130,7 +130,7 @@ async fn dispatch_and_collect(
     let mut views = Vec::new();
     loop {
         match subscription.receiver.recv().await {
-            Ok(SessionEvent::View(view)) => views.push(view),
+            Ok(SessionEvent::View(view)) => views.push(*view),
             Ok(SessionEvent::Status(status)) if !status.busy => return views,
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -464,6 +464,133 @@ async fn attach_and_detach_bind_without_pausing_the_session() {
     assert!(
         !handle.inspect(&accepted.session_id).unwrap().paused,
         "detaching does not pause the session"
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+fn first_skill_map_node(view: &ViewUpdatedParams) -> (intersect_domain::SubskillId, String) {
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &view.view.surface else {
+        panic!("expected a skill map, got {:?}", view.view.surface);
+    };
+    let node = nodes.first().expect("a mapped curriculum has nodes");
+    (node.id.clone(), format!("misconception about {}", node.id))
+}
+
+fn skill_map_view(views: &[ViewUpdatedParams]) -> &ViewUpdatedParams {
+    views
+        .iter()
+        .rev()
+        .find(|view| matches!(view.view.surface, SemanticSurface::SkillMapSurface { .. }))
+        .expect("show progress emits a skill map")
+}
+
+#[tokio::test]
+async fn skill_map_broadcasts_and_inspect_carry_vault_misconceptions() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start(&tmp, fast()).await;
+    let handle = daemon.handle();
+    let owner = handle.connect();
+    let accepted = owner.start_track(track_params("Raft Consensus")).unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+
+    let views =
+        dispatch_and_collect(&owner, &handle, &accepted.session_id, Command::ShowProgress).await;
+    let (subskill_id, proposition) = first_skill_map_node(skill_map_view(&views));
+
+    handle
+        .log_misconception(LogMisconceptionParams {
+            subskill_id: subskill_id.clone(),
+            proposition: proposition.clone(),
+            reasoning_pattern: "Confused the two roles".into(),
+        })
+        .await
+        .unwrap();
+
+    let views =
+        dispatch_and_collect(&owner, &handle, &accepted.session_id, Command::ShowProgress).await;
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &skill_map_view(&views).view.surface
+    else {
+        unreachable!();
+    };
+    let node = nodes.iter().find(|node| node.id == subskill_id).unwrap();
+    assert!(
+        node.active_misconceptions.contains(&proposition),
+        "the live broadcast carries the new belief"
+    );
+
+    let inspected = handle.inspect(&accepted.session_id).unwrap();
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &inspected.view.surface else {
+        panic!("inspect should return the active skill map");
+    };
+    let node = nodes.iter().find(|node| node.id == subskill_id).unwrap();
+    assert!(
+        node.active_misconceptions.contains(&proposition),
+        "inspect_workspace carries the new belief"
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn resumed_and_attached_skill_map_views_carry_vault_misconceptions() {
+    let tmp = TempDir::new().unwrap();
+    let (session_id, subskill_id, proposition) = {
+        let daemon = start(&tmp, fast()).await;
+        let handle = daemon.handle();
+        let owner = handle.connect();
+        let accepted = owner.start_track(track_params("Raft Consensus")).unwrap();
+        wait_for_idle(&handle, &accepted.session_id).await;
+        let views =
+            dispatch_and_collect(&owner, &handle, &accepted.session_id, Command::ShowProgress)
+                .await;
+        let (subskill_id, proposition) = first_skill_map_node(skill_map_view(&views));
+        handle
+            .log_misconception(LogMisconceptionParams {
+                subskill_id: subskill_id.clone(),
+                proposition: proposition.clone(),
+                reasoning_pattern: "Confused the two roles".into(),
+            })
+            .await
+            .unwrap();
+        assert!(daemon.shutdown().await);
+        (accepted.session_id, subskill_id, proposition)
+    };
+
+    let daemon = start(&tmp, fast()).await;
+    let handle = daemon.handle();
+    let resumer = handle.connect();
+    let resumed = resumer
+        .resume_session(ResumeSessionParams {
+            session_id: Some(session_id.clone()),
+        })
+        .unwrap();
+    assert_eq!(resumed.session_id, session_id);
+    wait_for_idle(&handle, &session_id).await;
+
+    let inspected = handle.inspect(&session_id).unwrap();
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &inspected.view.surface else {
+        panic!("resume should restore the skill map that was open");
+    };
+    let node = nodes.iter().find(|node| node.id == subskill_id).unwrap();
+    assert!(
+        node.active_misconceptions.contains(&proposition),
+        "a resumed session's first view carries fresh vault beliefs"
+    );
+
+    let viewer = handle.connect();
+    let (_, subscription) = viewer
+        .attach_session(AttachSessionParams {
+            session_id: session_id.clone(),
+        })
+        .unwrap();
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &subscription.view.view.surface else {
+        panic!("attach should send the resumed skill map");
+    };
+    let node = nodes.iter().find(|node| node.id == subskill_id).unwrap();
+    assert!(
+        node.active_misconceptions.contains(&proposition),
+        "attach_session sends fresh vault beliefs"
     );
 
     assert!(daemon.shutdown().await);
