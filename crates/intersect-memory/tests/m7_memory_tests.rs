@@ -616,6 +616,135 @@ fn pdf_without_outline_uses_twelve_page_windows() {
     assert_eq!(chunked.sections[1].page_end, Some(13));
 }
 
+/// Builds a synthetic book whose printed page numbers trail the PDF page numbers by `offset`.
+/// `toc` pages come first, then body pages. `headings` maps a PDF page to its heading line.
+fn toc_book(total: usize, toc: &[(usize, &str)], headings: &[(usize, &str)]) -> Vec<String> {
+    let mut pages: Vec<String> = (1..=total)
+        .map(|page| format!("Body text of leaf {page} with no heading."))
+        .collect();
+    for (page, text) in toc {
+        pages[page - 1] = (*text).to_owned();
+    }
+    for (page, heading) in headings {
+        pages[page - 1] = format!("{heading}\n\nBody text of leaf {page}.");
+    }
+    pages
+}
+
+fn chunked_pages(pages: &[String]) -> (TempDir, ChunkedSource) {
+    let refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+    chunked_pdf(&refs)
+}
+
+fn default_chapters(chunked: &ChunkedSource) -> Vec<(String, u32, u32)> {
+    intersect_domain::plan_book_chapters(&chunked.sections, &[])
+        .into_iter()
+        .map(|chapter| {
+            (
+                chapter.root_section.title.clone(),
+                chapter.page_start.unwrap(),
+                chapter.page_end.unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn pdf_without_outline_plans_chapters_from_offset_printed_toc() {
+    // Printed page numbers are two behind the PDF pages. Chapter-opening pages carry no title.
+    let pages = toc_book(
+        30,
+        &[
+            (
+                2,
+                "Innehåll\n\n1.  Alfa ting  5\n\nInledande aktivitet: Start  6\n\n1.1  Första  delen  7\n\nSammanfattning  1  9\n\n1.2  Andra delen  10",
+            ),
+            (
+                3,
+                "2.  Beta saker  12\n\n2.1  Tredje delen  13\n\nSammanfattning  2  15\n\n2.2  Fjärde delen  16\n\nRepetitionsuppgifter  20\n\nSvar,  ledtrådar och lösningar  24\n\nRegister  28",
+            ),
+        ],
+        &[
+            (9, "1.1  Första delen"),
+            (12, "1.2  Andra  delen"),
+            (15, "2.1  Tredje delen"),
+            (18, "2.2  Fjärde delen"),
+            (22, "REPETITIONSUPPGIFTER"),
+        ],
+    );
+    let (_tmp, chunked) = chunked_pages(&pages);
+    assert_eq!(
+        default_chapters(&chunked),
+        vec![
+            ("Alfa ting".to_owned(), 7, 13),
+            ("Beta saker".to_owned(), 14, 21),
+        ]
+    );
+    let titles: Vec<&str> = chunked.sections.iter().map(|s| s.title.as_str()).collect();
+    assert!(
+        titles
+            .iter()
+            .all(|title| !title.chars().last().unwrap().is_ascii_digit()),
+        "{titles:?}"
+    );
+    assert!(titles.contains(&"Register"), "{titles:?}");
+    for section in &chunked.sections {
+        assert!(
+            section.page_start.unwrap() > 3 || section.title == "Innehåll",
+            "TOC page became a section: {section:?}"
+        );
+    }
+}
+
+#[test]
+fn pdf_without_outline_plans_chapters_from_english_contents() {
+    let pages = toc_book(
+        40,
+        &[
+            (
+                3,
+                "Contents\n\nChapter 1  Foundations .......... 1\n\n1.1  Basics .......... 2\n\n1.2  Limits .......... 8\n\nChapter 2  Structures .......... 15\n\n2.1  Lists .......... 16",
+            ),
+            (
+                4,
+                "2.2  Trees .......... 22\n\nChapter 3  Algorithms .......... 30\n\n3.1  Sorting .......... 31\n\nBibliography .......... 34\n\nIndex .......... 36",
+            ),
+        ],
+        &[
+            (6, "1.1  Basics"),
+            (12, "1.2  Limits"),
+            (20, "2.1  Lists"),
+            (26, "2.2  Trees"),
+            (35, "3.1  Sorting"),
+        ],
+    );
+    let (_tmp, chunked) = chunked_pages(&pages);
+    assert_eq!(
+        default_chapters(&chunked),
+        vec![
+            ("Foundations".to_owned(), 5, 18),
+            ("Structures".to_owned(), 19, 33),
+            ("Algorithms".to_owned(), 34, 37),
+        ]
+    );
+}
+
+#[test]
+fn pdf_with_contents_page_but_unlocatable_offset_keeps_page_windows() {
+    // A TOC whose entries never appear in the body cannot be mapped to PDF pages.
+    let pages = toc_book(
+        13,
+        &[(
+            2,
+            "Contents\n\n1.  Alpha  1\n\n1.1  One  2\n\n1.2  Two  3\n\n2.  Beta  10\n\n2.1  Three  11\n\n2.2  Four  12",
+        )],
+        &[],
+    );
+    let (_tmp, chunked) = chunked_pages(&pages);
+    let titles: Vec<&str> = chunked.sections.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, vec!["Pages 1-12", "Pages 13-13"]);
+}
+
 #[test]
 fn markdown_code_and_plain_files_carry_sections() {
     let tmp = TempDir::new().unwrap();

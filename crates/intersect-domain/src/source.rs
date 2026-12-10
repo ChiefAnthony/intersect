@@ -241,6 +241,7 @@ const BOOK_HEADING_LANGUAGES: &[BookHeadingWords] = &[
             "innehåll",
             "innehållsförteckning",
             "facit",
+            "repetitionsuppgifter",
             "register",
             "sakregister",
             "förteckning",
@@ -265,6 +266,8 @@ const BOOK_HEADING_LANGUAGES: &[BookHeadingWords] = &[
         ],
         front_back_prefixes: &[
             "tack till ",
+            "svar ",
+            "svar,",
             "om författaren",
             "innehåll",
             "förord",
@@ -290,6 +293,20 @@ pub fn is_front_or_back_matter(title: &str) -> bool {
                 .iter()
                 .any(|prefix| norm.starts_with(prefix))
     })
+}
+
+/// Returns the text after a leading chapter word such as "Chapter " or "Kapitel ", or `None` when
+/// the title does not start with one. Matching is case-insensitive and language-agnostic.
+pub fn strip_chapter_word(title: &str) -> Option<&str> {
+    let trimmed = title.trim_start();
+    let lower = trimmed.to_lowercase();
+    BOOK_HEADING_LANGUAGES
+        .iter()
+        .flat_map(|words| words.chapter_prefixes.iter())
+        .find(|prefix| lower.starts_with(**prefix))
+        // Lowercasing can change byte lengths for exotic scripts; only slice when it did not.
+        .filter(|_| lower.len() == trimmed.len())
+        .map(|prefix| trimmed[prefix.len()..].trim_start())
 }
 
 fn heading_has_any_prefix(
