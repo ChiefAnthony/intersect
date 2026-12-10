@@ -1,11 +1,15 @@
 //! Deterministic chunking for PDFs, Markdown trees, codebases, and single files.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use intersect_domain::{SourceChunk, SourceId, SourceKind};
+use intersect_domain::{SourceChunk, SourceId, SourceKind, SourceSection};
+use pdf_extract::{Dictionary, Document, Object, ObjectId};
 use thiserror::Error;
 
+use crate::config::PdfExtractorMode;
 use crate::vault::fnv1a64;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -40,10 +44,21 @@ pub struct ChunkedSource {
     pub content_hash: String,
     pub chunks: Vec<SourceChunk>,
     pub outline_markdown: String,
+    pub sections: Vec<SourceSection>,
 }
 
-/// Chunks a PDF, Markdown file/tree, code tree, or single file into cited source chunks.
+/// Chunks a PDF, Markdown file/tree, code tree, or single file, choosing the PDF extractor
+/// automatically.
 pub fn chunk_source_path(source_id: &SourceId, path: &Path) -> Result<ChunkedSource, SourceError> {
+    chunk_source_path_with_mode(source_id, path, PdfExtractorMode::Auto)
+}
+
+/// Chunks a source with an explicit PDF extractor mode. Non-PDF sources ignore `mode`.
+pub fn chunk_source_path_with_mode(
+    source_id: &SourceId,
+    path: &Path,
+    mode: PdfExtractorMode,
+) -> Result<ChunkedSource, SourceError> {
     if path.is_file() {
         let title = path
             .file_stem()
@@ -51,7 +66,7 @@ pub fn chunk_source_path(source_id: &SourceId, path: &Path) -> Result<ChunkedSou
             .unwrap_or("source")
             .to_owned();
         match path.extension().and_then(|e| e.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("pdf") => chunk_pdf(source_id, path, title),
+            Some(ext) if ext.eq_ignore_ascii_case("pdf") => chunk_pdf(source_id, path, title, mode),
             Some(ext) if is_markdown_ext(ext) => chunk_markdown(
                 source_id,
                 path.parent().unwrap_or(path),
@@ -120,6 +135,7 @@ fn chunk(
     end_line: Option<u32>,
     page: Option<u32>,
     heading: Option<String>,
+    section_index: Option<u32>,
     content: String,
 ) -> SourceChunk {
     let content_hash = format!("{:016x}", fnv1a64(content.as_bytes()));
@@ -132,7 +148,7 @@ fn chunk(
         end_line,
         page,
         heading,
-        section_index: None,
+        section_index,
         content,
         content_hash,
     };
@@ -161,6 +177,7 @@ fn chunk_pdf(
     source_id: &SourceId,
     path: &Path,
     title: String,
+    mode: PdfExtractorMode,
 ) -> Result<ChunkedSource, SourceError> {
     let pdf_err = |message: String| SourceError::Pdf {
         path: path.to_path_buf(),
@@ -170,20 +187,13 @@ fn chunk_pdf(
         path: path.to_path_buf(),
         source,
     })?;
-    let document = pdf_extract::Document::load_mem(&bytes)
-        .map_err(|e| pdf_err(format!("cannot read document: {e}")))?;
+    let document =
+        Document::load_mem(&bytes).map_err(|e| pdf_err(format!("cannot read document: {e}")))?;
     let expected_pages = document.get_pages().len();
-    let pages = pdf_extract::extract_text_from_mem_by_pages(&bytes)
-        .map_err(|e| pdf_err(format!("cannot extract text: {e}")))?;
-    if pages.len() != expected_pages {
-        return Err(pdf_err(format!(
-            "extracted {} of {expected_pages} pages",
-            pages.len()
-        )));
-    }
     if expected_pages == 0 {
         return Err(SourceError::NoText(path.to_path_buf()));
     }
+    let pages = extract_pdf_pages(path, &bytes, expected_pages, mode)?;
 
     let filename = path
         .file_name()
@@ -213,6 +223,7 @@ fn chunk_pdf(
                 None,
                 Some(page),
                 None,
+                None,
                 content,
             ));
         }
@@ -221,14 +232,9 @@ fn chunk_pdf(
         return Err(SourceError::NoText(path.to_path_buf()));
     }
 
-    let mut outline = format!("# {title}\n\n");
-    for chunk in &chunks {
-        outline.push_str(&format!(
-            "- p.{} ({} chars)\n",
-            chunk.page.unwrap_or_default(),
-            chunk.content.chars().count()
-        ));
-    }
+    let raw_sections = pdf_outline_sections(&document, &pages);
+    let sections = sections_from_page_ranges(source_id, &raw_sections, &mut chunks, &title);
+    let outline = pdf_outline_markdown(&title, &sections);
     let content_hash = aggregate_hash(&chunks);
     Ok(ChunkedSource {
         kind: SourceKind::Pdf,
@@ -236,7 +242,570 @@ fn chunk_pdf(
         content_hash,
         chunks,
         outline_markdown: outline,
+        sections,
     })
+}
+
+/// Extracts per-page text with the requested PDF extractor mode.
+fn extract_pdf_pages(
+    path: &Path,
+    bytes: &[u8],
+    expected_pages: usize,
+    mode: PdfExtractorMode,
+) -> Result<Vec<String>, SourceError> {
+    let pdf_err = |message: String| SourceError::Pdf {
+        path: path.to_path_buf(),
+        message,
+    };
+    let pure_rust = || {
+        let pages = pdf_extract::extract_text_from_mem_by_pages(bytes)
+            .map_err(|e| pdf_err(format!("cannot extract text: {e}")))?;
+        if pages.len() != expected_pages {
+            return Err(pdf_err(format!(
+                "extracted {} of {expected_pages} pages",
+                pages.len()
+            )));
+        }
+        Ok(pages)
+    };
+
+    match mode {
+        PdfExtractorMode::PureRust => pure_rust(),
+        PdfExtractorMode::Pdftotext => {
+            let pages = run_pdftotext(path)
+                .map_err(|message| pdf_err(format!("pdftotext failed: {message}")))?;
+            if pages.len() != expected_pages {
+                return Err(pdf_err(format!(
+                    "pdftotext extracted {} of {expected_pages} pages",
+                    pages.len()
+                )));
+            }
+            Ok(pages)
+        }
+        PdfExtractorMode::Auto => match run_pdftotext(path) {
+            Ok(pages) if pages.len() == expected_pages => Ok(pages),
+            _ => pure_rust(),
+        },
+    }
+}
+
+/// Runs `pdftotext -layout <path> -` and parses its form-feed separated page output.
+fn run_pdftotext(path: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new("pdftotext")
+        .arg("-layout")
+        .arg(path)
+        .arg("-")
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "pdftotext is not installed".to_owned(),
+            _ => format!("cannot run pdftotext: {e}"),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "pdftotext exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(parse_pdftotext_pages(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Splits `pdftotext` output into pages, stripping exactly one trailing form feed while
+/// preserving interior blank pages.
+pub fn parse_pdftotext_pages(raw: &str) -> Vec<String> {
+    let trimmed = raw.strip_suffix('\x0c').unwrap_or(raw);
+    trimmed.split('\x0c').map(str::to_owned).collect()
+}
+
+#[derive(Debug, Clone)]
+struct RawSection {
+    title: String,
+    level: u8,
+    page_start: u32,
+    page_end: u32,
+}
+
+/// Reads the PDF `/Outlines` tree losslessly, falling back to chapter headings or 12-page
+/// windows when no bookmark has a usable target.
+fn pdf_outline_sections(document: &Document, pages: &[String]) -> Vec<RawSection> {
+    let total_pages = pages.len() as u32;
+    let from_outline = read_pdf_outline(document, total_pages);
+    if !from_outline.is_empty() {
+        return from_outline;
+    }
+    fallback_pdf_sections(pages)
+}
+
+fn read_pdf_outline(document: &Document, total_pages: u32) -> Vec<RawSection> {
+    let Ok(catalog) = document.catalog() else {
+        return Vec::new();
+    };
+    let Ok(outlines) = catalog
+        .get_deref(b"Outlines", document)
+        .and_then(Object::as_dict)
+    else {
+        return Vec::new();
+    };
+    let Ok(first) = outlines.get(b"First") else {
+        return Vec::new();
+    };
+    let page_map: BTreeMap<ObjectId, u32> = document
+        .get_pages()
+        .into_iter()
+        .map(|(page, id)| (id, page))
+        .collect();
+    let mut raw = Vec::new();
+    let mut visited = BTreeSet::new();
+    walk_outline_siblings(
+        document,
+        catalog,
+        first,
+        1,
+        &page_map,
+        &mut visited,
+        &mut raw,
+    );
+    finalize_pdf_sections(raw, total_pages)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_outline_siblings(
+    document: &Document,
+    catalog: &Dictionary,
+    first: &Object,
+    level: u8,
+    page_map: &BTreeMap<ObjectId, u32>,
+    visited: &mut BTreeSet<ObjectId>,
+    out: &mut Vec<RawSection>,
+) {
+    let mut cursor = first.clone();
+    let mut guard = 0usize;
+    while !matches!(cursor, Object::Null) && guard < 10_000 {
+        guard += 1;
+        let Ok((id, object)) = document.dereference(&cursor) else {
+            break;
+        };
+        let Ok(dict) = object.as_dict() else {
+            break;
+        };
+        if let Some(id) = id
+            && !visited.insert(id)
+        {
+            break;
+        }
+        let title = dict
+            .get(b"Title")
+            .ok()
+            .and_then(|value| pdf_text(document, value));
+        let page = outline_target_page(document, catalog, dict, page_map);
+        if let (Some(title), Some(page)) = (title, page)
+            && !title.trim().is_empty()
+            && page >= 1
+        {
+            out.push(RawSection {
+                title: title.trim().to_owned(),
+                level: level.max(1),
+                page_start: page,
+                page_end: page,
+            });
+        }
+        if level < 32
+            && let Ok(child_first) = dict.get(b"First")
+        {
+            walk_outline_siblings(
+                document,
+                catalog,
+                child_first,
+                level + 1,
+                page_map,
+                visited,
+                out,
+            );
+        }
+        match dict.get(b"Next") {
+            Ok(next) => cursor = next.clone(),
+            Err(_) => break,
+        }
+    }
+}
+
+fn outline_target_page(
+    document: &Document,
+    catalog: &Dictionary,
+    dict: &Dictionary,
+    page_map: &BTreeMap<ObjectId, u32>,
+) -> Option<u32> {
+    if let Ok(dest) = dict.get(b"Dest")
+        && let Some(page) = resolve_destination(document, catalog, dest, page_map, 0)
+    {
+        return Some(page);
+    }
+    let action = dict.get_deref(b"A", document).ok()?.as_dict().ok()?;
+    let action_type = action
+        .get(b"S")
+        .ok()
+        .and_then(|value| document.dereference(value).ok())
+        .and_then(|(_, value)| value.as_name().ok())?;
+    if action_type != b"GoTo" {
+        return None;
+    }
+    let dest = action.get(b"D").ok()?;
+    resolve_destination(document, catalog, dest, page_map, 0)
+}
+
+fn resolve_destination(
+    document: &Document,
+    catalog: &Dictionary,
+    value: &Object,
+    page_map: &BTreeMap<ObjectId, u32>,
+    depth: usize,
+) -> Option<u32> {
+    if depth > 12 {
+        return None;
+    }
+    let (_, object) = document.dereference(value).ok()?;
+    match object {
+        Object::Array(items) => items
+            .first()
+            .and_then(|first| page_number_from_object(document, first, page_map)),
+        Object::Dictionary(dict) => {
+            let dest = dict.get(b"D").ok()?;
+            resolve_destination(document, catalog, dest, page_map, depth + 1)
+        }
+        Object::Name(name) => {
+            resolve_named_destination(document, catalog, name, page_map, depth + 1)
+        }
+        Object::String(name, _) => {
+            resolve_named_destination(document, catalog, name, page_map, depth + 1)
+        }
+        Object::Integer(page) if *page > 0 => Some(*page as u32),
+        _ => None,
+    }
+}
+
+fn page_number_from_object(
+    document: &Document,
+    value: &Object,
+    page_map: &BTreeMap<ObjectId, u32>,
+) -> Option<u32> {
+    if let Object::Reference(id) = value
+        && let Some(page) = page_map.get(id)
+    {
+        return Some(*page);
+    }
+    let (id, object) = document.dereference(value).ok()?;
+    if let Some(id) = id
+        && let Some(page) = page_map.get(&id)
+    {
+        return Some(*page);
+    }
+    match object {
+        Object::Integer(page) if *page > 0 => Some(*page as u32),
+        _ => None,
+    }
+}
+
+fn resolve_named_destination(
+    document: &Document,
+    catalog: &Dictionary,
+    name: &[u8],
+    page_map: &BTreeMap<ObjectId, u32>,
+    depth: usize,
+) -> Option<u32> {
+    if let Ok(dests) = catalog
+        .get_deref(b"Dests", document)
+        .and_then(Object::as_dict)
+        && let Ok(value) = dests.get(name)
+        && let Some(page) = resolve_destination(document, catalog, value, page_map, depth)
+    {
+        return Some(page);
+    }
+    let names = catalog.get_deref(b"Names", document).ok()?.as_dict().ok()?;
+    let dests = names.get_deref(b"Dests", document).ok()?.as_dict().ok()?;
+    lookup_name_tree(document, catalog, dests, name, page_map, depth + 1, 0)
+}
+
+fn lookup_name_tree(
+    document: &Document,
+    catalog: &Dictionary,
+    node: &Dictionary,
+    name: &[u8],
+    page_map: &BTreeMap<ObjectId, u32>,
+    depth: usize,
+    guard: usize,
+) -> Option<u32> {
+    if depth > 24 || guard > 10_000 {
+        return None;
+    }
+    if let Ok(names) = node
+        .get_deref(b"Names", document)
+        .and_then(Object::as_array)
+    {
+        let mut index = 0usize;
+        while index + 1 < names.len() {
+            let key = document
+                .dereference(&names[index])
+                .map(|(_, object)| object)
+                .unwrap_or(&names[index]);
+            let key_matches = match key {
+                Object::Name(key) | Object::String(key, _) => key == name,
+                _ => false,
+            };
+            if key_matches
+                && let Some(page) =
+                    resolve_destination(document, catalog, &names[index + 1], page_map, depth + 1)
+            {
+                return Some(page);
+            }
+            index += 2;
+        }
+    }
+    if let Ok(kids) = node.get_deref(b"Kids", document).and_then(Object::as_array) {
+        for (offset, kid) in kids.iter().enumerate() {
+            let Ok((_, object)) = document.dereference(kid) else {
+                continue;
+            };
+            let Ok(kid_dict) = object.as_dict() else {
+                continue;
+            };
+            if let Some(page) = lookup_name_tree(
+                document,
+                catalog,
+                kid_dict,
+                name,
+                page_map,
+                depth + 1,
+                guard + offset + 1,
+            ) {
+                return Some(page);
+            }
+        }
+    }
+    None
+}
+
+fn pdf_text(document: &Document, value: &Object) -> Option<String> {
+    let (_, object) = document.dereference(value).ok()?;
+    match object {
+        Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+        Object::Name(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        _ => None,
+    }
+}
+
+fn decode_pdf_string(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Closes each outline section at the page before the next section at the same or shallower
+/// level, preserving sibling order and duplicate titles.
+fn finalize_pdf_sections(mut raw: Vec<RawSection>, total_pages: u32) -> Vec<RawSection> {
+    for index in 0..raw.len() {
+        let start = raw[index].page_start.min(total_pages).max(1);
+        let mut end = total_pages;
+        for next in &raw[index + 1..] {
+            if next.level <= raw[index].level {
+                end = next.page_start.saturating_sub(1).max(start);
+                break;
+            }
+        }
+        raw[index].page_start = start;
+        raw[index].page_end = end.max(start).min(total_pages);
+    }
+    raw
+}
+
+fn fallback_pdf_sections(pages: &[String]) -> Vec<RawSection> {
+    let total_pages = pages.len() as u32;
+    let mut detected = Vec::new();
+    for (index, text) in pages.iter().enumerate() {
+        if let Some(title) = detect_chapter_heading(text) {
+            let page = index as u32 + 1;
+            if detected.last().map(|(last, _)| *last) != Some(page) {
+                detected.push((page, title));
+            }
+        }
+    }
+    if detected.len() >= 2 {
+        let mut sections = Vec::with_capacity(detected.len());
+        for (index, (page, title)) in detected.iter().enumerate() {
+            let end = detected
+                .get(index + 1)
+                .map(|(next, _)| next.saturating_sub(1))
+                .unwrap_or(total_pages)
+                .max(*page);
+            sections.push(RawSection {
+                title: title.clone(),
+                level: 1,
+                page_start: *page,
+                page_end: end.min(total_pages),
+            });
+        }
+        return sections;
+    }
+
+    let mut sections = Vec::new();
+    let mut start = 1u32;
+    while start <= total_pages {
+        let end = (start + 11).min(total_pages);
+        sections.push(RawSection {
+            title: format!("Pages {start}-{end}"),
+            level: 1,
+            page_start: start,
+            page_end: end,
+        });
+        start = end + 1;
+    }
+    sections
+}
+
+fn detect_chapter_heading(text: &str) -> Option<String> {
+    text.split(['\n', '\0'])
+        .take(12)
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && line.chars().count() <= 120)
+        .find(|line| is_chapter_heading(line))
+        .map(str::to_owned)
+}
+
+fn is_chapter_heading(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("chapter") {
+        let rest = rest.trim_start();
+        if rest.len() == lower.len().saturating_sub("chapter".len()) {
+            return false;
+        }
+        if let Some(token) = rest.split_whitespace().next() {
+            let token = token.trim_end_matches(['.', ':']);
+            if !token.is_empty()
+                && (token.chars().all(|c| c.is_ascii_digit())
+                    || token.chars().all(|c| "ivxlcdm".contains(c)))
+            {
+                return true;
+            }
+        }
+    }
+    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &line[digits..];
+        if let Some(after_dot) = rest.strip_prefix('.')
+            && after_dot.chars().next().is_some_and(char::is_whitespace)
+        {
+            let title = after_dot.trim_start();
+            if title.chars().next().is_some_and(char::is_alphabetic) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sections_from_page_ranges(
+    source_id: &SourceId,
+    raw: &[RawSection],
+    chunks: &mut [SourceChunk],
+    title: &str,
+) -> Vec<SourceSection> {
+    let raw = if raw.is_empty() {
+        vec![RawSection {
+            title: title.to_owned(),
+            level: 0,
+            page_start: 1,
+            page_end: chunks
+                .iter()
+                .filter_map(|chunk| chunk.page)
+                .max()
+                .unwrap_or(1),
+        }]
+    } else {
+        raw.to_vec()
+    };
+    let fallback_end = chunks.len().saturating_sub(1) as u32;
+    let mut sections = Vec::with_capacity(raw.len());
+    for (index, section) in raw.iter().enumerate() {
+        let section_index = index as u32;
+        let mut first = None;
+        let mut last = None;
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            if chunk
+                .page
+                .is_some_and(|page| page >= section.page_start && page <= section.page_end)
+            {
+                first.get_or_insert(chunk_index as u32);
+                last = Some(chunk_index as u32);
+            }
+        }
+        let (chunk_start, chunk_end) = match (first, last) {
+            (Some(first), Some(last)) => (first, last),
+            _ => {
+                let insertion = chunks
+                    .iter()
+                    .position(|chunk| chunk.page.is_some_and(|page| page >= section.page_start))
+                    .map(|position| position as u32)
+                    .unwrap_or(fallback_end);
+                (insertion, insertion)
+            }
+        };
+        sections.push(SourceSection {
+            source_id: source_id.clone(),
+            section_index,
+            title: section.title.clone(),
+            level: section.level,
+            page_start: Some(section.page_start),
+            page_end: Some(section.page_end),
+            chunk_start,
+            chunk_end,
+        });
+    }
+    for chunk in chunks.iter_mut() {
+        let Some(page) = chunk.page else {
+            continue;
+        };
+        let active = sections.iter().rev().find(|section| {
+            section.page_start.is_some_and(|start| page >= start)
+                && section.page_end.is_some_and(|end| page <= end)
+        });
+        let active = active.or_else(|| {
+            sections
+                .iter()
+                .find(|section| section.page_start.is_some_and(|start| start > page))
+                .or_else(|| sections.last())
+        });
+        if let Some(section) = active {
+            chunk.section_index = Some(section.section_index);
+            if chunk.heading.is_none() && !section.title.is_empty() {
+                chunk.heading = Some(section.title.clone());
+            }
+        }
+    }
+    sections
+}
+
+fn pdf_outline_markdown(title: &str, sections: &[SourceSection]) -> String {
+    let mut outline = format!("# {title}\n\n");
+    for section in sections {
+        let indent = "  ".repeat(section.level.saturating_sub(1) as usize);
+        let pages = match (section.page_start, section.page_end) {
+            (Some(start), Some(end)) if start == end => format!(" p.{start}"),
+            (Some(start), Some(end)) => format!(" p.{start}-{end}"),
+            _ => String::new(),
+        };
+        outline.push_str(&format!(
+            "{indent}- {}{} (chunks {}-{})\n",
+            section.title, pages, section.chunk_start, section.chunk_end
+        ));
+    }
+    outline
 }
 
 fn chunk_markdown(
@@ -247,6 +816,8 @@ fn chunk_markdown(
 ) -> Result<ChunkedSource, SourceError> {
     let mut chunks = Vec::new();
     let mut chunk_index = 0u32;
+    let mut sections = Vec::new();
+    let mut section_index = 0u32;
     let mut outline = format!("# {title}\n\n");
     for file in files {
         let relative = relative_path(root, file);
@@ -257,6 +828,7 @@ fn chunk_markdown(
             if let Some(heading) = &section.heading {
                 outline.push_str(&format!("  - {heading}\n"));
             }
+            let chunk_start = chunk_index;
             for (start, end) in group_lines(
                 &lines,
                 section.start,
@@ -282,12 +854,24 @@ fn chunk_markdown(
                     Some(end_line),
                     None,
                     section.heading.clone(),
+                    Some(section_index),
                     text,
                 ));
             }
+            sections.push(SourceSection {
+                source_id: source_id.clone(),
+                section_index,
+                title: section.heading.clone().unwrap_or_else(|| relative.clone()),
+                level: section.level,
+                page_start: None,
+                page_end: None,
+                chunk_start,
+                chunk_end: chunk_index.saturating_sub(1).max(chunk_start),
+            });
+            section_index += 1;
         }
     }
-    finish(SourceKind::Markdown, title, chunks, outline)
+    finish(SourceKind::Markdown, title, chunks, sections, outline)
 }
 
 fn chunk_code(
@@ -299,12 +883,15 @@ fn chunk_code(
 ) -> Result<ChunkedSource, SourceError> {
     let mut chunks = Vec::new();
     let mut chunk_index = 0u32;
+    let mut sections = Vec::new();
+    let mut section_index = 0u32;
     let mut outline = format!("# {title}\n\n");
     for file in files {
         let relative = relative_path(root, file);
         let content = read_text(file)?;
         let lines: Vec<&str> = content.lines().collect();
         outline.push_str(&format!("- {relative}\n"));
+        let chunk_start = chunk_index;
         for (start, end) in group_lines(&lines, 0, lines.len(), CODE_MAX_LINES, CODE_MAX_CHARS) {
             let Some((start_line, end_line, text)) = trimmed_lines(&lines, start, end) else {
                 continue;
@@ -318,17 +905,35 @@ fn chunk_code(
                 Some(end_line),
                 None,
                 None,
+                Some(section_index),
                 text,
             ));
         }
+        let (section_title, level) = if kind == SourceKind::File {
+            (title.clone(), 0)
+        } else {
+            (relative.clone(), 1)
+        };
+        sections.push(SourceSection {
+            source_id: source_id.clone(),
+            section_index,
+            title: section_title,
+            level,
+            page_start: None,
+            page_end: None,
+            chunk_start,
+            chunk_end: chunk_index.saturating_sub(1).max(chunk_start),
+        });
+        section_index += 1;
     }
-    finish(kind, title, chunks, outline)
+    finish(kind, title, chunks, sections, outline)
 }
 
 fn finish(
     kind: SourceKind,
     title: String,
     chunks: Vec<SourceChunk>,
+    sections: Vec<SourceSection>,
     outline_markdown: String,
 ) -> Result<ChunkedSource, SourceError> {
     let content_hash = aggregate_hash(&chunks);
@@ -338,16 +943,18 @@ fn finish(
         content_hash,
         chunks,
         outline_markdown,
+        sections,
     })
 }
 
 struct MarkdownSection {
     heading: Option<String>,
+    level: u8,
     start: usize,
     end: usize,
 }
 
-fn heading_text(line: &str) -> Option<String> {
+fn heading_text(line: &str) -> Option<(u8, String)> {
     let trimmed = line.trim_start();
     let hashes = trimmed.chars().take_while(|c| *c == '#').count();
     if hashes == 0 || hashes > 3 {
@@ -358,7 +965,7 @@ fn heading_text(line: &str) -> Option<String> {
     if text.is_empty() {
         None
     } else {
-        Some(text.to_owned())
+        Some((hashes as u8, text.to_owned()))
     }
 }
 
@@ -366,6 +973,7 @@ fn markdown_sections(lines: &[&str]) -> Vec<MarkdownSection> {
     let mut sections = Vec::new();
     let mut start = 0usize;
     let mut heading: Option<String> = None;
+    let mut level = 0u8;
     let mut in_fence = false;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -376,21 +984,24 @@ fn markdown_sections(lines: &[&str]) -> Vec<MarkdownSection> {
         if in_fence {
             continue;
         }
-        if let Some(next_heading) = heading_text(trimmed) {
+        if let Some((next_level, next_heading)) = heading_text(trimmed) {
             if has_text(lines, start, index) {
                 sections.push(MarkdownSection {
                     heading: heading.clone(),
+                    level,
                     start,
                     end: index,
                 });
             }
             start = index;
             heading = Some(next_heading);
+            level = next_level;
         }
     }
     if has_text(lines, start, lines.len()) {
         sections.push(MarkdownSection {
             heading,
+            level,
             start,
             end: lines.len(),
         });
