@@ -1,4 +1,5 @@
 pub mod confidence;
+pub mod ds;
 pub mod header;
 pub mod markdown_view;
 pub mod status_bar;

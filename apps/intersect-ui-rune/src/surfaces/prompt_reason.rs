@@ -208,6 +208,7 @@ pub fn view_prompt_reason(
             "prompt-confidence",
             *confidence_pct,
             disabled,
+            theme::layout::CONFIDENCE_WIDTH,
             k,
         ))
         .child(spacer());

@@ -239,6 +239,7 @@ pub fn view_flaw_spotter(
                 "flaw-confidence",
                 *confidence_pct,
                 disabled,
+                theme::layout::CONFIDENCE_WIDTH,
                 k,
             ))
             .child(spacer())

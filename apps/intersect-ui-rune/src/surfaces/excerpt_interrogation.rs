@@ -185,6 +185,7 @@ pub fn view_excerpt_interrogation(
                 "excerpt-confidence",
                 *confidence_pct,
                 disabled,
+                theme::layout::CONFIDENCE_WIDTH,
                 k,
             ))
             .child(spacer())

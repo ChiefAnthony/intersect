@@ -189,6 +189,7 @@ pub fn view_sandbox_exercise(
                 "sandbox-confidence",
                 *confidence_pct,
                 disabled,
+                theme::layout::CONFIDENCE_WIDTH,
                 k,
             ))
             .child(spacer())
