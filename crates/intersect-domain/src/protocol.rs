@@ -480,6 +480,7 @@ pub fn validate_and_stamp_grounded_curriculum(
         .map(|chunk| ((chunk.source_id.clone(), chunk.chunk_index), chunk))
         .collect();
 
+    let mut authoritative_sources: Vec<SourceId> = Vec::new();
     for subskill in &mut curriculum.subskills {
         if subskill.source_anchors.is_empty() {
             return Err(format!("subskill `{}` has no source anchors", subskill.id));
@@ -498,6 +499,9 @@ pub fn validate_and_stamp_grounded_curriculum(
                     subskill.id, anchor.chunk_index, anchor.source_id
                 ));
             };
+            if !authoritative_sources.contains(&chunk.source_id) {
+                authoritative_sources.push(chunk.source_id.clone());
+            }
             resolved.push(SourceChunkRef {
                 source_id: chunk.source_id.clone(),
                 chunk_index: chunk.chunk_index,
@@ -507,6 +511,11 @@ pub fn validate_and_stamp_grounded_curriculum(
         }
         subskill.resolved_anchors = resolved;
     }
+
+    // Sources, scopes, and the parent book are Rust's to decide. Never trust LLM metadata.
+    curriculum.sources = authoritative_sources;
+    curriculum.source_scopes.clear();
+    curriculum.parent_topic = None;
 
     Ok(curriculum)
 }

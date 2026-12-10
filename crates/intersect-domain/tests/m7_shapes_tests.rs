@@ -314,6 +314,54 @@ fn validate_stamps_authoritative_citation_and_hash_from_exact_architect_json() {
 }
 
 #[test]
+fn validate_overwrites_llm_sources_scopes_and_parent_topic() {
+    let curriculum: MappedCurriculum = serde_json::from_str(
+        r#"{
+            "topic_id": "raft-consensus",
+            "title": "Raft",
+            "sources": ["src-injected"],
+            "source_scopes": [{"source_id": "src-injected"}],
+            "parent_topic": "llm-parent",
+            "subskills": [
+                {
+                    "id": "raft-leader-election",
+                    "title": "Leader Election",
+                    "prerequisites": [],
+                    "prerequisite_weights": {},
+                    "source_anchors": [{"source_id": "src-other", "chunk_index": 0}]
+                },
+                {
+                    "id": "raft-log-replication",
+                    "title": "Log Replication",
+                    "prerequisites": ["raft-leader-election"],
+                    "prerequisite_weights": {"raft-leader-election": 0.7},
+                    "source_anchors": [
+                        {"source_id": "src-raft", "chunk_index": 2},
+                        {"source_id": "src-other", "chunk_index": 0}
+                    ]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut candidates = candidates();
+    candidates.push(SourceChunk {
+        source_id: other_source_id(),
+        ..chunk(0, "other.pdf p.1", "hash-other")
+    });
+
+    let stamped = validate_and_stamp_grounded_curriculum(curriculum, &candidates).unwrap();
+    assert_eq!(
+        stamped.sources,
+        vec![other_source_id(), source_id()],
+        "sources come from stamped anchors in first-seen order"
+    );
+    assert!(stamped.source_scopes.is_empty());
+    assert_eq!(stamped.parent_topic, None);
+}
+
+#[test]
 fn validate_rejects_empty_candidates() {
     let curriculum = MappedCurriculum {
         topic_id: TopicId::new("raft-consensus").unwrap(),

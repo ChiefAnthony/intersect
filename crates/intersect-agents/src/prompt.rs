@@ -349,6 +349,26 @@ pub fn assemble_architect_prompt_with_sources(
     source_excerpts: &[SourceChunk],
     validation_feedback: Option<&str>,
 ) -> (String, String) {
+    let (static_prefix, dynamic, _) = assemble_architect_prompt_with_rendered_sources(
+        topic_id,
+        topic_prompt,
+        target_level,
+        source_excerpts,
+        validation_feedback,
+    );
+    (static_prefix, dynamic)
+}
+
+/// Builds the architect prompt and returns exactly the chunks rendered into
+/// `SOURCE_EXCERPTS:`. Validation must use this subset, never the untruncated input: an
+/// anchor for a chunk the model never saw cannot be called verified.
+pub fn assemble_architect_prompt_with_rendered_sources(
+    topic_id: &TopicId,
+    topic_prompt: &str,
+    target_level: MasteryLevel,
+    source_excerpts: &[SourceChunk],
+    validation_feedback: Option<&str>,
+) -> (String, String, Vec<SourceChunk>) {
     let static_prefix = "\
 You are Intersect's Curriculum Architect. Decompose the requested subject into a weighted, \
 acyclic prerequisite DAG of 4 to 10 concrete subskills. \
@@ -377,6 +397,7 @@ Every prerequisite must reference an id in the same list with no cycles, and wei
         topic_prompt,
         target_level.as_u8()
     );
+    let mut rendered = Vec::new();
 
     if !source_excerpts.is_empty() {
         dynamic.push_str("\nSOURCE_EXCERPTS:\n");
@@ -404,6 +425,7 @@ Every prerequisite must reference an id in the same list with no cycles, and wei
             dynamic.push_str(&header);
             dynamic.push_str(&content);
             dynamic.push_str("\n\n");
+            rendered.push(chunk.clone());
         }
         dynamic.push_str(CLOSED_SOURCE_RULE);
         dynamic.push('\n');
@@ -421,7 +443,7 @@ Every prerequisite must reference an id in the same list with no cycles, and wei
             feedback
         ));
     }
-    (static_prefix, dynamic)
+    (static_prefix, dynamic, rendered)
 }
 
 const EXCERPT_AUTHOR_PREFIX: &str = "\
