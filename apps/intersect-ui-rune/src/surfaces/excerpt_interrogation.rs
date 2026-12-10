@@ -1,10 +1,11 @@
 use intersect_domain::SourceId;
-use rune::{Cx, El, ScrollSpec, col, row, spacer, text};
+use rune::{Cx, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
 
 use crate::app::{SurfaceDraft, UiAppState};
 use crate::components::confidence::confidence_slider;
 use crate::components::markdown_view::markdown_view;
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 #[allow(clippy::too_many_arguments)]
@@ -17,7 +18,7 @@ pub fn view_excerpt_interrogation(
     excerpt_markdown: &str,
     highlighted_anchor: &str,
     question: &str,
-) -> El {
+) -> SurfaceLayout {
     let disabled = s.input_disabled();
     let SurfaceDraft::ExcerptInterrogation {
         scratchpad,
@@ -25,7 +26,10 @@ pub fn view_excerpt_interrogation(
         confidence_pct,
     } = &s.draft
     else {
-        return col().key("excerpt-loading").w_full().grow(1.0).min_h(0.0);
+        return SurfaceLayout::legacy(
+            s,
+            col().key("excerpt-loading").w_full().grow(1.0).min_h(0.0),
+        );
     };
 
     let answer_invalid = s.validation_error.is_some() && final_answer.text.trim().is_empty();
@@ -202,13 +206,16 @@ pub fn view_excerpt_interrogation(
             ),
     );
 
-    row()
-        .key("excerpt-interrogation-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .padding(20.0)
-        .gap(16.0)
-        .child(left_pane)
-        .child(right_pane)
+    SurfaceLayout::legacy(
+        s,
+        row()
+            .key("excerpt-interrogation-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(20.0)
+            .gap(16.0)
+            .child(left_pane)
+            .child(right_pane),
+    )
 }

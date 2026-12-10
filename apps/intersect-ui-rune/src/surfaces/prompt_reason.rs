@@ -1,10 +1,11 @@
 use intersect_domain::Command;
-use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
+use rune::{Align, Cx, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
 
 use crate::app::{SurfaceDraft, UiAppState};
 use crate::components::confidence::confidence_slider;
 use crate::components::markdown_view::markdown_view;
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 #[allow(clippy::too_many_arguments)]
@@ -17,7 +18,7 @@ pub fn view_prompt_reason(
     explanation_card: Option<&str>,
     _timer_seconds: Option<u32>,
     hint_locked: bool,
-) -> El {
+) -> SurfaceLayout {
     let disabled = s.input_disabled();
     let SurfaceDraft::PromptAndReason {
         scratchpad,
@@ -27,11 +28,14 @@ pub fn view_prompt_reason(
         ..
     } = &s.draft
     else {
-        return col()
-            .key("prompt-reason-loading")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0);
+        return SurfaceLayout::legacy(
+            s,
+            col()
+                .key("prompt-reason-loading")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        );
     };
 
     let answer_invalid = s.validation_error.is_some() && final_answer.text.trim().is_empty();
@@ -241,13 +245,16 @@ pub fn view_prompt_reason(
 
     content = content.child(actions);
 
-    col()
-        .key("prompt-reason-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("prompt-reason-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
 }

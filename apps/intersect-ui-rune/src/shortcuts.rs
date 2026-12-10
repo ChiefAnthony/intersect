@@ -33,29 +33,6 @@ pub enum PrimaryCommand {
     ReturnToLauncher,
 }
 
-impl PrimaryCommand {
-    /// A short verb for the status bar.
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::ActivateLauncherRow => "Open",
-            Self::ConfirmIntent {
-                mastery_track: true,
-            } => "Full track",
-            Self::ConfirmIntent {
-                mastery_track: false,
-            } => "Skip track",
-            Self::SubmitAnswer => "Submit",
-            Self::SubmitFinal => "Submit Final",
-            Self::RunTests => "Run Tests",
-            Self::ConfirmPlacement => "Confirm",
-            Self::ReturnToStudy => "Return",
-            Self::StartNextBlock => "Next Block",
-            Self::EndBlock => "End Block",
-            Self::ReturnToLauncher => "Study Desk",
-        }
-    }
-}
-
 /// A row of the primary-action table. The cheat sheet and the key router both read this
 /// one table, so the documented chords cannot drift from the dispatched commands.
 #[derive(Debug)]
@@ -198,6 +175,7 @@ pub enum ShortcutAction {
     JustTellMe,
     TogglePause,
     ToggleShortcutHelp,
+    ToggleSidebar,
     LauncherNext,
     LauncherPrev,
     ReturnToLauncher,
@@ -207,6 +185,10 @@ pub enum ShortcutAction {
 pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutAction> {
     if ev.is_command('/') {
         return Some(ShortcutAction::ToggleShortcutHelp);
+    }
+
+    if ev.is_command('\\') && !ev.mods.shift {
+        return Some(ShortcutAction::ToggleSidebar);
     }
 
     if state.shows_launcher() {
@@ -320,6 +302,7 @@ pub fn handle_key_event(state: &mut UiAppState, ev: &KeyEvent, _tx: &mut Tx) -> 
         ShortcutAction::ToggleShortcutHelp => {
             state.show_shortcut_help = !state.show_shortcut_help;
         }
+        ShortcutAction::ToggleSidebar => state.toggle_sidebar(),
         ShortcutAction::LauncherNext => state.launcher_focus_next(),
         ShortcutAction::LauncherPrev => state.launcher_focus_prev(),
         ShortcutAction::ReturnToLauncher => state.return_to_launcher(),
@@ -336,6 +319,7 @@ pub const OTHER_SHORTCUTS: &[(&str, &str)] = &[
     ("Cmd + Shift + P", "Pause / Resume session"),
     ("Cmd + /", "Toggle this shortcut reference"),
     ("Cmd + L", "Back to the Study Desk"),
+    ("Cmd + \\", "Show or hide the sidebar"),
 ];
 
 /// One line of the cheat sheet's primary-action section, generated from the table.
@@ -353,4 +337,41 @@ pub fn cheat_sheet_rows() -> impl Iterator<Item = CheatSheetRow> {
             .secondary
             .map(|(_, description)| ("Cmd + Shift + Enter", description)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Key, KeyEvent, Mods, Tx};
+
+    use super::*;
+    use crate::transport::fixture::FixtureTransport;
+
+    fn backslash(shift: bool) -> KeyEvent {
+        KeyEvent {
+            key: Key::Command('\\'),
+            mods: Mods {
+                cmd: true,
+                shift,
+                ..Mods::default()
+            },
+        }
+    }
+
+    #[test]
+    fn cmd_backslash_toggles_the_sidebar_in_a_session_and_on_the_launcher() {
+        for scene in ["prompt_reason", "launcher"] {
+            let mut state = UiAppState::new(std::sync::Arc::new(FixtureTransport::new(scene)));
+            assert!(state.sidebar_open);
+            assert_eq!(
+                route_key_event(&state, &backslash(false)),
+                Some(ShortcutAction::ToggleSidebar)
+            );
+            assert_eq!(route_key_event(&state, &backslash(true)), None);
+            let mut tx = Tx::default();
+            assert!(handle_key_event(&mut state, &backslash(false), &mut tx));
+            assert!(!state.sidebar_open);
+            assert!(handle_key_event(&mut state, &backslash(false), &mut tx));
+            assert!(state.sidebar_open);
+        }
+    }
 }

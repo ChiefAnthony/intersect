@@ -1,9 +1,10 @@
 use intersect_domain::{Command, DebriefSummary};
-use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
+use rune::{Align, Cx, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use crate::app::{DebriefMode, UiAppState, debrief_mode};
 use crate::components::markdown_view::markdown_view;
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 pub fn view_debrief(
@@ -12,7 +13,7 @@ pub fn view_debrief(
     _cx: &mut Cx<UiAppState>,
     debrief: &DebriefSummary,
     track_completed: bool,
-) -> El {
+) -> SurfaceLayout {
     let disabled = s.input_disabled();
     let mode = s
         .active_view
@@ -243,13 +244,16 @@ pub fn view_debrief(
         DebriefMode::ReviewCompleted => {}
     }
 
-    col()
-        .key("debrief-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("debrief-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
 }

@@ -15,7 +15,7 @@
 - `lib.rs` — Exports all modules and unit tests covering `CodeSpan` line-coalescing, `view_seq` draft rules, correlation, typed errors, reconnect refusal, empty-draft validation, debrief dispatch splits, `FlawSpotter` M2 line-prefix stripping, and shortcut routing/guards.
 - `theme.rs` — Dark-first study desk palette (`Kit::neutral(true)`), mastery `0..=5` OKLCH color ladder, FSRS retrievability freshness color bands, typography helpers, and layout constants.
 - `app.rs` — `UiAppState`, `LauncherState`/`LauncherRow`, `SurfaceDraft` (backed by `rune::TextEdit` for all text fields), `coalesce_line_spans`, `apply_transport_event`, `dispatch_command`, `submit_active_surface`, `run_sandbox_tests`, `AppSpec::setup` (installs `rune::Waker`), `AppSpec::poll` (drains transport events + ticks optional countdown timer), and 21 named `AppSpec::scenes`.
-- `shortcuts.rs` — One `PRIMARY_ACTIONS` table drives `Cmd+Enter` / `Cmd+Shift+Enter` routing, the status-bar hint, and the cheat sheet. Other chords (`Cmd+M`, `Cmd+]`/`Cmd+[`, `Cmd+Shift+T`, `Cmd+Shift+P`, `Cmd+L`, `Cmd+/`) stay beside it. Guards cover pause, placement review, hint lock, and phases that do not take study shortcuts.
+- `shortcuts.rs` — One `PRIMARY_ACTIONS` table drives `Cmd+Enter` / `Cmd+Shift+Enter` routing and the cheat sheet; the status-bar hint is gone with the status bar. Other chords (`Cmd+M`, `Cmd+]`/`Cmd+[`, `Cmd+Shift+T`, `Cmd+Shift+P`, `Cmd+L`, `Cmd+/`, `Cmd+\`) stay beside it. `Cmd+\` shows or hides the sidebar; it works on the launcher and in a session. Guards cover pause, placement review, hint lock, and phases that do not take study shortcuts.
 - `transport/`:
   - `mod.rs` — `WorkspaceTransport` trait (dispatch, list, start/resume/review, attach, detach), `TransportEvent` (views, status, typed list/bound/detached results), `ConnectionStatus` (including reconnect attempts), `ResponseError`, `TransportError`.
   - `fixture.rs` — Deterministic in-process fixture driver covering all 7 `SemanticSurface` variants, Placement Review, Paused state, and live command transitions.
@@ -23,18 +23,18 @@
 - `tests/stub_daemon.rs` — Scripted Unix-socket stub speaking `intersect-protocol` types. It serves `hello`, `attach_session` (with a same-`view_seq` snapshot), and `dispatch_command`, and can be stopped and restarted at the same path to test reconnect end to end.
 - `tests/live_daemon.rs` — Ignored-by-default live test against the real `intersect daemon --mock`, run by `scripts/check-all.sh` with `INTERSECT_BIN` set.
 - `components/`:
-  - `header.rs` — Persistent `WorkspaceHeader` bar (topic, phase, stage, stealth-safe `visible_focus` rendered verbatim, difficulty controls, Skill Map toggle, Pause button).
+  - `shell.rs` — `SurfaceLayout` (title, status items, status-line right item, body, answer-card content, wide flag) and the window shell: lesson column (title, status line, the one active notice, body), the floating glass answer card, and the pause and shortcut overlays. Phase, stage and the stealth-safe `visible_focus` (rendered verbatim) are the status line; with the sidebar's Difficulty controls switch on during a study block it also carries quiet − / + buttons and the difficulty word. Notices, most severe first: protocol mismatch, daemon not reachable ("Your draft is kept."), unsent answer (with Dismiss), error, evaluating, tutor thinking.
+  - `sidebar.rs` — The 264px glass sidebar (chrome row with the traffic-light clearance and toggle, Study Desk link, session ring, name and progress, skill list on the Skill Map, and the pinned Difficulty controls switch, Shortcuts row and connection dot). With no session open, its middle comes from `surfaces::launcher::sidebar_section`. Collapsed, the toggle floats at the main area's top-left. Pause and Skill Map are reachable by their chords (`Cmd+Shift+P`, `Cmd+M`) and listed in the shortcut sheet.
+  - `overlays.rs` — Pause curtain overlay and shortcut cheat sheet.
   - `confidence.rs` — Shared `0..=100%` `rune_kit::Slider` with calibration readout.
   - `markdown_view.rs` — Wrapping block Markdown renderer (headings, bullet lists, fenced code blocks, paragraphs).
-  - `status_bar.rs` — Connection indicator (including reconnect attempt and delay), "Tutor is thinking…" busy indicator, launcher-aware shortcut hint, validation/transport error readout, and shortcut overlay trigger.
-  - `mod.rs` — Pause curtain overlay, shortcut cheat sheet, blocking protocol-mismatch banner, and dismissible "unsent answer" note.
 
 ### Study Desk launcher (`apps/intersect-ui-rune/src/surfaces/launcher.rs`)
 - Shown whenever no session is bound. Renders `list_sessions`, `list_captures`, and `list_topics` results held in `UiAppState`.
 - Continue rows show the topic title, kind, phase/stage, `visible_focus` only, paused, and last activity; activating a live session calls `attach_session`, a paused or unattached one calls `resume_session`.
 - New mastery track: topic input, vault-topic chips, target level defaulting to the daemon's vault default (sent as `None`), ambiguous-intent toggle, and capture rows that send `start_track { capture_id }`.
 - Review: "Quick" and "Full" cards with no numbers, sending `quick: true/false`. `NothingDue` stays on the launcher with a calm notice.
-- Up/Down or Tab moves focus; Enter or Cmd+Enter activates the focused row. `Cmd+L` and the header "Study Desk" button detach without pausing; a paused session offers the same in its curtain.
+- Up/Down or Tab moves focus; Enter or Cmd+Enter activates the focused row. `Cmd+L` and the sidebar's "Study Desk" link detach without pausing; a paused session offers the same in its curtain.
 - Displaced draft text survives the return as the "unsent answer" note.
 
 ### All 7 Semantic Surfaces (`apps/intersect-ui-rune/src/surfaces/`)
@@ -101,17 +101,17 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - `hello` results are validated by the transport. A protocol-version mismatch in either the result or a typed `ProtocolMismatch` error emits `TransportEvent::ProtocolMismatch`, which shows a blocking banner naming both versions and refuses every dispatch until the app is updated.
 - Error responses branch on the typed `error.data` (`RpcError`), never on message text:
   - `Busy` → "Tutor is still thinking…"
-  - `StaleView` → the draft is kept as an "unsent answer" note and the status bar says the view moved on.
+  - `StaleView` → the draft is kept as an "unsent answer" note, and the error slot records that the view moved on (the unsent-answer notice outranks it while it shows).
   - `NotAttached` → "No session is attached. Return to the launcher to continue."
   - `NothingDue` → "Nothing is due for review."
   - `ProtocolMismatch` → blocking banner.
   - Other typed errors and untyped framing errors show their own message.
-- `session_status { busy }` drives the status bar's "Tutor is thinking…" indicator for every client; it is cleared on disconnect and on a protocol mismatch.
+- `session_status { busy }` drives the "Tutor is thinking…" notice under the status line for every client; it is cleared on disconnect and on a protocol mismatch.
 - The draft rule tracks the last seen `view_seq`:
   - `header_only` updates keep the draft.
   - A snapshot with an already-seen `view_seq` keeps the draft (reconnect hydration of an unchanged view).
   - Any other view bumps `view_revision` and reseeds the draft.
-  - Non-empty displaced text becomes a dismissible "unsent answer" note rendered under the header.
+  - Non-empty displaced text becomes a dismissible "unsent answer" note rendered as a notice under the status line.
 - The fixture transport now mirrors the real protocol: every command returns a request id and queues a matching response, so fixture mode exercises the same in-flight path.
 
 ## Discovery, spawn, and reconnect (commit 1c)
@@ -124,7 +124,7 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - `--stdio` now pipes a child daemon instead of using the app's own stdin/stdout. The child is killed when the connection loop ends.
 - Reconnect retries with `250ms`, `500ms`, `1s`, `2s`, `4s`, then `5s` forever (pure `backoff_delay`). Each attempt sends `hello`, then `attach_session` for the last successfully bound session id, and consumes the attach snapshot. The 1b draft rule keeps the draft because re-attach reuses the same `view_seq`. If the daemon restarted and no longer holds the session, `attach_session` returns `NotFound`; the transport falls back to `resume_session` and then `inspect_workspace` to hydrate. If another client reopened the session first (`SessionHeld` or `already open`), it falls back to attach. The handshake retries are bounded and spaced so two clients can reopen one session concurrently.
 - The transport refuses `dispatch` unless its status is `Connected`, and `UiAppState` refuses earlier with "Waiting for the daemon connection — your draft is kept." so a disconnected client never queues commands per keypress.
-- The status bar shows `Connecting…`, `Daemon Connected`, `Reconnecting (attempt N, Xms)…`, or `Disconnected (<reason>)` without taking focus. A disconnect reason is also kept in the error slot until the next successful connection.
+- The sidebar footer shows the connection as a 6px dot and short text (`Connected`, `Connecting…`, `Reconnecting…` in warning, `Disconnected` in danger, `Offline fixture`) without taking focus; with a session open, the notice under the status line carries the full `ConnectionStatus::label()`. A disconnect reason is also kept in the error slot until the next successful connection.
 
 ## Session launcher (commit 2)
 - `WorkspaceTransport` now carries the launcher RPCs: `list_sessions`, `list_captures`, `list_topics`, `start_track`, `resume_session`, `start_review`, `attach_session`, and `detach_session`. The daemon transport tags each pending id with the method kind and emits typed events (`SessionsListed`, `CapturesListed`, `TopicsListed`, `SessionBound`, `SessionDetached`) instead of making the UI parse JSON.
@@ -137,7 +137,7 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 - A calm connection card shows `Starting the study daemon…` or `Daemon not reachable, retrying in N s…` while the desk is not ready. `ConnectionStatus::label()` never renders a socket path, OS error, or command line; the raw detail goes to stderr and stays available through `ConnectionStatus::detail()`.
 - The ambiguous-intent control is a `rune_kit::Switch` with a label and description, not a text button.
 - A session row's `Focus:` is a quiet caption, not monospace code; the slug itself stays verbatim.
-- Returning to the study desk is available from every session through `Cmd+L`, the header "Study Desk" button, and the pause curtain. It calls `detach_session` and refreshes the lists.
+- Returning to the study desk is available from every session through `Cmd+L`, the sidebar "Study Desk" link, and the pause curtain. It calls `detach_session` and refreshes the lists.
 - Keyboard: Up/Down or Tab/Shift+Tab moves the launcher focus; Enter or Cmd+Enter activates the focused row; the first row is focused on open.
 - Fixture/headless scenes: `launcher`, `launcher_empty`, `launcher_connecting`, and `launcher_nothing_due`. `--fixture launcher*` seeds the same data without a daemon; `launcher_connecting` also selects the calm connecting status.
 - The stub daemon now answers every list and lifecycle method from the golden fixtures, so the launcher and reconnect paths run end to end in the UI suite.
@@ -157,9 +157,9 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
   | Completed review | Return to the study desk (`detach_session`) | — |
   | Study desk | Open the focused row | — |
 
-- `ActionContext` is derived only from `header.phase`, the projected surface, and the debrief mode. `primary_action_row` finds the table row; the key router, the status-bar hint, and the cheat sheet all read the same table.
+- `ActionContext` is derived only from `header.phase`, the projected surface, and the debrief mode. `primary_action_row` finds the table row; the key router and the cheat sheet read the same table.
 - `header.phase == IntentGuard` renders `surfaces/intent_guard.rs` instead of the generic answer form. Two action cards dispatch `ConfirmIntent { mastery_track: true/false }`; `submit_active_surface` now routes through the table, so the old `SubmitAnswer` path is gone.
-- Phases that are not a study block (IntentGuard, CurriculumMapping, Diagnostic, FinalAssessment, Review, Completed) no longer offer `Cmd+M` or difficulty chords. The status-bar hint drops the chords that are unavailable.
+- Phases that are not a study block (IntentGuard, CurriculumMapping, Diagnostic, FinalAssessment, Review, Completed) no longer offer `Cmd+M` or difficulty chords. The router refuses the chords that are unavailable.
 - The `Cmd+/` cheat sheet has a `HERE` line for the current context plus a two-column `PRIMARY ACTIONS` grid generated from the table, then the other chords. Scene `shortcut_help` renders it.
 - Scenes: `intent_guard` and `shortcut_help`.
 - `ConfirmIntent { mastery_track: false }` does not answer the question. `reducer/mod.rs:420-455` moves to `TrackPhase::Completed` with a track-completed `SessionDebriefSurface` whose summary is "Exited before mastery track initialization (quick answer selected)." The card now says "Skip the mastery track" and "End this session without building a curriculum." Selecting it still ends the session; scene `quick_exit_debrief` shows that debrief.
@@ -168,8 +168,8 @@ cargo run -- --scene prompt_reason --size 1280x800 --theme dark --settle \
 
 ## Transition and connection states (commit 3)
 - `CurriculumMapping` renders `surfaces/transition.rs`: a calm "Mapping your curriculum…" card driven by `session_status { busy }`, with the daemon's own mapping line as quiet detail. It accepts no input; `primary_action_row` returns `None` for the phase, so `Cmd+Enter` dispatches nothing.
-- `Diagnostic` and `FinalAssessment` keep their answer surface. While `session_status { busy }` is true, a strip above the surface says "Evaluating your diagnostic answer…" or "Scoring your final assessment…" and states that the draft is kept.
-- While the daemon is not ready and a session is open, a calm `connection-strip` shows `ConnectionStatus::label()` above the surface. `UiAppState::input_disabled()` now covers paused, in-flight, and not-connected, so every surface's controls disable together while the draft stays visible.
+- `Diagnostic` and `FinalAssessment` keep their answer surface. While `session_status { busy }` is true, a notice under the status line says "Evaluating your diagnostic answer…" or "Scoring your final assessment…" and states that the draft is kept.
+- While the daemon is not ready and a session is open, a calm `connection-strip` notice shows `ConnectionStatus::label()` under the status line. `UiAppState::input_disabled()` now covers paused, in-flight, and not-connected, so every surface's controls disable together while the draft stays visible.
 - `Busy` keeps the draft and maps to "Tutor is still thinking…"; `StaleView` keeps it as the "unsent answer" note. Both are covered by tests.
 - Scenes: `mapping_busy`, `evaluating`, `stale_view_note`, and `reconnecting`.
 
@@ -257,7 +257,7 @@ cargo run -- --fixture prompt_reason --scene prompt_reason --size 1280x800 \
 ```
 
 ## Settled UI decisions
-- **Primary actions.** The table in "Primary actions, intent guard, and cheat sheet (commit 3)" is the source of truth. The status-bar hint and cheat sheet are generated from it.
+- **Primary actions.** The table in "Primary actions, intent guard, and cheat sheet (commit 3)" is the source of truth. The key router and the cheat sheet are generated from it; there is no status-bar hint.
 - **Draft rule.** `header_only` and same-`view_seq` updates keep the draft; a new surface reseeds it and keeps non-empty displaced text as the "unsent answer" note. `StaleView` keeps the draft as that note.
 - **Calm connection text.** Only `ConnectionStatus::label()` is rendered. Raw socket/path/OS detail goes to stderr and `detail()`.
 - **Completed work returns to the desk.** A completed track's debrief and a completed review both `detach_session` back to the study desk, because `ReturnToStudy` only re-emits the debrief at completion. Completed tracks hide Pause and difficulty because the engine rejects them.

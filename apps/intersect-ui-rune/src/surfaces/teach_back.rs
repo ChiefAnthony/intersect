@@ -1,8 +1,9 @@
-use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
+use rune::{Align, Cx, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
 
 use crate::app::{SurfaceDraft, UiAppState};
 use crate::components::confidence::confidence_slider;
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 pub fn view_teach_back(
@@ -11,18 +12,21 @@ pub fn view_teach_back(
     _cx: &mut Cx<UiAppState>,
     target_concept: &str,
     evaluation_criteria: &[String],
-) -> El {
+) -> SurfaceLayout {
     let disabled = s.input_disabled();
     let SurfaceDraft::TeachBack {
         structured_explanation,
         confidence_pct,
     } = &s.draft
     else {
-        return col()
-            .key("teach-back-loading")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0);
+        return SurfaceLayout::legacy(
+            s,
+            col()
+                .key("teach-back-loading")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        );
     };
 
     let invalid = s.validation_error.is_some() && structured_explanation.text.trim().is_empty();
@@ -169,13 +173,16 @@ pub fn view_teach_back(
             ),
     );
 
-    col()
-        .key("teach-back-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("teach-back-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
 }

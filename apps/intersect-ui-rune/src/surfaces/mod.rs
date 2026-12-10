@@ -10,13 +10,14 @@ pub mod teach_back;
 pub mod transition;
 
 use intersect_domain::{SemanticSurface, TrackPhase};
-use rune::{Cx, El};
+use rune::Cx;
 use rune_kit::Kit;
 
 use crate::app::UiAppState;
+use crate::components::shell::SurfaceLayout;
 
 /// Exhaustive single-surface projection (never a scrolling chat log).
-pub fn view_surface(s: &UiAppState, k: &Kit, cx: &mut Cx<UiAppState>) -> El {
+pub fn view_surface(s: &UiAppState, k: &Kit, cx: &mut Cx<UiAppState>) -> SurfaceLayout {
     let Some(view) = &s.active_view else {
         return launcher::view_launcher(s, k, cx);
     };

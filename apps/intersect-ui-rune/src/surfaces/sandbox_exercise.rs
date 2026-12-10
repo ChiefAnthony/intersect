@@ -1,10 +1,11 @@
 use intersect_domain::TestSpec;
-use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
+use rune::{Align, Cx, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
 
 use crate::app::{SurfaceDraft, UiAppState};
 use crate::components::confidence::confidence_slider;
 use crate::components::markdown_view::markdown_view;
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 #[allow(clippy::too_many_arguments)]
@@ -17,14 +18,17 @@ pub fn view_sandbox_exercise(
     exercise_prompt: &str,
     test_specs: &[TestSpec],
     last_runner_output: Option<&str>,
-) -> El {
+) -> SurfaceLayout {
     let disabled = s.input_disabled();
     let SurfaceDraft::SandboxExercise {
         artifact_draft,
         confidence_pct,
     } = &s.draft
     else {
-        return col().key("sandbox-loading").w_full().grow(1.0).min_h(0.0);
+        return SurfaceLayout::legacy(
+            s,
+            col().key("sandbox-loading").w_full().grow(1.0).min_h(0.0),
+        );
     };
 
     let invalid = s.validation_error.is_some() && artifact_draft.text.trim().is_empty();
@@ -217,13 +221,16 @@ pub fn view_sandbox_exercise(
             ),
     );
 
-    col()
-        .key("sandbox-exercise-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("sandbox-exercise-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
 }

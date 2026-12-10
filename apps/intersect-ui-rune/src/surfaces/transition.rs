@@ -1,12 +1,18 @@
-use rune::{Align, Cx, El, ScrollSpec, col, row, text};
+use rune::{Align, Cx, ScrollSpec, col, row, text};
 use rune_kit::{Kit, Spinner};
 
 use crate::app::UiAppState;
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 /// Calm full-viewport state for `CurriculumMapping`, where the daemon is decomposing the
 /// topic and no learner input is possible yet.
-pub fn view_mapping(s: &UiAppState, k: &Kit, _cx: &mut Cx<UiAppState>, prompt: &str) -> El {
+pub fn view_mapping(
+    s: &UiAppState,
+    k: &Kit,
+    _cx: &mut Cx<UiAppState>,
+    prompt: &str,
+) -> SurfaceLayout {
     let busy = s.session_busy;
 
     let mut heading = row().w_full().gap(12.0).center_y();
@@ -49,13 +55,16 @@ pub fn view_mapping(s: &UiAppState, k: &Kit, _cx: &mut Cx<UiAppState>, prompt: &
                 .color(theme::text_muted()),
         );
 
-    col()
-        .key("mapping-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("mapping-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
 }
