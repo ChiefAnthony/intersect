@@ -198,6 +198,7 @@ fn save_topic(
             sources,
             overview_markdown: format!("# {title}\n"),
             source_scopes: scopes,
+            placement_completed: false,
         })
         .unwrap();
 }
@@ -548,7 +549,7 @@ async fn shared_subskill_filters_chapter_a_anchors_out_of_chapter_b() {
     );
 
     let provider = Arc::new(SpyProvider::new());
-    let mut rt = SessionRuntime::start_track_with_model(
+    let _rt = SessionRuntime::start_track_with_model(
         vault,
         Arc::clone(&provider),
         "Chapter B".into(),
@@ -558,8 +559,8 @@ async fn shared_subskill_filters_chapter_a_anchors_out_of_chapter_b() {
     )
     .await
     .unwrap();
-    complete_diagnostic(&mut rt).await;
 
+    // The seeded topic is placed, so deep study opens directly and still grounds its tutor turn.
     let prompts = grounded_tutor_prompts(&provider);
     assert!(!prompts.is_empty(), "expected grounded tutor prompts");
     for prompt in prompts {

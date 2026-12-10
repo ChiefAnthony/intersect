@@ -269,6 +269,7 @@ fn crash_between_event_fsync_and_markdown_write_is_healed_on_vault_open() {
                 source_scopes: Vec::new(),
                 parent_topic: None,
                 view: starter_view("topic-a", false),
+                topic_subskills: Vec::new(),
             },
         },
         EventEnvelope {
@@ -357,6 +358,7 @@ fn two_sessions_sharing_subskill_detect_conflict_without_undoing_newer_promotion
                         source_scopes: Vec::new(),
                         parent_topic: None,
                         view: starter_view("topic-1", false),
+                        topic_subskills: Vec::new(),
                     },
                 },
                 EventEnvelope {
@@ -422,6 +424,7 @@ fn torn_trailing_jsonl_line_recovers_seq_gaps_fail_and_lockfile_blocks_concurren
             source_scopes: Vec::new(),
             parent_topic: None,
             view: starter_view("topic-1", false),
+            topic_subskills: Vec::new(),
         },
     };
     vault.append_events(&lock, &[env1]).unwrap();
@@ -548,6 +551,7 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
                 source_scopes: Vec::new(),
                 parent_topic: None,
                 view: starter_view("raft", false),
+                topic_subskills: Vec::new(),
             },
         },
         EventEnvelope {

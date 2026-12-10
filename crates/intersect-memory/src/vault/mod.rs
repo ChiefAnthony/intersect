@@ -187,6 +187,8 @@ struct TopicFrontmatter {
     sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     source_scopes: Vec<SourceScope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    placement_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,6 +808,7 @@ impl VaultStore {
             sources,
             overview_markdown: body.to_owned(),
             source_scopes: fm.source_scopes,
+            placement_completed: fm.placement_completed,
         })
     }
 
@@ -822,6 +825,7 @@ impl VaultStore {
                 .map(|source| format_id_wikilink(source.as_str()))
                 .collect(),
             source_scopes: topic.source_scopes.clone(),
+            placement_completed: topic.placement_completed,
         };
         let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
             path: self.topic_path(&topic.id),
@@ -972,6 +976,7 @@ impl VaultStore {
                     curriculum.overview_markdown.clone()
                 },
                 source_scopes: curriculum.source_scopes.clone(),
+                placement_completed: false,
             }
         };
         self.save_topic(&topic)?;
@@ -1066,7 +1071,21 @@ impl VaultStore {
                 before,
                 after,
             } => self.apply_fsrs_update_idempotent(session_id, *seq, subskill_id, before, after),
+            VaultMutation::MarkTopicPlaced { topic_id } => {
+                self.mark_topic_placed(topic_id)?;
+                Ok(None)
+            }
         }
+    }
+
+    fn mark_topic_placed(&self, topic_id: &TopicId) -> Result<(), VaultError> {
+        let _write_guard = self.acquire_vault_write_lock()?;
+        let mut topic = self.load_topic(topic_id)?;
+        if topic.placement_completed {
+            return Ok(());
+        }
+        topic.placement_completed = true;
+        self.save_topic(&topic)
     }
 
     fn update_subskill_idempotent(

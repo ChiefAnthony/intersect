@@ -283,9 +283,9 @@ mod tests {
             PrimaryCommand::ActivateLauncherRow => {
                 assert_eq!(
                     recorder.take_requests(),
-                    vec![RecordedRequest::Attach(
+                    vec![RecordedRequest::ResumeSession(Some(
                         SessionId::new("sess-00000001").expect("valid session id")
-                    )],
+                    ))],
                     "{context:?} should open the focused row"
                 );
                 assert!(recorder.dispatched().is_empty());
@@ -994,33 +994,26 @@ mod tests {
         );
         state.launcher.binding = false;
 
-        // A live session attaches; a paused or unattached one resumes.
+        // Every row resumes through one idempotent call, open or paused.
         state.launcher.focus = 0;
         state.activate_launcher_row();
         let live = state.launcher.sessions[0].session_id.clone();
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::Attach(live)]
+            vec![RecordedRequest::ResumeSession(Some(live))]
         );
         state.launcher.binding = false;
 
         state.launcher.focus = 1;
         state.activate_launcher_row();
         let paused = state.launcher.sessions[1].session_id.clone();
-        // Attach works on any session the daemon still holds, paused or not.
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::Attach(paused.clone())]
+            vec![RecordedRequest::ResumeSession(Some(paused))]
         );
-        // A paused row then resumes once the bind lands, so the row does what it says.
-        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
-            session_id: paused,
-            view_seq: 9,
-        }));
-        assert_eq!(
-            recorder.dispatched(),
-            vec![Command::ResumeSession],
-            "a paused row must resume after attaching"
+        assert!(
+            recorder.dispatched().is_empty(),
+            "resume_session alone delivers the active session"
         );
     }
 
@@ -1471,15 +1464,17 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_session_falls_back_from_attach_to_resume() {
+    fn a_launcher_row_resumes_with_a_single_call() {
         let (mut state, recorder) = launcher_state();
         state.launcher.focus = 1;
         let paused = state.launcher.sessions[1].session_id.clone();
         state.activate_launcher_row();
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::Attach(paused.clone())]
+            vec![RecordedRequest::ResumeSession(Some(paused.clone()))],
+            "a row resumes through one idempotent call"
         );
+        assert!(state.launcher.binding);
 
         state.apply_transport_event(TransportEvent::RequestFailed(ResponseError::Typed(
             RpcError::NotFound {
@@ -1488,10 +1483,10 @@ mod tests {
         )));
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::ResumeSession(Some(paused))],
-            "a restarted daemon only restores a closed session through resume"
+            Vec::new(),
+            "a failed resume is reported, not retried through another attach"
         );
-        assert!(state.launcher.binding);
+        assert!(!state.launcher.binding);
         assert!(state.shows_launcher());
     }
 

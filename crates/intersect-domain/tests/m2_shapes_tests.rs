@@ -196,6 +196,7 @@ fn session_started_without_scheduler_deserializes_to_default() {
         source_ids: Vec::new(),
         source_scopes: Vec::new(),
         parent_topic: None,
+        topic_subskills: Vec::new(),
         view: view(),
     })
     .unwrap();
@@ -223,6 +224,7 @@ fn session_started_allow_code_exercises_defaults_true_and_omits_when_true() {
         source_scopes: Vec::new(),
         parent_topic: None,
         view: view(),
+        topic_subskills: Vec::new(),
     };
 
     let enabled = serde_json::to_value(event(true)).unwrap();

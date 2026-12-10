@@ -1043,6 +1043,7 @@ fn frontmatter_round_trips_anchors_and_scopes() {
         sources: vec![sid("src-book")],
         overview_markdown: "# Topic A\n".into(),
         source_scopes: vec![source_scope("book-hash")],
+        placement_completed: false,
     };
     vault.save_topic(&topic).unwrap();
     assert_eq!(vault.load_topic(&topic.id).unwrap(), topic);
@@ -1153,6 +1154,7 @@ fn remap_replaces_drifted_anchor_and_scope_revisions() {
             sources: vec![source_id.clone()],
             overview_markdown: String::new(),
             source_scopes: vec![stale_scope.clone(), current_scope.clone()],
+            placement_completed: false,
         })
         .unwrap();
     let stale_anchor_zero = anchor(0, "stale-revision");

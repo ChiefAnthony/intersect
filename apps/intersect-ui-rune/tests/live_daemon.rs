@@ -545,8 +545,8 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
     assert!(ended, "Open resume must have bound the session");
     assert!(ui.state.is_paused(), "End Block must pause the debrief");
 
-    // Return to the desk, then open the paused row. The launcher attaches to the open
-    // session and resumes it, rather than calling resume_session on a session it holds.
+    // Return to the desk, then open the paused row. One idempotent resume_session call
+    // reopens the live session and unpauses it before the snapshot lands.
     ui.state.return_to_launcher();
     ui.wait_for("the study desk after detaching", |s| {
         s.shows_launcher() && !s.launcher.binding
