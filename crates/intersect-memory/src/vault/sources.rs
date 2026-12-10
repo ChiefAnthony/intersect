@@ -163,4 +163,84 @@ impl VaultStore {
         }
         Ok(())
     }
+
+    /// Atomically persists a planned book container, its chapter topics, and the source's
+    /// linked topic list under one vault write lock. Re-reads existing chapter topics under
+    /// the lock so concurrently mapped subskills, notes, and extra sources are never dropped.
+    pub fn save_planned_book(
+        &self,
+        parent: &intersect_domain::Topic,
+        chapters: &[intersect_domain::Topic],
+        source_id: &SourceId,
+    ) -> Result<
+        (
+            intersect_domain::Topic,
+            Vec<intersect_domain::Topic>,
+            SourceRecord,
+        ),
+        VaultError,
+    > {
+        let _write_guard = self.acquire_vault_write_lock()?;
+
+        let saved_parent = if self.topic_path(&parent.id).exists() {
+            let mut existing = self.load_topic(&parent.id)?;
+            existing.title = parent.title.clone();
+            existing.target_level = parent.target_level;
+            for src in &parent.sources {
+                if !existing.sources.contains(src) {
+                    existing.sources.push(src.clone());
+                }
+            }
+            self.save_topic(&existing)?;
+            existing
+        } else {
+            self.save_topic(parent)?;
+            parent.clone()
+        };
+
+        let mut saved_chapters = Vec::with_capacity(chapters.len());
+        for chapter in chapters {
+            let saved = if self.topic_path(&chapter.id).exists() {
+                let mut existing = self.load_topic(&chapter.id)?;
+                existing.title = chapter.title.clone();
+                existing.target_level = chapter.target_level;
+                existing.parent_topic = chapter.parent_topic.clone();
+                for src in &chapter.sources {
+                    if !existing.sources.contains(src) {
+                        existing.sources.push(src.clone());
+                    }
+                }
+                existing
+                    .source_scopes
+                    .retain(|scope| &scope.source_id != source_id);
+                for scope in &chapter.source_scopes {
+                    if !existing.source_scopes.contains(scope) {
+                        existing.source_scopes.push(scope.clone());
+                    }
+                }
+                if existing.overview_markdown.trim().is_empty() {
+                    existing.overview_markdown = chapter.overview_markdown.clone();
+                }
+                self.save_topic(&existing)?;
+                existing
+            } else {
+                self.save_topic(chapter)?;
+                chapter.clone()
+            };
+            saved_chapters.push(saved);
+        }
+
+        let mut record = self.load_source(source_id)?;
+        if !record.topics.contains(&saved_parent.id) {
+            record.topics.push(saved_parent.id.clone());
+        }
+        for chapter in &saved_chapters {
+            if !record.topics.contains(&chapter.id) {
+                record.topics.push(chapter.id.clone());
+            }
+        }
+        self.write_source_unlocked(&record)?;
+
+        Ok((saved_parent, saved_chapters, record))
+    }
 }
