@@ -189,6 +189,7 @@ impl Embedder for OpenAiCompatibleEmbedder {
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, AgentError>> {
         Box::pin(async move {
             let mut vectors = Vec::with_capacity(texts.len());
+            let mut width = self.dimensions;
             for batch in batch_texts(texts) {
                 let body = Self::build_request_body(&self.model, batch, self.dimensions);
                 let resp = self
@@ -206,7 +207,11 @@ impl Embedder for OpenAiCompatibleEmbedder {
                         body: text,
                     });
                 }
-                vectors.extend(Self::parse_response(&text, batch.len(), self.dimensions)?);
+                let mut parsed = Self::parse_response(&text, batch.len(), width)?;
+                if width.is_none() {
+                    width = parsed.first().map(Vec::len);
+                }
+                vectors.append(&mut parsed);
             }
             Ok(vectors)
         })
@@ -277,11 +282,7 @@ impl EmbedderRegistry {
                  vault/config.toml. {FALLBACK_HINT}"
             )));
         }
-        let api_key = std::env::var(key_env).map_err(|_| {
-            AgentError::Config(format!(
-                "embedding API key environment variable `{key_env}` is not set. {FALLBACK_HINT}"
-            ))
-        })?;
+        let api_key = api_key_from_lookup(key_env, |name| std::env::var(name))?;
 
         Ok(Arc::new(OpenAiCompatibleEmbedder::new(
             provider.base_url.clone(),
@@ -294,3 +295,40 @@ impl EmbedderRegistry {
 
 const FALLBACK_HINT: &str = "Configure [embeddings] with an OpenAI-compatible provider, model, \
      and API key in vault/config.toml, or pass `--embedder hash` or `--mock` to embed offline.";
+
+fn api_key_from_lookup(
+    key_env: &str,
+    lookup: impl FnOnce(&str) -> Result<String, std::env::VarError>,
+) -> Result<String, AgentError> {
+    match lookup(key_env) {
+        Ok(key) if !key.trim().is_empty() => Ok(key),
+        Ok(_) => Err(AgentError::Config(format!(
+            "embedding API key environment variable `{key_env}` is set but empty. {FALLBACK_HINT}"
+        ))),
+        Err(_) => Err(AgentError::Config(format!(
+            "embedding API key environment variable `{key_env}` is not set. {FALLBACK_HINT}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env::VarError;
+
+    #[test]
+    fn blank_api_keys_are_treated_as_unset() {
+        for value in ["", "   ", "\t\n"] {
+            let err = api_key_from_lookup("KEY", |_| Ok(value.to_owned())).unwrap_err();
+            assert!(matches!(err, AgentError::Config(_)), "{err}");
+            assert!(err.to_string().contains("`KEY`"), "{err}");
+            assert!(err.to_string().contains("empty"), "{err}");
+        }
+        let err = api_key_from_lookup("KEY", |_| Err(VarError::NotPresent)).unwrap_err();
+        assert!(err.to_string().contains("not set"), "{err}");
+        assert_eq!(
+            api_key_from_lookup("KEY", |_| Ok("secret".to_owned())).unwrap(),
+            "secret"
+        );
+    }
+}

@@ -408,11 +408,15 @@ fn excerpt_author_prompt_lists_candidates_with_the_json_schema() {
     );
     assert!(dynamic.starts_with("ROLE=excerpt_author\n"));
     assert!(dynamic.contains("CANDIDATE_CHUNKS:"));
-    assert!(dynamic.contains("[chunk_index=0] citation=src/lib.rs:10-12"));
+    assert!(dynamic.contains("[chunk_index=0] source_id=raft-notes citation=src/lib.rs:10-12"));
     assert!(dynamic.contains("```rust\npub fn elect(timeout: u64) -> bool { timeout > 0 }\n```"));
-    assert!(dynamic.contains("[chunk_index=4] citation=notes.md:1-3 (# Elections)"));
+    assert!(
+        dynamic
+            .contains("[chunk_index=4] source_id=raft-notes citation=notes.md:1-3 (# Elections)")
+    );
     assert!(dynamic.contains("END_CANDIDATE_CHUNKS"));
     assert!(dynamic.contains("VALIDATION_FEEDBACK=anchor was not verbatim"));
+    assert!(static_prefix.contains("\"source_id\": \"source-id-from-the-candidate-header\""));
     assert!(static_prefix.contains("\"chunk_index\": 0"));
     assert!(static_prefix.contains("\"highlighted_anchor\""));
     assert!(static_prefix.contains("\"grounding_rubric\""));

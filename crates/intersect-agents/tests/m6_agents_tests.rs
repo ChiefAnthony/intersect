@@ -1,3 +1,8 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use intersect_agents::{
     AgentError, CurriculumArchitect, EMBEDDING_BATCH_SIZE, Embedder, EmbedderRegistry,
     ExerciseAuthor, HashEmbedder, MockLlmProvider, OpenAiCompatibleEmbedder, batch_texts,
@@ -216,8 +221,18 @@ fn response_parsing_rejects_malformed_data() {
 }
 
 fn source_chunk(index: u32, citation: &str, path: Option<&str>, content: &str) -> SourceChunk {
+    source_chunk_for("raft-notes", index, citation, path, content)
+}
+
+fn source_chunk_for(
+    source: &str,
+    index: u32,
+    citation: &str,
+    path: Option<&str>,
+    content: &str,
+) -> SourceChunk {
     SourceChunk {
-        source_id: SourceId::new("raft-notes").unwrap(),
+        source_id: SourceId::new(source).unwrap(),
         chunk_index: index,
         citation: citation.into(),
         file_path: path.map(Into::into),
@@ -362,4 +377,148 @@ fn code_chunks_are_fenced_and_markdown_chunks_are_returned_verbatim() {
 
     let no_path = source_chunk(0, "inline", None, "Inline text");
     assert_eq!(format_chunk_excerpt_markdown(&no_path), "Inline text");
+}
+
+#[tokio::test]
+async fn excerpt_author_disambiguates_equal_chunk_indexes_by_source_id() {
+    let mock = MockLlmProvider::new();
+    let author = ExerciseAuthor::new(&mock, "mock-author");
+    let topic = TopicId::new("raft-consensus").unwrap();
+    let subskill = SubskillId::new("raft-elections").unwrap();
+    let sources = vec![
+        source_chunk_for(
+            "repo",
+            0,
+            "src/lib.rs:1-2",
+            Some("src/lib.rs"),
+            "fn quorum() -> usize { 3 }",
+        ),
+        source_chunk_for(
+            "paper",
+            0,
+            "paper.pdf p.1",
+            Some("paper.pdf"),
+            "A majority quorum must agree before commit.",
+        ),
+    ];
+
+    mock.push_response(
+        r#"{"source_id":"paper","chunk_index":0,"highlighted_anchor":"A majority quorum must agree","question":"Why does a majority quorum prevent divergent commits?","grounding_rubric":"Must mention intersecting majorities and commit safety."}"#,
+    );
+    let artifact = author
+        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
+        .await
+        .unwrap();
+    assert_eq!(artifact.source_id, SourceId::new("paper").unwrap());
+    assert_eq!(artifact.chunk_index, 0);
+    assert_eq!(artifact.citation, "paper.pdf p.1");
+    assert_eq!(
+        artifact.excerpt_markdown,
+        "A majority quorum must agree before commit."
+    );
+
+    // Without a source_id the colliding chunk index is ambiguous, so the author must not guess.
+    mock.push_response(
+        r#"{"chunk_index":0,"highlighted_anchor":"A majority quorum must agree","question":"Why?","grounding_rubric":"r"}"#,
+    );
+    let ambiguous = author
+        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
+        .await
+        .unwrap_err();
+    assert!(ambiguous.to_string().contains("ambiguous"), "{ambiguous}");
+}
+
+fn embeddings_response(count: usize, dims: usize) -> String {
+    let data: Vec<serde_json::Value> = (0..count)
+        .map(|index| {
+            serde_json::json!({
+                "index": index,
+                "embedding": vec![0.05_f32; dims],
+            })
+        })
+        .collect();
+    serde_json::json!({ "data": data }).to_string()
+}
+
+struct TestEmbeddingsServer {
+    base_url: String,
+    requests: Arc<AtomicUsize>,
+}
+
+fn spawn_embeddings_server(responses: Vec<String>) -> TestEmbeddingsServer {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for body in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            read_http_request(&mut stream);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    TestEmbeddingsServer { base_url, requests }
+}
+
+fn read_http_request(stream: &mut TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut content_length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut payload = vec![0u8; content_length];
+    reader.read_exact(&mut payload).unwrap();
+}
+
+fn many_texts(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("text {index}")).collect()
+}
+
+#[tokio::test]
+async fn embed_batch_accepts_consistent_widths_across_two_requests() {
+    let server = spawn_embeddings_server(vec![
+        embeddings_response(EMBEDDING_BATCH_SIZE, 2),
+        embeddings_response(1, 2),
+    ]);
+    let embedder = OpenAiCompatibleEmbedder::new(server.base_url.clone(), "key", "model", None);
+    let texts = many_texts(EMBEDDING_BATCH_SIZE + 1);
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+
+    let vectors = embedder.embed_batch(&refs).await.unwrap();
+    assert_eq!(vectors.len(), EMBEDDING_BATCH_SIZE + 1);
+    assert!(vectors.iter().all(|vector| vector.len() == 2));
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn embed_batch_rejects_width_changes_across_batches_when_dimensions_are_unset() {
+    let server = spawn_embeddings_server(vec![
+        embeddings_response(EMBEDDING_BATCH_SIZE, 2),
+        embeddings_response(1, 3),
+    ]);
+    let embedder = OpenAiCompatibleEmbedder::new(server.base_url, "key", "model", None);
+    let texts = many_texts(EMBEDDING_BATCH_SIZE + 1);
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+
+    let err = embedder.embed_batch(&refs).await.unwrap_err();
+    assert!(err.to_string().contains("dimension mismatch"), "{err}");
 }
