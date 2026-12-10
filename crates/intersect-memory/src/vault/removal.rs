@@ -746,7 +746,9 @@ impl VaultStore {
         plan.preview.session_ids = sessions.clone();
         plan.removed_sessions = sessions.clone();
 
-        // Back to a new skill. `last_applied_events` stays: it is what stops a kept review
+        // Back to a new skill. The notes stay: they are the planner's scope for the skill, feed the
+        // tutor prompt and passage retrieval, and start over does not re-run the planner.
+        // `last_applied_events` stays: it is what stops a kept review
         // session from replaying its old mastery onto the reset skill when the vault reopens.
         for id in &reset {
             let Some(sub) = dag.subskills.get(id) else {
@@ -756,7 +758,6 @@ impl VaultStore {
             updated.mastery_level = MasteryLevel::UNSEEN;
             updated.fsrs = FsrsState::default();
             updated.evidence_at_current_level.clear();
-            updated.notes_markdown = format!("# {}\n", sub.title);
             if updated != *sub {
                 plan.edited_subskills.push(id.clone());
                 plan.edit(rel_subskill(id), EditKind::Subskill(updated));

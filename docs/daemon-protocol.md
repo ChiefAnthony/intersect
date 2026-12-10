@@ -451,7 +451,9 @@ that execute. `RemovalResult` is `{ preview, trash_path }`.
   from it. `delete_sources: true` also removes sources no remaining topic uses.
 - **Start over** (`reset_topic`) keeps the topic, its sources, scopes, language and skill map.
   It removes the topic's sessions, sets `placement_completed` to false, returns skills only
-  this topic owns to new (mastery, FSRS state, evidence and notes) and drops beliefs about them.
+  this topic owns to new (mastery, FSRS state and evidence) and drops beliefs about them. Each
+  skill's `notes_markdown` stays: it is the planner's scope for the skill and feeds the tutor
+  prompt and passage retrieval, and start over does not re-run the planner.
   Shared skills keep their progress. On a book it applies to every chapter. The next
   `start_track` begins with the diagnostic and makes no architect call.
 - `delete_source` is refused with an `Engine` error naming the tracks that still use the
