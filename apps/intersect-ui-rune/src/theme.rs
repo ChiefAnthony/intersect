@@ -34,6 +34,9 @@ pub mod layout {
     pub const STATUS_DOT: f32 = 6.0;
     /// Room the lesson column keeps at its end for the floating answer card to sit over.
     pub const CARD_HEIGHT_ESTIMATE: f32 = 320.0;
+    /// Height given to a surface body that still scrolls itself (wave 2 only: each screen
+    /// drops its own scroll and padding when it moves onto the shell's column).
+    pub const LEGACY_BODY_HEIGHT: f32 = 640.0;
     pub const CONTENT_WIDTH: f32 = 720.0;
     pub const CARD_WIDTH: f32 = 760.0;
     /// The confidence slider's width where it shares a row with other controls; in the
