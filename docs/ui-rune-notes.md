@@ -292,3 +292,8 @@ Rune's `--scene` hook replaces the app state with the named fixture before captu
 ## Remaining M3 follow-ups
 - The launcher keys, `Cmd+M`, `Cmd+]`/`Cmd+[`, `Cmd+Shift+P`, `Cmd+Shift+T`, and the primary-action rows are scripted as `UiAppState` + key-event tests rather than Rune `--script` JSON; `shortcut_help` renders the generated table.
 - Live belief updates between turns remain a seam; the daemon does not re-project on belief writes.
+
+## Study Desk parity with the CLI
+- Add a source (`Add file...`, `Add folder...`, or files dropped on the window), plan a book from it (title prefilled, study language Auto/English/Swedish), quick capture, and `Rebuild index` / `Backfill embeddings` in the settings panel. The UI keeps only drafts and progress; the daemon owns every rule. Sources are ingested with the wire embedder `auto` (the vault's `[embeddings]`, else `hash`), so the UI has no embedding logic.
+- The native dialog is Rune's `native-file-dialog` feature. Headless captures drive it with `--script` events (`tap` `btn-add-file`, then `file-dialog` with `paths`; or `drop_files`). The fixture transport answers every new call offline (extension decides the source kind; a folder reports two skipped entries; an unknown extension fails).
+- Scenes: `launcher_add_source`, `launcher_settings_maintenance`, `launcher_long_list`. The floating card used to cover the last rows because scroll-container bottom padding does not add scroll range; the shell now appends a real end-room child under the column, and `launcher_long_list` scrolled to the end shows the last topic and source rows fully above the card at 1280x800 dark.

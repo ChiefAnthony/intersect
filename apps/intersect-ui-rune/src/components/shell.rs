@@ -301,6 +301,8 @@ fn main_area(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_inset
     } else {
         layout::SPACE_12
     };
+    // The room under the column is a real child, not padding: a scroll container's bottom
+    // padding does not extend how far it scrolls, so the card would cover the last rows.
     let scroller = col()
         .key("surface-viewport")
         .w_full()
@@ -309,9 +311,9 @@ fn main_area(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_inset
         .scroll(ScrollSpec::default())
         .align(Align::Center)
         .pt(layout::SPACE_12)
-        .pb(bottom)
         .px(layout::SPACE_6)
-        .child(column);
+        .child(column)
+        .child(el().key("surface-end-room").w_full().h(bottom));
 
     let mut area = col()
         .key("main-area")
@@ -340,6 +342,12 @@ fn main_area(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_inset
         );
     }
 
+    if state.shows_launcher() {
+        // Files dropped anywhere on the Study Desk become sources.
+        area = area
+            .on_drop_files(|s: &mut UiAppState, files, _| s.files_dropped(files))
+            .on_drop_hover(|s: &mut UiAppState, over, _| s.set_drop_hover(over));
+    }
     if !state.sidebar_open {
         area = area.child(sidebar::floating_toggle(k, titlebar_inset));
     }

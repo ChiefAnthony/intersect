@@ -3,6 +3,7 @@
 pub mod app;
 pub mod components;
 pub mod launcher;
+pub mod library;
 pub mod settings;
 pub mod shortcuts;
 pub mod surfaces;
@@ -26,13 +27,16 @@ mod tests {
         validate_flaw_artifact,
     };
     use intersect_protocol::{
-        GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListTopicsResult,
+        AUTO_EMBEDDER, BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult,
+        GetSourceOutlineResult, IngestSourceParams, IngestSourceResult, ListCapturesResult,
+        ListSessionsResult, ListTopicsResult, PlanBookParams, PlanBookResult, RebuildVaultResult,
         RequestId, RpcError, SessionAccepted, SettingsResult, StartTrackParams,
         UpdateSettingsParams,
     };
     use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 
     use crate::app::{ProtocolMismatchInfo, SurfaceDraft, UiAppState, coalesce_line_spans};
+    use crate::library::{IngestOutcome, StudyLanguageChoice, can_plan_book};
     use crate::shortcuts::{
         ActionContext, PRIMARY_ACTIONS, PrimaryCommand, ShortcutAction, handle_key_event,
         route_key_event,
@@ -43,7 +47,8 @@ mod tests {
         FixtureTransport, fixture_for_scene, fixture_settings, launcher_fixture,
     };
     use crate::transport::{
-        ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
+        ConnectionStatus, MaintenanceAction, ResponseError, TransportError, TransportEvent,
+        WorkspaceTransport,
     };
 
     #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +64,12 @@ mod tests {
         GetSourceOutline(SourceId),
         GetSettings,
         UpdateSettings(UpdateSettingsParams),
+        ListSources,
+        IngestSource(IngestSourceParams),
+        PlanBook(PlanBookParams),
+        CreateCapture(CreateCaptureParams),
+        RebuildVault,
+        BackfillEmbeddings,
         Detach,
     }
 
@@ -148,6 +159,30 @@ mod tests {
             params: UpdateSettingsParams,
         ) -> Result<RequestId, TransportError> {
             self.record(RecordedRequest::UpdateSettings(params))
+        }
+
+        fn list_sources(&self) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::ListSources)
+        }
+
+        fn ingest_source(&self, params: IngestSourceParams) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::IngestSource(params))
+        }
+
+        fn plan_book(&self, params: PlanBookParams) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::PlanBook(params))
+        }
+
+        fn create_capture(&self, params: CreateCaptureParams) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::CreateCapture(params))
+        }
+
+        fn rebuild_vault(&self) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::RebuildVault)
+        }
+
+        fn backfill_embeddings(&self) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::BackfillEmbeddings)
         }
 
         fn detach_session(&self) -> Result<RequestId, TransportError> {
@@ -2293,5 +2328,563 @@ mod tests {
         state.set_scene("launcher");
         assert!(!state.settings.open);
         assert!(state.settings.current.is_some());
+    }
+
+    // ---- Add a source, plan a book, capture, vault upkeep ----------------------------------
+
+    fn ingested(
+        recorder: &RecordingTransport,
+        title: &str,
+        kind: intersect_domain::SourceKind,
+    ) -> IngestSourceResult {
+        let mut source = launcher_fixture("launcher").expect("fixture").sources[0].clone();
+        source.source_id = SourceId::new(title.to_lowercase().replace(' ', "-")).expect("valid id");
+        source.title = title.to_owned();
+        source.kind = kind;
+        let _ = recorder;
+        IngestSourceResult {
+            chunk_count: 42,
+            source,
+            reused_existing: false,
+            skipped: Vec::new(),
+        }
+    }
+
+    fn ingest_requests(requests: &[RecordedRequest]) -> Vec<String> {
+        requests
+            .iter()
+            .filter_map(|request| match request {
+                RecordedRequest::IngestSource(params) => Some(params.path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adding_a_file_asks_the_daemon_with_the_configured_embedder() {
+        let (mut state, recorder) = launcher_state();
+        state.add_sources(vec!["/books/ddia.pdf".into()]);
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::IngestSource(IngestSourceParams {
+                path: "/books/ddia.pdf".to_owned(),
+                source_id: None,
+                title: None,
+                embedder: Some(AUTO_EMBEDDER.to_owned()),
+            })]
+        );
+        assert!(state.library.ingest.busy());
+        assert_eq!(
+            state.library.ingest.progress_label().as_deref(),
+            Some("Adding ddia.pdf…")
+        );
+    }
+
+    #[test]
+    fn a_added_book_refreshes_the_lists_and_opens_the_plan_step_prefilled() {
+        let (mut state, recorder) = launcher_state();
+        state.add_sources(vec!["/books/ddia.pdf".into()]);
+        let _ = recorder.take_requests();
+        state.apply_transport_event(TransportEvent::SourceIngested(ingested(
+            &recorder,
+            "Designing Data Intensive Applications",
+            intersect_domain::SourceKind::Pdf,
+        )));
+        assert!(!state.library.ingest.busy());
+        let [IngestOutcome::Added(added)] = state.library.ingest.outcomes.as_slice() else {
+            panic!("one added source");
+        };
+        assert_eq!(added.chunk_count, 42);
+        let requests = recorder.take_requests();
+        assert!(requests.contains(&RecordedRequest::ListSources));
+        assert!(requests.contains(&RecordedRequest::ListTopics));
+        let plan = state.library.plan.as_ref().expect("plan step opens");
+        assert_eq!(plan.language, StudyLanguageChoice::Auto);
+        assert_eq!(
+            state.library.plan_title.text,
+            "Designing Data Intensive Applications"
+        );
+    }
+
+    #[test]
+    fn a_added_folder_keeps_its_skipped_list_and_does_not_offer_a_book() {
+        let (mut state, recorder) = launcher_state();
+        state.add_sources(vec!["/code/intersect".into()]);
+        let mut result = ingested(
+            &recorder,
+            "intersect",
+            intersect_domain::SourceKind::Codebase,
+        );
+        result.skipped = vec!["assets/logo.png: unsupported file type".to_owned()];
+        state.apply_transport_event(TransportEvent::SourceIngested(result));
+        let [IngestOutcome::Added(added)] = state.library.ingest.outcomes.as_slice() else {
+            panic!("one added source");
+        };
+        assert_eq!(
+            added.skipped,
+            vec!["assets/logo.png: unsupported file type".to_owned()]
+        );
+        assert!(state.library.plan.is_none(), "a codebase has no chapters");
+        assert!(!can_plan_book(intersect_domain::SourceKind::Codebase));
+        assert!(can_plan_book(intersect_domain::SourceKind::Markdown));
+    }
+
+    #[test]
+    fn a_failed_ingest_is_shown_with_the_daemons_reason_and_can_be_dismissed() {
+        let (mut state, recorder) = launcher_state();
+        state.add_sources(vec!["/books/broken.pdf".into()]);
+        let _ = recorder.take_requests();
+        state.apply_transport_event(TransportEvent::SourceIngestFailed(ResponseError::Typed(
+            RpcError::InvalidParams {
+                message: "not a PDF".to_owned(),
+            },
+        )));
+        assert!(!state.library.ingest.busy());
+        let [IngestOutcome::Failed { name, message }] = state.library.ingest.outcomes.as_slice()
+        else {
+            panic!("one failure");
+        };
+        assert_eq!(name, "broken.pdf");
+        assert!(message.contains("not a PDF"), "{message}");
+        assert!(state.library.plan.is_none());
+        state.dismiss_ingest_results();
+        assert!(!state.library.ingest.has_results());
+    }
+
+    #[test]
+    fn several_dropped_paths_are_added_one_at_a_time_and_the_last_book_is_planned() {
+        let (mut state, recorder) = launcher_state();
+        state.files_dropped(&["/a/one.md".into(), "/a/two.pdf".into()]);
+        assert_eq!(
+            ingest_requests(&recorder.take_requests()),
+            vec!["/a/one.md".to_owned()],
+            "the second waits for the first"
+        );
+        assert_eq!(
+            state.library.ingest.progress_label().as_deref(),
+            Some("Adding one.md (1 of 2)…")
+        );
+        state.apply_transport_event(TransportEvent::SourceIngested(ingested(
+            &recorder,
+            "one",
+            intersect_domain::SourceKind::Markdown,
+        )));
+        assert_eq!(
+            ingest_requests(&recorder.take_requests()),
+            vec!["/a/two.pdf".to_owned()]
+        );
+        assert!(state.library.plan.is_none(), "not until the batch is done");
+        state.apply_transport_event(TransportEvent::SourceIngested(ingested(
+            &recorder,
+            "two",
+            intersect_domain::SourceKind::Pdf,
+        )));
+        assert_eq!(state.library.ingest.outcomes.len(), 2);
+        assert_eq!(state.library.plan_title.text, "two");
+    }
+
+    #[test]
+    fn a_failure_in_the_middle_of_a_batch_does_not_stop_the_rest() {
+        let (mut state, recorder) = launcher_state();
+        state.add_sources(vec!["/a/bad.pdf".into(), "/a/good.md".into()]);
+        let _ = recorder.take_requests();
+        state.apply_transport_event(TransportEvent::SourceIngestFailed(ResponseError::Message(
+            "unreadable".to_owned(),
+        )));
+        assert_eq!(
+            ingest_requests(&recorder.take_requests()),
+            vec!["/a/good.md".to_owned()]
+        );
+        state.apply_transport_event(TransportEvent::SourceIngested(ingested(
+            &recorder,
+            "good",
+            intersect_domain::SourceKind::Markdown,
+        )));
+        assert!(matches!(
+            state.library.ingest.outcomes.as_slice(),
+            [IngestOutcome::Failed { .. }, IngestOutcome::Added(_)]
+        ));
+    }
+
+    #[test]
+    fn dropping_files_while_a_session_is_open_does_nothing() {
+        let (mut state, recorder) = state_with_view("prompt_reason");
+        let _ = recorder.take_requests();
+        state.files_dropped(&["/a/one.md".into()]);
+        state.set_drop_hover(true);
+        assert!(recorder.take_requests().is_empty());
+        assert!(!state.library.drop_hover);
+    }
+
+    fn state_planning(language: StudyLanguageChoice) -> (UiAppState, Arc<RecordingTransport>) {
+        let (mut state, recorder) = launcher_state();
+        let source = launcher_fixture("launcher").expect("fixture").sources[0].clone();
+        state.open_plan(source);
+        state.set_plan_language(language);
+        let _ = recorder.take_requests();
+        (state, recorder)
+    }
+
+    #[test]
+    fn planning_a_book_sends_the_title_and_the_chosen_study_language() {
+        for (choice, code) in [
+            (StudyLanguageChoice::Auto, None),
+            (StudyLanguageChoice::English, Some("en")),
+            (StudyLanguageChoice::Swedish, Some("sv")),
+        ] {
+            let (mut state, recorder) = state_planning(choice);
+            state.library.plan_title = TextEdit::new("  My Book  ");
+            state.submit_plan();
+            let requests = recorder.take_requests();
+            let [RecordedRequest::PlanBook(params)] = requests.as_slice() else {
+                panic!("one plan_book request");
+            };
+            assert_eq!(params.title.as_deref(), Some("My Book"));
+            assert_eq!(params.study_language.as_deref(), code);
+            assert!(
+                state
+                    .library
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.planning)
+            );
+            assert!(!state.can_submit_plan(), "no double submit");
+        }
+    }
+
+    #[test]
+    fn a_planned_book_shows_its_chapters_and_refreshes_the_topic_list() {
+        let (mut state, recorder) = state_planning(StudyLanguageChoice::Swedish);
+        state.submit_plan();
+        let _ = recorder.take_requests();
+        let topics = launcher_fixture("launcher").expect("fixture").topics;
+        state.apply_transport_event(TransportEvent::BookPlanned(PlanBookResult {
+            parent_topic: topics[0].clone(),
+            chapter_topics: vec![topics[1].clone()],
+        }));
+        let plan = state.library.plan.as_ref().expect("plan step stays open");
+        assert!(!plan.planning);
+        assert_eq!(
+            plan.result.as_ref().map(|r| r.chapter_topics.len()),
+            Some(1)
+        );
+        assert!(
+            recorder
+                .take_requests()
+                .contains(&RecordedRequest::ListTopics)
+        );
+        state.set_plan_language(StudyLanguageChoice::English);
+        assert_eq!(
+            state.library.plan.as_ref().map(|plan| plan.language),
+            Some(StudyLanguageChoice::Swedish),
+            "the language is locked once the book is planned"
+        );
+        state.close_plan();
+        assert!(state.library.plan.is_none());
+    }
+
+    #[test]
+    fn a_plan_failure_stays_inline_and_can_be_retried() {
+        let (mut state, recorder) = state_planning(StudyLanguageChoice::Auto);
+        state.submit_plan();
+        state.apply_transport_event(TransportEvent::BookPlanFailed(ResponseError::Typed(
+            RpcError::InvalidParams {
+                message: "unknown study language `de`".to_owned(),
+            },
+        )));
+        let plan = state.library.plan.as_ref().expect("plan step stays open");
+        assert!(!plan.planning);
+        assert!(
+            plan.error.as_deref().unwrap_or_default().contains("de"),
+            "{:?}",
+            plan.error
+        );
+        assert!(state.can_submit_plan());
+        let _ = recorder.take_requests();
+        state.submit_plan();
+        assert_eq!(recorder.take_requests().len(), 1);
+    }
+
+    #[test]
+    fn plan_book_from_a_source_row_prefills_the_title_from_the_source() {
+        let (mut state, _) = launcher_state();
+        let source = state.launcher.sources[0].clone();
+        state.plan_book_for_source(&source.source_id);
+        assert_eq!(state.library.plan_title.text, source.title);
+        assert_eq!(
+            state
+                .library
+                .plan
+                .as_ref()
+                .map(|plan| plan.source.source_id.clone()),
+            Some(source.source_id)
+        );
+    }
+
+    #[test]
+    fn capturing_sends_the_trimmed_concept_then_clears_the_field_and_refreshes() {
+        let (mut state, recorder) = launcher_state();
+        assert!(!state.can_capture(), "an empty field cannot be captured");
+        state.library.capture = TextEdit::new("  idempotency keys  ");
+        assert!(state.can_capture());
+        state.submit_capture();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::CreateCapture(CreateCaptureParams {
+                concept: "idempotency keys".to_owned(),
+                source: None,
+            })]
+        );
+        assert!(!state.can_capture(), "one capture at a time");
+        let capture = launcher_fixture("launcher").expect("fixture").captures[0].clone();
+        let mut capture = capture;
+        capture.concept = "idempotency keys".to_owned();
+        state.apply_transport_event(TransportEvent::CaptureCreated(CreateCaptureResult {
+            capture,
+        }));
+        assert!(state.library.capture.text.is_empty());
+        assert_eq!(state.library.captured.as_deref(), Some("idempotency keys"));
+        assert!(
+            recorder
+                .take_requests()
+                .contains(&RecordedRequest::ListCaptures)
+        );
+    }
+
+    #[test]
+    fn a_capture_failure_keeps_the_text_and_shows_the_error() {
+        let (mut state, recorder) = launcher_state();
+        state.library.capture = TextEdit::new("raft");
+        state.submit_capture();
+        let _ = recorder.take_requests();
+        state.apply_transport_event(TransportEvent::CaptureFailed(ResponseError::Message(
+            "vault is read-only".to_owned(),
+        )));
+        assert_eq!(state.library.capture.text, "raft");
+        assert_eq!(
+            state.library.capture_error.as_deref(),
+            Some("vault is read-only")
+        );
+        assert!(state.can_capture(), "the learner can try again");
+    }
+
+    #[test]
+    fn rebuild_index_asks_the_daemon_and_reports_the_counts() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        state.rebuild_index();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::RebuildVault]
+        );
+        assert_eq!(
+            state.settings.maintenance.running,
+            Some(MaintenanceAction::RebuildIndex)
+        );
+        state.rebuild_index();
+        state.backfill_embeddings();
+        assert!(
+            recorder.take_requests().is_empty(),
+            "one maintenance action at a time"
+        );
+        state.apply_transport_event(TransportEvent::VaultRebuilt(RebuildVaultResult {
+            topics: 2,
+            subskills: 10,
+            dag_edges: 9,
+            sources: 2,
+            vectors: 0,
+        }));
+        let message = state.settings.maintenance.message.clone().expect("message");
+        assert!(message.contains("2 topics"), "{message}");
+        assert!(message.contains("Backfill embeddings"), "{message}");
+        assert!(state.settings.maintenance.running.is_none());
+    }
+
+    #[test]
+    fn backfill_embeddings_reports_what_it_added() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        state.backfill_embeddings();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::BackfillEmbeddings]
+        );
+        state.apply_transport_event(TransportEvent::EmbeddingsBackfilled(
+            BackfillEmbeddingsResult {
+                backfilled: 96,
+                vectors: 96,
+            },
+        ));
+        assert_eq!(
+            state.settings.maintenance.message.as_deref(),
+            Some("Backfilled 96 chunks (96 in total).")
+        );
+        state.backfill_embeddings();
+        state.apply_transport_event(TransportEvent::EmbeddingsBackfilled(
+            BackfillEmbeddingsResult {
+                backfilled: 0,
+                vectors: 96,
+            },
+        ));
+        assert_eq!(
+            state.settings.maintenance.message.as_deref(),
+            Some("Embeddings are up to date (96 chunks).")
+        );
+    }
+
+    #[test]
+    fn a_refused_rebuild_shows_the_daemons_reason_and_closing_clears_it() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.rebuild_index();
+        state.apply_transport_event(TransportEvent::MaintenanceFailed {
+            action: MaintenanceAction::RebuildIndex,
+            error: ResponseError::Typed(RpcError::Engine {
+                message: "a study session is open; close it before rebuilding the index".to_owned(),
+            }),
+        });
+        assert!(state.settings.maintenance.running.is_none());
+        assert!(
+            state
+                .settings
+                .maintenance
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("a study session is open")
+        );
+        state.close_settings();
+        assert!(state.settings.maintenance.error.is_none());
+    }
+
+    fn drain(transport: &FixtureTransport) -> Vec<TransportEvent> {
+        std::iter::from_fn(|| transport.try_recv()).collect()
+    }
+
+    #[test]
+    fn the_fixture_ingests_lists_and_plans_a_book_offline() {
+        let transport = FixtureTransport::new("launcher");
+        let params = |path: &str| IngestSourceParams {
+            path: path.to_owned(),
+            source_id: None,
+            title: None,
+            embedder: Some(AUTO_EMBEDDER.to_owned()),
+        };
+        transport
+            .ingest_source(params("/b/ddia.pdf"))
+            .expect("ingest");
+        let events = drain(&transport);
+        let Some(TransportEvent::SourceIngested(result)) = events
+            .iter()
+            .find(|event| matches!(event, TransportEvent::SourceIngested(_)))
+        else {
+            panic!("ingested: {events:?}");
+        };
+        assert_eq!(result.chunk_count, 120);
+        transport.list_sources().expect("list");
+        let listed = drain(&transport);
+        assert!(listed.iter().any(|event| matches!(
+            event,
+            TransportEvent::SourcesListed(sources)
+                if sources.sources.iter().any(|s| s.source_id == result.source.source_id)
+        )));
+
+        transport
+            .ingest_source(params("/b/photo.png"))
+            .expect("ingest");
+        assert!(
+            drain(&transport)
+                .iter()
+                .any(|event| matches!(event, TransportEvent::SourceIngestFailed(_)))
+        );
+
+        transport
+            .plan_book(PlanBookParams {
+                source_id: result.source.source_id.clone(),
+                title: Some("DDIA".to_owned()),
+                target_level: None,
+                section_indices: Vec::new(),
+                study_language: Some("sv".to_owned()),
+            })
+            .expect("plan");
+        let planned = drain(&transport);
+        let Some(TransportEvent::BookPlanned(book)) = planned
+            .iter()
+            .find(|event| matches!(event, TransportEvent::BookPlanned(_)))
+        else {
+            panic!("planned: {planned:?}");
+        };
+        assert_eq!(book.parent_topic.title, "DDIA");
+        assert!(!book.chapter_topics.is_empty());
+        transport.list_topics().expect("topics");
+        assert!(drain(&transport).iter().any(|event| matches!(
+            event,
+            TransportEvent::TopicsListed(topics)
+                if topics.topics.iter().any(|t| t.topic_id == book.parent_topic.topic_id)
+        )));
+
+        transport
+            .plan_book(PlanBookParams {
+                source_id: result.source.source_id.clone(),
+                title: None,
+                target_level: None,
+                section_indices: Vec::new(),
+                study_language: Some("de".to_owned()),
+            })
+            .expect("plan");
+        assert!(
+            drain(&transport)
+                .iter()
+                .any(|event| matches!(event, TransportEvent::BookPlanFailed(_)))
+        );
+    }
+
+    #[test]
+    fn the_fixture_captures_and_keeps_the_vault_upkeep_counts_consistent() {
+        let transport = FixtureTransport::new("launcher");
+        transport
+            .create_capture(CreateCaptureParams {
+                concept: "gossip".to_owned(),
+                source: None,
+            })
+            .expect("capture");
+        assert!(drain(&transport).iter().any(|event| matches!(
+            event,
+            TransportEvent::CaptureCreated(result) if result.capture.concept == "gossip"
+        )));
+        transport.list_captures().expect("captures");
+        assert!(drain(&transport).iter().any(|event| matches!(
+            event,
+            TransportEvent::CapturesListed(list)
+                if list.captures.iter().any(|c| c.concept == "gossip")
+        )));
+
+        transport.rebuild_vault().expect("rebuild");
+        assert!(drain(&transport).iter().any(|event| matches!(
+            event,
+            TransportEvent::VaultRebuilt(result) if result.vectors == 0
+        )));
+        transport.backfill_embeddings().expect("backfill");
+        let backfilled = drain(&transport);
+        let Some(TransportEvent::EmbeddingsBackfilled(result)) = backfilled.first() else {
+            panic!("backfilled: {backfilled:?}");
+        };
+        assert!(result.backfilled > 0);
+        assert_eq!(result.backfilled, result.vectors);
+        transport.backfill_embeddings().expect("backfill");
+        assert!(drain(&transport).iter().any(|event| matches!(
+            event,
+            TransportEvent::EmbeddingsBackfilled(result) if result.backfilled == 0
+        )));
+    }
+
+    #[test]
+    fn the_long_list_scene_has_more_topics_than_fit_and_resets_the_library() {
+        let mut state = UiAppState::new(Arc::new(FixtureTransport::new("launcher")));
+        state.library.capture = TextEdit::new("left over");
+        state.set_scene("launcher_long_list");
+        assert!(state.launcher.topics.len() > 8);
+        assert!(state.library.capture.text.is_empty());
+        assert!(state.library.plan.is_none());
     }
 }

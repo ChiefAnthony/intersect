@@ -343,6 +343,9 @@ pub struct SourceSummary {
     pub topics: Vec<TopicId>,
 }
 
+/// The `embedder` value that means "the vault's configured embedder, else offline hashing".
+pub const AUTO_EMBEDDER: &str = "auto";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestSourceParams {
     pub path: String,
