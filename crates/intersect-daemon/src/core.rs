@@ -531,6 +531,35 @@ impl Core {
         Ok(chunks)
     }
 
+    /// Retrieves curriculum excerpts for a topic. When every scope is a whole source, rank
+    /// chunks by relevance to the topic so a notes folder yields the notes that match. Section-
+    /// and page-scoped sessions keep even sampling, where the scope itself is the topic.
+    pub(crate) fn retrieve_topic_curriculum_chunks(
+        &self,
+        scopes: &[SourceScope],
+        query: &str,
+        query_vector: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, RuntimeError> {
+        let whole_source = !scopes.is_empty()
+            && scopes.iter().all(|scope| {
+                scope.section_indices.is_empty()
+                    && scope.page_start.is_none()
+                    && scope.page_end.is_none()
+            });
+        let chunks = if whole_source {
+            self.scoped_retrieval(scopes, query, query_vector, limit)?
+        } else {
+            self.retrieve_scoped_curriculum_chunks(scopes, limit)?
+        };
+        if chunks.is_empty() {
+            return Err(RuntimeError::GroundingUnavailable(
+                "the active source scopes contain no indexed chunks; re-ingest the source".into(),
+            ));
+        }
+        Ok(chunks)
+    }
+
     /// Scoped vector -> FTS -> deterministic list fallback. Never escapes the scopes.
     fn scoped_retrieval(
         &self,

@@ -575,7 +575,14 @@ impl SessionRuntime {
                         })
                         .await?
                     } else {
-                        let chunks = self.core.retrieve_scoped_curriculum_chunks(&scopes, 16)?;
+                        let query_vector =
+                            self.core.retrieval_plan().query_vector(&topic_prompt).await;
+                        let chunks = self.core.retrieve_topic_curriculum_chunks(
+                            &scopes,
+                            &topic_prompt,
+                            query_vector.as_deref(),
+                            16,
+                        )?;
                         let scopes = &scopes;
                         let chunks = &chunks;
                         let linked_sources = &linked_sources;
