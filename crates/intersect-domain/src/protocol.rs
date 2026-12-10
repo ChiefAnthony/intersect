@@ -80,6 +80,10 @@ pub enum DomainEvent {
         scheduler: SchedulerConfig,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         source_ids: Vec<SourceId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_scopes: Vec<SourceScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_topic: Option<TopicId>,
         view: ActiveWorkspaceView,
     },
     IntentResolved {
@@ -284,6 +288,12 @@ pub enum Command {
         scheduler: SchedulerConfig,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         source_ids: Vec<SourceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic_id: Option<TopicId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_scopes: Vec<SourceScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_topic: Option<TopicId>,
     },
     ConfirmIntent {
         mastery_track: bool,
@@ -393,6 +403,10 @@ pub enum Effect {
         target_level: MasteryLevel,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         source_ids: Vec<SourceId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_scopes: Vec<SourceScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_topic: Option<TopicId>,
     },
     InvokeTutorAgent {
         topic_id: TopicId,
@@ -440,6 +454,8 @@ pub enum Effect {
     AuthorExcerptInterrogation {
         subskill_id: SubskillId,
         source_ids: Vec<SourceId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_scopes: Vec<SourceScope>,
         difficulty: DifficultyBias,
     },
     RunSandboxCheck {

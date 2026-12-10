@@ -169,6 +169,9 @@ fn bootstrap_placement_confirmed() -> (SessionState, SkillDag) {
             ambiguous_intent: false,
             scheduler: Default::default(),
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )

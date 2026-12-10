@@ -4,8 +4,8 @@ use intersect_domain::{
     ActiveWorkspaceView, DifficultyBias, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope,
     EventSeq, EvidenceRecord, ExcerptInterrogationArtifact, FinalExamItem, FlawSpotterArtifact,
     MasteryLevel, ReviewCredit, SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig,
-    SessionId, SessionStage, SourceId, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode,
-    TurnNumber, UserSubmission, VerdictKind,
+    SessionId, SessionStage, SourceId, SourceScope, SubskillId, TopicId, TrackPhase, TurnExchange,
+    TurnMode, TurnNumber, UserSubmission, VerdictKind,
 };
 
 use crate::reducer::EngineError;
@@ -100,6 +100,10 @@ pub struct SessionState {
     pub awaiting_sandbox_check: bool,
     /// Attached sources that ground curriculum mapping and excerpt interrogation.
     pub source_ids: Vec<SourceId>,
+    /// Revision-pinned scopes the session learns inside. Empty for unsourced sessions.
+    pub source_scopes: Vec<SourceScope>,
+    /// The parent book container when this session targets a planned chapter topic.
+    pub parent_topic: Option<TopicId>,
     /// The excerpt awaiting the learner's answer, including the hidden grading rubric.
     pub pending_excerpt: Option<ExcerptInterrogationArtifact>,
     /// Where a PrereqCheck turn returns to. Set while the mode is `PrereqCheck`.
@@ -137,6 +141,8 @@ impl SessionState {
             ambiguous_intent,
             scheduler,
             source_ids,
+            source_scopes,
+            parent_topic,
             view,
             ..
         } = &first.event
@@ -189,6 +195,8 @@ impl SessionState {
             pending_sandbox_result: None,
             awaiting_sandbox_check: false,
             source_ids: source_ids.clone(),
+            source_scopes: source_scopes.clone(),
+            parent_topic: parent_topic.clone(),
             pending_excerpt: None,
             prereq_origin: None,
         };
