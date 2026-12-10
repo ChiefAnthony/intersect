@@ -192,6 +192,8 @@ fn session_started_without_scheduler_deserializes_to_default() {
             ..SchedulerConfig::default()
         },
         source_ids: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
         view: view(),
     })
     .unwrap();
