@@ -136,6 +136,16 @@ pub fn render_surface(view: &ActiveWorkspaceView, pending_captures: &[CaptureIte
             }
             out
         }
+        SemanticSurface::ExcerptInterrogationSurface {
+            source_id,
+            citation,
+            excerpt_markdown,
+            highlighted_anchor,
+            question,
+        } => format!(
+            "\n[Excerpt Interrogation]\nSource: {source_id} — {citation}\n\n{}\n\nAnchor: {highlighted_anchor}\n\n[Prompt]\n{question}\n",
+            highlight_anchor(excerpt_markdown, highlighted_anchor)
+        ),
         SemanticSurface::SessionDebriefSurface {
             debrief,
             track_completed,
@@ -153,4 +163,38 @@ pub fn render_view(view: &ActiveWorkspaceView, pending_captures: &[CaptureItem])
         render_header(view),
         render_surface(view, pending_captures)
     )
+}
+
+/// Where `anchor` sits in `source`, treating any run of whitespace in the source as a match for
+/// one space in the anchor. Mirrors the Rust-side validation used when authoring the artifact.
+fn anchor_range(source: &str, anchor: &str) -> Option<std::ops::Range<usize>> {
+    let mut words = anchor.split_whitespace();
+    let first = words.next()?;
+    let rest: Vec<&str> = words.collect();
+    source.match_indices(first).find_map(|(start, _)| {
+        let mut end = start + first.len();
+        for word in &rest {
+            let tail = &source[end..];
+            let gap = tail.len() - tail.trim_start().len();
+            if gap == 0 || !tail[gap..].starts_with(word) {
+                return None;
+            }
+            end += gap + word.len();
+        }
+        Some(start..end)
+    })
+}
+
+/// Emphasizes the anchor inside the excerpt when it can be located; the caller always prints the
+/// plain `Anchor:` line too, so terminals that strip Markdown still show it.
+fn highlight_anchor(excerpt: &str, anchor: &str) -> String {
+    match anchor_range(excerpt, anchor) {
+        Some(range) => format!(
+            "{}**{}**{}",
+            &excerpt[..range.start],
+            &excerpt[range.clone()],
+            &excerpt[range.end..]
+        ),
+        None => excerpt.to_owned(),
+    }
 }

@@ -14,11 +14,12 @@ use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionParams,
     DetachSessionResult, DispatchCommandEnvelope, DispatchCommandParams, DispatchCommandResult,
     GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams, HelloResult,
-    InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcRequest, ListCapturesResult, ListParams,
-    ListSessionsResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
-    OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError,
-    SessionAccepted, SessionStatusParams, StartReviewParams, StartTrackParams, ViewUpdatedParams,
-    methods,
+    IngestSourceParams, IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult,
+    JsonRpcRequest, ListCapturesResult, ListParams, ListSessionsResult, ListSourcesResult,
+    ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams,
+    OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted,
+    SessionStatusParams, StartReviewParams, StartTrackParams, StartTrackWithSourcesParams,
+    ViewUpdatedParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -207,6 +208,19 @@ impl DaemonClient {
         &mut self,
         params: StartTrackParams,
     ) -> Result<SessionAccepted, ClientError> {
+        self.start_track_with_sources(StartTrackWithSourcesParams {
+            base: params,
+            source_ids: Vec::new(),
+        })
+        .await
+    }
+
+    /// Starts a track with attached source ids. The wire JSON is identical to [`Self::start_track`]
+    /// when `source_ids` is empty, so older daemons keep working.
+    pub async fn start_track_with_sources(
+        &mut self,
+        params: StartTrackWithSourcesParams,
+    ) -> Result<SessionAccepted, ClientError> {
         self.busy = true;
         let accepted: SessionAccepted = match self.request(methods::START_TRACK, params).await {
             Ok(accepted) => accepted,
@@ -218,6 +232,17 @@ impl DaemonClient {
         self.bind(accepted.session_id.clone(), accepted.view_seq);
         self.hydrate(&accepted.session_id).await?;
         Ok(accepted)
+    }
+
+    pub async fn ingest_source(
+        &mut self,
+        params: IngestSourceParams,
+    ) -> Result<IngestSourceResult, ClientError> {
+        self.request(methods::INGEST_SOURCE, params).await
+    }
+
+    pub async fn list_sources(&mut self) -> Result<ListSourcesResult, ClientError> {
+        self.request(methods::LIST_SOURCES, ListParams {}).await
     }
 
     pub async fn resume_session(

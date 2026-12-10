@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use clap::{Parser, Subcommand};
-use intersect_agents::{LlmProvider, MockLlmProvider, ProviderRegistry};
+use clap::Parser;
+use intersect_agents::{EmbedderRegistry, LlmProvider, MockLlmProvider, ProviderRegistry};
 use intersect_cli::capture::{create_capture, parse_source};
 use intersect_cli::client::{DaemonClient, SpawnOptions};
 use intersect_cli::input::{
-    DebriefChoice, SandboxAction, parse_debrief_choice, parse_sandbox_action, parse_spans,
+    Cli, Commands, DebriefChoice, SandboxAction, UiAction, VaultAction, parse_debrief_choice,
+    parse_sandbox_action, parse_spans,
 };
 use intersect_cli::render::render_view;
 #[cfg(unix)]
@@ -17,138 +18,17 @@ use intersect_daemon::serve_unix;
 use intersect_daemon::{Daemon, DaemonOptions, serve_mcp_stdio, serve_stdio};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, Command, ConfidencePct, DebriefSummary, DifficultyBias,
-    DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage, SubskillId,
-    TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
+    DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage, SourceId,
+    SubskillId, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
 use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher};
 use intersect_protocol::{
-    InspectWorkspaceParams, ResumeSessionParams, SessionKind, StartReviewParams, StartTrackParams,
-    default_socket_path,
+    IngestSourceParams, InspectWorkspaceParams, ResumeSessionParams, SessionKind,
+    StartReviewParams, StartTrackParams, StartTrackWithSourcesParams, default_socket_path,
 };
 use serde_json::json;
 
 type BoxError = Box<dyn std::error::Error>;
-
-#[derive(Debug, Parser)]
-#[command(name = "intersect", about = "Local-first Socratic deep-study engine")]
-struct Cli {
-    /// Vault directory path (default: ~/.intersect/vault)
-    #[arg(long, env = "INTERSECT_VAULT", global = true)]
-    vault: Option<PathBuf>,
-
-    /// Provider preset from config.toml
-    #[arg(long, global = true)]
-    provider: Option<String>,
-
-    /// Override the model passed to the provider or CLI harness
-    #[arg(long, global = true)]
-    model: Option<String>,
-
-    /// Run with the deterministic MockLlmProvider (no API keys required)
-    #[arg(long, global = true)]
-    mock: bool,
-
-    /// Machine-readable newline-delimited JSON mode
-    #[arg(long, global = true)]
-    json: bool,
-
-    /// Run the daemon core in-process over the in-memory transport
-    #[arg(long, global = true)]
-    embedded: bool,
-
-    /// Daemon socket for client commands (default: the protocol socket for the vault)
-    #[arg(long, env = "INTERSECT_SOCKET", global = true)]
-    daemon_socket: Option<PathBuf>,
-
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Debug, Subcommand)]
-enum Commands {
-    /// Start a new mastery track on a topic
-    Start {
-        /// Topic to study. Omit it when starting from a capture.
-        #[arg(required_unless_present = "capture", conflicts_with = "capture")]
-        topic: Option<String>,
-        /// Target mastery level (4 = Independent, 5 = CanTeach)
-        #[arg(long, default_value_t = 4)]
-        target: u8,
-        /// Trigger Intent Guard disambiguation before mapping curriculum
-        #[arg(long)]
-        ambiguous: bool,
-        /// Start from a pending capture: its concept becomes the topic
-        #[arg(long)]
-        capture: Option<String>,
-    },
-    /// Start or resume a deep-study session for a topic
-    Study { topic: Option<String> },
-    /// Resume a paused or prior session by ID (defaults to latest)
-    Resume { session_id: Option<String> },
-    /// Review everything due across the vault (up to 20 skills, 5 with --quick)
-    Review {
-        /// Cap the review at 5 skills
-        #[arg(long)]
-        quick: bool,
-    },
-    /// Capture a concept to study later
-    Capture {
-        concept: String,
-        /// Where the concept came from, as `path` or `path:line`
-        #[arg(long)]
-        source: Option<String>,
-    },
-    /// Vault maintenance commands
-    Vault {
-        #[command(subcommand)]
-        action: VaultAction,
-    },
-    /// Run the local daemon (Unix socket by default, --stdio, or --mcp)
-    Daemon {
-        /// Socket path (default: the protocol socket for the vault)
-        #[arg(long, env = "INTERSECT_SOCKET")]
-        socket: Option<PathBuf>,
-        /// Serve one NDJSON connection on stdin/stdout and exit on EOF
-        #[arg(long, conflicts_with = "mcp")]
-        stdio: bool,
-        /// Serve Model Context Protocol (MCP) JSON-RPC 2.0 tools on stdin/stdout, bridged to the vault daemon
-        #[arg(long, conflicts_with = "stdio")]
-        mcp: bool,
-        /// Idle-exit grace in seconds for the Unix socket server
-        #[arg(long)]
-        idle_timeout: Option<u64>,
-    },
-    /// Inspect or command an open daemon session
-    Ui {
-        #[command(subcommand)]
-        action: UiAction,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum UiAction {
-    /// Print the authoritative view and session metadata
-    Inspect {
-        #[arg(long)]
-        session: Option<String>,
-    },
-    /// Dispatch a typed Command JSON file to an open session
-    Dispatch {
-        payload: PathBuf,
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long)]
-        expected_seq: Option<u64>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum VaultAction {
-    /// Rebuild .intersect-index.sqlite strictly from Markdown vault and .events.jsonl
-    Rebuild,
-    /// Keep the SQLite index in sync with edits made in Obsidian, until Ctrl-C
-    Watch,
-}
 
 #[derive(Debug, Clone)]
 struct ClientConfig {
@@ -303,6 +183,36 @@ async fn dispatch_or_report(client: &mut DaemonClient, cmd: Command) -> bool {
         Err(err) => {
             eprintln!("Error: {err}");
             false
+        }
+    }
+}
+
+/// Resolves one `start --source` entry: an existing path is ingested and yields its new id, and
+/// anything else must already be a valid source slug.
+async fn ingest_source_entry(
+    client: &mut DaemonClient,
+    entry: &str,
+    embedder: Option<String>,
+) -> Result<SourceId, BoxError> {
+    if Path::new(entry).exists() {
+        let canonical = std::fs::canonicalize(entry)
+            .map_err(|err| format!("--source `{entry}` could not be resolved: {err}"))?;
+        let result = client
+            .ingest_source(IngestSourceParams {
+                path: canonical.to_string_lossy().into_owned(),
+                source_id: None,
+                title: None,
+                embedder,
+            })
+            .await?;
+        Ok(result.source.source_id)
+    } else {
+        match SourceId::new(entry) {
+            Ok(id) => Ok(id),
+            Err(err) => Err(format!(
+                "--source `{entry}` is neither an existing path nor a valid source id: {err}"
+            )
+            .into()),
         }
     }
 }
@@ -483,6 +393,11 @@ async fn run_interactive_loop(client: &mut DaemonClient) -> Result<(), BoxError>
                         break;
                     }
                 }
+                SemanticSurface::ExcerptInterrogationSurface { .. } => {
+                    if !excerpt_interrogation_step(client).await? {
+                        break;
+                    }
+                }
                 _ => {
                     if !prompt_step(client).await? {
                         break;
@@ -617,6 +532,37 @@ async fn prompt_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
         client,
         Command::SubmitAnswer {
             submission: UserSubmission::PromptAndReason {
+                reasoning_scratchpad: reasoning,
+                final_answer,
+                confidence_pct,
+            },
+        },
+    )
+    .await;
+    Ok(true)
+}
+
+async fn excerpt_interrogation_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
+    let Some(reasoning) = read_line("Reasoning scratchpad (optional, or command): ")? else {
+        return Ok(false);
+    };
+    if let Some(keep_going) = handle_command_word(client, &reasoning).await {
+        return Ok(keep_going);
+    }
+    let Some(final_answer) = read_line("Final answer: ")? else {
+        return Ok(false);
+    };
+    if final_answer.trim().is_empty() {
+        eprintln!("Final answer cannot be empty.");
+        return Ok(true);
+    }
+    let Some(confidence_pct) = read_confidence()? else {
+        return Ok(false);
+    };
+    dispatch_or_report(
+        client,
+        Command::SubmitAnswer {
+            submission: UserSubmission::ExcerptInterrogation {
                 reasoning_scratchpad: reasoning,
                 final_answer,
                 confidence_pct,
@@ -999,12 +945,47 @@ async fn run() -> Result<(), BoxError> {
 
     match cli.command {
         Commands::Vault {
-            action: VaultAction::Rebuild,
+            action: VaultAction::Rebuild { embedder },
         } => {
             let vault = VaultStore::open(&vault_path)?;
             let mut idx = SqliteIndex::open_or_rebuild(&vault)?;
             idx.rebuild_from_vault(&vault)?;
+
+            let missing = idx.chunks_missing_embeddings()?;
+            let mut backfilled = 0usize;
+            if !missing.is_empty() {
+                let embedding_config = vault.load_config()?;
+                let embedder =
+                    EmbedderRegistry::resolve(&embedding_config, config.mock, embedder.as_deref())?;
+                let texts: Vec<&str> = missing
+                    .iter()
+                    .map(|(_, chunk)| chunk.content.as_str())
+                    .collect();
+                let vectors = embedder.embed_batch(&texts).await?;
+                if vectors.len() != missing.len() {
+                    return Err(format!(
+                        "embedder returned {} vectors for {} missing chunks",
+                        vectors.len(),
+                        missing.len()
+                    )
+                    .into());
+                }
+                let dims = vectors.first().map(Vec::len).unwrap_or(0);
+                if dims == 0 {
+                    return Err("embedder returned empty vectors".into());
+                }
+                let pairs: Vec<(i64, Vec<f32>)> = missing
+                    .iter()
+                    .zip(vectors)
+                    .map(|((chunk_id, _), vector)| (*chunk_id, vector))
+                    .collect();
+                idx.upsert_chunk_embeddings(embedder.model_id(), dims, &pairs)?;
+                backfilled = pairs.len();
+            }
+
             let dag = vault.load_dag()?;
+            let sources = idx.source_count()?;
+            let vectors = idx.source_vector_count()?;
             if config.json {
                 println!(
                     "{}",
@@ -1013,6 +994,9 @@ async fn run() -> Result<(), BoxError> {
                         "topics": dag.topics.len(),
                         "subskills": dag.subskills.len(),
                         "dag_edges": idx.dag_edge_count()?,
+                        "sources": sources,
+                        "vectors": vectors,
+                        "backfilled": backfilled,
                     }))?
                 );
             } else {
@@ -1023,6 +1007,7 @@ async fn run() -> Result<(), BoxError> {
                     dag.subskills.len(),
                     idx.dag_edge_count()?
                 );
+                println!("Sources: {sources} | Vectors: {vectors} (backfilled {backfilled}).");
             }
         }
         Commands::Vault {
@@ -1067,11 +1052,59 @@ async fn run() -> Result<(), BoxError> {
                 println!("Captured {}", item.id);
             }
         }
+        Commands::Ingest {
+            path,
+            id,
+            title,
+            embedder,
+        } => {
+            let source_id = id
+                .map(SourceId::new)
+                .transpose()
+                .map_err(|err| format!("invalid --id: {err}"))?;
+            let canonical = std::fs::canonicalize(&path).map_err(|err| {
+                format!(
+                    "path `{}` does not exist or is unreadable: {err}",
+                    path.display()
+                )
+            })?;
+            let mut client = client_for(&config, &vault_path).await?;
+            let result = client
+                .ingest_source(IngestSourceParams {
+                    path: canonical.to_string_lossy().into_owned(),
+                    source_id,
+                    title,
+                    embedder,
+                })
+                .await?;
+            if config.json {
+                println!("{}", serde_json::to_string(&result)?);
+            } else {
+                let note = vault_path
+                    .join("sources")
+                    .join(format!("{}.md", result.source.source_id));
+                println!(
+                    "{} source {} ({:?}, {} chunks) -> {}",
+                    if result.reused_existing {
+                        "Reused"
+                    } else {
+                        "Ingested"
+                    },
+                    result.source.source_id,
+                    result.source.kind,
+                    result.chunk_count,
+                    note.display()
+                );
+            }
+            client.shutdown().await?;
+        }
         Commands::Start {
             topic,
             target,
             ambiguous,
             capture,
+            sources,
+            embedder,
         } => {
             if topic.is_none() && capture.is_none() {
                 return Err("give a topic or --capture <id>".into());
@@ -1079,14 +1112,24 @@ async fn run() -> Result<(), BoxError> {
             let capture_id = capture.map(CaptureId::new).transpose()?;
             let target_level = MasteryLevel::new(target)?;
             let mut client = client_for(&config, &vault_path).await?;
-            client
-                .start_track(StartTrackParams {
-                    topic,
-                    capture_id,
-                    target_level: Some(target_level),
-                    ambiguous,
-                })
-                .await?;
+            let mut source_ids = Vec::new();
+            for entry in &sources {
+                source_ids.push(ingest_source_entry(&mut client, entry, embedder.clone()).await?);
+            }
+            source_ids.dedup();
+            let base = StartTrackParams {
+                topic,
+                capture_id,
+                target_level: Some(target_level),
+                ambiguous,
+            };
+            if source_ids.is_empty() {
+                client.start_track(base).await?;
+            } else {
+                client
+                    .start_track_with_sources(StartTrackWithSourcesParams { base, source_ids })
+                    .await?;
+            }
             drive_session(client, config.json).await?;
         }
         Commands::Study { topic } => {
