@@ -25,8 +25,7 @@ use intersect_protocol::{
     LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult,
     PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted, SessionKind,
     SessionStatusParams, SessionSummary, SourceSummary, StartReviewParams, StartTrackParams,
-    StartTrackWithSourcesParams, TopicFrontierSummary, TopicSummary, ViewUpdatedNotification,
-    ViewUpdatedParams, methods as m,
+    TopicFrontierSummary, TopicSummary, ViewUpdatedNotification, ViewUpdatedParams, methods as m,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -282,6 +281,7 @@ fn golden_fixtures_round_trip() {
                 capture_id: Some(capture()),
                 target_level: Some(MasteryLevel::INDEPENDENT),
                 ambiguous: false,
+                source_ids: Vec::new(),
             },
         ),
     );
@@ -815,13 +815,11 @@ fn m6_source_ingestion_fixtures_round_trip() {
         &JsonRpcRequest::new(
             22,
             m::START_TRACK,
-            StartTrackWithSourcesParams {
-                base: StartTrackParams {
-                    topic: Some("Raft Consensus".into()),
-                    capture_id: Some(capture()),
-                    target_level: Some(MasteryLevel::INDEPENDENT),
-                    ambiguous: false,
-                },
+            StartTrackParams {
+                topic: Some("Raft Consensus".into()),
+                capture_id: Some(capture()),
+                target_level: Some(MasteryLevel::INDEPENDENT),
+                ambiguous: false,
                 source_ids: vec![source_id()],
             },
         ),
@@ -829,27 +827,25 @@ fn m6_source_ingestion_fixtures_round_trip() {
 }
 
 #[test]
-fn start_track_with_sources_accepts_bare_and_extended_params() {
+fn start_track_accepts_bare_and_extended_params() {
     let bare_fixture =
         fs::read_to_string(fixture_dir().join("start_track.request.ndjson")).unwrap();
-    let bare: JsonRpcRequest<StartTrackWithSourcesParams> =
+    let bare: JsonRpcRequest<StartTrackParams> =
         serde_json::from_str(bare_fixture.trim_end()).unwrap();
     let bare = bare.params.unwrap();
     assert!(bare.source_ids.is_empty());
-    assert_eq!(bare.base.topic.as_deref(), Some("Raft Consensus"));
-    assert_eq!(bare.base.capture_id, Some(capture()));
-    assert_eq!(bare.base.target_level, Some(MasteryLevel::INDEPENDENT));
-    assert!(!bare.base.ambiguous);
+    assert_eq!(bare.topic.as_deref(), Some("Raft Consensus"));
+    assert_eq!(bare.capture_id, Some(capture()));
+    assert_eq!(bare.target_level, Some(MasteryLevel::INDEPENDENT));
+    assert!(!bare.ambiguous);
 
     let extended = r#"{"jsonrpc":"2.0","id":23,"method":"start_track","params":{"topic":"Raft Consensus","capture_id":"cap-00000001","target_level":4,"ambiguous":false,"source_ids":["src-raft"]}}"#;
-    let extended: JsonRpcRequest<StartTrackWithSourcesParams> =
-        serde_json::from_str(extended).unwrap();
+    let extended: JsonRpcRequest<StartTrackParams> = serde_json::from_str(extended).unwrap();
     let extended = extended.params.unwrap();
     assert_eq!(extended.source_ids, vec![source_id()]);
-    assert_eq!(extended.base.target_level, Some(MasteryLevel::INDEPENDENT));
+    assert_eq!(extended.target_level, Some(MasteryLevel::INDEPENDENT));
 
     let value = serde_json::to_value(&extended).unwrap();
-    assert!(value.get("base").is_none(), "flatten must stay canonical");
     assert_eq!(value["source_ids"][0], "src-raft");
 
     let without_sources = serde_json::to_value(&bare).unwrap();

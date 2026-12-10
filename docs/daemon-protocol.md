@@ -335,12 +335,12 @@ Four additive methods support `intersect daemon --mcp` and external workflows wh
 
 ### Additive M6 source ingestion wire shapes
 
-Milestone 6 adds source ingestion and excerpt interrogation. The following shapes are additive under protocol version `1`; the RPC handlers ship with Wave 3, so a client may depend on the types before the daemon serves them.
+Milestone 6 adds source ingestion and excerpt interrogation. The following shapes are additive under protocol version `1`; the daemon serves them directly.
 
 1. **`ingest_source`** (`IngestSourceParams` -> `IngestSourceResult`). `IngestSourceParams` carries `path: String` plus optional `source_id: SourceId`, `title: String`, and `embedder: String`. `IngestSourceResult` returns a `SourceSummary`, the resulting `chunk_count`, and `reused_existing: bool` for an unchanged re-ingest.
 2. **`list_sources`** (`ListParams` -> `ListSourcesResult`). Returns every ingested `SourceSummary`.
 3. **`SourceSummary`** exposes `source_id`, `title`, `kind` (`pdf`, `markdown`, `codebase`, or `file`), `origin_path`, `chunk_count`, `ingested_at`, and linked `topics`. It never carries raw chunk text, vectors, or the excerpt grading rubric.
-4. **`start_track` with sources.** `StartTrackWithSourcesParams` adds `source_ids: Vec<SourceId>` while flattening the unchanged four-field `StartTrackParams`. The wire JSON keeps the v1 field layout: `{"topic":…,"capture_id":…,"target_level":…,"ambiguous":…}` still deserializes, and an empty `source_ids` is omitted rather than serialized as `[]`.
+4. **`start_track` with sources.** `StartTrackParams` carries `source_ids: Vec<SourceId>` directly (the intermediate `StartTrackWithSourcesParams` was removed). The v1 four-field JSON `{"topic":…,"capture_id":…,"target_level":…,"ambiguous":…}` still deserializes, and an empty `source_ids` is omitted rather than serialized as `[]`.
 
 ### `intersect daemon` CLI contract (Handoff 2)
 

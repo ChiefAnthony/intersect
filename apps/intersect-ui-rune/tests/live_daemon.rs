@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use intersect_domain::{ActiveWorkspaceView, Command, SemanticSurface, SessionId, TrackPhase};
+use intersect_domain::{
+    ActiveWorkspaceView, Command, SemanticSurface, SessionId, SourceId, TrackPhase,
+};
 use intersect_ui_rune::SurfaceDraft;
 use intersect_ui_rune::UiAppState;
 use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
@@ -589,4 +591,222 @@ fn run_external_dispatch(
         "intersect ui dispatch {command} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn ingest_fixture_repo(bin: &Path, vault: &Path, socket: &Path, repo: &Path) -> SourceId {
+    let output = ProcessCommand::new(bin)
+        .args([
+            "--daemon-socket",
+            socket.to_str().expect("utf-8 socket path"),
+            "--vault",
+            vault.to_str().expect("utf-8 vault path"),
+            "--mock",
+            "--json",
+            "ingest",
+            repo.to_str().expect("utf-8 repo path"),
+            "--embedder",
+            "hash",
+        ])
+        .output()
+        .expect("run intersect ingest");
+    assert!(
+        output.status.success(),
+        "intersect ingest failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("ingest JSON");
+    SourceId::new(
+        result["source"]["source_id"]
+            .as_str()
+            .expect("source_id in ingest result"),
+    )
+    .expect("valid source id")
+}
+
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+#[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
+fn live_daemon_ingests_sources_and_presents_a_verified_excerpt_surface() {
+    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+        panic!(
+            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
+
+    let tmp = TempDir::new().expect("temp vault");
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    let socket = tmp.path().join("daemon.sock");
+    let repo = tmp.path().join("mini-repo");
+    std::fs::create_dir_all(repo.join("src")).expect("repo dir");
+    std::fs::write(
+        repo.join("src/raft.md"),
+        "# Leader Election\n\nRaft uses randomized election timeouts to break ties.\n\n# Replication\n\nA leader replicates entries to a majority quorum.\n",
+    )
+    .expect("raft notes");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn quorum(n: usize) -> usize {\n    n / 2 + 1\n}\n",
+    )
+    .expect("rust source");
+
+    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+    let source_id = ingest_fixture_repo(&bin, &vault, &socket, &repo);
+
+    let mut ui = Harness::connect(&socket);
+    ui.wait_for("the daemon connection", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+    ui.transport.list_sources().expect("list_sources request");
+    ui.wait_for("the ingested source on the study desk", |s| {
+        s.launcher
+            .sources
+            .iter()
+            .any(|source| source.source_id == source_id)
+    });
+    let title = ui
+        .state
+        .launcher
+        .sources
+        .iter()
+        .find(|source| source.source_id == source_id)
+        .map(|source| source.title.clone())
+        .expect("ingested source summary");
+    assert!(!title.is_empty(), "source title must be human-readable");
+
+    ui.state.toggle_launcher_source(source_id.clone());
+    ui.state.launcher.topic_input = TextEdit::new("Raft Consensus");
+    ui.state.start_track_from_form();
+    ui.wait_for("the sourced session to bind", |s| s.bound_session.is_some());
+
+    let mut excerpt = None;
+    for _ in 0..200 {
+        ui.pump();
+        let Some(view) = ui.state.active_view.clone() else {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        if let SemanticSurface::ExcerptInterrogationSurface {
+            source_id,
+            citation,
+            excerpt_markdown,
+            highlighted_anchor,
+            ..
+        } = &view.surface
+        {
+            excerpt = Some((
+                source_id.clone(),
+                citation.clone(),
+                excerpt_markdown.clone(),
+                highlighted_anchor.clone(),
+            ));
+            break;
+        }
+        if ui.state.session_busy || ui.state.awaiting_response() {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        if is_block_debrief(&view) {
+            let before = ui.seq();
+            ui.state.dispatch_command(Command::StartNextBlock);
+            if !ui.settle("the next block", before) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            continue;
+        }
+        match view.header.phase {
+            TrackPhase::IntentGuard => {
+                let before = ui.seq();
+                ui.state.confirm_intent(true);
+                if !ui.settle("intent confirmation", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::CurriculumMapping => thread::sleep(Duration::from_millis(10)),
+            TrackPhase::Diagnostic => {
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, true),
+                    "diagnostic surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a diagnostic answer", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::PlacementReview => {
+                let before = ui.seq();
+                ui.state.confirm_placement();
+                if !ui.settle("placement confirmation", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::DeepStudySession => {
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, false),
+                    "study surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a study turn", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::FinalAssessment => {
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, false),
+                    "final-assessment surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a final-assessment turn", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::Completed | TrackPhase::Review => {
+                panic!("track finished without an ExcerptInterrogationSurface")
+            }
+        }
+    }
+
+    let (excerpt_source, citation, excerpt_markdown, anchor) =
+        excerpt.expect("no ExcerptInterrogationSurface within 200 steps");
+    assert_eq!(
+        excerpt_source, source_id,
+        "the excerpt must come from the attached source"
+    );
+    assert!(!citation.trim().is_empty());
+    assert!(
+        normalize_whitespace(&excerpt_markdown).contains(&normalize_whitespace(&anchor)),
+        "the highlighted anchor must occur verbatim in the excerpt"
+    );
+
+    let before = ui.seq();
+    assert!(
+        answer_active_surface(&mut ui.state, false),
+        "excerpt surface is not answerable"
+    );
+    assert!(
+        ui.settle("the graded excerpt", before),
+        "the excerpt submission did not settle"
+    );
+    assert!(
+        ui.state.last_error.is_none(),
+        "grading the excerpt left an error: {:?}",
+        ui.state.last_error
+    );
+    assert!(
+        !matches!(
+            ui.view().surface,
+            SemanticSurface::ExcerptInterrogationSurface { .. }
+        ),
+        "the graded excerpt must advance to the next surface"
+    );
+
+    daemon.stop();
 }

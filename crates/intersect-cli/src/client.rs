@@ -18,8 +18,7 @@ use intersect_protocol::{
     JsonRpcRequest, ListCapturesResult, ListParams, ListSessionsResult, ListSourcesResult,
     ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams,
     OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted,
-    SessionStatusParams, StartReviewParams, StartTrackParams, StartTrackWithSourcesParams,
-    ViewUpdatedParams, methods,
+    SessionStatusParams, StartReviewParams, StartTrackParams, ViewUpdatedParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -209,19 +208,6 @@ impl DaemonClient {
     pub async fn start_track(
         &mut self,
         params: StartTrackParams,
-    ) -> Result<SessionAccepted, ClientError> {
-        self.start_track_with_sources(StartTrackWithSourcesParams {
-            base: params,
-            source_ids: Vec::new(),
-        })
-        .await
-    }
-
-    /// Starts a track with attached source ids. The wire JSON is identical to [`Self::start_track`]
-    /// when `source_ids` is empty, so older daemons keep working.
-    pub async fn start_track_with_sources(
-        &mut self,
-        params: StartTrackWithSourcesParams,
     ) -> Result<SessionAccepted, ClientError> {
         self.busy = true;
         let accepted: SessionAccepted = match self.request(methods::START_TRACK, params).await {

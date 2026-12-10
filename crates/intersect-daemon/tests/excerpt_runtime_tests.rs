@@ -18,7 +18,7 @@ use intersect_memory::{
 };
 use intersect_protocol::{
     DispatchCommandParams, IngestSourceParams, InspectWorkspaceParams, ListSourcesResult, RpcError,
-    StartTrackParams, StartTrackWithSourcesParams,
+    StartTrackParams,
 };
 use pdf_extract::content::{Content, Operation};
 use pdf_extract::{Document, Object, Stream, dictionary};
@@ -217,13 +217,11 @@ async fn start_sourced_track(
     source_ids: Vec<SourceId>,
 ) -> SessionId {
     let accepted = connection
-        .start_track_with_sources(StartTrackWithSourcesParams {
-            base: StartTrackParams {
-                topic: Some("Raft Consensus".into()),
-                capture_id: None,
-                target_level: Some(MasteryLevel::INDEPENDENT),
-                ambiguous: false,
-            },
+        .start_track(StartTrackParams {
+            topic: Some("Raft Consensus".into()),
+            capture_id: None,
+            target_level: Some(MasteryLevel::INDEPENDENT),
+            ambiguous: false,
             source_ids,
         })
         .unwrap();
@@ -580,13 +578,11 @@ async fn start_track_rejects_unknown_source_ids() {
     let connection = daemon.handle().connect();
 
     let err = connection
-        .start_track_with_sources(StartTrackWithSourcesParams {
-            base: StartTrackParams {
-                topic: Some("Raft Consensus".into()),
-                capture_id: None,
-                target_level: None,
-                ambiguous: false,
-            },
+        .start_track(StartTrackParams {
+            topic: Some("Raft Consensus".into()),
+            capture_id: None,
+            target_level: None,
+            ambiguous: false,
             source_ids: vec![sid("src-missing")],
         })
         .unwrap_err();

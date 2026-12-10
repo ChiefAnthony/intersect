@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CodeSpan, Command, ConfidencePct, MasteryLevel,
-    SemanticSurface, SessionId, SessionStage, SkillMapNode, SubskillId, TopicId, TrackPhase,
-    UserSubmission,
+    SemanticSurface, SessionId, SessionStage, SkillMapNode, SourceId, SubskillId, TopicId,
+    TrackPhase, UserSubmission,
 };
-use intersect_protocol::{RequestId, RpcError, SessionSummary, StartTrackParams, TopicSummary};
+use intersect_protocol::{
+    RequestId, RpcError, SessionSummary, SourceSummary, StartTrackParams, TopicSummary,
+};
 use rune::{AppSpec, Cx, El, TextEdit, Tx};
 
 use crate::components;
@@ -114,6 +116,8 @@ pub struct LauncherState {
     pub sessions: Vec<SessionSummary>,
     pub captures: Vec<CaptureItem>,
     pub topics: Vec<TopicSummary>,
+    pub sources: Vec<SourceSummary>,
+    pub selected_sources: Vec<SourceId>,
     pub topic_input: TextEdit,
     pub target_level: Option<MasteryLevel>,
     pub ambiguous: bool,
@@ -133,8 +137,22 @@ impl LauncherState {
             sessions: fixture.sessions,
             captures: fixture.captures,
             topics: fixture.topics,
+            sources: fixture.sources,
             notice: fixture.notice,
             ..Self::default()
+        }
+    }
+
+    /// Toggle a source chip while preserving selection order.
+    pub fn toggle_source(&mut self, id: SourceId) {
+        if let Some(index) = self
+            .selected_sources
+            .iter()
+            .position(|selected| selected == &id)
+        {
+            self.selected_sources.remove(index);
+        } else {
+            self.selected_sources.push(id);
         }
     }
 
@@ -436,6 +454,11 @@ impl UiAppState {
         }
     }
 
+    /// Toggle one ingested source in the new-track form.
+    pub fn toggle_launcher_source(&mut self, id: SourceId) {
+        self.launcher.toggle_source(id);
+    }
+
     pub fn start_track_from_form(&mut self) {
         if self.launcher.binding || !self.can_launch() {
             return;
@@ -450,6 +473,7 @@ impl UiAppState {
             capture_id: None,
             target_level: self.launcher.target_level,
             ambiguous: self.launcher.ambiguous,
+            source_ids: self.launcher.selected_sources.clone(),
         };
         self.clear_row_activation();
         let result = self.transport.start_track(params);
@@ -465,6 +489,7 @@ impl UiAppState {
             capture_id: Some(capture_id),
             target_level: self.launcher.target_level,
             ambiguous: false,
+            source_ids: Vec::new(),
         };
         self.clear_row_activation();
         let result = self.transport.start_track(params);
@@ -559,6 +584,7 @@ impl UiAppState {
         let _ = self.transport.list_sessions();
         let _ = self.transport.list_captures();
         let _ = self.transport.list_topics();
+        let _ = self.transport.list_sources();
     }
 
     fn show_launcher(&mut self) {
@@ -651,6 +677,44 @@ impl UiAppState {
                     self.active_view = Some(view);
                     return;
                 }
+                // A non-final `Run Tests` echoes the same sandbox exercise with new runner
+                // output. That is not a turn transition: keep the learner's edited code and
+                // confidence, and never treat the just-run code as an unsent answer.
+                let same_sandbox = match (
+                    self.active_view.as_ref().map(|current| &current.surface),
+                    &view.surface,
+                ) {
+                    (
+                        Some(SemanticSurface::SandboxExerciseSurface {
+                            exercise_prompt: previous_prompt,
+                            language: previous_language,
+                            ..
+                        }),
+                        SemanticSurface::SandboxExerciseSurface {
+                            exercise_prompt,
+                            language,
+                            ..
+                        },
+                    ) => previous_prompt == exercise_prompt && previous_language == language,
+                    _ => false,
+                };
+                if same_sandbox {
+                    let confidence = match &self.draft {
+                        SurfaceDraft::SandboxExercise { confidence_pct, .. } => *confidence_pct,
+                        _ => 50,
+                    };
+                    let mut draft = seed_draft_for_surface(&view.surface);
+                    if let SurfaceDraft::SandboxExercise { confidence_pct, .. } = &mut draft {
+                        *confidence_pct = confidence;
+                    }
+                    self.draft = draft;
+                    self.view_revision = self.view_revision.wrapping_add(1);
+                    self.validation_error = None;
+                    self.active_view = Some(view);
+                    self.launcher.binding = false;
+                    self.launcher.notice = None;
+                    return;
+                }
                 self.keep_draft_as_note();
                 self.view_revision = self.view_revision.wrapping_add(1);
                 self.scratchpad_open = false;
@@ -683,11 +747,21 @@ impl UiAppState {
             TransportEvent::TopicsListed(listed) => {
                 self.launcher.topics = listed.topics;
             }
+            TransportEvent::SourcesListed(listed) => {
+                self.launcher.sources = listed.sources;
+                self.launcher.selected_sources.retain(|selected| {
+                    self.launcher
+                        .sources
+                        .iter()
+                        .any(|s| &s.source_id == selected)
+                });
+            }
             TransportEvent::SessionBound(accepted) => {
                 self.bound_session = Some(accepted.session_id);
                 self.launcher.binding = false;
                 self.launcher.notice = None;
                 self.launcher.topic_input = TextEdit::default();
+                self.launcher.selected_sources.clear();
                 let resume = std::mem::take(&mut self.launcher.resume_after_bind);
                 self.clear_row_activation();
                 if resume {

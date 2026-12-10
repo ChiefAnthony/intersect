@@ -19,9 +19,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use intersect_domain::{
-        CodeSpan, Command, ConfidencePct, DifficultyBias, DifficultyDirection, FlawSpotterArtifact,
-        MasteryLevel, SchedulerConfig, SemanticSurface, SessionId, SessionStage, TrackPhase,
-        UserSubmission, validate_flaw_artifact,
+        ActiveWorkspaceView, CodeSpan, Command, ConfidencePct, DifficultyBias, DifficultyDirection,
+        FlawSpotterArtifact, MasteryLevel, SchedulerConfig, SemanticSurface, SessionId,
+        SessionStage, SourceId, TrackPhase, UserSubmission, validate_flaw_artifact,
     };
     use intersect_protocol::{
         ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, RpcError,
@@ -155,6 +155,11 @@ mod tests {
         state.apply_transport_event(TransportEvent::TopicsListed(ListTopicsResult {
             topics: fixture.topics,
         }));
+        state.apply_transport_event(TransportEvent::SourcesListed(
+            intersect_protocol::ListSourcesResult {
+                sources: fixture.sources,
+            },
+        ));
         let _ = recorder.take_requests();
         (state, recorder)
     }
@@ -926,6 +931,7 @@ mod tests {
                 capture_id: None,
                 target_level: Some(MasteryLevel::INDEPENDENT),
                 ambiguous: true,
+                source_ids: Vec::new(),
             })]
         );
         state.launcher.binding = false;
@@ -942,6 +948,7 @@ mod tests {
                 capture_id: None,
                 target_level: None,
                 ambiguous: false,
+                source_ids: Vec::new(),
             })]
         );
         state.launcher.binding = false;
@@ -955,6 +962,7 @@ mod tests {
                 capture_id: Some(capture_id),
                 target_level: None,
                 ambiguous: false,
+                source_ids: Vec::new(),
             })]
         );
         state.launcher.binding = false;
@@ -999,6 +1007,162 @@ mod tests {
             recorder.dispatched(),
             vec![Command::ResumeSession],
             "a paused row must resume after attaching"
+        );
+    }
+
+    #[test]
+    fn source_chips_toggle_and_travel_with_start_track_then_clear_on_bind() {
+        let (mut state, recorder) = launcher_state();
+        let ids: Vec<SourceId> = state
+            .launcher
+            .sources
+            .iter()
+            .map(|source| source.source_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+
+        state.toggle_launcher_source(ids[0].clone());
+        state.toggle_launcher_source(ids[1].clone());
+        state.toggle_launcher_source(ids[0].clone());
+        assert_eq!(
+            state.launcher.selected_sources,
+            vec![ids[1].clone()],
+            "selection keeps order and toggles membership"
+        );
+
+        state.launcher.topic_input = TextEdit::new("Raft Consensus");
+        state.start_track_from_form();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartTrack(StartTrackParams {
+                topic: Some("Raft Consensus".to_owned()),
+                capture_id: None,
+                target_level: None,
+                ambiguous: false,
+                source_ids: vec![ids[1].clone()],
+            })]
+        );
+        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
+            session_id: SessionId::new("sess-sources").unwrap(),
+            view_seq: 3,
+        }));
+        assert!(
+            state.launcher.selected_sources.is_empty(),
+            "a bound session clears the launcher selection"
+        );
+
+        // A list refresh prunes ids the vault no longer has.
+        state.launcher.selected_sources = ids.clone();
+        state.apply_transport_event(TransportEvent::SourcesListed(
+            intersect_protocol::ListSourcesResult {
+                sources: vec![state.launcher.sources[1].clone()],
+            },
+        ));
+        assert_eq!(state.launcher.selected_sources, vec![ids[1].clone()]);
+    }
+
+    fn sandbox_fields(
+        view: &ActiveWorkspaceView,
+    ) -> (String, String, String, Vec<intersect_domain::TestSpec>) {
+        match &view.surface {
+            SemanticSurface::SandboxExerciseSurface {
+                starter_artifact,
+                language,
+                exercise_prompt,
+                test_specs,
+                ..
+            } => (
+                starter_artifact.clone(),
+                language.clone(),
+                exercise_prompt.clone(),
+                test_specs.clone(),
+            ),
+            other => panic!("expected sandbox surface, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_rerun_preserves_code_and_confidence_without_an_unsent_note() {
+        let (mut state, _) = state_with_view("sandbox_exercise");
+        let current = state.active_view.clone().expect("sandbox view");
+        let (_, language, exercise_prompt, test_specs) = sandbox_fields(&current);
+        state.draft = SurfaceDraft::SandboxExercise {
+            artifact_draft: TextEdit::new("SELECT count(*) FROM votes;"),
+            confidence_pct: 75,
+        };
+        state.unsent_answer = None;
+
+        let mut echoed = current.clone();
+        echoed.surface = SemanticSurface::SandboxExerciseSurface {
+            starter_artifact: "SELECT count(*) FROM votes;".to_owned(),
+            language,
+            exercise_prompt,
+            test_specs,
+            last_runner_output: Some("FAIL: expected [[2]]".to_owned()),
+        };
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: echoed,
+            is_header_only: false,
+            view_seq: state.last_view_seq.unwrap_or(0) + 1,
+        });
+
+        match &state.draft {
+            SurfaceDraft::SandboxExercise {
+                artifact_draft,
+                confidence_pct,
+            } => {
+                assert_eq!(artifact_draft.text, "SELECT count(*) FROM votes;");
+                assert_eq!(*confidence_pct, 75);
+            }
+            other => panic!("expected sandbox draft, got {other:?}"),
+        }
+        assert!(
+            state.unsent_answer.is_none(),
+            "running tests must not turn the learner's code into an unsent answer"
+        );
+    }
+
+    #[test]
+    fn sandbox_transition_to_a_different_exercise_keeps_the_displaced_draft() {
+        let (mut state, _) = state_with_view("sandbox_exercise");
+        let current = state.active_view.clone().expect("sandbox view");
+        let (_, language, _, test_specs) = sandbox_fields(&current);
+        state.draft = SurfaceDraft::SandboxExercise {
+            artifact_draft: TextEdit::new("SELECT 1;"),
+            confidence_pct: 75,
+        };
+        state.unsent_answer = None;
+
+        let mut next = current.clone();
+        next.surface = SemanticSurface::SandboxExerciseSurface {
+            starter_artifact: "SELECT 0;".to_owned(),
+            language,
+            exercise_prompt: "Write a different query.".to_owned(),
+            test_specs,
+            last_runner_output: None,
+        };
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: next,
+            is_header_only: false,
+            view_seq: state.last_view_seq.unwrap_or(0) + 1,
+        });
+
+        match &state.draft {
+            SurfaceDraft::SandboxExercise {
+                artifact_draft,
+                confidence_pct,
+            } => {
+                assert_eq!(artifact_draft.text, "SELECT 0;");
+                assert_eq!(*confidence_pct, 50, "a different surface resets confidence");
+            }
+            other => panic!("expected sandbox draft, got {other:?}"),
+        }
+        assert!(
+            state
+                .unsent_answer
+                .as_ref()
+                .is_some_and(|note| note.text.contains("SELECT 1;")),
+            "a different exercise must preserve the displaced code as an unsent note"
         );
     }
 

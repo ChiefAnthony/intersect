@@ -79,6 +79,7 @@ fn track_params(topic: &str) -> StartTrackParams {
         capture_id: None,
         target_level: None,
         ambiguous: false,
+        source_ids: Vec::new(),
     }
 }
 
@@ -278,6 +279,7 @@ async fn start_track_with_a_capture_marks_it_mapped() {
             capture_id: Some(capture_id.clone()),
             target_level: None,
             ambiguous: false,
+            source_ids: Vec::new(),
         })
         .unwrap();
     wait_for_idle(&handle, &accepted.session_id).await;
