@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use intersect_domain::SessionId;
 use intersect_protocol::{
-    AttachSessionParams, CreateCaptureParams, DetachSessionParams, DispatchCommandParams,
-    GetKnowledgeFrontierParams, GetSettingsParams, GetSourceOutlineParams, HelloParams,
-    INVALID_REQUEST, IngestSourceParams, InspectWorkspaceParams, JsonRpcError, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, ListParams, LogMisconceptionParams, METHOD_NOT_FOUND,
-    OpenSurfaceParams, PARSE_ERROR, PlanBookParams, ResumeSessionParams, RpcError,
-    StartReviewParams, StartTrackParams, UpdateSettingsParams, methods,
+    AttachSessionParams, BackfillEmbeddingsParams, CreateCaptureParams, DetachSessionParams,
+    DispatchCommandParams, GetKnowledgeFrontierParams, GetSettingsParams, GetSourceOutlineParams,
+    HelloParams, INVALID_REQUEST, IngestSourceParams, InspectWorkspaceParams, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListParams, LogMisconceptionParams,
+    METHOD_NOT_FOUND, OpenSurfaceParams, PARSE_ERROR, PlanBookParams, RebuildVaultParams,
+    ResumeSessionParams, RpcError, StartReviewParams, StartTrackParams, UpdateSettingsParams,
+    methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -430,6 +431,25 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
             };
             success(
                 connection.daemon_handle().update_settings(params),
+                BindingChange::None,
+            )
+        }
+        methods::REBUILD_VAULT => {
+            if let Err(error) = parse_params_or_empty::<RebuildVaultParams>(params) {
+                return failure(error);
+            }
+            success(
+                connection.daemon_handle().rebuild_vault().await,
+                BindingChange::None,
+            )
+        }
+        methods::BACKFILL_EMBEDDINGS => {
+            let params = match parse_params_or_empty::<BackfillEmbeddingsParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().backfill_embeddings(params).await,
                 BindingChange::None,
             )
         }

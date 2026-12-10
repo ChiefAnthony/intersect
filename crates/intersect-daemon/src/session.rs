@@ -11,8 +11,8 @@ use intersect_agents::{AgentError, LlmProvider, ProviderRegistry, SwappableProvi
 use intersect_domain::{
     ActiveWorkspaceView, BeliefRecord, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
-    SkillDag, SourceId, SourceRecord, SourceScope, SourceSection, SubskillId, Topic, TopicId,
-    plan_book_chapters, slugify,
+    SkillDag, SourceId, SourceRecord, SourceScope, SourceSection, StudyLanguage, SubskillId, Topic,
+    TopicId, plan_book_chapters, slugify,
 };
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
@@ -21,16 +21,17 @@ use intersect_memory::{
     VaultWatcher, WatcherHandle, new_capture_id,
 };
 use intersect_protocol::{
-    AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionResult,
-    DispatchCommandParams, DispatchCommandResult, FrontierSubskillSummary,
-    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSourceOutlineParams,
-    GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams, IngestSourceResult,
-    InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult, ListSessionsResult,
-    ListSourcesResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
-    OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult,
-    ResumeSessionParams, RpcError, SessionAccepted, SessionKind, SessionStatusParams,
-    SessionSummary, SettingsResult, SourceSummary, StartReviewParams, StartTrackParams,
-    TopicFrontierSummary, TopicSummary, UpdateSettingsParams, ViewUpdatedParams,
+    AttachSessionParams, BackfillEmbeddingsParams, BackfillEmbeddingsResult, CreateCaptureParams,
+    CreateCaptureResult, DetachSessionResult, DispatchCommandParams, DispatchCommandResult,
+    FrontierSubskillSummary, GetKnowledgeFrontierParams, GetKnowledgeFrontierResult,
+    GetSourceOutlineParams, GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams,
+    IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult,
+    ListSessionsResult, ListSourcesResult, ListTopicsResult, LogMisconceptionParams,
+    LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams,
+    PlanBookResult, RebuildVaultResult, ResumeSessionParams, RpcError, SessionAccepted,
+    SessionKind, SessionStatusParams, SessionSummary, SettingsResult, SourceSummary,
+    StartReviewParams, StartTrackParams, TopicFrontierSummary, TopicSummary, UpdateSettingsParams,
+    ViewUpdatedParams,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -249,6 +250,17 @@ impl DaemonHandle {
 
     pub fn plan_book(&self, params: PlanBookParams) -> Result<PlanBookResult, RpcError> {
         self.inner.plan_book(params)
+    }
+
+    pub async fn rebuild_vault(&self) -> Result<RebuildVaultResult, RpcError> {
+        self.inner.rebuild_vault().await
+    }
+
+    pub async fn backfill_embeddings(
+        &self,
+        params: BackfillEmbeddingsParams,
+    ) -> Result<BackfillEmbeddingsResult, RpcError> {
+        self.inner.backfill_embeddings(params).await
     }
 
     pub fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
@@ -905,10 +917,17 @@ impl DaemonInner {
             .vault
             .load_source(&params.source_id)
             .map_err(|err| map_source_error(err, &params.source_id))?;
-        let study_language = self
-            .config
-            .study_language
-            .unwrap_or(source.detected_language);
+        let study_language = match params.study_language.as_deref().map(str::trim) {
+            Some(code) if !code.is_empty() => {
+                StudyLanguage::from_code(code).ok_or_else(|| RpcError::InvalidParams {
+                    message: format!("unknown study language `{code}`; use `en` or `sv`"),
+                })?
+            }
+            _ => self
+                .config
+                .study_language
+                .unwrap_or(source.detected_language),
+        };
         let mut index =
             SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
                 message: err.to_string(),
@@ -1757,6 +1776,41 @@ impl DaemonInner {
     ) -> Result<IngestSourceResult, RpcError> {
         self.ingestion
             .ingest_source(params)
+            .await
+            .map_err(map_ingestion_error)
+    }
+
+    /// Rebuilds the index from the vault's files. The rebuild reconciles every session log, so it
+    /// is refused while a session is mid-turn or a client is attached to one.
+    async fn rebuild_vault(&self) -> Result<RebuildVaultResult, RpcError> {
+        let handles: Vec<Arc<SessionHandle>> = self
+            .sessions
+            .lock()
+            .map(|sessions| sessions.values().cloned().collect())
+            .map_err(|_| RpcError::Internal {
+                message: "session table is poisoned".into(),
+            })?;
+        for handle in handles {
+            let busy = handle
+                .shared
+                .lock()
+                .map(|shared| shared.busy)
+                .unwrap_or(true);
+            if busy || self.attached_count(&handle.id) > 0 {
+                return Err(RpcError::Engine {
+                    message: "a study session is open; close it before rebuilding the index".into(),
+                });
+            }
+        }
+        self.ingestion.rebuild().await.map_err(map_ingestion_error)
+    }
+
+    async fn backfill_embeddings(
+        &self,
+        params: BackfillEmbeddingsParams,
+    ) -> Result<BackfillEmbeddingsResult, RpcError> {
+        self.ingestion
+            .backfill(params.embedder)
             .await
             .map_err(map_ingestion_error)
     }
