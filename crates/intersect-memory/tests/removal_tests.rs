@@ -701,7 +701,10 @@ fn reset_keeps_the_track_and_returns_its_exclusive_skills_to_new() {
     assert_eq!(log.mastery_level, MasteryLevel::UNSEEN);
     assert_eq!(log.fsrs, FsrsState::default());
     assert!(log.evidence_at_current_level.is_empty());
-    assert_eq!(log.notes_markdown, "# Skill log-skill\n");
+    assert_eq!(
+        log.notes_markdown, "# log-skill\n\nMy own notes about log-skill.\n",
+        "the planner's scope for the skill stays: start over does not re-run the planner"
+    );
     assert_eq!(
         log.prerequisites,
         vec![skid("shared-skill")],
