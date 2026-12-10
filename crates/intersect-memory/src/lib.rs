@@ -11,9 +11,10 @@ pub use chunker::{
     format_chunk_excerpt, parse_pdftotext_pages,
 };
 pub use config::{
-    EmbeddingConfig, HarnessKind, PdfExtractorMode, ProviderConfig, RoleModels, RoleModelsPatch,
-    SettingsUpdate, SourceConfig, VaultConfig, WireProtocol, provider_availability,
-    provider_binary, suggested_models,
+    EmbeddingConfig, HarnessKind, PdfExtractorMode, ProviderConfig, RoleEfforts, RoleEffortsPatch,
+    RoleModels, RoleModelsPatch, SettingsUpdate, SourceConfig, VaultConfig, WireProtocol,
+    effort_levels, provider_availability, provider_binary, recommended_efforts, recommended_models,
+    suggested_models,
 };
 pub use index::{FtsHit, IndexError, MemoryError, SqliteIndex};
 pub use vault::{

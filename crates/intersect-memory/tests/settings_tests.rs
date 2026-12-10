@@ -1,8 +1,9 @@
 use std::fs;
 
 use intersect_memory::{
-    HarnessKind, ProviderConfig, RoleModelsPatch, SettingsError, SettingsUpdate, VaultStore,
-    WireProtocol, provider_availability, suggested_models,
+    HarnessKind, ProviderConfig, RoleEfforts, RoleEffortsPatch, RoleModels, RoleModelsPatch,
+    SettingsError, SettingsUpdate, VaultConfig, VaultStore, WireProtocol, effort_levels,
+    provider_availability, recommended_efforts, recommended_models, suggested_models,
 };
 use tempfile::TempDir;
 
@@ -95,6 +96,7 @@ fn update_settings_round_trips_and_preserves_unrelated_fields() {
                 extractor: Some("haiku".into()),
                 ..RoleModelsPatch::default()
             },
+            ..SettingsUpdate::default()
         })
         .unwrap();
     // Planning alone writes nothing.
@@ -222,4 +224,277 @@ fn suggested_models_follow_the_contract_table() {
     for id in ["codex", "agy", "openai", "openrouter", "opencode", "custom"] {
         assert!(suggested_models(id).is_empty(), "{id}");
     }
+}
+
+fn roles(
+    tutor: &str,
+    architect: &str,
+    author: &str,
+    extractor: &str,
+    ingestion: &str,
+) -> RoleModels {
+    RoleModels {
+        tutor: tutor.into(),
+        architect: architect.into(),
+        extractor: extractor.into(),
+        ingestion: ingestion.into(),
+        author: author.into(),
+    }
+}
+
+#[test]
+fn recommended_models_put_the_strong_model_on_the_tutor_and_cheap_ones_on_helpers() {
+    assert_eq!(
+        recommended_models("claude-code"),
+        Some(roles("opus", "opus", "sonnet", "haiku", "haiku"))
+    );
+    assert_eq!(
+        recommended_models("anthropic"),
+        Some(roles(
+            "claude-opus-5-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-haiku-5-5"
+        ))
+    );
+    let one = "opencode/deepseek-v4.1-flash-free";
+    assert_eq!(
+        recommended_models("opencode-cli"),
+        Some(roles(one, one, one, one, one))
+    );
+    for id in ["codex", "agy", "openai", "openrouter", "opencode", "custom"] {
+        assert_eq!(recommended_models(id), None, "{id}");
+    }
+}
+
+#[test]
+fn every_recommended_model_is_also_a_suggestion() {
+    for id in ["claude-code", "anthropic", "opencode-cli"] {
+        let recommended = recommended_models(id).unwrap();
+        for model in [
+            &recommended.tutor,
+            &recommended.architect,
+            &recommended.author,
+            &recommended.extractor,
+            &recommended.ingestion,
+        ] {
+            assert!(
+                suggested_models(id).contains(&model.as_str()),
+                "{id}: {model}"
+            );
+        }
+    }
+}
+
+fn switch(provider: &str) -> SettingsUpdate {
+    SettingsUpdate {
+        default_provider: Some(provider.into()),
+        ..SettingsUpdate::default()
+    }
+}
+
+#[test]
+fn a_provider_switch_applies_the_recommended_split() {
+    let update = switch("claude-code").with_provider_defaults("opencode-cli");
+    let mut models = roles("old", "old", "old", "old", "old");
+    models.apply(&update);
+    assert_eq!(models, roles("opus", "opus", "sonnet", "haiku", "haiku"));
+}
+
+#[test]
+fn a_provider_switch_without_a_recommendation_clears_to_the_provider_default() {
+    let update = switch("codex").with_provider_defaults("claude-code");
+    let mut models = roles("opus", "opus", "sonnet", "haiku", "haiku");
+    models.apply(&update);
+    assert_eq!(models, roles("", "", "", "", ""));
+}
+
+#[test]
+fn a_provider_switch_fills_only_the_roles_the_caller_left_out() {
+    let mut update = switch("claude-code");
+    update.models.tutor = Some("fable".into());
+    let update = update.with_provider_defaults("opencode-cli");
+    let mut models = roles("old", "old", "old", "old", "old");
+    models.apply(&update);
+    assert_eq!(models, roles("fable", "opus", "sonnet", "haiku", "haiku"));
+}
+
+#[test]
+fn naming_a_model_or_keeping_the_provider_leaves_the_update_alone() {
+    let mut named = switch("claude-code");
+    named.model = Some("sonnet".into());
+    let settled = named.clone().with_provider_defaults("codex");
+    assert_eq!(settled.models, named.models, "the named model stands alone");
+    assert_eq!(settled.model, named.model);
+
+    assert_eq!(
+        switch("claude-code").with_provider_defaults("claude-code"),
+        switch("claude-code")
+    );
+    let only_models = SettingsUpdate {
+        models: RoleModelsPatch {
+            extractor: Some("haiku".into()),
+            ..RoleModelsPatch::default()
+        },
+        ..SettingsUpdate::default()
+    };
+    assert_eq!(
+        only_models.clone().with_provider_defaults("codex"),
+        only_models
+    );
+}
+
+fn efforts(tutor: &str, architect: &str, author: &str, extractor: &str) -> RoleEfforts {
+    RoleEfforts {
+        tutor: tutor.into(),
+        architect: architect.into(),
+        author: author.into(),
+        extractor: extractor.into(),
+    }
+}
+
+#[test]
+fn effort_levels_are_only_listed_where_the_provider_is_known_to_take_them() {
+    assert_eq!(
+        effort_levels("claude-code"),
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        effort_levels("anthropic"),
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        effort_levels("agy"),
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(effort_levels("codex"), ["low", "medium", "high"]);
+    // opencode's variants differ per model and the HTTP endpoints take models we cannot name.
+    for id in ["opencode-cli", "openai", "openrouter", "opencode", "custom"] {
+        assert!(effort_levels(id).is_empty(), "{id}");
+    }
+}
+
+#[test]
+fn recommended_efforts_follow_the_job_and_only_use_supported_levels() {
+    for id in ["claude-code", "anthropic", "agy", "codex"] {
+        let recommended = recommended_efforts(id).unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(
+            recommended,
+            efforts("high", "high", "medium", "low"),
+            "{id}"
+        );
+        for level in [
+            &recommended.tutor,
+            &recommended.architect,
+            &recommended.author,
+            &recommended.extractor,
+        ] {
+            assert!(effort_levels(id).contains(&level.as_str()), "{id}: {level}");
+        }
+    }
+    for id in ["opencode-cli", "openai", "custom"] {
+        assert_eq!(recommended_efforts(id), None, "{id}");
+    }
+}
+
+#[test]
+fn an_old_config_loads_with_no_efforts_and_is_not_rewritten_with_a_table() {
+    let tmp = TempDir::new().unwrap();
+    let vault = old_vault(&tmp);
+    let config = vault.load_config().unwrap();
+    assert_eq!(config.efforts, RoleEfforts::default());
+    assert!(
+        !toml::to_string_pretty(&config)
+            .unwrap()
+            .contains("[efforts]")
+    );
+    assert!(
+        !toml::to_string_pretty(&VaultConfig::default())
+            .unwrap()
+            .contains("efforts")
+    );
+    // A models-only change keeps the file free of the new table too.
+    let plan = vault
+        .plan_settings_update(&SettingsUpdate {
+            model: Some("m".into()),
+            ..SettingsUpdate::default()
+        })
+        .unwrap();
+    vault.commit_settings_plan(&plan).unwrap();
+    let raw = fs::read_to_string(vault.config_path()).unwrap();
+    assert!(!raw.contains("efforts"), "{raw}");
+}
+
+#[test]
+fn efforts_round_trip_through_the_config_file_and_clear_back_out() {
+    let tmp = TempDir::new().unwrap();
+    let vault = old_vault(&tmp);
+    let set = vault
+        .plan_settings_update(&SettingsUpdate {
+            efforts: RoleEffortsPatch {
+                tutor: Some("high".into()),
+                extractor: Some(" low ".into()),
+                ..RoleEffortsPatch::default()
+            },
+            ..SettingsUpdate::default()
+        })
+        .unwrap();
+    vault.commit_settings_plan(&set).unwrap();
+    let raw = fs::read_to_string(vault.config_path()).unwrap();
+    assert!(raw.contains("[efforts]"), "{raw}");
+    let config = vault.load_config().unwrap();
+    assert_eq!(config.efforts, efforts("high", "", "", "low"));
+    assert_eq!(config.models.tutor, "claude-sonnet-5-5", "models untouched");
+
+    let cleared = vault
+        .plan_settings_update(&SettingsUpdate {
+            efforts: RoleEffortsPatch {
+                tutor: Some(String::new()),
+                extractor: Some(String::new()),
+                ..RoleEffortsPatch::default()
+            },
+            ..SettingsUpdate::default()
+        })
+        .unwrap();
+    vault.commit_settings_plan(&cleared).unwrap();
+    let raw = fs::read_to_string(vault.config_path()).unwrap();
+    assert!(!raw.contains("efforts"), "{raw}");
+}
+
+#[test]
+fn a_provider_switch_takes_the_recommended_efforts_or_clears_them() {
+    let mut efforts_now = efforts("max", "max", "max", "max");
+    efforts_now.apply(&switch("claude-code").with_provider_defaults("opencode-cli"));
+    assert_eq!(efforts_now, efforts("high", "high", "medium", "low"));
+
+    // opencode-cli has no effort levels: nothing carries over.
+    let mut efforts_now = efforts("high", "high", "medium", "low");
+    efforts_now.apply(&switch("opencode-cli").with_provider_defaults("claude-code"));
+    assert_eq!(efforts_now, RoleEfforts::default());
+}
+
+#[test]
+fn a_provider_switch_keeps_the_efforts_the_caller_named_and_clears_the_rest_when_a_model_is_named()
+{
+    let mut update = switch("claude-code");
+    update.efforts.tutor = Some("max".into());
+    let mut now = efforts("low", "low", "low", "low");
+    now.apply(&update.with_provider_defaults("codex"));
+    assert_eq!(now, efforts("max", "high", "medium", "low"));
+
+    let mut named = switch("claude-code");
+    named.model = Some("sonnet".into());
+    let mut now = efforts("low", "low", "low", "low");
+    now.apply(&named.with_provider_defaults("codex"));
+    assert_eq!(now, RoleEfforts::default());
+}
+
+#[test]
+fn keeping_the_provider_never_touches_efforts() {
+    let update = switch("codex").with_provider_defaults("codex");
+    assert_eq!(update, switch("codex"));
+    let mut now = efforts("high", "", "", "");
+    now.apply(&update);
+    assert_eq!(now, efforts("high", "", "", ""));
 }

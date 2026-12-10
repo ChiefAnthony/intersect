@@ -77,6 +77,19 @@ pub struct CompletionRequest {
     pub static_system_prefix: String,
     pub dynamic_prompt: String,
     pub max_tokens: u32,
+    /// Reasoning effort for this call, for example `high`. `None` leaves the provider's own
+    /// default, and the request is then exactly what it was before effort existed.
+    pub effort: Option<String>,
+}
+
+impl CompletionRequest {
+    /// The effort to send: set and not blank.
+    pub fn effort_level(&self) -> Option<&str> {
+        self.effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +140,7 @@ impl AnthropicClient {
         } else {
             req.model.as_str()
         };
-        json!({
+        let mut body = json!({
             "model": model,
             "max_tokens": req.max_tokens,
             "system": [
@@ -143,7 +156,12 @@ impl AnthropicClient {
                     "content": req.dynamic_prompt
                 }
             ]
-        })
+        });
+        if let Some(effort) = req.effort_level() {
+            // Messages API: `output_config.effort` (low, medium, high, xhigh, max).
+            body["output_config"] = json!({ "effort": effort });
+        }
+        body
     }
 }
 
@@ -212,7 +230,7 @@ impl OpenAiCompatibleClient {
     }
 
     pub fn build_request_body(req: &CompletionRequest) -> Value {
-        json!({
+        let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
             "response_format": { "type": "json_object" },
@@ -220,7 +238,11 @@ impl OpenAiCompatibleClient {
                 { "role": "system", "content": req.static_system_prefix },
                 { "role": "user", "content": req.dynamic_prompt }
             ]
-        })
+        });
+        if let Some(effort) = req.effort_level() {
+            body["reasoning_effort"] = json!(effort);
+        }
+        body
     }
 }
 
@@ -339,6 +361,10 @@ impl CliHarnessClient {
                     args.push("--model".into());
                     args.push(req.model.clone());
                 }
+                if let Some(effort) = req.effort_level() {
+                    args.push("--effort".into());
+                    args.push(effort.to_owned());
+                }
                 args.push(combined);
                 args
             }
@@ -361,6 +387,10 @@ impl CliHarnessClient {
                     args.push("--model".into());
                     args.push(req.model.clone());
                 }
+                if let Some(effort) = req.effort_level() {
+                    args.push("--effort".into());
+                    args.push(effort.to_owned());
+                }
                 args.push(req.dynamic_prompt.clone());
                 args
             }
@@ -377,10 +407,32 @@ impl CliHarnessClient {
                     args.push("-m".into());
                     args.push(req.model.clone());
                 }
+                if let Some(effort) = req.effort_level() {
+                    args.push("-c".into());
+                    args.push(format!("model_reasoning_effort=\"{effort}\""));
+                }
                 args.push(combined);
                 args
             }
         }
+    }
+
+    /// Why a harness run failed: its stderr, else what it printed on stdout (claude reports API
+    /// errors, such as a model that rejects an effort level, as JSON there).
+    pub fn failure_detail(stderr: &str, stdout: &str) -> String {
+        let stderr = stderr.trim();
+        if !stderr.is_empty() {
+            return stderr.to_owned();
+        }
+        let stdout = stdout.trim();
+        serde_json::from_str::<Value>(stdout)
+            .ok()
+            .and_then(|val| {
+                ["/result", "/error", "/message"]
+                    .iter()
+                    .find_map(|ptr| val.pointer(ptr).and_then(Value::as_str).map(str::to_owned))
+            })
+            .unwrap_or_else(|| stdout.to_owned())
     }
 
     pub fn parse_harness_output(harness: HarnessKind, stdout: &str) -> Result<String, AgentError> {
@@ -413,6 +465,12 @@ impl CliHarnessClient {
             }
             HarnessKind::Agy | HarnessKind::ClaudeCode => {
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        let reason = Self::failure_detail("", trimmed);
+                        return Err(AgentError::Parse(format!(
+                            "the model reported an error: {reason}"
+                        )));
+                    }
                     for ptr in ["/result", "/text", "/content", "/response"] {
                         if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
                             return Ok(s.to_owned());
@@ -469,7 +527,10 @@ impl LlmProvider for CliHarnessClient {
                 return Err(AgentError::HarnessFailed {
                     binary: bin_for_err,
                     status: output.status.code(),
-                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                    stderr: Self::failure_detail(
+                        &String::from_utf8_lossy(&output.stderr),
+                        &String::from_utf8_lossy(&output.stdout),
+                    ),
                 });
             }
 
