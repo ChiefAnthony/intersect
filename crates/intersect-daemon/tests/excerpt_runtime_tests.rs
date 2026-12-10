@@ -1,16 +1,21 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write as IoWrite};
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use intersect_agents::{CompletionRequest, LlmProvider, MockLlmProvider};
-use intersect_daemon::{Daemon, DaemonOptions};
+use intersect_daemon::{Daemon, DaemonOptions, IngestionError};
 use intersect_domain::{
     Command, ConfidencePct, MasteryLevel, SemanticSurface, SessionId, SourceId, Subskill,
     SubskillId, Topic, TopicId, UserSubmission,
 };
-use intersect_memory::VaultStore;
+use intersect_memory::{
+    ProviderConfig, SqliteIndex, VaultConfig, VaultStore, WireProtocol, chunk_source_path,
+    source_id_for,
+};
 use intersect_protocol::{
     DispatchCommandParams, IngestSourceParams, InspectWorkspaceParams, ListSourcesResult, RpcError,
     StartTrackParams, StartTrackWithSourcesParams,
@@ -587,4 +592,256 @@ async fn start_track_rejects_unknown_source_ids() {
         .unwrap_err();
     assert!(matches!(err, RpcError::NotFound { .. }), "{err}");
     assert!(daemon.shutdown().await);
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// A one-shot OpenAI-compatible `/embeddings` server returning one 4-dimensional vector.
+fn spawn_fake_embedding_server() -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(head_end) = find_subslice(&data, b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+                let content_length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|raw| raw.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if data.len() >= head_end + 4 + content_length {
+                    break;
+                }
+            }
+        }
+        let body = br#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0,0.0]}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+    });
+    (port, handle)
+}
+
+fn fake_embedding_config(port: u16) -> VaultConfig {
+    let mut config = VaultConfig::default();
+    config.embeddings.provider = "fake-embed".into();
+    config.embeddings.model = "fake-4".into();
+    config.embeddings.dimensions = 4;
+    config.providers.insert(
+        "fake-embed".into(),
+        ProviderConfig {
+            protocol: WireProtocol::OpenAiCompatible,
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key_env: "INTERSECT_AUDIT_FAKE_EMBED_KEY".into(),
+            harness: None,
+            binary: None,
+        },
+    );
+    config
+}
+
+#[tokio::test]
+async fn retry_after_a_vault_only_write_reindexes_stale_chunks() {
+    let dir = TempDir::new().unwrap();
+    let provider = Arc::new(MockLlmProvider::new());
+    let daemon = Daemon::start(options(dir.path(), provider, true))
+        .await
+        .unwrap();
+    let connection = daemon.handle().connect();
+    let path = dir.path().join("stale.md");
+    fs::write(&path, "# Old\n\nold alpha text\n").unwrap();
+
+    let first = connection
+        .ingest_source(IngestSourceParams {
+            path: path.to_string_lossy().into_owned(),
+            source_id: None,
+            title: None,
+            embedder: None,
+        })
+        .await
+        .unwrap();
+    assert!(!first.reused_existing);
+    let id = first.source.source_id;
+
+    // Simulate a crash between the vault note write and the index upsert: the note carries the
+    // new content hash while the index still holds the old chunks.
+    fs::write(&path, "# New\n\nfresh replacement content beta\n").unwrap();
+    let canonical = fs::canonicalize(&path).unwrap();
+    let chunked = chunk_source_path(&id, &canonical).unwrap();
+    let vault = VaultStore::open(dir.path()).unwrap();
+    let mut record = vault.load_source(&id).unwrap();
+    record.content_hash = chunked.content_hash.clone();
+    record.chunk_count = chunked.chunks.len();
+    vault.save_source(&record).unwrap();
+
+    let retry = connection
+        .ingest_source(IngestSourceParams {
+            path: path.to_string_lossy().into_owned(),
+            source_id: Some(id.clone()),
+            title: None,
+            embedder: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !retry.reused_existing,
+        "a vault-only update must not reuse stale index chunks"
+    );
+
+    let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    let chunks = index.list_source_chunks(&id, 100).unwrap();
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| chunk.content.contains("fresh replacement content beta")),
+        "index still serves the old chunk text: {chunks:?}"
+    );
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| !chunk.content.contains("old alpha text")),
+        "old chunk text survived the retry"
+    );
+    assert_eq!(
+        index.source_content_hash(&id).unwrap().as_deref(),
+        Some(chunked.content_hash.as_str())
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn per_source_embedder_change_fails_fast_without_wiping_other_vectors() {
+    let (port, server) = spawn_fake_embedding_server();
+    let key = "INTERSECT_AUDIT_FAKE_EMBED_KEY";
+    // SAFETY: the variable name is unique to this test and is removed before it returns.
+    unsafe { std::env::set_var(key, "test-key") };
+
+    let dir = TempDir::new().unwrap();
+    let vault = VaultStore::open(dir.path()).unwrap();
+    vault.save_config(&fake_embedding_config(port)).unwrap();
+    let provider = Arc::new(MockLlmProvider::new());
+    let daemon = Daemon::start(options(dir.path(), provider, false))
+        .await
+        .unwrap();
+    let connection = daemon.handle().connect();
+
+    let source_a = dir.path().join("a.md");
+    fs::write(&source_a, "# A\n\nsingle source a chunk\n").unwrap();
+    let ingested_a = connection
+        .ingest_source(IngestSourceParams {
+            path: source_a.to_string_lossy().into_owned(),
+            source_id: None,
+            title: None,
+            embedder: None,
+        })
+        .await
+        .unwrap();
+    let a_id = ingested_a.source.source_id;
+    assert_eq!(
+        ingested_a.source.kind,
+        intersect_domain::SourceKind::Markdown
+    );
+    let a_chunks = ingested_a.chunk_count;
+
+    let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(index.source_vector_count().unwrap(), a_chunks);
+    assert_eq!(index.embedding_model().unwrap().as_deref(), Some("fake-4"));
+    assert_eq!(index.embedding_dims().unwrap(), Some(4));
+    drop(index);
+
+    let source_b = dir.path().join("b.md");
+    fs::write(&source_b, "# B\n\nsingle source b chunk\n").unwrap();
+    let b_canonical = fs::canonicalize(&source_b).unwrap();
+    let b_id = source_id_for(&b_canonical).unwrap();
+    let err = connection
+        .ingest_source(IngestSourceParams {
+            path: source_b.to_string_lossy().into_owned(),
+            source_id: None,
+            title: None,
+            embedder: Some("hash".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::Engine { .. }), "{err}");
+    assert!(err.to_string().contains("vault rebuild"), "{err}");
+
+    let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(
+        index.source_vector_count().unwrap(),
+        a_chunks,
+        "a failed per-source model change must leave source A's vectors intact"
+    );
+    assert!(
+        index
+            .chunks_missing_embeddings()
+            .unwrap()
+            .iter()
+            .all(|(_, chunk)| chunk.source_id != a_id)
+    );
+    assert!(
+        vault.load_source(&b_id).is_err(),
+        "the rejected source B must not be published"
+    );
+
+    assert!(daemon.shutdown().await);
+    server.join().unwrap();
+    unsafe { std::env::remove_var(key) };
+}
+
+#[tokio::test]
+async fn shutdown_drains_and_closes_the_ingestion_worker() {
+    let dir = TempDir::new().unwrap();
+    let provider = Arc::new(MockLlmProvider::new());
+    let daemon = Daemon::start(options(dir.path(), provider, true))
+        .await
+        .unwrap();
+    let worker = daemon.handle().ingestion_worker();
+    let connection = daemon.handle().connect();
+    let path = dir.path().join("drain.md");
+    fs::write(&path, "# Drain\n\ncompleted before shutdown\n").unwrap();
+    let ingested = connection
+        .ingest_source(IngestSourceParams {
+            path: path.to_string_lossy().into_owned(),
+            source_id: None,
+            title: None,
+            embedder: None,
+        })
+        .await
+        .unwrap();
+
+    assert!(daemon.shutdown().await);
+    let vault = VaultStore::open_without_reconcile(dir.path()).unwrap();
+    assert_eq!(
+        vault.load_source(&ingested.source.source_id).unwrap().title,
+        ingested.source.title
+    );
+
+    let err = worker
+        .ingest_source(IngestSourceParams {
+            path: path.to_string_lossy().into_owned(),
+            source_id: None,
+            title: None,
+            embedder: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, IngestionError::Closed), "{err}");
 }

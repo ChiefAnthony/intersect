@@ -110,9 +110,11 @@ Not yet proven, carried forward:
 
 ## Milestone 6: Source ingestion and excerpt interrogation
 
-- [ ] `sqlite-vec` vector index in `intersect-memory` (rebuildable from `vault/sources/` + linked source files).
-- [ ] `Embedder` trait using cloud OpenAI-compatible `/v1/embeddings` plus deterministic offline hash embedder for tests.
-- [ ] Async `Source Ingestion Worker` parsing PDFs, Markdown folders, and codebases into semantic chunks, writing `vault/sources/*.md`, and populating `sqlite-vec`.
-- [ ] CLI commands `intersect ingest <path>` and `intersect start "topic" --source <path>`.
-- [ ] `ExcerptInterrogationSurface` wired end-to-end across daemon, CLI, and Rune UI.
-- [ ] Verification: end-to-end test ingests a local repo and PDF, deletes `.intersect-index.sqlite`, rebuilds `sqlite-vec` cleanly, generates a grounded DAG, and completes an `ExcerptInterrogationSurface` turn with verified citations.
+- [x] `sqlite-vec` vector index in `intersect-memory` (schema v3; rebuildable from `vault/sources/*.md` + linked origin paths). `sqlite-vec 0.1.9` registers per `SqliteIndex` connection via `register_vec0`; `sqlite3_auto_extension` is never called, so `intersect-exec` connections stay isolated.
+- [x] `Embedder` trait using cloud OpenAI-compatible `/v1/embeddings` plus deterministic offline hash embedder. Resolution fails fast when no provider/key is configured unless `--embedder hash`, `--mock`, or `[embeddings] provider = "hash"` is set; blank API-key env vars count as unset.
+- [x] Single-writer async `SourceIngestionWorker` parsing PDFs (`pdf-extract 0.12.1`, pure Rust), Markdown folders, and codebases into cited chunks, writing `vault/sources/*.md`, and populating `source_chunks` + `source_chunk_vecs`. It drains on daemon shutdown within `DRAIN_TIMEOUT`.
+- [x] CLI commands `intersect ingest <path> [--embedder hash]`, `intersect start "topic" --source <path>`, and `intersect vault rebuild [--embedder hash]`.
+- [x] `ExcerptInterrogationSurface` wired end-to-end across engine, daemon, and CLI. Rust stamps `source_id`, `citation`, and `excerpt_markdown` from the authoritative `SourceChunk`, validates the anchor and single question, and keeps `grounding_rubric` out of every view, `view_updated`, and `inspect_workspace` payload.
+- [x] Verification: `crates/intersect-cli/tests/m6_e2e_tests.rs` runs the real binary: fail-fast ingest, repo + synthetic 2-page PDF ingest, idempotent reuse, index delete + hash rebuild with vector backfill and restored KNN results, sourced grounded track, a verified excerpt citation/anchor with no rubric on the JSON stream, and clean excerpt grading with mastery/FSRS advance.
+- [x] Audit hardening: metadata-only `vault/sources/*.md` writes preserve existing vectors; ingest reuse compares indexed source/chunk hashes rather than trusting the vault note alone; a per-source model/dimension change fails fast instead of dropping other sources' vectors.
+- [ ] **Wave 4b (Rune UI, pending user confirmation):** Study Desk source chips + `M5 Run Tests` polish + the Rune UI M6 live test. `apps/intersect-ui-rune/` is intentionally unchanged through Wave 4a.

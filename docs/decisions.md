@@ -36,6 +36,15 @@ This document records the settled design decisions that refine [prd.md](prd.md) 
 - Direct cloud HTTP providers remain supported via `AnthropicClient` (with `cache_control: ephemeral` on the static prefix) and `OpenAiCompatibleClient` with presets for `anthropic`, `openai`, `opencode`, `openrouter`, and custom `base_url`.
 - M6 `sqlite-vec` chunk embeddings use OpenAI-compatible `/v1/embeddings` behind an `Embedder` trait plus a deterministic offline hash embedder for tests.
 
+## Milestone 6 source ingestion
+
+- **Fail-fast embeddings.** Embedder resolution errors before any vault/index write unless the caller opts into offline hashing with `--embedder hash`, `--mock`, or `[embeddings] provider = "hash"`. Missing, blank, and whitespace-only API-key env vars all count as unset so misconfiguration cannot silently fall back.
+- **Per-connection `sqlite-vec`.** `vector` uses `sqlite-vec 0.1.9` initialized by `register_vec0` on each `SqliteIndex` connection only; `sqlite3_auto_extension` is never called, so `intersect-exec`'s sandboxed `SqliteEvaluator` connections cannot call `vec0` or `vec_version()`.
+- **Pure-Rust extraction.** PDFs use `pdf-extract 0.12.1` (re-exported `lopdf` in tests); no external PDF binary, C/C++ shared library, or `bytemuck`/`zerocopy` dependency. Per-page extraction verifies the page count and rejects zero-text/scanned PDFs.
+- **Authoritative citation stamping.** Rust picks the authoritative `SourceChunk`, stamps `source_id`, `citation`, and `excerpt_markdown`, and validates the highlighted anchor (whitespace-normalized) plus the single-question rule. `grounding_rubric` lives only in the session event and grading prompt; it never enters `ActiveWorkspaceView`, `view_updated`, or `inspect_workspace`.
+- **Single writer and consistency.** One `SourceIngestionWorker` serializes ingestion, preserves existing topics/titles on re-ingest, and drains on daemon shutdown within `DRAIN_TIMEOUT`. Metadata-only `vault/sources/*.md` writes update topics without re-chunking or erasing vectors. Reuse compares indexed source/chunk hashes, not the vault note alone. A per-source embedding model/dimension change fails fast with a `vault rebuild --embedder …` instruction instead of dropping other sources' vectors.
+- **Wave 4b is deferred.** Rune Study Desk source chips, the M5 `Run Tests` polish, and the Rune UI M6 live test remain pending explicit user confirmation; `apps/intersect-ui-rune/` stays untouched through Wave 4a.
+
 ## Deterministic Rust seam and milestone split
 
 - Rust enforces structural single-question checks (allowing zero-`?` imperatives and ignoring fenced/inline code and quoted literals) and per-`(phase, turn_mode)` field allow-lists (`scaffold_markdown`, `explanation_markdown`, `verdict.explanation_of_gap`) with up to 2 retries. Free-text answer leakage inside `question` is mitigated by prompt rules in M1.

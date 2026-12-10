@@ -259,6 +259,12 @@ impl DaemonHandle {
         Arc::clone(&self.inner.beliefs)
     }
 
+    /// The one source-ingestion worker shared by every connection. Exposed for diagnostics and
+    /// tests that must observe shutdown/drain behavior.
+    pub fn ingestion_worker(&self) -> Arc<SourceIngestionWorker> {
+        Arc::clone(&self.inner.ingestion)
+    }
+
     /// The worker a session actor uses. Must always be the daemon's single worker.
     pub fn session_belief_worker(&self, session_id: &SessionId) -> Option<Arc<BeliefWorker>> {
         self.inner
@@ -522,7 +528,9 @@ impl DaemonInner {
         if let Some(mut watcher) = watcher {
             watcher.stop();
         }
-        self.beliefs.shutdown(DRAIN_TIMEOUT).await
+        let beliefs_ok = self.beliefs.shutdown(DRAIN_TIMEOUT).await;
+        let ingestion_ok = self.ingestion.shutdown_default().await;
+        beliefs_ok && ingestion_ok
     }
 
     fn hello(&self, params: HelloParams) -> Result<HelloResult, RpcError> {

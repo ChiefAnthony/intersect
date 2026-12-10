@@ -157,23 +157,32 @@ fn sync_path_with_dirs(
             };
             if exists {
                 let record = vault.load_source(&id)?;
-                let chunked = chunk_source_path(&id, Path::new(&record.origin_path))?;
-                let config = vault.load_config()?;
-                let (model, dims) = embedding_settings(&config);
-                let vectors = (config.embeddings.provider == "hash").then(|| {
-                    chunked
-                        .chunks
-                        .iter()
-                        .map(|chunk| intersect_domain::hash_embed(&chunk.content, dims))
-                        .collect::<Vec<_>>()
-                });
-                index.upsert_source_with_chunks(
-                    &record,
-                    &chunked.chunks,
-                    vectors
-                        .as_ref()
-                        .map(|vectors| (model.as_str(), dims, vectors.as_slice())),
-                )?;
+                // A metadata-only write (for example `link_source_topic` adding a topic) must
+                // not re-chunk or re-embed, which would erase cloud vectors the watcher cannot
+                // recreate. Only a changed content hash or a missing index entry re-chunks.
+                let indexed_hash = index.source_content_hash(&id)?;
+                let has_chunks = !index.list_source_chunks(&id, 1)?.is_empty();
+                if indexed_hash.as_deref() == Some(record.content_hash.as_str()) && has_chunks {
+                    index.upsert_source_record(&record)?;
+                } else {
+                    let chunked = chunk_source_path(&id, Path::new(&record.origin_path))?;
+                    let config = vault.load_config()?;
+                    let (model, dims) = embedding_settings(&config);
+                    let vectors = (config.embeddings.provider == "hash").then(|| {
+                        chunked
+                            .chunks
+                            .iter()
+                            .map(|chunk| intersect_domain::hash_embed(&chunk.content, dims))
+                            .collect::<Vec<_>>()
+                    });
+                    index.upsert_source_with_chunks(
+                        &record,
+                        &chunked.chunks,
+                        vectors
+                            .as_ref()
+                            .map(|vectors| (model.as_str(), dims, vectors.as_slice())),
+                    )?;
+                }
             } else {
                 index.delete_source(&id)?;
             }

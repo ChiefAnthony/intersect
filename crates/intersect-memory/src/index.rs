@@ -923,6 +923,48 @@ impl SqliteIndex {
         Ok(meta_value(&self.conn, "embedding_dims").and_then(|value| value.parse().ok()))
     }
 
+    /// The content hash currently stored for a source, if the index knows it.
+    pub fn source_content_hash(&self, id: &SourceId) -> Result<Option<String>, IndexError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT content_hash FROM sources WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id.as_str()])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// True when any source other than `exclude` has at least one stored vector.
+    pub fn has_vectors_for_other_sources(&self, exclude: &SourceId) -> Result<bool, IndexError> {
+        if !table_exists(&self.conn, "source_chunk_vecs") {
+            return Ok(false);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM source_chunk_vecs v
+             JOIN source_chunks sc ON sc.chunk_id = v.chunk_id
+             WHERE sc.source_id != ?1",
+            params![exclude.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Topic ids linked to a source, ordered by id.
+    pub fn source_topics(&self, id: &SourceId) -> Result<Vec<TopicId>, IndexError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT topic_id FROM source_topics WHERE source_id = ?1 ORDER BY topic_id")?;
+        let rows = stmt
+            .query_map(params![id.as_str()], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|raw| TopicId::new(raw).ok())
+            .collect())
+    }
+
     pub fn source_vector_count(&self) -> Result<usize, IndexError> {
         if !table_exists(&self.conn, "source_chunk_vecs") {
             return Ok(0);
