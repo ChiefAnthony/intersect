@@ -11,12 +11,13 @@ pub use chunker::{
     format_chunk_excerpt, parse_pdftotext_pages,
 };
 pub use config::{
-    EmbeddingConfig, HarnessKind, PdfExtractorMode, ProviderConfig, RoleModels, SourceConfig,
-    VaultConfig, WireProtocol,
+    EmbeddingConfig, HarnessKind, PdfExtractorMode, ProviderConfig, RoleModels, RoleModelsPatch,
+    SettingsUpdate, SourceConfig, VaultConfig, WireProtocol, provider_availability,
+    provider_binary, suggested_models,
 };
 pub use index::{FtsHit, IndexError, MemoryError, SqliteIndex};
 pub use vault::{
-    ConflictKind, ReconcileConflict, ReconcileReport, SessionLock, VaultError, VaultStore,
-    belief_id_for, new_capture_id, source_id_for,
+    ConflictKind, ReconcileConflict, ReconcileReport, SessionLock, SettingsError, SettingsPlan,
+    VaultError, VaultStore, belief_id_for, new_capture_id, source_id_for,
 };
 pub use watcher::{SyncOutcome, VaultWatcher, WatcherHandle, sync_path};

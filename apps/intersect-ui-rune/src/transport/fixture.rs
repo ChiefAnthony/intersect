@@ -11,11 +11,12 @@ use intersect_domain::{
 };
 use intersect_protocol::{
     GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListSourcesResult,
-    ListTopicsResult, RequestId, SessionAccepted, SessionKind, SessionSummary, SourceSummary,
-    StartTrackParams, TopicSummary,
+    ListTopicsResult, ProviderInfo, ProviderKind, RequestId, RoleModelsWire, RpcError,
+    SessionAccepted, SessionKind, SessionSummary, SettingsResult, SourceSummary, StartTrackParams,
+    TopicSummary, UpdateSettingsParams,
 };
 
-use super::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
+use super::{ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport};
 
 /// Data for the launcher scenes. `--fixture launcher*` seeds these without a daemon.
 #[derive(Debug, Clone, Default)]
@@ -45,6 +46,7 @@ struct FixtureInner {
     view_seq: u64,
     session_id: SessionId,
     launcher: LauncherFixture,
+    settings: SettingsResult,
 }
 
 impl FixtureInner {
@@ -77,6 +79,7 @@ impl FixtureTransport {
             view_seq: 0,
             session_id: SessionId::new("sess-00000001").expect("valid fixture session id"),
             launcher: launcher.clone().unwrap_or_default(),
+            settings: fixture_settings(),
         };
         if let Some(launcher) = launcher {
             inner
@@ -289,6 +292,36 @@ impl WorkspaceTransport for FixtureTransport {
             inner
                 .queue
                 .push_back(TransportEvent::SourcesListed(ListSourcesResult { sources }));
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
+    }
+
+    fn get_settings(&self) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let settings = inner.settings.clone();
+            inner
+                .queue
+                .push_back(TransportEvent::SettingsLoaded(settings));
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
+    }
+
+    fn update_settings(&self, params: UpdateSettingsParams) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let event = apply_fixture_settings(&mut inner.settings, params);
+            inner.queue.push_back(event);
             (id, inner.waker.clone())
         };
         if let Some(wake) = waker {
@@ -1021,6 +1054,86 @@ fn skill_map_large_surface() -> SemanticSurface {
 }
 
 /// Launcher data for `--fixture launcher*`. `None` means the name is a session scene.
+/// The canned provider list the offline app serves: two ready providers and two that are not,
+/// so the panel's muted rows are visible in `--snap`.
+pub fn fixture_settings() -> SettingsResult {
+    let cli = |id: &str, available: bool, reason: &str, models: &[&str]| ProviderInfo {
+        id: id.to_owned(),
+        kind: ProviderKind::CliHarness,
+        available,
+        unavailable_reason: (!available).then(|| reason.to_owned()),
+        suggested_models: models.iter().map(|m| (*m).to_owned()).collect(),
+    };
+    let model = "sonnet".to_owned();
+    SettingsResult {
+        default_provider: "claude-code".to_owned(),
+        models: RoleModelsWire {
+            tutor: model.clone(),
+            architect: model.clone(),
+            extractor: model.clone(),
+            ingestion: model.clone(),
+            author: model,
+        },
+        providers: vec![
+            cli(
+                "claude-code",
+                true,
+                "",
+                &["sonnet", "opus", "haiku", "fable"],
+            ),
+            cli(
+                "opencode-cli",
+                true,
+                "",
+                &["opencode/deepseek-v4.1-flash-free"],
+            ),
+            ProviderInfo {
+                id: "anthropic".to_owned(),
+                kind: ProviderKind::Http,
+                available: false,
+                unavailable_reason: Some("ANTHROPIC_API_KEY is not set".to_owned()),
+                suggested_models: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
+                    .iter()
+                    .map(|m| (*m).to_owned())
+                    .collect(),
+            },
+            cli("codex", false, "codex not found on PATH", &[]),
+        ],
+    }
+}
+
+/// What the fixture "daemon" does with an update: an unknown or unavailable provider is
+/// `InvalidParams`, anything else lands in the canned state.
+fn apply_fixture_settings(
+    settings: &mut SettingsResult,
+    params: UpdateSettingsParams,
+) -> TransportEvent {
+    if let Some(id) = &params.default_provider {
+        let usable = settings
+            .providers
+            .iter()
+            .any(|provider| &provider.id == id && provider.available);
+        if !usable {
+            return TransportEvent::SettingsUpdateFailed(ResponseError::Typed(
+                RpcError::InvalidParams {
+                    message: format!("provider `{id}` is not available"),
+                },
+            ));
+        }
+        settings.default_provider = id.clone();
+    }
+    if let Some(model) = params.model {
+        settings.models = RoleModelsWire {
+            tutor: model.clone(),
+            architect: model.clone(),
+            extractor: model.clone(),
+            ingestion: model.clone(),
+            author: model,
+        };
+    }
+    TransportEvent::SettingsUpdated(settings.clone())
+}
+
 pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
     let populated = || {
         let at = Utc

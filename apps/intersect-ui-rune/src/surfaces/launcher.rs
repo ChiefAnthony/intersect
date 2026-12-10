@@ -635,6 +635,18 @@ fn status_items(s: &UiAppState) -> Vec<String> {
     items
 }
 
+/// The quiet "claude-code · sonnet" line at the right of the status line. It opens the
+/// provider and model panel; it is absent until the daemon has reported its settings.
+fn settings_line(s: &UiAppState, k: &Kit) -> Option<El> {
+    let summary = s.settings.summary()?;
+    Some(
+        QuietButton::new(summary)
+            .on_press(|state: &mut UiAppState| state.open_settings())
+            .build(k)
+            .key("btn-settings-line"),
+    )
+}
+
 /// The keyboard-first study desk shown whenever no session is bound.
 pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut rune::Cx<UiAppState>) -> SurfaceLayout {
     let ready = launcher_ready(s);
@@ -706,7 +718,7 @@ pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut rune::Cx<UiAppState>) ->
     SurfaceLayout {
         title: Some("Study desk".to_owned()),
         status: status_items(s),
-        status_right: None,
+        status_right: settings_line(s, k),
         body,
         card: Some(new_track_card(s, k, ready, form_focused)),
         wide: false,

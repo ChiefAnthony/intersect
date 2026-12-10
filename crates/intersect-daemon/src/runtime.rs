@@ -546,11 +546,10 @@ impl SessionRuntime {
                             })
                         })
                         .unwrap_or_default();
-                    let architect = CurriculumArchitect::new(
-                        self.core.provider.as_ref(),
-                        &self.core.config.models.architect,
-                    )
-                    .with_study_language(study_language);
+                    let architect_model = self.core.models().architect;
+                    let architect =
+                        CurriculumArchitect::new(self.core.provider.as_ref(), &architect_model)
+                            .with_study_language(study_language);
                     let state = &self.state;
                     let architect = &architect;
                     let dag = &dag;
@@ -653,11 +652,10 @@ impl SessionRuntime {
                             })
                         })
                         .unwrap_or_default();
-                    let architect = CurriculumArchitect::new(
-                        self.core.provider.as_ref(),
-                        &self.core.config.models.architect,
-                    )
-                    .with_study_language(study_language);
+                    let architect_model = self.core.models().architect;
+                    let architect =
+                        CurriculumArchitect::new(self.core.provider.as_ref(), &architect_model)
+                            .with_study_language(study_language);
                     let state = &self.state;
                     let architect = &architect;
                     let dag = &dag;
@@ -911,9 +909,9 @@ impl SessionRuntime {
             Some(passages) => GroundingPolicy::ClosedSource { passages },
             None => GroundingPolicy::Unsourced,
         };
-        let author =
-            ExerciseAuthor::new(self.core.provider.as_ref(), &self.core.config.models.author)
-                .with_study_language(study_language_for_subskill(&dag, subskill_id));
+        let author_model = self.core.models().author;
+        let author = ExerciseAuthor::new(self.core.provider.as_ref(), &author_model)
+            .with_study_language(study_language_for_subskill(&dag, subskill_id));
         let mut last_error: Option<String> = None;
         let mut authored: Option<FlawSpotterArtifact> = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
@@ -1006,7 +1004,7 @@ impl SessionRuntime {
         let evaluators = Arc::clone(&self.core.evaluators);
         let limits = self.core.execution_limits();
         let provider = Arc::clone(&self.core.provider);
-        let model = self.core.config.models.author.clone();
+        let model = self.core.models().author;
 
         let mut last_error: Option<String> = None;
         let mut authored: Option<SandboxExerciseArtifact> = None;
@@ -1114,7 +1112,7 @@ impl SessionRuntime {
         let candidates = self.core.retrieve_scoped_curriculum_chunks(&scopes, 6)?;
 
         let provider = Arc::clone(&self.core.provider);
-        let model = self.core.config.models.author.clone();
+        let model = self.core.models().author;
         let topic_id = self.state.topic_id.clone();
         let mut last_error: Option<String> = None;
         let mut authored = None;

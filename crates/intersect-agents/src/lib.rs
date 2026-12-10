@@ -21,7 +21,7 @@ pub use prompt::{
 pub use provider::{
     AgentError, AnthropicClient, CliHarnessClient, CompletionRequest, CompletionResponse,
     LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, ResolvedProvider,
-    mock_flaw_artifact_json, mock_sandbox_artifact_json,
+    SwappableProvider, UnavailableProvider, mock_flaw_artifact_json, mock_sandbox_artifact_json,
 };
 pub use roles::{
     BeliefExtraction, CurriculumArchitect, ExerciseAuthor, ExtractedBelief, LiveSocraticTutor,

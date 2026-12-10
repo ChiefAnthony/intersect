@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use intersect_domain::SessionId;
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, DetachSessionParams, DispatchCommandParams,
-    GetKnowledgeFrontierParams, GetSourceOutlineParams, HelloParams, INVALID_REQUEST,
-    IngestSourceParams, InspectWorkspaceParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, ListParams, LogMisconceptionParams, METHOD_NOT_FOUND, OpenSurfaceParams,
-    PARSE_ERROR, PlanBookParams, ResumeSessionParams, RpcError, StartReviewParams,
-    StartTrackParams, methods,
+    GetKnowledgeFrontierParams, GetSettingsParams, GetSourceOutlineParams, HelloParams,
+    INVALID_REQUEST, IngestSourceParams, InspectWorkspaceParams, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, ListParams, LogMisconceptionParams, METHOD_NOT_FOUND,
+    OpenSurfaceParams, PARSE_ERROR, PlanBookParams, ResumeSessionParams, RpcError,
+    StartReviewParams, StartTrackParams, UpdateSettingsParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -411,6 +411,25 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
             };
             success(
                 connection.daemon_handle().create_capture(params),
+                BindingChange::None,
+            )
+        }
+        methods::GET_SETTINGS => {
+            if let Err(error) = parse_params_or_empty::<GetSettingsParams>(params) {
+                return failure(error);
+            }
+            success(
+                connection.daemon_handle().get_settings(),
+                BindingChange::None,
+            )
+        }
+        methods::UPDATE_SETTINGS => {
+            let params = match parse_params_or_empty::<UpdateSettingsParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().update_settings(params),
                 BindingChange::None,
             )
         }

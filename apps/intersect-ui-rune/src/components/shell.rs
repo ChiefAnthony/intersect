@@ -363,6 +363,9 @@ pub fn workspace(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_i
     if state.is_paused() {
         shell = shell.child(overlays::pause_overlay(k));
     }
+    if state.settings.open {
+        shell = shell.child(overlays::settings_overlay(state, k));
+    }
     if state.show_shortcut_help {
         shell = shell.child(overlays::shortcut_help_overlay(state, k));
     }

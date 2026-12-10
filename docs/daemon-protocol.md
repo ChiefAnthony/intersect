@@ -357,6 +357,28 @@ Milestone 7 adds book-first closed-source learning. The following shapes are add
 4. **`TopicSummary` additively carries `parent_topic: Option<TopicId>`, `sources: Vec<SourceId>`, and `is_book_container: bool`.** `is_book_container` is omitted when `false`, so existing topic lists serialize exactly as before. A book container is a parent topic with no subskills whose children are the planned chapter topics.
 5. **Source grounding value types.** `SourceSection`, `SourceChunkRef`, `ProposedSourceAnchor`, and `SourceScope` live in `intersect-domain` and travel through these wire shapes. `SourceChunkRef` and `SourceScope` pin a `content_hash` / `source_content_hash` so retrieval can fail closed on revision drift instead of binding stale chunk ordinals to new text.
 
+### Additive provider and model settings
+
+Two additive methods let a client switch the LLM provider and per-role models without editing `config.toml` or restarting. Protocol version stays `1`.
+
+1. **`get_settings`** (`GetSettingsParams {}` -> `SettingsResult`). Params may be omitted.
+2. **`update_settings`** (`UpdateSettingsParams` -> `SettingsResult`). The result is the state after the write.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"update_settings","params":{"default_provider":"claude-code","model":"sonnet","models":{"extractor":"haiku"}}}
+{"jsonrpc":"2.0","id":9,"result":{"default_provider":"claude-code","models":{"tutor":"sonnet","architect":"sonnet","extractor":"haiku","ingestion":"sonnet","author":"sonnet"},"providers":[{"id":"claude-code","kind":"cli_harness","available":true,"suggested_models":["sonnet","opus","haiku","fable"]},{"id":"anthropic","kind":"http","available":false,"unavailable_reason":"ANTHROPIC_API_KEY is not set","suggested_models":["claude-sonnet-5-5","claude-opus-5-5","claude-haiku-5-5"]}]}}
+```
+
+- `SettingsResult`: `default_provider`, `models` (`tutor`, `architect`, `extractor`, `ingestion`, `author`; an empty string means the provider default), and `providers`, sorted available first, then by `id`.
+- `ProviderInfo`: `id` (key in `config.providers`), `kind` (`cli_harness` or `http`), `available`, `unavailable_reason` (omitted when available), and `suggested_models` (static presets; any model string is still accepted).
+- Availability: a CLI harness is available when its binary resolves on `PATH` or in `~/.opencode/bin`, `~/.local/bin`, or `/opt/homebrew/bin` (reason `claude not found on PATH`). An HTTP provider is available when its `api_key_env` is set and non-blank (reason `ANTHROPIC_API_KEY is not set`).
+- `UpdateSettingsParams`: all fields optional. `default_provider` must name a configured provider. `model` sets all five roles; `models` (a `PartialRoleModels` of optional per-role strings) is applied after it. Empty params change nothing.
+- Errors: an unknown `default_provider`, or a provider that cannot be constructed (an HTTP provider whose API key is unset), is `InvalidParams`, and nothing is written. A CLI harness whose binary is missing is accepted and reported through `available`.
+- Persistence: the daemon validates, then writes `vault/config.toml` atomically (temp file and rename). Unrelated fields, including keys this version does not know, are kept. A provider the file did not define is added to the file when selected.
+- Presets: the built-in provider presets (`opencode-cli`, `agy`, `claude-code`, `codex`, `anthropic`, `openai`, `opencode`, `openrouter`) are merged into every loaded config for ids the file lacks, so an older vault still offers `claude-code`. The file wins for ids it defines. The merge alone never rewrites the file.
+- Effect: no restart. New and resumed sessions use the new settings. Open sessions also switch live: every session shares one provider client and reads the per-role models for each call, so the next LLM call after `update_settings` returns uses the new provider and model. A call already in flight finishes on the old one. Under `--mock` the provider client is not replaced (models still change).
+- A daemon started with `--provider` / `--model` reports and applies those per-invocation overrides until `update_settings` replaces them.
+
 ### `intersect daemon` CLI contract (Handoff 2)
 
 1. **Vault flag placement.** `intersect daemon` accepts `--vault <path>` and honors

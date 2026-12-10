@@ -21,11 +21,12 @@ use intersect_protocol::{
     GetSourceOutlineResult, HelloResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult, PROTOCOL_VERSION,
     ResumeSessionParams, RpcError, SessionAccepted, SourceSummary, StartReviewParams,
-    StartTrackParams, ViewUpdatedParams, methods,
+    StartTrackParams, UpdateSettingsParams, ViewUpdatedParams, methods,
 };
 use intersect_ui_rune::SurfaceDraft;
 use intersect_ui_rune::UiAppState;
 use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
+use intersect_ui_rune::transport::fixture::fixture_settings;
 use intersect_ui_rune::transport::{ConnectionStatus, TransportEvent, WorkspaceTransport};
 use rune::TextEdit;
 
@@ -308,6 +309,31 @@ fn serve(stream: UnixStream, state: Arc<StubState>, stop: Arc<AtomicBool>) {
                         },
                     ),
                 );
+            }
+            methods::UPDATE_SETTINGS => {
+                let params: UpdateSettingsParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("update_settings params");
+                if params.default_provider.as_deref() == Some("bad") {
+                    write_line(
+                        &mut writer,
+                        &JsonRpcResponse::<serde_json::Value>::failure(
+                            request.id,
+                            &RpcError::InvalidParams {
+                                message: "unknown provider `bad`".to_owned(),
+                            },
+                        ),
+                    );
+                    continue;
+                }
+                let mut result = fixture_settings();
+                if let Some(provider) = params.default_provider {
+                    result.default_provider = provider;
+                }
+                if let Some(model) = params.model {
+                    result.models.tutor = model;
+                }
+                write_line(&mut writer, &JsonRpcResponse::success(request.id, result));
             }
             other => {
                 write_line(
@@ -690,6 +716,72 @@ fn get_source_outline_decodes_sections() {
     assert_eq!(outline.sections.len(), 3);
     assert_eq!(outline.sections[1].section_index, 1);
     assert_eq!(outline.sections[1].title, "Chapter 2");
+
+    daemon.stop();
+}
+
+fn wait_for_event<T>(
+    transport: &DaemonRpcTransport,
+    mut pick: impl FnMut(TransportEvent) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match transport.try_recv() {
+            Some(event) => {
+                if let Some(found) = pick(event) {
+                    return found;
+                }
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    panic!("the expected transport event never arrived");
+}
+
+#[test]
+fn update_settings_round_trips_and_a_rejection_arrives_as_its_own_event() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("daemon.sock");
+    let session_id = SessionId::new("sess-00000001").expect("valid session id");
+    let mut daemon = StubDaemon::start(path.clone(), session_id, golden_view(), 7);
+    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+        path,
+        command: None,
+    }));
+    wait_connected(&transport);
+
+    transport
+        .update_settings(UpdateSettingsParams {
+            default_provider: Some("opencode-cli".to_owned()),
+            model: Some("opus".to_owned()),
+            models: None,
+        })
+        .expect("update_settings request");
+    let updated = wait_for_event(&transport, |event| match event {
+        TransportEvent::SettingsUpdated(result) => Some(result),
+        _ => None,
+    });
+    assert_eq!(updated.default_provider, "opencode-cli");
+    assert_eq!(updated.models.tutor, "opus");
+    assert!(updated.providers.iter().any(|p| !p.available));
+
+    transport
+        .update_settings(UpdateSettingsParams {
+            default_provider: Some("bad".to_owned()),
+            ..UpdateSettingsParams::default()
+        })
+        .expect("update_settings request");
+    wait_for_event(&transport, |event| match event {
+        TransportEvent::SettingsUpdateFailed(_) => Some(()),
+        _ => None,
+    });
+
+    // The stub has no `get_settings`: an older daemon, so the Study Desk shows no line.
+    transport.get_settings().expect("get_settings request");
+    wait_for_event(&transport, |event| match event {
+        TransportEvent::SettingsUnavailable => Some(()),
+        _ => None,
+    });
 
     daemon.stop();
 }
