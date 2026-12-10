@@ -317,6 +317,7 @@ pub fn reduce(
             target_level,
             reveal_threshold,
             ambiguous_intent,
+            allow_code_exercises,
             scheduler,
             source_ids,
             topic_id: explicit_topic_id,
@@ -385,6 +386,7 @@ pub fn reduce(
                     reveal_threshold: reveal_threshold.clamp(2, 3),
                     initial_prompt: topic_prompt.clone(),
                     ambiguous_intent,
+                    allow_code_exercises,
                     scheduler,
                     source_ids: source_ids.clone(),
                     source_scopes: source_scopes.clone(),
@@ -888,7 +890,6 @@ fn reduce_active(
                 || state.stage != SessionStage::FrontierClimb
                 || state.surprise.is_some()
                 || state.pending_submission.is_some()
-                || state.awaiting_tutor_turn
             {
                 return Err(EngineError::InvalidPhaseForCommand {
                     command: "artifact_authored",
@@ -918,7 +919,6 @@ fn reduce_active(
                 || state.stage != SessionStage::FrontierClimb
                 || state.surprise.is_some()
                 || state.pending_submission.is_some()
-                || state.awaiting_tutor_turn
                 || state.awaiting_sandbox_check
             {
                 return Err(EngineError::InvalidPhaseForCommand {
@@ -950,7 +950,6 @@ fn reduce_active(
                 || state.stage != SessionStage::FrontierClimb
                 || state.surprise.is_some()
                 || state.pending_submission.is_some()
-                || state.awaiting_tutor_turn
                 || state.awaiting_sandbox_check
             {
                 return Err(EngineError::InvalidPhaseForCommand {

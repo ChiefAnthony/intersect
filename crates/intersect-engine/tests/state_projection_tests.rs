@@ -70,6 +70,7 @@ fn started(scheduler: SchedulerConfig) -> DomainEvent {
         reveal_threshold: 2,
         initial_prompt: "Raft".into(),
         ambiguous_intent: false,
+        allow_code_exercises: true,
         scheduler,
         source_ids: Vec::new(),
         source_scopes: Vec::new(),

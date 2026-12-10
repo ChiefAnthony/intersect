@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use intersect_domain::{
     ActiveWorkspaceView, Command, SemanticSurface, SessionId, SourceId, TopicId, TrackPhase,
 };
+use intersect_protocol::StartTrackParams;
 use intersect_ui_rune::SurfaceDraft;
 use intersect_ui_rune::UiAppState;
 use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
@@ -308,10 +309,20 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
         Some("Nothing is due for review.")
     );
 
-    // Launch through the study desk with an ambiguous topic so the intent guard appears.
-    ui.state.launcher.topic_input = TextEdit::new("Raft Consensus");
-    ui.state.launcher.ambiguous = true;
-    ui.state.start_track_from_form();
+    // Launch with an ambiguous topic through the wire protocol directly, so the intent guard
+    // still appears even though the Study Desk no longer exposes the switch.
+    ui.transport
+        .start_track(StartTrackParams {
+            topic: Some("Raft Consensus".to_owned()),
+            capture_id: None,
+            target_level: None,
+            ambiguous: true,
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .expect("ambiguous start_track");
     ui.wait_for("the intent guard", |s| {
         s.bound_session.is_some()
             && s.active_view

@@ -929,7 +929,6 @@ mod tests {
 
         state.launcher.topic_input = TextEdit::new("Raft Consensus");
         state.set_launcher_target_level(Some(MasteryLevel::INDEPENDENT));
-        state.toggle_launcher_ambiguous();
         state.start_track_from_form();
         assert_eq!(
             recorder.take_requests(),
@@ -937,7 +936,7 @@ mod tests {
                 topic: Some("Raft Consensus".to_owned()),
                 capture_id: None,
                 target_level: Some(MasteryLevel::INDEPENDENT),
-                ambiguous: true,
+                ambiguous: false,
                 source_ids: Vec::new(),
                 topic_id: None,
                 source_scopes: Vec::new(),
@@ -949,7 +948,6 @@ mod tests {
         // The default target level is omitted so the daemon applies the vault default.
         state.launcher.topic_input = TextEdit::new("Ownership");
         state.set_launcher_target_level(None);
-        state.launcher.ambiguous = false;
         state.start_track_from_form();
         assert_eq!(
             recorder.take_requests(),

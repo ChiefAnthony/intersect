@@ -124,7 +124,6 @@ pub struct LauncherState {
     pub selected_topic: Option<TopicId>,
     pub topic_input: TextEdit,
     pub target_level: Option<MasteryLevel>,
-    pub ambiguous: bool,
     pub focus: usize,
     pub notice: Option<String>,
     pub binding: bool,
@@ -158,7 +157,6 @@ impl LauncherState {
             selected_topic: None,
             topic_input: TextEdit::default(),
             target_level: None,
-            ambiguous: false,
             focus: 0,
             notice: fixture.notice,
             binding: false,
@@ -600,7 +598,7 @@ impl UiAppState {
             topic: Some(topic),
             capture_id: None,
             target_level: self.launcher.target_level,
-            ambiguous: self.launcher.ambiguous,
+            ambiguous: false,
             source_ids,
             topic_id: self.launcher.selected_topic_id(),
             source_scopes,
@@ -678,10 +676,6 @@ impl UiAppState {
 
     pub fn set_launcher_target_level(&mut self, level: Option<MasteryLevel>) {
         self.launcher.target_level = level;
-    }
-
-    pub fn toggle_launcher_ambiguous(&mut self) {
-        self.launcher.ambiguous = !self.launcher.ambiguous;
     }
 
     fn can_launch(&mut self) -> bool {

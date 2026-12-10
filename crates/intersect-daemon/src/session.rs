@@ -40,7 +40,7 @@ use crate::core::{Core, ViewObserver};
 use crate::ingestion::{IngestionError, SourceIngestionWorker};
 use crate::lock::{VaultDaemonLock, VaultLockError};
 use crate::review::ReviewRuntime;
-use crate::runtime::{RuntimeError, SessionRuntime, StartTrackInput};
+use crate::runtime::{RuntimeError, SessionRuntime, StartTrackInput, derive_allow_code_exercises};
 
 /// How many notifications a slow subscriber may fall behind before it starts losing frames.
 const BROADCAST_CAPACITY: usize = 256;
@@ -1414,6 +1414,8 @@ impl DaemonInner {
                 .as_ref()
                 .and_then(|topic| topic.parent_topic.clone())
         });
+        let allow_code_exercises = derive_allow_code_exercises(&self.vault, &effective_source_ids)
+            .map_err(|err| self.map_runtime_error(err))?;
         let core = self.core_for_actor()?;
         let (mut runtime, effects) = SessionRuntime::start_track_pending(
             core,
@@ -1422,6 +1424,7 @@ impl DaemonInner {
                 topic_id: params.topic_id.clone(),
                 target_level: params.target_level,
                 ambiguous_intent: params.ambiguous,
+                allow_code_exercises,
                 source_ids: effective_source_ids,
                 source_scopes: effective_scopes,
                 parent_topic,

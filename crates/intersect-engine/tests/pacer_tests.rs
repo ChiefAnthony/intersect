@@ -286,6 +286,8 @@ struct Harness {
     log: Vec<EventEnvelope>,
     now: DateTime<Utc>,
     last: ReduceOutput,
+    /// Authored effects the reducer emitted, in order: "flaw", "sandbox", "excerpt".
+    authored: Vec<&'static str>,
 }
 
 impl Harness {
@@ -294,6 +296,16 @@ impl Harness {
     fn start(
         target: MasteryLevel,
         scheduler: SchedulerConfig,
+        seed_dag: impl FnOnce(&mut SkillDag),
+    ) -> Self {
+        Self::start_gated(target, scheduler, true, seed_dag)
+    }
+
+    /// Like `start` but lets a test forbid code-bearing authored surfaces.
+    fn start_gated(
+        target: MasteryLevel,
+        scheduler: SchedulerConfig,
+        allow_code_exercises: bool,
         seed_dag: impl FnOnce(&mut SkillDag),
     ) -> Self {
         let curr = chain_curriculum();
@@ -307,6 +319,7 @@ impl Harness {
                 target_level: target,
                 reveal_threshold: 2,
                 ambiguous_intent: false,
+                allow_code_exercises,
                 scheduler,
                 source_ids: Vec::new(),
                 topic_id: None,
@@ -324,6 +337,7 @@ impl Harness {
             log: out.events.clone(),
             now: t0(),
             last: out,
+            authored: Vec::new(),
         };
         harness.run(EngineInput::Runtime(RuntimeEvent::CurriculumMapped {
             curriculum: curr,
@@ -366,6 +380,14 @@ impl Harness {
             );
         }
         assert!(self.state.repair_stack.len() <= intersect_engine::MAX_REPAIR_DEPTH);
+        for effect in &out.effects {
+            match effect {
+                Effect::AuthorArtifact { .. } => self.authored.push("flaw"),
+                Effect::AuthorSandboxExercise { .. } => self.authored.push("sandbox"),
+                Effect::AuthorExcerptInterrogation { .. } => self.authored.push("excerpt"),
+                _ => {}
+            }
+        }
         self.last = out.clone();
         let replayed = SessionState::replay(&self.log).expect("log must replay");
         assert_eq!(replayed, self.state, "replay must equal the reducer state");
@@ -465,6 +487,7 @@ fn start_track_pins_the_scheduler_in_session_started() {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises: true,
             scheduler: custom.clone(),
             source_ids: Vec::new(),
             topic_id: None,
@@ -2081,9 +2104,35 @@ mod pure {
 
     #[test]
     fn flaw_spotter_due_needs_guided_and_four_turns() {
-        assert!(!pacer::flaw_spotter_due(MasteryLevel::NOVICE, 9, 9, 9));
-        assert!(!pacer::flaw_spotter_due(MasteryLevel::GUIDED, 3, 9, 9));
-        assert!(pacer::flaw_spotter_due(MasteryLevel::GUIDED, 4, 9, 9));
+        assert!(!pacer::flaw_spotter_due(
+            true,
+            MasteryLevel::NOVICE,
+            9,
+            9,
+            9
+        ));
+        assert!(!pacer::flaw_spotter_due(
+            true,
+            MasteryLevel::GUIDED,
+            3,
+            9,
+            9
+        ));
+        assert!(pacer::flaw_spotter_due(true, MasteryLevel::GUIDED, 4, 9, 9));
+        assert!(!pacer::flaw_spotter_due(
+            false,
+            MasteryLevel::GUIDED,
+            9,
+            9,
+            9
+        ));
+        assert!(!pacer::sandbox_exercise_due(
+            false,
+            MasteryLevel::GUIDED,
+            9,
+            9,
+            9
+        ));
     }
 
     #[test]
@@ -2146,6 +2195,17 @@ fn advance(h: &mut Harness, kind: VerdictKind, confidence: u8) -> bool {
         }));
         return true;
     }
+    if h.last.effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::AuthorSandboxExercise { .. } | Effect::AuthorExcerptInterrogation { .. }
+        )
+    }) {
+        // This harness only materializes FlawSpotter cards; ask the tutor instead so the
+        // committed "Preparing an exercise..." transition is cleanly replaced.
+        h.opener();
+        return true;
+    }
     let tutor_owed = h
         .last
         .effects
@@ -2165,6 +2225,58 @@ fn advance(h: &mut Harness, kind: VerdictKind, confidence: u8) -> bool {
         h.run(EngineInput::Command(Command::SubmitAnswer { submission }));
     }
     true
+}
+
+#[test]
+fn allow_code_exercises_gates_flaw_and_sandbox_surfaces() {
+    fn play(allow_code_exercises: bool) -> Vec<&'static str> {
+        let mut h = Harness::start_gated(
+            MasteryLevel::INDEPENDENT,
+            sched(|c| {
+                c.frontier_turn_budget = 10;
+                c.surprise_interval_min = 40;
+                c.surprise_interval_max = 40;
+            }),
+            allow_code_exercises,
+            |dag| {
+                seed(dag, TERMS, 4, Some((2.0, 10)));
+                seed(dag, ELECTION, 3, Some((1.0, 6)));
+                seed(dag, REPLICATION, 2, None);
+            },
+        );
+        for _ in 0..200 {
+            if !advance(&mut h, VerdictKind::Correct, GOOD_CONF) {
+                break;
+            }
+            if h.authored.contains(&"flaw")
+                && h.authored.contains(&"sandbox")
+                && h.authored.contains(&"excerpt")
+            {
+                break;
+            }
+        }
+        h.authored
+    }
+
+    let enabled = play(true);
+    assert!(
+        enabled.contains(&"flaw"),
+        "a code-enabled session still schedules a FlawSpotter"
+    );
+    assert!(
+        enabled.contains(&"sandbox"),
+        "a code-enabled session still schedules a SandboxExercise"
+    );
+
+    let gated = play(false);
+    assert!(
+        !gated.contains(&"flaw"),
+        "a prose-gated session never schedules a FlawSpotter"
+    );
+    assert!(
+        !gated.contains(&"sandbox"),
+        "a prose-gated session never schedules a SandboxExercise"
+    );
 }
 
 /// A tiny deterministic generator so the coverage run below needs no extra dependency.

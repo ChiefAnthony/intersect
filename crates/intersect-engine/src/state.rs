@@ -105,6 +105,9 @@ pub struct SessionState {
     pub source_ids: Vec<SourceId>,
     /// Revision-pinned scopes the session learns inside. Empty for unsourced sessions.
     pub source_scopes: Vec<SourceScope>,
+    /// Whether code-bearing authored surfaces (SandboxExercise, FlawSpotter) may be scheduled.
+    /// False when every attached source is prose.
+    pub allow_code_exercises: bool,
     /// The parent book container when this session targets a planned chapter topic.
     pub parent_topic: Option<TopicId>,
     /// The excerpt awaiting the learner's answer, including the hidden grading rubric.
@@ -173,6 +176,7 @@ impl SessionState {
             scheduler,
             source_ids,
             source_scopes,
+            allow_code_exercises,
             parent_topic,
             view,
             ..
@@ -228,6 +232,7 @@ impl SessionState {
             awaiting_sandbox_check: false,
             source_ids: source_ids.clone(),
             source_scopes: source_scopes.clone(),
+            allow_code_exercises: *allow_code_exercises,
             parent_topic: parent_topic.clone(),
             pending_excerpt: None,
             prereq_origin: None,
@@ -676,12 +681,14 @@ impl SessionState {
             DomainEvent::FlawSpotterPresented { artifact, view } => {
                 self.pending_flaw_key = Some(artifact.clone());
                 self.pacer.turns_since_flaw_spotter = 0;
+                self.awaiting_tutor_turn = false;
                 self.active_view = view.clone();
                 self.active_question = Some(artifact.prompt_question.clone());
             }
             DomainEvent::ExcerptInterrogationPresented { artifact, view } => {
                 self.pending_excerpt = Some(artifact.clone());
                 self.pacer.turns_since_excerpt = 0;
+                self.awaiting_tutor_turn = false;
                 self.active_view = view.clone();
                 self.active_question = Some(artifact.question.clone());
             }
@@ -689,6 +696,7 @@ impl SessionState {
                 self.pending_sandbox_exercise = Some(artifact.clone());
                 self.pending_sandbox_result = None;
                 self.awaiting_sandbox_check = false;
+                self.awaiting_tutor_turn = false;
                 self.pacer.turns_since_sandbox = 0;
                 self.active_view = view.clone();
                 self.active_question = Some(artifact.exercise_prompt.clone());
