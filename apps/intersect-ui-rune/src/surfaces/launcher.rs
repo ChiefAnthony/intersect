@@ -21,6 +21,9 @@ const SIDEBAR_ROW_HEIGHT: f32 = 28.0;
 const CHAPTERS_MAX_HEIGHT: f32 = layout::SPACE_8 * 4.0;
 /// Two chapter chips fit side by side in the 760px card at this bound.
 const CHAPTER_CHIP_WIDTH: f32 = layout::SPACE_8 * 10.0;
+/// The chooser grows the floating card by four chip rows plus its label and gap. Keep the
+/// Study Desk body clear of the taller card when it is scrolled to the end.
+const CHAPTER_CHOOSER_CLEARANCE: f32 = layout::SPACE_12 * 3.0 + layout::SPACE_6;
 
 /// Rows and buttons act only while the daemon answers and no request is in flight.
 fn launcher_ready(s: &UiAppState) -> bool {
@@ -279,6 +282,12 @@ fn source_chips(s: &UiAppState, k: &Kit) -> El {
 }
 
 /// The bounded chapter chooser: only a single multi-section source offers it.
+fn chapter_chooser_visible(s: &UiAppState) -> bool {
+    s.launcher
+        .selected_outline()
+        .is_some_and(|outline| outline.sections.len() > 1)
+}
+
 fn chapter_chooser(s: &UiAppState, k: &Kit) -> Option<El> {
     let outline = s.launcher.selected_outline()?;
     if outline.sections.len() <= 1 {
@@ -701,6 +710,10 @@ pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut rune::Cx<UiAppState>) ->
             }
         }
         body = body.child(list);
+    }
+
+    if chapter_chooser_visible(s) {
+        body = body.pb(CHAPTER_CHOOSER_CLEARANCE);
     }
 
     SurfaceLayout {
