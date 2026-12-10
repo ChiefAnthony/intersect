@@ -1,10 +1,141 @@
-use rune::{Align, Cx, ScrollSpec, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
+use rune::{Cx, El, col, el, row, spacer, text};
+use rune_kit::{Kit, TextArea};
 
 use crate::app::{SurfaceDraft, UiAppState};
 use crate::components::confidence::confidence_slider;
-use crate::components::shell::SurfaceLayout;
-use crate::theme;
+use crate::components::ds::{self, PrimaryButton, Severity};
+use crate::components::markdown_view::inline_markdown;
+use crate::components::shell::{SurfaceLayout, stage_label};
+use crate::theme::{self, layout};
+
+/// Room kept at the end of the card's action row for the Submit button and its glyph.
+const SUBMIT_RESERVE: f32 = 7.0 * layout::SPACE_4;
+/// The confidence slider fills the answer card's action row up to the Submit button.
+pub(super) const CONFIDENCE_FILL: f32 =
+    layout::CARD_WIDTH - 2.0 * layout::SPACE_5 - SUBMIT_RESERVE - layout::SPACE_4;
+
+/// Status-line items for an M5 surface: the stage, the visible focus verbatim, then `extra`.
+pub(super) fn status_items(s: &UiAppState, extra: Option<String>) -> Vec<String> {
+    let mut items = Vec::new();
+    if let Some(view) = &s.active_view {
+        items.push(stage_label(view.header.stage).to_owned());
+        if let Some(focus) = &view.header.visible_focus {
+            items.push(focus.as_str().to_owned());
+        }
+    }
+    items.extend(extra);
+    items
+}
+
+/// The body shown until the surface's draft exists.
+pub(super) fn loading(s: &UiAppState, key: &str) -> SurfaceLayout {
+    SurfaceLayout {
+        title: None,
+        status: status_items(s, None),
+        status_right: None,
+        body: col().key(key).w_full(),
+        card: None,
+        wide: false,
+    }
+}
+
+/// A section label: `label` in `ink_muted`, sentence case.
+pub(super) fn section_label(label: &str, k: &Kit) -> El {
+    text(label)
+        .font(theme::label_style(k))
+        .color(theme::ink_muted())
+}
+
+/// A quiet bullet: an `ink_muted` dot, then `content`, which wraps inside the column.
+pub(super) fn bullet(content: El, k: &Kit) -> El {
+    row()
+        .w_full()
+        .gap(layout::SPACE_2)
+        .child(
+            text("•")
+                .font(theme::lesson_body_style(k))
+                .color(theme::ink_muted()),
+        )
+        .child(content.grow(1.0).min_w(0.0))
+}
+
+/// The pieces of an answer card; see [`answer_card`].
+pub(super) struct CardParts<'a> {
+    /// Key prefix for the card's confidence slider, error line and action row.
+    pub prefix: &'a str,
+    pub submit_key: &'a str,
+    /// The head label ("Your answer").
+    pub label: &'a str,
+    /// An element at the right end of the head row (a quiet action).
+    pub head_right: Option<El>,
+    pub fields: El,
+    pub confidence_pct: u8,
+    pub disabled: bool,
+}
+
+/// The floating card's content: the label, the fields, a validation error, then under a hairline
+/// the confidence slider (filling the row) and the one primary Submit button.
+pub(super) fn answer_card(parts: CardParts, s: &UiAppState, k: &Kit) -> El {
+    let CardParts {
+        prefix,
+        submit_key,
+        label,
+        head_right,
+        fields,
+        confidence_pct,
+        disabled,
+    } = parts;
+
+    let mut head = row()
+        .w_full()
+        .center_y()
+        .child(section_label(label, k))
+        .child(spacer());
+    if let Some(right) = head_right {
+        head = head.child(right);
+    }
+
+    let mut card = col()
+        .w_full()
+        .gap(layout::SPACE_3)
+        .child(head)
+        .child(fields);
+
+    if let Some(err) = &s.validation_error {
+        card = card.child(
+            ds::notice(Severity::Danger, err, "", k).key(format!("{prefix}-validation-error")),
+        );
+    }
+
+    card.child(
+        el().w_full()
+            .h(layout::BORDER_WIDTH)
+            .fill(theme::line())
+            .a11y_hidden(),
+    )
+    .child(
+        row()
+            .key(format!("{prefix}-actions"))
+            .w_full()
+            .gap(layout::SPACE_4)
+            .center_y()
+            .child(confidence_slider(
+                &format!("{prefix}-confidence"),
+                confidence_pct,
+                disabled,
+                CONFIDENCE_FILL,
+                k,
+            ))
+            .child(
+                PrimaryButton::new("Submit")
+                    .shortcut("cmd+enter")
+                    .disabled(disabled)
+                    .on_press(|st: &mut UiAppState| st.submit_active_surface())
+                    .build(k)
+                    .key(submit_key),
+            ),
+    )
+}
 
 pub fn view_teach_back(
     s: &UiAppState,
@@ -19,170 +150,71 @@ pub fn view_teach_back(
         confidence_pct,
     } = &s.draft
     else {
-        return SurfaceLayout::legacy(
-            s,
-            col()
-                .key("teach-back-loading")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0),
-        );
+        return loading(s, "teach-back-loading");
     };
 
     let invalid = s.validation_error.is_some() && structured_explanation.text.trim().is_empty();
 
-    let mut content = col()
-        .key("teach-back-content")
-        .w_full()
-        .max_w(theme::layout::MAX_SURFACE_WIDTH)
-        .self_center()
-        .gap(theme::layout::SECTION_GAP);
-
-    // Concept header
-    content = content.child(
-        col()
-            .key("teach-back-header")
-            .w_full()
-            .padding(theme::layout::CARD_PADDING)
-            .gap(6.0)
-            .radius(theme::layout::CARD_RADIUS)
-            .fill(theme::panel_bg())
-            .border(1.0, theme::border_subtle())
-            .child(
-                text("TEACH-BACK SYNTHESIS")
-                    .font(theme::caption_style(k))
-                    .color(theme::accent_color()),
-            )
-            .child(
-                text(target_concept)
-                    .key("teach-back-concept")
-                    .font(theme::title_style(k))
-                    .color(theme::text_primary()),
-            ),
-    );
-
-    // Evaluation criteria checklist card
-    let mut criteria_card = col()
+    let mut criteria = col()
         .key("teach-back-criteria")
         .w_full()
-        .padding(theme::layout::CARD_PADDING)
-        .gap(8.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(theme::code_bg())
-        .border(1.0, theme::border_subtle())
-        .child(
-            text("EVALUATION CRITERIA")
-                .font(theme::caption_style(k))
-                .color(theme::text_secondary()),
-        );
-
-    for (idx, criterion) in evaluation_criteria.iter().enumerate() {
-        criteria_card = criteria_card.child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .child(
-                    text(format!("{}.", idx + 1))
-                        .w(20.0)
-                        .font(theme::mono_style(k))
-                        .color(theme::accent_color()),
-                )
-                .child(
-                    text(criterion)
-                        .grow(1.0)
-                        .font(theme::body_style(k))
-                        .color(theme::text_primary()),
-                ),
-        );
+        .gap(layout::SPACE_2);
+    for criterion in evaluation_criteria {
+        criteria = criteria.child(bullet(
+            inline_markdown(criterion, theme::lesson_body_style(k), theme::ink_body()),
+            k,
+        ));
     }
-    content = content.child(criteria_card);
+    let body = col()
+        .key("teach-back-content")
+        .w_full()
+        .gap(layout::SPACE_3)
+        .child(section_label("Your explanation should cover", k))
+        .child(criteria);
 
-    // Generous multiline explanation TextArea
-    content = content.child(
-        col()
-            .key("teach-back-editor-section")
-            .w_full()
-            .gap(6.0)
-            .child(
-                text("Your Structured Explanation")
-                    .font(theme::caption_style(k))
-                    .color(theme::text_primary()),
-            )
-            .child(
-                TextArea::new(structured_explanation)
-                    .label("Structured explanation")
-                    .placeholder(
-                        "Explain this concept from first principles as if teaching a peer, covering each criterion above…",
-                    )
-                    .width(None)
-                    .rows(8)
-                    .auto_grow(6, 18)
-                    .max_height(360.0)
-                    .scroll_bar(true)
-                    .invalid(invalid)
-                    .disabled(disabled)
-                    .on_edit(|st: &mut UiAppState| match &mut st.draft {
-                        SurfaceDraft::TeachBack {
-                            structured_explanation,
-                            ..
-                        } => structured_explanation,
-                        _ => unreachable!("structured_explanation edited outside TeachBack"),
-                    })
-                    .on_change(|st: &mut UiAppState, _| {
-                        st.validation_error = None;
-                    })
-                    .build(k)
-                    .key("teach-back-explanation"),
-            ),
-    );
+    let explanation = TextArea::new(structured_explanation)
+        .label("Structured explanation")
+        .placeholder(
+            "Explain this concept from first principles as if teaching a peer, covering each point above…",
+        )
+        .plain()
+        .width(None)
+        .rows(5)
+        .auto_grow(4, 7)
+        .scroll_bar(true)
+        .invalid(invalid)
+        .disabled(disabled)
+        .on_edit(|st: &mut UiAppState| match &mut st.draft {
+            SurfaceDraft::TeachBack {
+                structured_explanation,
+                ..
+            } => structured_explanation,
+            _ => unreachable!("structured_explanation edited outside TeachBack"),
+        })
+        .on_change(|st: &mut UiAppState, _| {
+            st.validation_error = None;
+        })
+        .build(k)
+        .key("teach-back-explanation");
 
-    if let Some(err) = &s.validation_error {
-        content = content.child(
-            text(err)
-                .key("teach-back-validation-error")
-                .font(theme::caption_style(k))
-                .color(theme::danger_color()),
-        );
-    }
-
-    // Confidence + Submit row
-    content = content.child(
-        row()
-            .key("teach-back-actions")
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(confidence_slider(
-                "teach-back-confidence",
-                *confidence_pct,
+    SurfaceLayout {
+        title: Some(target_concept.to_owned()),
+        status: status_items(s, None),
+        status_right: None,
+        body,
+        card: Some(answer_card(
+            CardParts {
+                prefix: "teach-back",
+                submit_key: "btn-submit-teach-back",
+                label: "Your explanation",
+                head_right: None,
+                fields: explanation,
+                confidence_pct: *confidence_pct,
                 disabled,
-                theme::layout::CONFIDENCE_WIDTH,
-                k,
-            ))
-            .child(spacer())
-            .child(
-                Button::new("Submit Teach-Back")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Large)
-                    .shortcut("cmd+enter")
-                    .show_shortcut()
-                    .disabled(disabled)
-                    .on_press(|st: &mut UiAppState| st.submit_active_surface())
-                    .build(k)
-                    .key("btn-submit-teach-back"),
-            ),
-    );
-
-    SurfaceLayout::legacy(
-        s,
-        col()
-            .key("teach-back-surface")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .padding(24.0)
-            .align(Align::Center)
-            .child(content),
-    )
+            },
+            s,
+            k,
+        )),
+        wide: false,
+    }
 }
