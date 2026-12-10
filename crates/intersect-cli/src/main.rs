@@ -752,6 +752,66 @@ async fn find_session(
     Ok(candidates.pop().map(|session| session.session_id))
 }
 
+/// The open study session already learning `topic_id`, if any.
+async fn find_session_for_topic(
+    client: &mut DaemonClient,
+    topic_id: &TopicId,
+) -> Result<Option<SessionId>, BoxError> {
+    let sessions = client.list_sessions().await?;
+    let mut candidates: Vec<_> = sessions
+        .sessions
+        .into_iter()
+        .filter(|session| {
+            session.phase != TrackPhase::Completed
+                && session.kind == SessionKind::Study
+                && session.topic.as_ref() == Some(topic_id)
+        })
+        .collect();
+    candidates.sort_by_key(|session| session.last_activity_at);
+    Ok(candidates.pop().map(|session| session.session_id))
+}
+
+#[derive(Debug, Clone)]
+struct StudyTopic {
+    id: TopicId,
+    title: String,
+}
+
+/// Resolves a `study` argument against the vault's existing topics: an explicit `--topic-id`
+/// wins, else an exact id, a case-insensitive title, or the slug derived from the title.
+fn resolve_study_topic(
+    topics: &[intersect_protocol::TopicSummary],
+    topic: Option<&str>,
+    topic_id: Option<&str>,
+) -> Result<Option<StudyTopic>, BoxError> {
+    if let Some(raw) = topic_id {
+        let id = TopicId::new(raw)?;
+        let title = topics
+            .iter()
+            .find(|existing| existing.topic_id == id)
+            .map(|existing| existing.title.clone())
+            .unwrap_or_else(|| raw.to_owned());
+        return Ok(Some(StudyTopic { id, title }));
+    }
+    let Some(raw) = topic.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let by_id = topics
+        .iter()
+        .find(|existing| existing.topic_id.as_str() == raw);
+    let by_title = topics
+        .iter()
+        .find(|existing| existing.title.eq_ignore_ascii_case(raw));
+    let derived = TopicId::from_title(raw).ok();
+    let by_slug = derived
+        .as_ref()
+        .and_then(|id| topics.iter().find(|existing| &existing.topic_id == id));
+    Ok(by_id.or(by_title).or(by_slug).map(|existing| StudyTopic {
+        id: existing.topic_id.clone(),
+        title: existing.title.clone(),
+    }))
+}
+
 fn nothing_due_view() -> ActiveWorkspaceView {
     ActiveWorkspaceView {
         header: WorkspaceHeader {
@@ -1275,11 +1335,17 @@ async fn run() -> Result<(), BoxError> {
                 .await?;
             drive_session(client, config.json).await?;
         }
-        Commands::Study { topic } => {
+        Commands::Study { topic, topic_id } => {
             let mut client = client_for(&config, &vault_path).await?;
-            let existing = find_session(&mut client, topic.as_deref(), true).await?;
-            match existing {
-                Some(session_id) => {
+            let topics = client.list_topics().await?;
+            let resolved =
+                resolve_study_topic(&topics.topics, topic.as_deref(), topic_id.as_deref())?;
+            let existing = match &resolved {
+                Some(topic) => find_session_for_topic(&mut client, &topic.id).await?,
+                None => None,
+            };
+            match (existing, resolved) {
+                (Some(session_id), _) => {
                     client.attach_session(session_id).await?;
                     if client.is_paused() {
                         client
@@ -1287,11 +1353,24 @@ async fn run() -> Result<(), BoxError> {
                             .await?;
                     }
                 }
-                None => {
-                    let topic_prompt = topic.unwrap_or_else(|| "General Study".into());
+                (None, Some(topic)) => {
                     client
                         .start_track(StartTrackParams {
-                            topic: Some(topic_prompt),
+                            topic: Some(topic.title),
+                            capture_id: None,
+                            target_level: None,
+                            ambiguous: false,
+                            source_ids: Vec::new(),
+                            topic_id: Some(topic.id),
+                            source_scopes: Vec::new(),
+                            parent_topic: None,
+                        })
+                        .await?;
+                }
+                (None, None) => {
+                    client
+                        .start_track(StartTrackParams {
+                            topic: Some("General Study".into()),
                             capture_id: None,
                             target_level: None,
                             ambiguous: false,

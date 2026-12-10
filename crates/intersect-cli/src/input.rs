@@ -77,7 +77,13 @@ pub enum Commands {
         pages: Option<String>,
     },
     /// Start or resume a deep-study session for a topic
-    Study { topic: Option<String> },
+    Study {
+        /// Topic title or id. Matches an existing topic when one fits, then resumes it.
+        topic: Option<String>,
+        /// Existing topic id to study (skips slug derivation)
+        #[arg(long = "topic-id")]
+        topic_id: Option<String>,
+    },
     /// Resume a paused or prior session by ID (defaults to latest)
     Resume { session_id: Option<String> },
     /// Review everything due across the vault (up to 20 skills, 5 with --quick)

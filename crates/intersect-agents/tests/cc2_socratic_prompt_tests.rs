@@ -48,6 +48,7 @@ fn dag() -> SkillDag {
             overview_markdown: String::new(),
             sources: vec![],
             source_scopes: vec![],
+            placement_completed: false,
         },
     );
     dag.subskills.insert(

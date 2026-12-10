@@ -66,6 +66,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             overview_markdown: String::new(),
             sources: Vec::new(),
             source_scopes: Vec::new(),
+            placement_completed: false,
         },
     );
     for id in &ids {
@@ -97,7 +98,8 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             topic_prompt: "SQL Basics".into(),
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
-            ambiguous_intent: false,
+            // Seeded mastery counts as placed; Intent Guard still exercises map + diagnostic.
+            ambiguous_intent: true,
             allow_code_exercises: true,
             scheduler: SchedulerConfig::default(),
             source_ids: Vec::new(),
@@ -110,6 +112,18 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
     .unwrap();
     log.extend(out.events);
     let mut state = out.state;
+
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Command(Command::ConfirmIntent {
+            mastery_track: true,
+        }),
+        now(),
+    )
+    .unwrap();
+    log.extend(out.events);
+    state = out.state;
 
     let curriculum = MappedCurriculum {
         topic_id: t.clone(),

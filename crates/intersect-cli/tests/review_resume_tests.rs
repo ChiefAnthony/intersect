@@ -48,6 +48,7 @@ fn seed_vault(path: &Path, reviewed_at: chrono::DateTime<Utc>) {
             overview_markdown: "# Raft Consensus\n".into(),
             sources: Vec::new(),
             source_scopes: Vec::new(),
+            placement_completed: false,
         })
         .unwrap();
 

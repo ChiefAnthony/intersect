@@ -146,7 +146,12 @@ Params `{}` (or omitted). Result `{"captures":[CaptureItem, ...]}`. `CaptureItem
   study session.
 - With `session_id` omitted, resumes the latest open study session, matching
   `intersect resume`. Review sessions must be named explicitly.
-- Binds the connection and returns early: `{"session_id":..., "view_seq":...}`.
+- Idempotent: resuming a session that is already open in memory returns its live handle instead
+  of failing with "session is already open". A paused session (open or reopened from disk) is
+  resumed first, so the reply always describes the active session.
+- Binds the connection and returns `{"session_id":..., "view_seq":...}`, followed immediately by
+  one full `view_updated` snapshot with `header_only: false` and one `session_status`
+  notification, exactly like `attach_session`.
 - Unknown or completed session: `NotFound`.
 
 ### 4.7 `start_review`

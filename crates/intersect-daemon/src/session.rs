@@ -358,14 +358,22 @@ impl Connection {
         self.daemon.inner.list_sources().await
     }
 
-    pub fn resume_session(&self, params: ResumeSessionParams) -> Result<SessionAccepted, RpcError> {
+    /// Binds the connection to a session, reopening it from disk when it is not in memory.
+    /// Idempotent: resuming an already-open session returns that live handle and pushes a full
+    /// `header_only: false` snapshot, and a paused session is resumed before the snapshot.
+    pub async fn resume_session(
+        &self,
+        params: ResumeSessionParams,
+    ) -> Result<(SessionAccepted, SessionSubscription), RpcError> {
         let handle = self.daemon.inner.spawn_resume(params)?;
+        self.daemon.inner.ensure_resumed(&handle).await?;
+        let subscription = self.daemon.inner.subscribe(&handle.id)?;
         let accepted = SessionAccepted {
             session_id: handle.id.clone(),
-            view_seq: handle.view_seq(),
+            view_seq: subscription.view.view_seq,
         };
         self.bind(handle.id.clone());
-        Ok(accepted)
+        Ok((accepted, subscription))
     }
 
     pub fn start_review(&self, params: StartReviewParams) -> Result<SessionAccepted, RpcError> {
@@ -892,6 +900,7 @@ impl DaemonInner {
                 overview_markdown,
                 sources: vec![source.id.clone()],
                 source_scopes: vec![scope],
+                placement_completed: existing.is_some_and(|topic| topic.placement_completed),
             };
             chapter_topics.push(topic);
         }
@@ -909,6 +918,7 @@ impl DaemonInner {
             ),
             sources: vec![source.id.clone()],
             source_scopes: Vec::new(),
+            placement_completed: false,
         };
 
         // One write lock: preserve concurrently mapped subskills and update the source atomically.
@@ -1452,6 +1462,9 @@ impl DaemonInner {
                 }
             })?,
         };
+        if let Some(handle) = self.open_session(&session_id) {
+            return Ok(handle);
+        }
         let core = self.core_for_actor()?;
         let (runtime, kind) = if session_id.as_str().starts_with("rev-") {
             (
@@ -1471,6 +1484,54 @@ impl DaemonInner {
             )
         };
         self.install(runtime, InitialWork::Recover, kind)
+    }
+
+    /// Waits for an actor's startup recovery to unpause it, then resumes a session that is still
+    /// paused. A bounded wait keeps a stuck recovery from hanging the RPC forever.
+    async fn ensure_resumed(&self, handle: &Arc<SessionHandle>) -> Result<(), RpcError> {
+        let mut waited = 0u32;
+        loop {
+            let (paused, busy) = {
+                let shared = handle.shared.lock().map_err(|_| RpcError::Internal {
+                    message: "session snapshot is poisoned".into(),
+                })?;
+                (shared.view.header.paused, shared.busy)
+            };
+            if !paused {
+                return Ok(());
+            }
+            if busy && waited < 250 {
+                waited += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                continue;
+            }
+            let (reply, accepted) = oneshot::channel();
+            if handle
+                .tx
+                .send(ActorCommand::Dispatch {
+                    command: Box::new(Command::ResumeSession),
+                    reply,
+                })
+                .is_err()
+            {
+                return Err(RpcError::Internal {
+                    message: "session actor is gone".into(),
+                });
+            }
+            return match accepted.await {
+                Ok(result) => result.map(|_| ()),
+                Err(_) => Err(RpcError::Internal {
+                    message: "session actor dropped the resume command".into(),
+                }),
+            };
+        }
+    }
+
+    fn open_session(&self, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(session_id).cloned())
     }
 
     fn spawn_review(&self, params: StartReviewParams) -> Result<Arc<SessionHandle>, RpcError> {

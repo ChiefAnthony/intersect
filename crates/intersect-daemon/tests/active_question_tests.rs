@@ -322,6 +322,7 @@ async fn standalone_review_grading_turn_sends_current_question() {
             overview_markdown: String::new(),
             sources: Vec::new(),
             source_scopes: Vec::new(),
+            placement_completed: false,
         })
         .unwrap();
 
@@ -488,6 +489,7 @@ fn seed_sourced_markdown(vault: &VaultStore, dir: &Path) -> SourceScope {
             overview_markdown: String::new(),
             sources: vec![scope.source_id.clone()],
             source_scopes: vec![scope.clone()],
+            placement_completed: false,
         })
         .unwrap();
     scope

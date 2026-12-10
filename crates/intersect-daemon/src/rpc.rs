@@ -341,14 +341,11 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
                 Ok(params) => params,
                 Err(error) => return failure(error),
             };
-            match connection.resume_session(params) {
-                Ok(accepted) => {
-                    let session_id = accepted.session_id.clone();
-                    MethodOutcome {
-                        result: to_value(accepted).map_err(MethodError::Typed),
-                        binding: BindingChange::Bound(session_id),
-                    }
-                }
+            match connection.resume_session(params).await {
+                Ok((accepted, subscription)) => MethodOutcome {
+                    result: to_value(accepted).map_err(MethodError::Typed),
+                    binding: BindingChange::Attached(Box::new(subscription)),
+                },
                 Err(error) => failure(error),
             }
         }

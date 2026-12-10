@@ -299,6 +299,7 @@ fn topic_sources_wikilinks_round_trip_and_merge_non_destructively() {
         sources: vec![sid("src-a"), sid("src-b")],
         overview_markdown: "# Raft\n".into(),
         source_scopes: Vec::new(),
+        placement_completed: false,
     };
     vault.save_topic(&topic).unwrap();
     assert_eq!(vault.load_topic(&topic.id).unwrap(), topic);
@@ -350,6 +351,7 @@ fn linking_a_source_and_topic_updates_both_sides_once() {
         sources: vec![],
         overview_markdown: String::new(),
         source_scopes: Vec::new(),
+        placement_completed: false,
     };
     vault.save_topic(&topic).unwrap();
 
@@ -719,6 +721,7 @@ fn metadata_only_source_sync_preserves_vectors_and_updates_topics() {
         sources: vec![],
         overview_markdown: String::new(),
         source_scopes: Vec::new(),
+        placement_completed: false,
     };
     vault.save_topic(&topic).unwrap();
     // This is the metadata-only rewrite the audit flagged: same content hash, new topic link.

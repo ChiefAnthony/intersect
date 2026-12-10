@@ -172,12 +172,12 @@ impl SessionState {
             topic_title,
             target_level,
             reveal_threshold,
-            ambiguous_intent,
             scheduler,
             source_ids,
             source_scopes,
             allow_code_exercises,
             parent_topic,
+            topic_subskills,
             view,
             ..
         } = &first.event
@@ -194,15 +194,11 @@ impl SessionState {
             target_level: *target_level,
             reveal_threshold: *reveal_threshold,
             scheduler: scheduler.clone(),
-            phase: if *ambiguous_intent {
-                TrackPhase::IntentGuard
-            } else {
-                TrackPhase::CurriculumMapping
-            },
+            phase: view.header.phase,
             stage: SessionStage::FrontierClimb,
             turn_mode: TurnMode::Normal,
             active_subskill: None,
-            topic_subskills: Vec::new(),
+            topic_subskills: topic_subskills.clone(),
             difficulty: DifficultyBias::Standard,
             turn: TurnNumber::ZERO,
             failed_attempts: 0,
