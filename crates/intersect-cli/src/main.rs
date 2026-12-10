@@ -10,21 +10,24 @@ use intersect_agents::{EmbedderRegistry, LlmProvider, MockLlmProvider, ProviderR
 use intersect_cli::capture::{create_capture, parse_source};
 use intersect_cli::client::{DaemonClient, SpawnOptions};
 use intersect_cli::input::{
-    Cli, Commands, DebriefChoice, SandboxAction, UiAction, VaultAction, parse_debrief_choice,
-    parse_sandbox_action, parse_spans,
+    BookCommand, Cli, Commands, DebriefChoice, SandboxAction, SourcesCommand, UiAction,
+    VaultAction, parse_debrief_choice, parse_page_range, parse_sandbox_action, parse_spans,
+    resolve_chapter_selectors,
 };
-use intersect_cli::render::render_view;
+use intersect_cli::render::{
+    render_plan_book, render_source_outline, render_sources, render_topics, render_view,
+};
 #[cfg(unix)]
 use intersect_daemon::serve_unix;
 use intersect_daemon::{Daemon, DaemonOptions, serve_mcp_stdio, serve_stdio};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, Command, ConfidencePct, DebriefSummary, DifficultyBias,
     DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage, SourceId,
-    SubskillId, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
+    SourceScope, SubskillId, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
 use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher};
 use intersect_protocol::{
-    IngestSourceParams, InspectWorkspaceParams, ResumeSessionParams, SessionKind,
+    IngestSourceParams, InspectWorkspaceParams, PlanBookParams, ResumeSessionParams, SessionKind,
     StartReviewParams, StartTrackParams, default_socket_path,
 };
 use serde_json::json;
@@ -1101,6 +1104,72 @@ async fn run() -> Result<(), BoxError> {
             }
             client.shutdown().await?;
         }
+        Commands::Sources { action } => match action.unwrap_or(SourcesCommand::List) {
+            SourcesCommand::List => {
+                let mut client = client_for(&config, &vault_path).await?;
+                let result = client.list_sources().await?;
+                if config.json {
+                    println!("{}", serde_json::to_string(&result)?);
+                } else {
+                    print!("{}", render_sources(&result));
+                }
+                client.shutdown().await?;
+            }
+            SourcesCommand::Outline { source_id } => {
+                let source_id = SourceId::new(source_id)?;
+                let mut client = client_for(&config, &vault_path).await?;
+                let outline = client.get_source_outline(&source_id).await?;
+                if config.json {
+                    println!("{}", serde_json::to_string(&outline)?);
+                } else {
+                    print!("{}", render_source_outline(&outline));
+                }
+                client.shutdown().await?;
+            }
+        },
+        Commands::Book {
+            action:
+                BookCommand::Plan {
+                    source_id,
+                    title,
+                    target_level,
+                    chapter,
+                },
+        } => {
+            let source_id = SourceId::new(source_id)?;
+            let target_level = target_level.map(MasteryLevel::new).transpose()?;
+            let mut client = client_for(&config, &vault_path).await?;
+            let section_indices = if chapter.is_empty() {
+                Vec::new()
+            } else {
+                let outline = client.get_source_outline(&source_id).await?;
+                resolve_chapter_selectors(&chapter, &outline.sections)?
+            };
+            let plan = client
+                .plan_book(PlanBookParams {
+                    source_id,
+                    title,
+                    target_level,
+                    section_indices,
+                })
+                .await?;
+            if config.json {
+                println!("{}", serde_json::to_string(&plan)?);
+            } else {
+                print!("{}", render_plan_book(&plan));
+            }
+            client.shutdown().await?;
+        }
+        Commands::Topics => {
+            let mut client = client_for(&config, &vault_path).await?;
+            let result = client.list_topics().await?;
+            if config.json {
+                println!("{}", serde_json::to_string(&result)?);
+            } else {
+                print!("{}", render_topics(&result.topics));
+            }
+            client.shutdown().await?;
+        }
         Commands::Start {
             topic,
             target,
@@ -1108,12 +1177,24 @@ async fn run() -> Result<(), BoxError> {
             capture,
             sources,
             embedder,
+            topic_id,
+            chapter,
+            pages,
         } => {
-            if topic.is_none() && capture.is_none() {
-                return Err("give a topic or --capture <id>".into());
+            if topic.is_none() && capture.is_none() && topic_id.is_none() {
+                return Err("give a topic, --topic-id <id>, or --capture <id>".into());
+            }
+            if (!chapter.is_empty() || pages.is_some()) && sources.len() != 1 {
+                return Err(format!(
+                    "--chapter and --pages need exactly one --source, but {} were given",
+                    sources.len()
+                )
+                .into());
             }
             let capture_id = capture.map(CaptureId::new).transpose()?;
+            let topic_id = topic_id.map(TopicId::new).transpose()?;
             let target_level = MasteryLevel::new(target)?;
+            let page_range = pages.as_deref().map(parse_page_range).transpose()?;
             let mut client = client_for(&config, &vault_path).await?;
             let mut source_ids = Vec::new();
             let mut seen = BTreeSet::new();
@@ -1123,6 +1204,30 @@ async fn run() -> Result<(), BoxError> {
                     source_ids.push(source_id);
                 }
             }
+            let source_scopes = if chapter.is_empty() && page_range.is_none() {
+                Vec::new()
+            } else {
+                let scoped_source = source_ids
+                    .first()
+                    .ok_or("--chapter and --pages need exactly one --source")?;
+                let section_indices = if chapter.is_empty() {
+                    Vec::new()
+                } else {
+                    let outline = client.get_source_outline(scoped_source).await?;
+                    resolve_chapter_selectors(&chapter, &outline.sections)?
+                };
+                let (page_start, page_end) = match page_range {
+                    Some((start, end)) => (Some(start), Some(end)),
+                    None => (None, None),
+                };
+                vec![SourceScope {
+                    source_id: scoped_source.clone(),
+                    source_content_hash: String::new(),
+                    section_indices,
+                    page_start,
+                    page_end,
+                }]
+            };
             client
                 .start_track(StartTrackParams {
                     topic,
@@ -1130,8 +1235,8 @@ async fn run() -> Result<(), BoxError> {
                     target_level: Some(target_level),
                     ambiguous,
                     source_ids,
-                    topic_id: None,
-                    source_scopes: Vec::new(),
+                    topic_id,
+                    source_scopes,
                     parent_topic: None,
                 })
                 .await?;
