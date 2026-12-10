@@ -14,11 +14,12 @@ use intersect_protocol::{
 use rune::{AppSpec, Cx, El, TextEdit, Tx};
 
 use crate::components;
+use crate::settings::SettingsState;
 use crate::shortcuts::{self, PrimaryCommand};
 use crate::surfaces;
 use crate::theme;
 use crate::transport::fixture::{
-    FixtureTransport, LauncherFixture, fixture_for_scene, launcher_fixture,
+    FixtureTransport, LauncherFixture, fixture_for_scene, fixture_settings, launcher_fixture,
 };
 use crate::transport::{
     ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
@@ -286,6 +287,8 @@ pub struct UiAppState {
     pub session_busy: bool,
     pub protocol_mismatch: Option<ProtocolMismatchInfo>,
     pub launcher: LauncherState,
+    /// The provider and model line on the Study Desk and its panel.
+    pub settings: SettingsState,
     pub bound_session: Option<SessionId>,
     pub connection: ConnectionStatus,
     pub last_error: Option<String>,
@@ -326,6 +329,7 @@ impl UiAppState {
             session_busy: false,
             protocol_mismatch: None,
             launcher: LauncherState::default(),
+            settings: SettingsState::default(),
             bound_session: None,
             connection,
             last_error: None,
@@ -367,6 +371,9 @@ impl UiAppState {
         self.validation_error = None;
         self.unsent_answer = None;
         self.show_shortcut_help = false;
+        self.settings.open = false;
+        self.settings.error = None;
+        self.settings.applied = false;
         self.sidebar_open = true;
         self.difficulty_controls = false;
         self.scratchpad_open = false;
@@ -383,6 +390,8 @@ impl UiAppState {
             self.draft = SurfaceDraft::None;
             self.unsent_answer = None;
             self.launcher = LauncherState::from_fixture(fixture);
+            self.settings = SettingsState::default();
+            self.settings_loaded(fixture_settings());
             return;
         }
         let view = fixture_for_scene(name);
@@ -694,6 +703,7 @@ impl UiAppState {
         let _ = self.transport.list_captures();
         let _ = self.transport.list_topics();
         let _ = self.transport.list_sources();
+        let _ = self.transport.get_settings();
     }
 
     fn show_launcher(&mut self) {
@@ -877,6 +887,10 @@ impl UiAppState {
                 }
                 self.launcher.outline_failed.insert(source_id);
             }
+            TransportEvent::SettingsLoaded(result) => self.settings_loaded(result),
+            TransportEvent::SettingsUpdated(result) => self.settings_updated(result),
+            TransportEvent::SettingsUpdateFailed(error) => self.settings_update_failed(&error),
+            TransportEvent::SettingsUnavailable => self.settings.current = None,
             TransportEvent::SessionBound(accepted) => {
                 self.bound_session = Some(accepted.session_id);
                 self.launcher.binding = false;
@@ -1496,6 +1510,15 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             }),
             ("launcher_nothing_due", |s| {
                 s.set_scene("launcher_nothing_due")
+            }),
+            ("launcher_settings", |s| {
+                s.set_scene("launcher");
+                s.open_settings();
+            }),
+            ("launcher_settings_error", |s| {
+                s.set_scene("launcher");
+                s.open_settings();
+                s.settings.error = Some("unknown provider `codex-2`".to_owned());
             }),
             ("prompt_reason_collapsed", |s| {
                 s.set_scene("prompt_reason");
