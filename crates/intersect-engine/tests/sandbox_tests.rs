@@ -100,6 +100,9 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             ambiguous_intent: false,
             scheduler: SchedulerConfig::default(),
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now(),
     )

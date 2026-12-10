@@ -4,8 +4,8 @@ use chrono::{TimeZone, Utc};
 use intersect_domain::{
     AssessmentVerdict, CheckKind, Command, ConfidencePct, DomainEvent, Effect, EventEnvelope,
     ExcerptInterrogationArtifact, MappedCurriculum, MasteryLevel, ProposedSubskill, RuntimeEvent,
-    SchedulerConfig, SemanticSurface, SessionId, SkillDag, SourceId, Subskill, SubskillId, Topic,
-    TopicId, TutorTurnOutput, UserSubmission, VerdictKind,
+    SchedulerConfig, SemanticSurface, SessionId, SkillDag, SourceId, SourceScope, Subskill,
+    SubskillId, Topic, TopicId, TutorTurnOutput, UserSubmission, VerdictKind,
 };
 use intersect_engine::{EngineError, EngineInput, SessionState, pacer, reduce};
 
@@ -64,6 +64,13 @@ fn correct() -> AssessmentVerdict {
 }
 
 fn setup(source_ids: Vec<SourceId>) -> (SkillDag, SessionState, Vec<EventEnvelope>) {
+    setup_with_scopes(source_ids, Vec::new())
+}
+
+fn setup_with_scopes(
+    source_ids: Vec<SourceId>,
+    source_scopes: Vec<SourceScope>,
+) -> (SkillDag, SessionState, Vec<EventEnvelope>) {
     let mut dag = SkillDag::new();
     let t = topic();
     let ids = [sub("raft-1"), sub("raft-2"), sub("raft-3"), sub("raft-4")];
@@ -112,6 +119,9 @@ fn setup(source_ids: Vec<SourceId>) -> (SkillDag, SessionState, Vec<EventEnvelop
             ambiguous_intent: false,
             scheduler: SchedulerConfig::default(),
             source_ids: source_ids.clone(),
+            topic_id: None,
+            source_scopes: source_scopes.clone(),
+            parent_topic: None,
         }),
         now(),
     )
@@ -319,6 +329,36 @@ fn sourced_sessions_schedule_excerpt_after_three_frontier_turns() {
         effect,
         Effect::AuthorExcerptInterrogation { source_ids, .. } if source_ids == &vec![source("src-raft")]
     )));
+}
+
+#[test]
+fn sourced_scopes_reach_excerpt_effects_and_survive_replay() {
+    let scope = SourceScope {
+        source_id: source("src-raft"),
+        source_content_hash: "hash-raft".into(),
+        section_indices: vec![1],
+        page_start: Some(3),
+        page_end: Some(5),
+    };
+    let (dag, mut state, mut log) = setup_with_scopes(Vec::new(), vec![scope.clone()]);
+    assert_eq!(state.source_ids, vec![source("src-raft")]);
+    assert_eq!(state.source_scopes, vec![scope.clone()]);
+
+    let mut scheduled_scopes = None;
+    for _ in 0..3 {
+        let effects = assessed_turn(&dag, &mut state, &mut log);
+        if let Some(scopes) = effects.iter().find_map(|effect| match effect {
+            Effect::AuthorExcerptInterrogation { source_scopes, .. } => Some(source_scopes.clone()),
+            _ => None,
+        }) {
+            scheduled_scopes = Some(scopes);
+        }
+    }
+    assert_eq!(scheduled_scopes, Some(vec![scope.clone()]));
+
+    let replayed = SessionState::replay(&log).unwrap();
+    assert_eq!(replayed.source_scopes, vec![scope]);
+    assert_eq!(replayed.parent_topic, None);
 }
 
 #[test]
