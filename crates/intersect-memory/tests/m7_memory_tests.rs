@@ -542,6 +542,18 @@ fn seeded_index() -> (TempDir, VaultStore, ChunkedSource, SqliteIndex) {
     (tmp, vault, chunked, index)
 }
 
+fn seeded_outline_index() -> (TempDir, VaultStore, ChunkedSource, SqliteIndex) {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    vault.save_config(&hash_config()).unwrap();
+    let path = tmp.path().join("book.pdf");
+    fs::write(&path, build_outline_pdf()).unwrap();
+    let chunked = chunk_source_path(&sid("src-book"), &path).unwrap();
+    vault.save_source(&record_for(&chunked, &path)).unwrap();
+    let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    (tmp, vault, chunked, index)
+}
+
 fn word(number: u32) -> &'static str {
     const WORDS: [&str; 13] = [
         "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
@@ -707,6 +719,68 @@ fn rebuild_recovers_sections_chunk_section_index_and_subskill_sources() {
     }
     let rebuilt = SqliteIndex::open_or_rebuild(&vault).unwrap();
     check(&rebuilt);
+}
+
+#[test]
+fn parent_section_scope_returns_all_child_chunks() {
+    let (_tmp, _vault, chunked, index) = seeded_outline_index();
+    let mut scope = source_scope(&chunked.content_hash);
+    scope.section_indices = vec![0];
+
+    let chunks = index.list_scoped_chunks(&[scope.clone()], 100).unwrap();
+    let pages: Vec<u32> = chunks.iter().filter_map(|chunk| chunk.page).collect();
+    assert_eq!(
+        pages,
+        vec![1, 2],
+        "Part I must include both child subsection pages"
+    );
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.section_index.is_some_and(|index| index != 0)),
+        "chunks carry leaf section indexes, so the parent must match by span"
+    );
+
+    let vector = hash_embed("Part I continues here.", HASH_EMBEDDING_DIMS);
+    let vector_hits = index
+        .search_source_chunks_vec_scoped(&[scope.clone()], &vector, 5)
+        .unwrap();
+    assert!(!vector_hits.is_empty());
+    assert!(
+        vector_hits
+            .iter()
+            .all(|chunk| chunk.page.is_some_and(|page| page <= 2))
+    );
+
+    let fts_hits = index
+        .search_source_chunks_fts_scoped(&[scope], "Part", 5)
+        .unwrap();
+    assert_eq!(fts_hits.len(), 2);
+    assert!(
+        fts_hits
+            .iter()
+            .all(|chunk| chunk.page.is_some_and(|page| page <= 2))
+    );
+}
+
+#[test]
+fn empty_scopes_return_no_chunks() {
+    let (_tmp, _vault, _chunked, index) = seeded_index();
+    assert!(index.list_scoped_chunks(&[], 10).unwrap().is_empty());
+
+    let vector = hash_embed("unique page one text", HASH_EMBEDDING_DIMS);
+    assert!(
+        index
+            .search_source_chunks_vec_scoped(&[], &vector, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        index
+            .search_source_chunks_fts_scoped(&[], "unique", 10)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
