@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 
 use intersect_domain::{
-    BeliefRecord, CodeSpan, DifficultyBias, FlawSpotterArtifact, MasteryLevel, SessionStage,
-    SkillDag, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, UserSubmission,
+    BeliefRecord, CodeSpan, DifficultyBias, FlawSpotterArtifact, MasteryLevel, SandboxRunResult,
+    SessionStage, SkillDag, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode,
+    UserSubmission,
 };
 
 const SOCRATIC_RULES_PREFIX: &str = "\
@@ -57,6 +58,8 @@ pub struct TutorPromptParams<'a> {
     pub synthesis_targets: &'a [SubskillId],
     /// The FlawSpotter answer key. Only rendered while a FlawSpotter submission is being graded.
     pub flaw_key: Option<&'a FlawSpotterArtifact>,
+    /// Deterministic execution result from `intersect-exec`. Only rendered on final sandbox grading.
+    pub sandbox_result: Option<&'a SandboxRunResult>,
 }
 
 /// Per-turn rules for the stage and the special turn modes. They live in the dynamic tail
@@ -201,6 +204,20 @@ pub fn assemble_tutor_prompt(
             "FLAW_KEY=spans {}; explanation: {}\n",
             format_spans(&key.flaw_spans),
             one_line(&key.answer_explanation)
+        ));
+    }
+
+    // Deterministic sandbox runner output goes out only while grading a final sandbox submission.
+    if let (Some(res), Some(UserSubmission::SandboxExercise { .. })) =
+        (params.sandbox_result, params.latest_submission)
+    {
+        dynamic.push_str(&format!(
+            "SANDBOX_RESULT=passed={}; timed_out={}; summary={}; stdout={}; stderr={}\n",
+            res.passed,
+            res.timed_out,
+            one_line(&res.summary),
+            one_line(&res.stdout),
+            one_line(&res.stderr),
         ));
     }
 
@@ -396,6 +413,47 @@ pub fn assemble_author_prompt_with_feedback(
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
     (AUTHOR_PREFIX.to_owned(), dynamic)
+}
+
+const SANDBOX_AUTHOR_PREFIX: &str = "\
+You are Intersect's Exercise & Artifact Author, writing a hands-on SandboxExercise for deterministic \
+execution. Choose one language from `rust`, `python`, `sql`, or `math` that fits the SUBSKILL. Hard rules:
+1. starter_artifact compiles/parses cleanly as a starting stub that fails the tests until completed.
+2. exercise_prompt states the exact goal without giving away the solution.
+3. test_specs lists 1 to 3 concise learner-visible test descriptions (`name`, `description`).
+4. test_code holds the hidden verification payload:
+   - For `sql`: JSON `{\"setup\":\"...\",\"expected\":[[...]],\"order_sensitive\":true}`.
+   - For `math`: JSON `{\"expected\":\"...\",\"variables\":[\"x\"],\"tolerance\":1e-6}`.
+   - For `python`: pytest/unittest assertions importing from `solution`.
+   - For `rust`: `#[cfg(test)] mod tests { use super::*; ... }` compiled with `rustc --test`.
+5. reference_solution is a complete solution that passes `test_code`.
+Return ONLY raw JSON with no surrounding commentary, matching this exact schema:
+{
+  \"language\": \"sql\" | \"python\" | \"rust\" | \"math\",
+  \"starter_artifact\": \"starter code\",
+  \"exercise_prompt\": \"exercise instructions\",
+  \"test_specs\": [{\"name\": \"check_name\", \"description\": \"what it verifies\"}],
+  \"test_code\": \"hidden verification spec\",
+  \"reference_solution\": \"working solution\"
+}";
+
+pub fn assemble_sandbox_author_prompt_with_feedback(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    validation_feedback: Option<&str>,
+) -> (String, String) {
+    let mut dynamic = format!("ROLE=sandbox_author\nSUBSKILL={subskill_id}\n");
+    if let Some(sub) = dag.subskills.get(subskill_id) {
+        dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
+        let prereqs: Vec<&str> = sub.prerequisites.iter().map(|p| p.as_str()).collect();
+        dynamic.push_str(&format!("PREREQUISITES={}\n", prereqs.join(",")));
+    }
+    dynamic.push_str(&format!("DIFFICULTY={}\n", enum_snake(&difficulty)));
+    if let Some(feedback) = validation_feedback {
+        dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
+    }
+    (SANDBOX_AUTHOR_PREFIX.to_owned(), dynamic)
 }
 
 fn one_line(s: &str) -> String {

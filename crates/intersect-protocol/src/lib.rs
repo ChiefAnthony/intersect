@@ -41,6 +41,10 @@ pub mod methods {
     pub const ATTACH_SESSION: &str = "attach_session";
     pub const DETACH_SESSION: &str = "detach_session";
     pub const INSPECT_WORKSPACE: &str = "inspect_workspace";
+    pub const GET_KNOWLEDGE_FRONTIER: &str = "get_knowledge_frontier";
+    pub const LOG_MISCONCEPTION: &str = "log_misconception";
+    pub const CREATE_CAPTURE: &str = "create_capture";
+    pub const OPEN_SURFACE: &str = "open_surface";
 
     /// Id-less notification carrying a full `ActiveWorkspaceView` snapshot.
     pub const VIEW_UPDATED: &str = "view_updated";

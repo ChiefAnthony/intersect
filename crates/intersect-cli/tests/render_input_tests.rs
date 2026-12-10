@@ -1,10 +1,12 @@
 use intersect_cli::capture::parse_source;
-use intersect_cli::input::{DebriefChoice, parse_debrief_choice, parse_spans};
+use intersect_cli::input::{
+    DebriefChoice, SandboxAction, parse_debrief_choice, parse_sandbox_action, parse_spans,
+};
 use intersect_cli::render::{render_header, render_view};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, CodeSpan, Command, DebriefSummary,
-    DifficultyBias, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase, TurnMode,
-    UserSubmission, WorkspaceHeader,
+    DifficultyBias, SemanticSurface, SessionStage, SubskillId, TestSpec, TopicId, TrackPhase,
+    TurnMode, UserSubmission, WorkspaceHeader,
 };
 
 fn span(a: u32, b: u32) -> CodeSpan {
@@ -171,4 +173,41 @@ fn json_mode_accepts_block_commands_and_flaw_spotter_submissions() {
     assert_eq!(selected_spans, vec![span(3, 4), span(7, 7)]);
     assert_eq!(explanation, "off by one");
     assert_eq!(confidence_pct.as_u8(), 65);
+}
+
+#[test]
+fn sandbox_surface_renders_specs_starter_and_runner_output_and_parses_actions() {
+    assert_eq!(parse_sandbox_action(""), Some(SandboxAction::RunTests));
+    assert_eq!(parse_sandbox_action("RUN"), Some(SandboxAction::RunTests));
+    assert_eq!(
+        parse_sandbox_action("submit"),
+        Some(SandboxAction::SubmitFinal)
+    );
+    assert_eq!(parse_sandbox_action("invalid"), None);
+
+    let v = view(
+        SessionStage::FrontierClimb,
+        TurnMode::Normal,
+        SemanticSurface::SandboxExerciseSurface {
+            starter_artifact: "SELECT 0;".into(),
+            language: "sql".into(),
+            exercise_prompt: "Count granted votes.".into(),
+            test_specs: vec![TestSpec {
+                name: "counts_granted".into(),
+                description: "Counts rows where granted = 1.".into(),
+            }],
+            last_runner_output: Some("FAIL: expected [[2]], got [[0]]".into()),
+        },
+    );
+    let text = render_view(&v, &[]);
+    for needle in [
+        "[Sandbox Exercise: sql]",
+        "Count granted votes.",
+        "counts_granted: Counts rows where granted = 1.",
+        "SELECT 0;",
+        "[Runner Output]",
+        "FAIL: expected [[2]], got [[0]]",
+    ] {
+        assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
+    }
 }

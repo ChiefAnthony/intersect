@@ -8,11 +8,13 @@ use clap::{Parser, Subcommand};
 use intersect_agents::{LlmProvider, MockLlmProvider, ProviderRegistry};
 use intersect_cli::capture::{create_capture, parse_source};
 use intersect_cli::client::{DaemonClient, SpawnOptions};
-use intersect_cli::input::{DebriefChoice, parse_debrief_choice, parse_spans};
+use intersect_cli::input::{
+    DebriefChoice, SandboxAction, parse_debrief_choice, parse_sandbox_action, parse_spans,
+};
 use intersect_cli::render::render_view;
 #[cfg(unix)]
 use intersect_daemon::serve_unix;
-use intersect_daemon::{Daemon, DaemonOptions, serve_stdio};
+use intersect_daemon::{Daemon, DaemonOptions, serve_mcp_stdio, serve_stdio};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, Command, ConfidencePct, DebriefSummary, DifficultyBias,
     DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage, SubskillId,
@@ -101,14 +103,17 @@ enum Commands {
         #[command(subcommand)]
         action: VaultAction,
     },
-    /// Run the local daemon (Unix socket by default, or --stdio)
+    /// Run the local daemon (Unix socket by default, --stdio, or --mcp)
     Daemon {
         /// Socket path (default: the protocol socket for the vault)
         #[arg(long, env = "INTERSECT_SOCKET")]
         socket: Option<PathBuf>,
         /// Serve one NDJSON connection on stdin/stdout and exit on EOF
-        #[arg(long)]
+        #[arg(long, conflicts_with = "mcp")]
         stdio: bool,
+        /// Serve Model Context Protocol (MCP) JSON-RPC 2.0 tools on stdin/stdout, bridged to the vault daemon
+        #[arg(long, conflicts_with = "stdio")]
+        mcp: bool,
         /// Idle-exit grace in seconds for the Unix socket server
         #[arg(long)]
         idle_timeout: Option<u64>,
@@ -473,6 +478,11 @@ async fn run_interactive_loop(client: &mut DaemonClient) -> Result<(), BoxError>
                         break;
                     }
                 }
+                SemanticSurface::SandboxExerciseSurface { .. } => {
+                    if !sandbox_step(client).await? {
+                        break;
+                    }
+                }
                 _ => {
                     if !prompt_step(client).await? {
                         break;
@@ -513,6 +523,75 @@ async fn flaw_spotter_step(client: &mut DaemonClient) -> Result<bool, BoxError> 
             submission: UserSubmission::FlawSpotter {
                 selected_spans,
                 explanation,
+                confidence_pct,
+            },
+        },
+    )
+    .await;
+    Ok(true)
+}
+
+async fn sandbox_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
+    let Some(first) = read_line(
+        "Enter code (`@path` to load file, single-line solution, or `<<` for multiline, or a command): ",
+    )?
+    else {
+        return Ok(false);
+    };
+    if let Some(keep_going) = handle_command_word(client, &first).await {
+        return Ok(keep_going);
+    }
+    let submitted_artifact = if let Some(path) = first.strip_prefix('@') {
+        match std::fs::read_to_string(path.trim()) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("Could not read `{}`: {err}", path.trim());
+                return Ok(true);
+            }
+        }
+    } else if first == "<<" {
+        println!("Enter code lines; finish with a line containing only `END`:");
+        let mut lines = Vec::new();
+        loop {
+            let Some(line) = read_line("")? else {
+                return Ok(false);
+            };
+            if line == "END" {
+                break;
+            }
+            lines.push(line);
+        }
+        lines.join("\n")
+    } else {
+        first
+    };
+    if submitted_artifact.trim().is_empty() {
+        eprintln!("Submission cannot be empty.");
+        return Ok(true);
+    }
+    let Some(raw_action) = read_line("Action (`run` to test, `submit` for final grading) [run]: ")?
+    else {
+        return Ok(false);
+    };
+    let Some(action) = parse_sandbox_action(&raw_action) else {
+        eprintln!("Type `run` or `submit`.");
+        return Ok(true);
+    };
+    let submit_final = action == SandboxAction::SubmitFinal;
+    let confidence_pct = if submit_final {
+        let Some(c) = read_confidence()? else {
+            return Ok(false);
+        };
+        c
+    } else {
+        ConfidencePct::new(70).expect("70 <= 100")
+    };
+    dispatch_or_report(
+        client,
+        Command::SubmitAnswer {
+            submission: UserSubmission::SandboxExercise {
+                submitted_artifact,
+                submit_final,
                 confidence_pct,
             },
         },
@@ -836,8 +915,22 @@ async fn run_daemon(
     vault_path: PathBuf,
     socket: Option<PathBuf>,
     stdio: bool,
+    mcp: bool,
     idle_timeout: Option<u64>,
 ) -> Result<(), BoxError> {
+    if mcp {
+        let mut mcp_config = config.clone();
+        if socket.is_some() {
+            mcp_config.daemon_socket = socket;
+        }
+        let mut client = client_for(&mcp_config, &vault_path).await?;
+        let serve_res = serve_mcp_stdio(&mut client).await;
+        let shutdown_res = client.shutdown().await;
+        serve_res?;
+        shutdown_res?;
+        return Ok(());
+    }
+
     // Read the provider config without reconciling; Daemon::start takes the vault lock
     // before it opens (and reconciles) the vault.
     let vault = VaultStore::open_without_reconcile(&vault_path)?;
@@ -1070,9 +1163,10 @@ async fn run() -> Result<(), BoxError> {
         Commands::Daemon {
             socket,
             stdio,
+            mcp,
             idle_timeout,
         } => {
-            run_daemon(&config, vault_path, socket, stdio, idle_timeout).await?;
+            run_daemon(&config, vault_path, socket, stdio, mcp, idle_timeout).await?;
         }
         Commands::Ui { action } => {
             run_ui(&config, &vault_path, action).await?;

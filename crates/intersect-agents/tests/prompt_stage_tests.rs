@@ -69,6 +69,7 @@ fn prompt(spec: Spec<'_>) -> (String, String) {
             stage: spec.stage,
             synthesis_targets: spec.targets,
             flaw_key: spec.key,
+            sandbox_result: None,
         },
     )
 }
@@ -192,4 +193,49 @@ fn compressed_synthesis_detour_omits_synthesis_rule_when_targets_empty() {
 
     let (_, repair_dy) = prompt(plain(SessionStage::CompressedSynthesis, TurnMode::Normal));
     assert!(!repair_dy.contains("Compressed synthesis:"));
+}
+
+#[test]
+fn sandbox_result_stays_in_dynamic_tail_and_preserves_static_prefix() {
+    let (base, _) = prompt(plain(SessionStage::FrontierClimb, TurnMode::Normal));
+    let topic = TopicId::new("topic").unwrap();
+    let focus = sub("alpha");
+    let sandbox_sub = UserSubmission::SandboxExercise {
+        submitted_artifact: "SELECT COUNT(*) FROM votes;".into(),
+        submit_final: true,
+        confidence_pct: ConfidencePct::new(85).unwrap(),
+    };
+    let sandbox_res = intersect_domain::SandboxRunResult {
+        passed: true,
+        exit_code: Some(0),
+        timed_out: false,
+        stdout: "rows: [[2]]".into(),
+        stderr: String::new(),
+        summary: "PASS: 1 row(s) matched expected output.".into(),
+    };
+    let (st, dy) = assemble_tutor_prompt(
+        &SkillDag::new(),
+        &[],
+        &VecDeque::new(),
+        &TutorPromptParams {
+            topic_id: &topic,
+            subskill_id: Some(&focus),
+            phase: TrackPhase::DeepStudySession,
+            turn_mode: TurnMode::Normal,
+            difficulty: DifficultyBias::Standard,
+            failed_attempts: 0,
+            reveal_threshold: 3,
+            scaffolds_used: 0,
+            latest_submission: Some(&sandbox_sub),
+            validation_feedback: None,
+            stage: SessionStage::FrontierClimb,
+            synthesis_targets: &[],
+            flaw_key: None,
+            sandbox_result: Some(&sandbox_res),
+        },
+    );
+    assert_eq!(st, base);
+    assert!(!st.contains("SANDBOX_RESULT"));
+    assert!(dy.contains("SANDBOX_RESULT=passed=true;"));
+    assert!(dy.contains("PASS: 1 row(s) matched expected output."));
 }

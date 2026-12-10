@@ -8,9 +8,10 @@ use std::time::Duration;
 use intersect_agents::{LiveSocraticTutor, LlmProvider, TutorPromptParams};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect, FlawSpotterArtifact,
-    MasteryLevel, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase, TurnExchange,
-    TurnMode, UserSubmission, VaultMutation,
+    MasteryLevel, SandboxRunResult, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase,
+    TurnExchange, TurnMode, UserSubmission, VaultMutation,
 };
+use intersect_exec::{EvaluatorRegistry, ExecutionLimits};
 use intersect_memory::{SqliteIndex, VaultConfig, VaultStore};
 
 use crate::beliefs::{BeliefJob, BeliefWorker, DRAIN_TIMEOUT};
@@ -107,6 +108,7 @@ pub(crate) struct Core {
     pub config: VaultConfig,
     pub provider: Arc<dyn LlmProvider>,
     pub beliefs: Arc<BeliefWorker>,
+    pub evaluators: Arc<EvaluatorRegistry>,
     /// The question the learner is currently answering, when the runtime saw the tutor ask it.
     last_question: Option<String>,
 }
@@ -144,7 +146,16 @@ impl Core {
             config,
             provider,
             beliefs,
+            evaluators: Arc::new(EvaluatorRegistry::default_local()),
             last_question: None,
+        }
+    }
+
+    /// Sandbox execution limits with the vault root denied to child processes.
+    pub(crate) fn execution_limits(&self) -> ExecutionLimits {
+        ExecutionLimits {
+            denied_read_paths: vec![self.vault.root().to_path_buf()],
+            ..ExecutionLimits::default()
         }
     }
 
@@ -211,6 +222,9 @@ impl Core {
             SemanticSurface::FlawSpotterSurface {
                 prompt_question, ..
             } => prompt_question.clone(),
+            SemanticSurface::SandboxExerciseSurface {
+                exercise_prompt, ..
+            } => exercise_prompt.clone(),
             _ => String::new(),
         }
     }
@@ -257,12 +271,14 @@ impl Core {
     /// The returned future clones the provider, model, and vault before awaiting, so it never
     /// holds `&Core`. That keeps the future `Send` even though `SqliteIndex` is not `Sync`, and
     /// lets a daemon actor own its runtime inside a tokio task.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_tutor_step<'a, O, F>(
         &self,
         inv: &'a TutorInvocation,
         window: &'a VecDeque<TurnExchange>,
         submission: Option<&'a UserSubmission>,
         flaw_key: Option<&'a FlawSpotterArtifact>,
+        sandbox_result: Option<&'a SandboxRunResult>,
         active_view: &'a ActiveWorkspaceView,
         mut step: F,
     ) -> impl std::future::Future<Output = Result<(O, String), RuntimeError>> + Send + 'a
@@ -286,6 +302,15 @@ impl Core {
             // The answer key only goes out while a FlawSpotter submission is being graded.
             let flaw_key =
                 flaw_key.filter(|_| matches!(submission, Some(UserSubmission::FlawSpotter { .. })));
+            let sandbox_result = sandbox_result.filter(|_| {
+                matches!(
+                    submission,
+                    Some(UserSubmission::SandboxExercise {
+                        submit_final: true,
+                        ..
+                    })
+                )
+            });
             let generated = LiveSocraticTutor::new(provider.as_ref(), &model)
                 .next_turn(
                     &dag,
@@ -305,6 +330,7 @@ impl Core {
                         stage: inv.stage,
                         synthesis_targets: &inv.synthesis_targets,
                         flaw_key,
+                        sandbox_result,
                     },
                 )
                 .await;

@@ -6,7 +6,8 @@
 
 use chrono::{DateTime, Utc};
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureId, CaptureItem, Command, MasteryLevel, SessionId, SessionStage,
+    ActiveWorkspaceView, BeliefRecord, CaptureId, CaptureItem, Command, FlawSpotterArtifact,
+    MasteryLevel, SandboxExerciseArtifact, SemanticSurface, SessionId, SessionStage, SourceRef,
     SubskillId, TopicId, TrackPhase,
 };
 use serde::{Deserialize, Serialize};
@@ -227,6 +228,85 @@ pub struct InspectWorkspaceResult {
     pub attached_clients: usize,
     pub busy: bool,
     /// Authoritative, stealth-safe projection. Never raw engine state.
+    pub view: ActiveWorkspaceView,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Additive M5 methods (MCP bridge and external surface opening)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetKnowledgeFrontierParams {
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<TopicId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrontierSubskillSummary {
+    pub id: SubskillId,
+    pub title: String,
+    pub mastery_level: MasteryLevel,
+    pub target_level: MasteryLevel,
+    pub retrievability: f64,
+    pub on_frontier: bool,
+    pub is_due: bool,
+    pub active_misconceptions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopicFrontierSummary {
+    pub topic_id: TopicId,
+    pub title: String,
+    pub target_level: MasteryLevel,
+    pub due_count: usize,
+    pub frontier: Vec<SubskillId>,
+    pub subskills: Vec<FrontierSubskillSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetKnowledgeFrontierResult {
+    pub topics: Vec<TopicFrontierSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogMisconceptionParams {
+    pub subskill_id: SubskillId,
+    pub proposition: String,
+    pub reasoning_pattern: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogMisconceptionResult {
+    pub belief: BeliefRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCaptureParams {
+    pub concept: String,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateCaptureResult {
+    pub capture: CaptureItem,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenSurfaceParams {
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    pub surface: SemanticSurface,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub sandbox_artifact: Option<SandboxExerciseArtifact>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub flaw_artifact: Option<FlawSpotterArtifact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenSurfaceResult {
+    pub session_id: SessionId,
+    pub view_seq: u64,
     pub view: ActiveWorkspaceView,
 }
 

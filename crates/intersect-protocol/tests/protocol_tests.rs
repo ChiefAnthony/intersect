@@ -9,19 +9,22 @@ use std::path::{Path, PathBuf};
 
 use chrono::{TimeZone, Utc};
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, ConfidencePct,
-    DifficultyBias, MasteryLevel, SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId,
+    ActiveWorkspaceView, BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem,
+    CaptureStatus, Command, ConfidencePct, DifficultyBias, MasteryLevel, SandboxExerciseArtifact,
+    SandboxLanguage, SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId, TestSpec,
     TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
 use intersect_protocol::methods;
 use intersect_protocol::{
-    AttachSessionParams, DetachSessionParams, DetachSessionResult, DispatchCommandEnvelope,
-    DispatchCommandParams, DispatchCommandResult, HelloParams, HelloResult, InspectWorkspaceParams,
-    InspectWorkspaceResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    ListCapturesResult, ListParams, ListSessionsResult, ListTopicsResult, PROTOCOL_VERSION,
-    ResumeSessionParams, RpcError, SessionAccepted, SessionKind, SessionStatusParams,
-    SessionSummary, StartReviewParams, StartTrackParams, TopicSummary, ViewUpdatedNotification,
-    ViewUpdatedParams, methods as m,
+    AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionParams,
+    DetachSessionResult, DispatchCommandEnvelope, DispatchCommandParams, DispatchCommandResult,
+    FrontierSubskillSummary, GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams,
+    HelloResult, InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, ListCapturesResult, ListParams, ListSessionsResult,
+    ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams,
+    OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted,
+    SessionKind, SessionStatusParams, SessionSummary, StartReviewParams, StartTrackParams,
+    TopicFrontierSummary, TopicSummary, ViewUpdatedNotification, ViewUpdatedParams, methods as m,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -389,6 +392,158 @@ fn golden_fixtures_round_trip() {
                 view_seq: 12,
             },
         ),
+    );
+
+    check(
+        "get_knowledge_frontier.request.ndjson",
+        &JsonRpcRequest::new(
+            13,
+            m::GET_KNOWLEDGE_FRONTIER,
+            GetKnowledgeFrontierParams {
+                topic_id: Some(topic()),
+            },
+        ),
+    );
+    check(
+        "get_knowledge_frontier.response.ndjson",
+        &JsonRpcResponse::success(
+            13,
+            GetKnowledgeFrontierResult {
+                topics: vec![TopicFrontierSummary {
+                    topic_id: topic(),
+                    title: "Raft Consensus".into(),
+                    target_level: MasteryLevel::INDEPENDENT,
+                    due_count: 1,
+                    frontier: vec![sub()],
+                    subskills: vec![FrontierSubskillSummary {
+                        id: sub(),
+                        title: "Raft Consensus Mechanics".into(),
+                        mastery_level: MasteryLevel::GUIDED,
+                        target_level: MasteryLevel::INDEPENDENT,
+                        retrievability: 0.85,
+                        on_frontier: true,
+                        is_due: true,
+                        active_misconceptions: vec![
+                            "A leader can commit entries from prior terms directly".into(),
+                        ],
+                    }],
+                }],
+            },
+        ),
+    );
+
+    check(
+        "log_misconception.request.ndjson",
+        &JsonRpcRequest::new(
+            14,
+            m::LOG_MISCONCEPTION,
+            LogMisconceptionParams {
+                subskill_id: sub(),
+                proposition: "A leader can commit entries from prior terms directly".into(),
+                reasoning_pattern:
+                    "Assumed replication to a majority is sufficient regardless of term".into(),
+            },
+        ),
+    );
+    check(
+        "log_misconception.response.ndjson",
+        &JsonRpcResponse::success(
+            14,
+            LogMisconceptionResult {
+                belief: BeliefRecord {
+                    id: BeliefId::new("bel-raft-0001").unwrap(),
+                    subskills: vec![sub()],
+                    proposition: "A leader can commit entries from prior terms directly".into(),
+                    reasoning_pattern:
+                        "Assumed replication to a majority is sufficient regardless of term".into(),
+                    status: BeliefStatus::ActiveMisconception,
+                    updated_at: at(),
+                },
+            },
+        ),
+    );
+
+    check(
+        "create_capture.request.ndjson",
+        &JsonRpcRequest::new(
+            15,
+            m::CREATE_CAPTURE,
+            CreateCaptureParams {
+                concept: "log compaction".into(),
+                source: Some(SourceRef {
+                    path: "notes/raft.md".into(),
+                    line: Some(12),
+                }),
+            },
+        ),
+    );
+    check(
+        "create_capture.response.ndjson",
+        &JsonRpcResponse::success(
+            15,
+            CreateCaptureResult {
+                capture: CaptureItem {
+                    id: capture(),
+                    concept: "log compaction".into(),
+                    source: Some(SourceRef {
+                        path: "notes/raft.md".into(),
+                        line: Some(12),
+                    }),
+                    captured_at: at(),
+                    status: CaptureStatus::Pending,
+                },
+            },
+        ),
+    );
+
+    let sandbox_surface = SemanticSurface::SandboxExerciseSurface {
+        starter_artifact: "SELECT 0;".into(),
+        language: "sql".into(),
+        exercise_prompt: "Return the quorum count.".into(),
+        test_specs: vec![TestSpec {
+            name: "quorum_count".into(),
+            description: "Returns the single majority row.".into(),
+        }],
+        last_runner_output: None,
+    };
+    let sandbox_view = ActiveWorkspaceView {
+        header: view().header,
+        surface: sandbox_surface.clone(),
+    };
+    check(
+        "open_surface.request.ndjson",
+        &JsonRpcRequest::new(
+            16,
+            m::OPEN_SURFACE,
+            OpenSurfaceParams {
+                session_id: Some(session()),
+                surface: sandbox_surface,
+                sandbox_artifact: Some(SandboxExerciseArtifact {
+                    language: SandboxLanguage::Sql,
+                    starter_artifact: "SELECT 0;".into(),
+                    exercise_prompt: "Return the quorum count.".into(),
+                    test_specs: vec![TestSpec {
+                        name: "quorum_count".into(),
+                        description: "Returns the single majority row.".into(),
+                    }],
+                    test_code: "{\"setup\":\"CREATE TABLE q(n INT);\",\"expected\":[[3]]}".into(),
+                    reference_solution: "SELECT 3;".into(),
+                }),
+                flaw_artifact: None,
+            },
+        ),
+    );
+    let open_res = OpenSurfaceResult {
+        session_id: session(),
+        view_seq: 13,
+        view: sandbox_view,
+    };
+    let open_res_json = serde_json::to_string(&open_res).unwrap();
+    assert!(!open_res_json.contains("test_code"));
+    assert!(!open_res_json.contains("reference_solution"));
+    check(
+        "open_surface.response.ndjson",
+        &JsonRpcResponse::success(16, open_res),
     );
 }
 

@@ -4,12 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, DifficultyBias, FinalExamPlan, FlawSpotterArtifact,
-    MappedCurriculum, MasteryLevel, SkillDag, SubskillId, TopicId, TurnExchange, TutorTurnOutput,
+    MappedCurriculum, MasteryLevel, SandboxExerciseArtifact, SkillDag, SubskillId, TopicId,
+    TurnExchange, TutorTurnOutput,
 };
 
 use crate::prompt::{
     TutorPromptParams, assemble_architect_prompt, assemble_author_prompt_with_feedback,
-    assemble_extractor_prompt, assemble_final_exam_prompt, assemble_tutor_prompt,
+    assemble_extractor_prompt, assemble_final_exam_prompt,
+    assemble_sandbox_author_prompt_with_feedback, assemble_tutor_prompt,
 };
 use crate::provider::{AgentError, CompletionRequest, LlmProvider};
 
@@ -244,6 +246,47 @@ impl<'a> ExerciseAuthor<'a> {
         serde_json::from_str(cleaned).map_err(|e| {
             AgentError::Parse(format!(
                 "invalid FlawSpotterArtifact JSON: {e} (raw: {cleaned})"
+            ))
+        })
+    }
+
+    /// Authors one sandbox exercise. Callers validate with [`intersect_domain::validate_sandbox_artifact`].
+    pub async fn author_sandbox_exercise(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+    ) -> Result<SandboxExerciseArtifact, AgentError> {
+        self.author_sandbox_exercise_with_feedback(dag, subskill_id, difficulty, None)
+            .await
+    }
+
+    pub async fn author_sandbox_exercise_with_feedback(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+        validation_feedback: Option<&str>,
+    ) -> Result<SandboxExerciseArtifact, AgentError> {
+        let (static_system_prefix, dynamic_prompt) = assemble_sandbox_author_prompt_with_feedback(
+            dag,
+            subskill_id,
+            difficulty,
+            validation_feedback,
+        );
+        let resp = self
+            .provider
+            .complete(&CompletionRequest {
+                model: self.model.clone(),
+                static_system_prefix,
+                dynamic_prompt,
+                max_tokens: 2048,
+            })
+            .await?;
+        let cleaned = strip_json_fence(&resp.content);
+        serde_json::from_str(cleaned).map_err(|e| {
+            AgentError::Parse(format!(
+                "invalid SandboxExerciseArtifact JSON: {e} (raw: {cleaned})"
             ))
         })
     }

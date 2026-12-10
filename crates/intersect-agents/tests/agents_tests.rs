@@ -157,6 +157,7 @@ async fn mock_architect_and_tutor_produce_valid_domain_payloads() {
                 stage: intersect_domain::SessionStage::FrontierClimb,
                 synthesis_targets: &[],
                 flaw_key: None,
+                sandbox_result: None,
             },
         )
         .await
