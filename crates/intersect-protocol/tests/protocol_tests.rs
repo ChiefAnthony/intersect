@@ -802,6 +802,7 @@ fn m6_source_ingestion_fixtures_round_trip() {
                 source: source_summary(),
                 chunk_count: 12,
                 reused_existing: true,
+                skipped: Vec::new(),
             },
         ),
     );

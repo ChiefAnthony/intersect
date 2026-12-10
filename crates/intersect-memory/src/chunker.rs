@@ -47,6 +47,8 @@ pub struct ChunkedSource {
     pub chunks: Vec<SourceChunk>,
     pub outline_markdown: String,
     pub sections: Vec<SourceSection>,
+    /// Files inside a folder that could not be ingested, each as `"<relative path>: <reason>"`.
+    pub skipped: Vec<String>,
 }
 
 /// Chunks a PDF, Markdown file/tree, code tree, or single file, choosing the PDF extractor
@@ -69,11 +71,12 @@ pub fn chunk_source_path_with_mode(
             .to_owned();
         match path.extension().and_then(|e| e.to_str()) {
             Some(ext) if ext.eq_ignore_ascii_case("pdf") => chunk_pdf(source_id, path, title, mode),
-            Some(ext) if is_markdown_ext(ext) => chunk_markdown(
+            Some(ext) if is_prose_ext(ext) => chunk_markdown(
                 source_id,
                 path.parent().unwrap_or(path),
                 &[path.to_path_buf()],
                 title,
+                Vec::new(),
             ),
             _ => chunk_code(
                 source_id,
@@ -81,10 +84,11 @@ pub fn chunk_source_path_with_mode(
                 &[path.to_path_buf()],
                 SourceKind::File,
                 title,
+                Vec::new(),
             ),
         }
     } else if path.is_dir() {
-        let files = collect_files(path)?;
+        let (files, skipped) = collect_files(path)?;
         if files.is_empty() {
             return Err(SourceError::EmptySource(path.to_path_buf()));
         }
@@ -93,10 +97,17 @@ pub fn chunk_source_path_with_mode(
             .and_then(|s| s.to_str())
             .unwrap_or("source")
             .to_owned();
-        if files.iter().all(|file| is_markdown(file)) {
-            chunk_markdown(source_id, path, &files, title)
+        if files.iter().all(|file| is_prose_file(file)) {
+            chunk_markdown(source_id, path, &files, title, skipped)
         } else {
-            chunk_code(source_id, path, &files, SourceKind::Codebase, title)
+            chunk_code(
+                source_id,
+                path,
+                &files,
+                SourceKind::Codebase,
+                title,
+                skipped,
+            )
         }
     } else {
         Err(SourceError::Unsupported(path.to_path_buf()))
@@ -107,10 +118,26 @@ fn is_markdown_ext(ext: &str) -> bool {
     ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
 }
 
-fn is_markdown(path: &Path) -> bool {
+fn is_prose_ext(ext: &str) -> bool {
+    is_markdown_ext(ext)
+        || ["txt", "html", "htm", "rst", "org"]
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+/// Files with no extension are treated as prose so a notes folder holding a `README` or
+/// `LICENSE` does not fall back to code chunking. A real code file always carries an extension.
+fn is_prose_file(path: &Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => is_prose_ext(ext),
+        None => true,
+    }
+}
+
+fn is_html(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(is_markdown_ext)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
 fn relative_path(root: &Path, path: &Path) -> String {
@@ -125,6 +152,163 @@ fn read_text(path: &Path) -> Result<String, SourceError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Reads a prose file, converting HTML into Markdown-shaped plain text first.
+fn read_prose_text(path: &Path) -> Result<String, SourceError> {
+    let raw = read_text(path)?;
+    if is_html(path) {
+        Ok(html_to_text(&raw))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Converts an HTML page to readable text: drops script/style/nav/head content and tags,
+/// maps headings to Markdown `#` lines so they become section titles, and decodes common
+/// entities. Hand-written to avoid a dependency for one ingest path.
+fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut index = 0usize;
+    while index < html.len() {
+        if lower[index..].starts_with("<!--") {
+            index = lower[index + 4..]
+                .find("-->")
+                .map(|offset| index + 4 + offset + 3)
+                .unwrap_or(html.len());
+            continue;
+        }
+        if html.as_bytes()[index] != b'<' {
+            let next = lower[index..]
+                .find('<')
+                .map(|offset| index + offset)
+                .unwrap_or(html.len());
+            out.push_str(&html[index..next]);
+            index = next;
+            continue;
+        }
+        let Some(close_offset) = lower[index..].find('>') else {
+            out.push_str(&html[index..]);
+            break;
+        };
+        let end = index + close_offset + 1;
+        let mut tag = lower[index + 1..end - 1].trim();
+        let closing = tag.starts_with('/');
+        tag = tag.trim_start_matches('/').trim();
+        let name = tag
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if !closing && matches!(name, "script" | "style" | "head" | "nav") {
+            let close_tag = format!("</{name}");
+            index = lower[end..]
+                .find(&close_tag)
+                .and_then(|offset| {
+                    lower[end + offset..]
+                        .find('>')
+                        .map(|gt| end + offset + gt + 1)
+                })
+                .unwrap_or(end);
+            continue;
+        }
+        match name {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if !closing => {
+                let level = name[1..].parse::<usize>().unwrap_or(1);
+                out.push_str("\n\n");
+                out.extend(std::iter::repeat_n('#', level));
+                out.push(' ');
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => out.push_str("\n\n"),
+            "br" | "p" | "div" | "li" | "ul" | "ol" | "section" | "article" | "header"
+            | "footer" | "blockquote" | "tr" | "table" | "pre" => out.push('\n'),
+            "td" | "th" => out.push(' '),
+            _ => {}
+        }
+        index = end;
+    }
+    normalize_prose(&decode_html_entities(&out))
+}
+
+fn decode_html_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let end = after.find(';').filter(|offset| *offset <= 10);
+        let Some(end) = end else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        match decode_entity(&after[..end]) {
+            Some(decoded) => {
+                out.push(decoded);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    let lower = entity.to_ascii_lowercase();
+    let named = match lower.as_str() {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "mdash" => '—',
+        "ndash" => '–',
+        "hellip" => '…',
+        "lsquo" | "rsquo" => '\'',
+        "ldquo" | "rdquo" => '"',
+        "copy" => '©',
+        "reg" => '®',
+        _ => {
+            let number = entity.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse::<u32>().ok()?,
+            };
+            return char::from_u32(code);
+        }
+    };
+    Some(named)
+}
+
+/// Trims each line and collapses blank-line runs to one, keeping paragraph boundaries.
+fn normalize_prose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut started = false;
+    let mut pending_blank = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if started {
+                pending_blank = true;
+            }
+            continue;
+        }
+        if started {
+            out.push('\n');
+            if pending_blank {
+                out.push('\n');
+            }
+        }
+        out.push_str(line);
+        started = true;
+        pending_blank = false;
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,6 +434,7 @@ fn chunk_pdf(
         chunks,
         outline_markdown: outline,
         sections,
+        skipped: Vec::new(),
     })
 }
 
@@ -972,6 +1157,7 @@ fn chunk_markdown(
     root: &Path,
     files: &[PathBuf],
     title: String,
+    skipped: Vec<String>,
 ) -> Result<ChunkedSource, SourceError> {
     let mut chunks = Vec::new();
     let mut chunk_index = 0u32;
@@ -980,7 +1166,7 @@ fn chunk_markdown(
     let mut outline = format!("# {title}\n\n");
     for file in files {
         let relative = relative_path(root, file);
-        let content = read_text(file)?;
+        let content = read_prose_text(file)?;
         let lines: Vec<&str> = content.lines().collect();
         outline.push_str(&format!("- {relative}\n"));
         for section in markdown_sections(&lines) {
@@ -1030,7 +1216,14 @@ fn chunk_markdown(
             section_index += 1;
         }
     }
-    finish(SourceKind::Markdown, title, chunks, sections, outline)
+    finish(
+        SourceKind::Markdown,
+        title,
+        chunks,
+        sections,
+        outline,
+        skipped,
+    )
 }
 
 fn chunk_code(
@@ -1039,6 +1232,7 @@ fn chunk_code(
     files: &[PathBuf],
     kind: SourceKind,
     title: String,
+    skipped: Vec<String>,
 ) -> Result<ChunkedSource, SourceError> {
     let mut chunks = Vec::new();
     let mut chunk_index = 0u32;
@@ -1085,7 +1279,7 @@ fn chunk_code(
         });
         section_index += 1;
     }
-    finish(kind, title, chunks, sections, outline)
+    finish(kind, title, chunks, sections, outline, skipped)
 }
 
 fn finish(
@@ -1094,6 +1288,7 @@ fn finish(
     chunks: Vec<SourceChunk>,
     sections: Vec<SourceSection>,
     outline_markdown: String,
+    skipped: Vec<String>,
 ) -> Result<ChunkedSource, SourceError> {
     let content_hash = aggregate_hash(&chunks);
     Ok(ChunkedSource {
@@ -1103,6 +1298,7 @@ fn finish(
         chunks,
         outline_markdown,
         sections,
+        skipped,
     })
 }
 
@@ -1275,14 +1471,21 @@ fn hard_split(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-fn collect_files(root: &Path) -> Result<Vec<PathBuf>, SourceError> {
+fn collect_files(root: &Path) -> Result<(Vec<PathBuf>, Vec<String>), SourceError> {
     let mut files = Vec::new();
-    walk_files(root, &mut files)?;
+    let mut skipped = Vec::new();
+    walk_files(root, root, &mut files, &mut skipped)?;
     files.sort_by_key(|path| relative_path(root, path));
-    Ok(files)
+    skipped.sort();
+    Ok((files, skipped))
 }
 
-fn walk_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), SourceError> {
+fn walk_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    skipped: &mut Vec<String>,
+) -> Result<(), SourceError> {
     let io_err = |source| SourceError::Io {
         path: dir.to_path_buf(),
         source,
@@ -1304,35 +1507,42 @@ fn walk_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), SourceError> {
         })?;
         if file_type.is_dir() {
             if !SKIP_DIRS.contains(&name.as_str()) {
-                walk_files(&path, files)?;
+                walk_files(root, &path, files, skipped)?;
             }
-        } else if file_type.is_file() && is_usable_text_file(&path)? {
-            files.push(path);
+        } else if file_type.is_file() {
+            match skip_reason(&path)? {
+                Some(reason) => skipped.push(format!("{}: {reason}", relative_path(root, &path))),
+                None => files.push(path),
+            }
         }
     }
     Ok(())
 }
 
-fn is_usable_text_file(path: &Path) -> Result<bool, SourceError> {
+/// Returns why a folder entry cannot be ingested as text, or `None` when it can.
+fn skip_reason(path: &Path) -> Result<Option<&'static str>, SourceError> {
     if path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
     {
-        return Ok(false);
+        return Ok(Some("pdf is not ingested from folders"));
     }
     let metadata = fs::metadata(path).map_err(|source| SourceError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     if metadata.len() > MAX_FILE_BYTES {
-        return Ok(false);
+        return Ok(Some("larger than 512 KiB"));
     }
     let bytes = fs::read(path).map_err(|source| SourceError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(!bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok())
+    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+        return Ok(Some("binary or non-UTF-8"));
+    }
+    Ok(None)
 }
 
 /// Wraps code chunks in fenced Markdown blocks with a language tag; leaves Markdown and PDF

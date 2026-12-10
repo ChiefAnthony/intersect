@@ -1194,6 +1194,9 @@ async fn run() -> Result<(), BoxError> {
                     result.chunk_count,
                     note.display()
                 );
+                for skipped in &result.skipped {
+                    println!("Skipped {skipped}");
+                }
             }
             client.shutdown().await?;
         }
