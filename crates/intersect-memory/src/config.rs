@@ -59,6 +59,27 @@ impl EmbeddingConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfExtractorMode {
+    #[default]
+    Auto,
+    PureRust,
+    Pdftotext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceConfig {
+    #[serde(default)]
+    pub pdf_extractor: PdfExtractorMode,
+}
+
+impl SourceConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultConfig {
     pub default_target_level: MasteryLevel,
@@ -69,6 +90,8 @@ pub struct VaultConfig {
     pub models: RoleModels,
     #[serde(default, skip_serializing_if = "EmbeddingConfig::is_unset")]
     pub embeddings: EmbeddingConfig,
+    #[serde(default, skip_serializing_if = "SourceConfig::is_default")]
+    pub sources: SourceConfig,
 }
 
 impl Default for VaultConfig {
@@ -166,6 +189,7 @@ impl Default for VaultConfig {
             providers,
             models: RoleModels::default(),
             embeddings: EmbeddingConfig::default(),
+            sources: SourceConfig::default(),
         }
     }
 }
@@ -218,5 +242,38 @@ author = ""
                 .unwrap()
                 .contains("[embeddings]")
         );
+    }
+
+    #[test]
+    fn config_without_sources_section_defaults_to_auto() {
+        let config: VaultConfig = toml::from_str(BASE_CONFIG).unwrap();
+        assert_eq!(config.sources.pdf_extractor, PdfExtractorMode::Auto);
+        assert!(config.sources.is_default());
+    }
+
+    #[test]
+    fn default_vault_config_omits_sources_section() {
+        let rendered = toml::to_string_pretty(&VaultConfig::default()).unwrap();
+        assert!(!rendered.contains("[sources]"));
+        assert!(!rendered.contains("pdf_extractor"));
+    }
+
+    #[test]
+    fn explicit_pdf_extractor_modes_round_trip() {
+        for (raw, expected) in [
+            ("pure_rust", PdfExtractorMode::PureRust),
+            ("pdftotext", PdfExtractorMode::Pdftotext),
+        ] {
+            let document = format!("{BASE_CONFIG}\n[sources]\npdf_extractor = \"{raw}\"\n");
+            let config: VaultConfig = toml::from_str(&document).unwrap();
+            assert_eq!(config.sources.pdf_extractor, expected);
+            assert!(!config.sources.is_default());
+
+            let rendered = toml::to_string_pretty(&config).unwrap();
+            assert!(rendered.contains("[sources]"));
+            assert!(rendered.contains(&format!("pdf_extractor = \"{raw}\"")));
+            let reparsed: VaultConfig = toml::from_str(&rendered).unwrap();
+            assert_eq!(reparsed.sources.pdf_extractor, expected);
+        }
     }
 }

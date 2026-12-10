@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use intersect_domain::{
     ActiveWorkspaceView, BeliefRecord, CaptureId, CaptureItem, Command, FlawSpotterArtifact,
     MasteryLevel, SandboxExerciseArtifact, SemanticSurface, SessionId, SessionStage, SourceId,
-    SourceKind, SourceRef, SubskillId, TopicId, TrackPhase,
+    SourceKind, SourceRef, SourceScope, SourceSection, SubskillId, TopicId, TrackPhase,
 };
 use serde::{Deserialize, Serialize};
 
@@ -129,6 +129,15 @@ pub struct StartTrackParams {
     /// Attached sources that ground curriculum mapping and excerpt interrogation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_ids: Vec<SourceId>,
+    /// Existing topic to launch by exact id instead of deriving one from the prompt.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<TopicId>,
+    /// Revision-pinned chapter or page scopes that ground this track.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_scopes: Vec<SourceScope>,
+    /// Parent book container for a planned chapter topic.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub parent_topic: Option<TopicId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +186,12 @@ pub struct TopicSummary {
     pub title: String,
     pub target_level: MasteryLevel,
     pub subskill_count: usize,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub parent_topic: Option<TopicId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_book_container: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -349,6 +364,38 @@ pub struct IngestSourceResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListSourcesResult {
     pub sources: Vec<SourceSummary>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Additive M7 source outline and book planning methods
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetSourceOutlineParams {
+    pub source_id: SourceId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetSourceOutlineResult {
+    pub source: SourceSummary,
+    pub sections: Vec<SourceSection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanBookParams {
+    pub source_id: SourceId,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub target_level: Option<MasteryLevel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanBookResult {
+    pub parent_topic: TopicSummary,
+    pub chapter_topics: Vec<TopicSummary>,
 }
 
 // ---------------------------------------------------------------------------------------------

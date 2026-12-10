@@ -44,6 +44,7 @@ fn subskill(name: &str, level: u8, fsrs: FsrsState) -> Subskill {
         evidence_at_current_level: vec![],
         last_applied_events: BTreeMap::new(),
         notes_markdown: String::new(),
+        source_anchors: Vec::new(),
     }
 }
 

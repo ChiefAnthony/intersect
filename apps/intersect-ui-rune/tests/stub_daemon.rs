@@ -528,6 +528,9 @@ fn start_track_resume_and_review_feed_the_reconnect_session() {
                         target_level: None,
                         ambiguous: false,
                         source_ids: Vec::new(),
+                        topic_id: None,
+                        source_scopes: Vec::new(),
+                        parent_topic: None,
                     })
                     .expect("start_track request");
             }
@@ -600,6 +603,9 @@ fn list_sources_decodes_and_start_track_carries_source_ids() {
             target_level: None,
             ambiguous: false,
             source_ids: vec![selected.clone()],
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         })
         .expect("start_track request");
     let bound = wait_for_bound(&transport);

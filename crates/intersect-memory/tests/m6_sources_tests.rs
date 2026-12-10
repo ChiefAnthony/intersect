@@ -105,6 +105,7 @@ fn sample_chunk(source_id: &SourceId, index: u32, citation: &str, content: &str)
         heading: None,
         content: content.into(),
         content_hash: format!("{:016x}", index),
+        section_index: None,
     }
 }
 
@@ -297,6 +298,7 @@ fn topic_sources_wikilinks_round_trip_and_merge_non_destructively() {
         parent_topic: None,
         sources: vec![sid("src-a"), sid("src-b")],
         overview_markdown: "# Raft\n".into(),
+        source_scopes: Vec::new(),
     };
     vault.save_topic(&topic).unwrap();
     assert_eq!(vault.load_topic(&topic.id).unwrap(), topic);
@@ -310,6 +312,8 @@ fn topic_sources_wikilinks_round_trip_and_merge_non_destructively() {
         subskills: vec![],
         overview_markdown: "ignored".into(),
         sources: vec![sid("src-b"), sid("src-c")],
+        source_scopes: Vec::new(),
+        parent_topic: None,
     };
     vault
         .merge_mapped_dag(&curriculum, MasteryLevel::INDEPENDENT)
@@ -345,6 +349,7 @@ fn linking_a_source_and_topic_updates_both_sides_once() {
         parent_topic: None,
         sources: vec![],
         overview_markdown: String::new(),
+        source_scopes: Vec::new(),
     };
     vault.save_topic(&topic).unwrap();
 
@@ -713,6 +718,7 @@ fn metadata_only_source_sync_preserves_vectors_and_updates_topics() {
         parent_topic: None,
         sources: vec![],
         overview_markdown: String::new(),
+        source_scopes: Vec::new(),
     };
     vault.save_topic(&topic).unwrap();
     // This is the metadata-only rewrite the audit flagged: same content hash, new topic link.

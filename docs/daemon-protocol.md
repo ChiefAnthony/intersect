@@ -342,6 +342,16 @@ Milestone 6 adds source ingestion and excerpt interrogation. The following shape
 3. **`SourceSummary`** exposes `source_id`, `title`, `kind` (`pdf`, `markdown`, `codebase`, or `file`), `origin_path`, `chunk_count`, `ingested_at`, and linked `topics`. It never carries raw chunk text, vectors, or the excerpt grading rubric.
 4. **`start_track` with sources.** `StartTrackParams` carries `source_ids: Vec<SourceId>` directly (the intermediate `StartTrackWithSourcesParams` was removed). The v1 four-field JSON `{"topic":…,"capture_id":…,"target_level":…,"ambiguous":…}` still deserializes, and an empty `source_ids` is omitted rather than serialized as `[]`.
 
+### Additive M7 source outline and book planning wire shapes
+
+Milestone 7 adds book-first closed-source learning. The following shapes are additive under protocol version `1`; every new field on an existing shape is serde-defaulted and omitted when default, so M1 through M6 payloads and golden fixtures stay byte-identical.
+
+1. **`get_source_outline`** (`GetSourceOutlineParams` -> `GetSourceOutlineResult`). Accepts `source_id` and returns the `SourceSummary` plus the ordered `SourceSection` outline (section index, title, level, optional page range, and chunk span).
+2. **`plan_book`** (`PlanBookParams` -> `PlanBookResult`). Accepts `source_id`, an optional `title`, an optional `target_level`, and optional `section_indices`. Returns the parent book-container `TopicSummary` and one planned chapter `TopicSummary` per section.
+3. **`StartTrackParams` additively carries `topic_id: Option<TopicId>`, `source_scopes: Vec<SourceScope>`, and `parent_topic: Option<TopicId>`.** `topic_id` launches an existing topic by exact id instead of deriving one from the prompt; `source_scopes` pins chapter or page selections to the ingested source's content hash; `parent_topic` records the book container for a chapter topic. All three are omitted when unset.
+4. **`TopicSummary` additively carries `parent_topic: Option<TopicId>`, `sources: Vec<SourceId>`, and `is_book_container: bool`.** `is_book_container` is omitted when `false`, so existing topic lists serialize exactly as before. A book container is a parent topic with no subskills whose children are the planned chapter topics.
+5. **Source grounding value types.** `SourceSection`, `SourceChunkRef`, `ProposedSourceAnchor`, and `SourceScope` live in `intersect-domain` and travel through these wire shapes. `SourceChunkRef` and `SourceScope` pin a `content_hash` / `source_content_hash` so retrieval can fail closed on revision drift instead of binding stale chunk ordinals to new text.
+
 ### `intersect daemon` CLI contract (Handoff 2)
 
 1. **Vault flag placement.** `intersect daemon` accepts `--vault <path>` and honors

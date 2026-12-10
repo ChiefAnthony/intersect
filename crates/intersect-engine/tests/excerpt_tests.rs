@@ -77,6 +77,7 @@ fn setup(source_ids: Vec<SourceId>) -> (SkillDag, SessionState, Vec<EventEnvelop
             parent_topic: None,
             overview_markdown: String::new(),
             sources: source_ids.clone(),
+            source_scopes: Vec::new(),
         },
     );
     for id in &ids {
@@ -94,6 +95,7 @@ fn setup(source_ids: Vec<SourceId>) -> (SkillDag, SessionState, Vec<EventEnvelop
                 evidence_at_current_level: vec![],
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: String::new(),
+                source_anchors: Vec::new(),
             },
         );
     }
@@ -128,10 +130,14 @@ fn setup(source_ids: Vec<SourceId>) -> (SkillDag, SessionState, Vec<EventEnvelop
                 prerequisites: vec![],
                 prerequisite_weights: BTreeMap::new(),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             })
             .collect(),
         overview_markdown: String::new(),
         sources: source_ids,
+        source_scopes: Vec::new(),
+        parent_topic: None,
     };
     let out = reduce(
         Some(&state),

@@ -26,6 +26,7 @@ fn make_subskill(id: &str, topics: &[&str], mastery: u8, target: u8, prereqs: &[
         evidence_at_current_level: Vec::new(),
         last_applied_events: BTreeMap::new(),
         notes_markdown: String::new(),
+        source_anchors: Vec::new(),
     }
 }
 
@@ -127,6 +128,7 @@ fn computes_knowledge_frontier_with_shared_multi_topic_subskills() {
             parent_topic: None,
             overview_markdown: String::new(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         },
     );
     dag.topics.insert(
@@ -142,6 +144,7 @@ fn computes_knowledge_frontier_with_shared_multi_topic_subskills() {
             parent_topic: None,
             overview_markdown: String::new(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         },
     );
 

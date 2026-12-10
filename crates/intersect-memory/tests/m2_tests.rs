@@ -42,6 +42,7 @@ fn sub(id: &str, due: Option<DateTime<Utc>>) -> Subskill {
         evidence_at_current_level: vec![],
         last_applied_events: BTreeMap::new(),
         notes_markdown: "# notes\n".into(),
+        source_anchors: Vec::new(),
     }
 }
 
@@ -483,6 +484,7 @@ fn sync_path_handles_each_kind_deletes_and_ignores_unrelated_files() {
         parent_topic: None,
         overview_markdown: "overview\n".into(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
     };
     vault.save_topic(&topic).unwrap();
     let p = vault.topic_path(&topic.id);

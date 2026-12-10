@@ -932,6 +932,9 @@ mod tests {
                 target_level: Some(MasteryLevel::INDEPENDENT),
                 ambiguous: true,
                 source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             })]
         );
         state.launcher.binding = false;
@@ -949,6 +952,9 @@ mod tests {
                 target_level: None,
                 ambiguous: false,
                 source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             })]
         );
         state.launcher.binding = false;
@@ -963,6 +969,9 @@ mod tests {
                 target_level: None,
                 ambiguous: false,
                 source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             })]
         );
         state.launcher.binding = false;
@@ -1040,6 +1049,9 @@ mod tests {
                 target_level: None,
                 ambiguous: false,
                 source_ids: vec![ids[1].clone()],
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             })]
         );
         state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {

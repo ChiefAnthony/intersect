@@ -19,6 +19,7 @@ fn chunk() -> SourceChunk {
         end_line: Some(14),
         page: None,
         heading: Some("Leader Election".into()),
+        section_index: None,
         content: "A leader needs a majority of votes before it can commit entries.".into(),
         content_hash: "abc123".into(),
     }
@@ -91,7 +92,14 @@ fn source_chunk_round_trips_and_skips_absent_locators() {
     )
     .unwrap();
     let rendered = serde_json::to_string(&bare).unwrap();
-    for absent in ["file_path", "start_line", "end_line", "page", "heading"] {
+    for absent in [
+        "file_path",
+        "start_line",
+        "end_line",
+        "page",
+        "heading",
+        "section_index",
+    ] {
         assert!(!rendered.contains(absent), "{absent} should be skipped");
     }
 }

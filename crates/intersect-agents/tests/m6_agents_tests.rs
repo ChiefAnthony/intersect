@@ -242,6 +242,7 @@ fn source_chunk_for(
         heading: None,
         content: content.into(),
         content_hash: format!("hash-{index}"),
+        section_index: None,
     }
 }
 

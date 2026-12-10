@@ -47,6 +47,7 @@ fn seed_vault(path: &Path, reviewed_at: chrono::DateTime<Utc>) {
             parent_topic: None,
             overview_markdown: "# Raft Consensus\n".into(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         })
         .unwrap();
 
@@ -69,6 +70,7 @@ fn seed_vault(path: &Path, reviewed_at: chrono::DateTime<Utc>) {
                 evidence_at_current_level: Vec::new(),
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: String::new(),
+                source_anchors: Vec::new(),
             })
             .unwrap();
     }

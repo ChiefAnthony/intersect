@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,7 @@ use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode, TutorTu
 use crate::skill::{
     EvidenceRecord, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig,
 };
+use crate::source::{ProposedSourceAnchor, SourceChunk, SourceChunkRef, SourceScope};
 use crate::surface::{
     ActiveWorkspaceView, DebriefSummary, ExcerptInterrogationArtifact, FlawSpotterArtifact,
     SandboxExerciseArtifact, SandboxRunResult, SemanticSurface, UserSubmission,
@@ -23,6 +24,10 @@ pub struct ProposedSubskill {
     pub prerequisite_weights: BTreeMap<SubskillId, PrerequisiteWeight>,
     #[serde(default)]
     pub initial_notes: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_anchors: Vec<ProposedSourceAnchor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_anchors: Vec<SourceChunkRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +39,10 @@ pub struct MappedCurriculum {
     pub overview_markdown: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_scopes: Vec<SourceScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_topic: Option<TopicId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,4 +447,50 @@ pub enum Effect {
         submitted_artifact: String,
         submit_final: bool,
     },
+}
+
+/// Verifies that every proposed subskill binds to a candidate chunk and stamps the
+/// authoritative citation and content hash from that candidate.
+pub fn validate_and_stamp_grounded_curriculum(
+    mut curriculum: MappedCurriculum,
+    candidates: &[SourceChunk],
+) -> Result<MappedCurriculum, String> {
+    if candidates.is_empty() {
+        return Err("cannot ground curriculum: no candidate source chunks".to_owned());
+    }
+
+    let candidate_map: BTreeMap<(SourceId, u32), &SourceChunk> = candidates
+        .iter()
+        .map(|chunk| ((chunk.source_id.clone(), chunk.chunk_index), chunk))
+        .collect();
+
+    for subskill in &mut curriculum.subskills {
+        if subskill.source_anchors.is_empty() {
+            return Err(format!("subskill `{}` has no source anchors", subskill.id));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut resolved = Vec::with_capacity(subskill.source_anchors.len());
+        for anchor in &subskill.source_anchors {
+            let key = (anchor.source_id.clone(), anchor.chunk_index);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let Some(chunk) = candidate_map.get(&key) else {
+                return Err(format!(
+                    "subskill `{}` anchors missing chunk {} of source `{}`",
+                    subskill.id, anchor.chunk_index, anchor.source_id
+                ));
+            };
+            resolved.push(SourceChunkRef {
+                source_id: chunk.source_id.clone(),
+                chunk_index: chunk.chunk_index,
+                citation: chunk.citation.clone(),
+                content_hash: chunk.content_hash.clone(),
+            });
+        }
+        subskill.resolved_anchors = resolved;
+    }
+
+    Ok(curriculum)
 }

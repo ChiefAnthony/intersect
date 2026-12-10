@@ -60,6 +60,8 @@ fn chain_curriculum() -> MappedCurriculum {
             .into_iter()
             .collect::<BTreeMap<_, _>>(),
         initial_notes: String::new(),
+        source_anchors: Vec::new(),
+        resolved_anchors: Vec::new(),
     };
     MappedCurriculum {
         topic_id: TopicId::new("raft-consensus").unwrap(),
@@ -76,6 +78,8 @@ fn chain_curriculum() -> MappedCurriculum {
         ],
         overview_markdown: "Raft consensus overview".into(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -91,6 +95,7 @@ fn dag_from(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDag {
             parent_topic: None,
             overview_markdown: curr.overview_markdown.clone(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         },
     );
     for p in &curr.subskills {
@@ -108,6 +113,7 @@ fn dag_from(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDag {
                 evidence_at_current_level: Vec::new(),
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: String::new(),
+                source_anchors: Vec::new(),
             },
         );
     }

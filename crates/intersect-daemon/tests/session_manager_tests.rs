@@ -80,6 +80,9 @@ fn track_params(topic: &str) -> StartTrackParams {
         target_level: None,
         ambiguous: false,
         source_ids: Vec::new(),
+        topic_id: None,
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -280,6 +283,9 @@ async fn start_track_with_a_capture_marks_it_mapped() {
             target_level: None,
             ambiguous: false,
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         })
         .unwrap();
     wait_for_idle(&handle, &accepted.session_id).await;

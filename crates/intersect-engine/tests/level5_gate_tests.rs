@@ -20,6 +20,7 @@ fn independent_subskill() -> Subskill {
         evidence_at_current_level: Vec::new(),
         last_applied_events: BTreeMap::new(),
         notes_markdown: String::new(),
+        source_anchors: Vec::new(),
     }
 }
 

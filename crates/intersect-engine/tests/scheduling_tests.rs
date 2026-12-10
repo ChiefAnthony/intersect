@@ -61,6 +61,7 @@ fn dag(
                 evidence_at_current_level: vec![],
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: String::new(),
+                source_anchors: Vec::new(),
             },
         );
     }

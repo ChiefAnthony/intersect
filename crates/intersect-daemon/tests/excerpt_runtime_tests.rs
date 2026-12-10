@@ -104,6 +104,7 @@ fn sub(id: &str, topic: &TopicId, title: &str) -> Subskill {
         evidence_at_current_level: vec![],
         last_applied_events: BTreeMap::new(),
         notes_markdown: format!("Seeded notes for {title}.\n"),
+        source_anchors: Vec::new(),
     }
 }
 
@@ -125,6 +126,7 @@ fn seed_dag(vault: &VaultStore) {
             parent_topic: None,
             overview_markdown: "# Raft Consensus\n".into(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         })
         .unwrap();
     for (index, id) in ids.iter().enumerate() {
@@ -223,6 +225,9 @@ async fn start_sourced_track(
             target_level: Some(MasteryLevel::INDEPENDENT),
             ambiguous: false,
             source_ids,
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         })
         .unwrap();
     wait_until(connection, "diagnostic prompt", |result| {
@@ -584,6 +589,9 @@ async fn start_track_rejects_unknown_source_ids() {
             target_level: None,
             ambiguous: false,
             source_ids: vec![sid("src-missing")],
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         })
         .unwrap_err();
     assert!(matches!(err, RpcError::NotFound { .. }), "{err}");

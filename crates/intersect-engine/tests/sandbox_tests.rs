@@ -65,6 +65,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             parent_topic: None,
             overview_markdown: String::new(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         },
     );
     for id in &ids {
@@ -82,6 +83,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
                 evidence_at_current_level: vec![],
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: String::new(),
+                source_anchors: Vec::new(),
             },
         );
     }
@@ -116,10 +118,14 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
                 prerequisites: vec![],
                 prerequisite_weights: BTreeMap::new(),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             })
             .collect(),
         overview_markdown: String::new(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     };
     let out = reduce(
         Some(&state),
