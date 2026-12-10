@@ -1,12 +1,14 @@
-use rune::{Align, Cx, ScrollSpec, col, row, text};
+use rune::{Cx, col, text};
 use rune_kit::{Kit, Spinner};
 
 use crate::app::UiAppState;
 use crate::components::shell::SurfaceLayout;
-use crate::theme;
+use crate::surfaces::prompt_reason::status_items;
+use crate::theme::{self, layout};
 
-/// Calm full-viewport state for `CurriculumMapping`, where the daemon is decomposing the
-/// topic and no learner input is possible yet.
+/// Calm state for `CurriculumMapping`, where the daemon is decomposing the topic and no
+/// learner input is possible yet: the title, a quiet status line with a neutral spinner at its
+/// right end, and no card.
 pub fn view_mapping(
     s: &UiAppState,
     k: &Kit,
@@ -15,56 +17,47 @@ pub fn view_mapping(
 ) -> SurfaceLayout {
     let busy = s.session_busy;
 
-    let mut heading = row().w_full().gap(12.0).center_y();
-    if busy {
-        heading = heading.child(
-            Spinner::new()
-                .size(18.0)
-                .color(theme::accent_color())
-                .build(k),
-        );
-    }
-    heading = heading.child(
-        text(if busy {
-            "Mapping your curriculum…"
-        } else {
-            "Finishing your study plan…"
-        })
-        .key("mapping-title")
-        .font(theme::title_style(k))
-        .color(theme::text_primary()),
-    );
-
-    let content = col()
+    let body = col()
         .key("mapping-content")
-        .w(640.0)
-        .self_center()
-        .gap(14.0)
-        .child(heading)
+        .w_full()
+        .gap(layout::SPACE_4)
         .child(
             text(prompt)
                 .key("mapping-detail")
                 .w_full()
                 .wrap()
-                .font(theme::body_style(k))
-                .color(theme::text_secondary()),
+                .font(theme::lesson_body_style(k))
+                .color(theme::ink_body()),
         )
         .child(
             text("This can take a few seconds. Your place is saved and the desk stays responsive.")
-                .font(theme::caption_style(k))
-                .color(theme::text_muted()),
+                .w_full()
+                .wrap()
+                .font(theme::lesson_hint_style(k))
+                .color(theme::ink_secondary()),
         );
 
-    SurfaceLayout::legacy(
-        s,
-        col()
-            .key("mapping-surface")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .padding(24.0)
-            .align(Align::Center)
-            .child(content),
-    )
+    let spinner = busy.then(|| {
+        Spinner::new()
+            .size(layout::SPACE_4)
+            .color(theme::ink_muted())
+            .build(k)
+            .key("mapping-spinner")
+    });
+
+    SurfaceLayout {
+        title: Some(
+            if busy {
+                "Mapping your curriculum…"
+            } else {
+                "Finishing your study plan…"
+            }
+            .to_owned(),
+        ),
+        status: status_items(s),
+        status_right: spinner,
+        body,
+        card: None,
+        wide: false,
+    }
 }

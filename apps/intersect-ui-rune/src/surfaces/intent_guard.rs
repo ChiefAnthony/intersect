@@ -1,64 +1,33 @@
-use rune::{Align, Cx, El, ScrollSpec, col, row, text};
+use rune::{Cx, El, col, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::app::UiAppState;
-use crate::components::markdown_view::markdown_view;
+use crate::components::ds::{PrimaryButton, QuietButton};
+use crate::components::markdown_view::inline_markdown;
 use crate::components::shell::SurfaceLayout;
-use crate::theme;
+use crate::surfaces::prompt_reason::status_items;
+use crate::theme::{self, layout};
 
-fn action_card(
-    k: &Kit,
-    key: &'static str,
-    title: &'static str,
-    description: &'static str,
-    primary: bool,
-    disabled: bool,
-    on_press: impl Fn(&mut UiAppState) + 'static,
-) -> El {
-    let accent = if primary {
-        theme::accent_color()
-    } else {
-        theme::border_subtle()
-    };
-    let chord = if primary {
-        "Cmd + Enter"
-    } else {
-        "Cmd + Shift + Enter"
-    };
+/// One outcome, told as lesson text: its name, then what it does in `lesson-hint`.
+fn outcome(k: &Kit, key: &'static str, name: &'static str, description: &'static str) -> El {
     col()
         .key(key)
-        .role("button")
-        .label(title)
-        .focusable(!disabled)
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(18.0)
-        .gap(6.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(if primary {
-            theme::elevated_bg()
-        } else {
-            theme::panel_bg()
-        })
-        .border(if primary { 2.0 } else { 1.0 }, accent)
+        .w_full()
+        .gap(layout::SPACE_1)
         .child(
-            text(title)
-                .font(theme::heading_style(k))
-                .color(theme::text_primary()),
+            text(name)
+                .w_full()
+                .wrap()
+                .font(theme::lesson_question_style(k))
+                .color(theme::ink_body()),
         )
         .child(
             text(description)
                 .w_full()
                 .wrap()
-                .font(theme::body_style(k))
-                .color(theme::text_secondary()),
+                .font(theme::lesson_hint_style(k))
+                .color(theme::ink_secondary()),
         )
-        .child(text(chord).font(theme::caption_style(k)).color(if primary {
-            theme::accent_color()
-        } else {
-            theme::text_muted()
-        }))
-        .on_press(on_press)
 }
 
 /// The ambiguous-intent question. Two explicit outcomes replace the generic answer form.
@@ -70,85 +39,82 @@ pub fn view_intent_guard(
 ) -> SurfaceLayout {
     let disabled = s.input_disabled();
 
-    let mut content = col()
+    let body = col()
         .key("intent-guard-content")
         .w_full()
-        .max_w(theme::layout::MAX_SURFACE_WIDTH)
-        .self_center()
-        .gap(theme::layout::SECTION_GAP);
+        .gap(layout::SPACE_4)
+        .child(
+            text("Pick the depth that fits what you want from this topic.")
+                .w_full()
+                .wrap()
+                .font(theme::lesson_hint_style(k))
+                .color(theme::ink_secondary()),
+        )
+        .child(
+            col()
+                .key("intent-question-card")
+                .w_full()
+                .child(inline_markdown(
+                    prompt_markdown,
+                    theme::lesson_question_style(k),
+                    theme::ink_strong(),
+                )),
+        )
+        .child(
+            col()
+                .key("intent-outcomes")
+                .w_full()
+                .gap(layout::SPACE_3)
+                .child(outcome(
+                    k,
+                    "intent-full-description",
+                    "Full mastery track",
+                    "Build a curriculum, place you with a short diagnostic, then study to independence.",
+                ))
+                .child(outcome(
+                    k,
+                    "intent-quick-description",
+                    "Skip the mastery track",
+                    "End this session without building a curriculum.",
+                )),
+        )
+        .child(
+            text("Nothing is decided for you: both outcomes are one key away.")
+                .w_full()
+                .wrap()
+                .font(theme::lesson_hint_style(k))
+                .color(theme::ink_muted()),
+        );
 
-    content = content.child(
-        col()
-            .key("intent-guard-heading")
-            .w_full()
-            .gap(2.0)
-            .child(
-                text("One quick question")
-                    .key("intent-guard-title")
-                    .font(theme::title_style(k))
-                    .color(theme::text_primary()),
-            )
-            .child(
-                text("Pick the depth that fits what you want from this topic.")
-                    .font(theme::body_style(k))
-                    .color(theme::text_secondary()),
-            ),
-    );
+    let card = row()
+        .key("intent-actions")
+        .w_full()
+        .gap(layout::SPACE_5)
+        .center_y()
+        .child(spacer())
+        .child(
+            QuietButton::new("Skip the mastery track")
+                .shortcut("cmd+shift+enter")
+                .disabled(disabled)
+                .on_press(|state: &mut UiAppState| state.confirm_intent(false))
+                .build(k)
+                .key("intent-quick-answer"),
+        )
+        .child(
+            PrimaryButton::new("Start mastery track")
+                .shortcut("cmd+enter")
+                .disabled(disabled)
+                .on_press(|state: &mut UiAppState| state.confirm_intent(true))
+                .build(k)
+                .key("intent-full-track"),
+        );
 
-    content = content.child(
-        col()
-            .key("intent-question-card")
-            .w_full()
-            .padding(theme::layout::CARD_PADDING)
-            .gap(8.0)
-            .radius(theme::layout::CARD_RADIUS)
-            .fill(theme::panel_bg())
-            .border(1.0, theme::border_subtle())
-            .child(markdown_view(prompt_markdown, k)),
-    );
-
-    content = content.child(
-        row()
-            .key("intent-actions")
-            .w_full()
-            .gap(14.0)
-            .items_start()
-            .child(action_card(
-                k,
-                "intent-full-track",
-                "Full mastery track",
-                "Build a curriculum, place you with a short diagnostic, then study to independence.",
-                true,
-                disabled,
-                |state: &mut UiAppState| state.confirm_intent(true),
-            ))
-            .child(action_card(
-                k,
-                "intent-quick-answer",
-                "Skip the mastery track",
-                "End this session without building a curriculum.",
-                false,
-                disabled,
-                |state: &mut UiAppState| state.confirm_intent(false),
-            )),
-    );
-
-    content = content.child(
-        text("Nothing is decided for you: both outcomes are one key away.")
-            .font(theme::caption_style(k))
-            .color(theme::text_muted()),
-    );
-
-    SurfaceLayout::legacy(
-        s,
-        col()
-            .key("intent-guard-surface")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .padding(24.0)
-            .align(Align::Center)
-            .child(content),
-    )
+    SurfaceLayout {
+        title: Some("One quick question".to_owned()),
+        status: status_items(s),
+        status_right: None,
+        body,
+        card: Some(card),
+        wide: false,
+    }
 }

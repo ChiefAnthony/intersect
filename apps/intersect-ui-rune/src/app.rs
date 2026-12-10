@@ -196,6 +196,11 @@ pub struct UiAppState {
     pub sidebar_open: bool,
     /// UI-only: the sidebar's Difficulty controls switch; adds - and + to the status line.
     pub difficulty_controls: bool,
+    /// UI-only: the answer card's Scratchpad chip is on (its field sits beside the answer).
+    /// Reset when the view revision changes and by `set_scene`.
+    pub scratchpad_open: bool,
+    /// UI-only: the "Show hint" chip is expanded. Reset like `scratchpad_open`.
+    pub hint_open: bool,
     /// Renders the design-system gallery instead of a surface (the `ds_gallery` scene).
     pub ds_gallery: bool,
     pub transport: Arc<dyn WorkspaceTransport>,
@@ -222,6 +227,8 @@ impl UiAppState {
             show_shortcut_help: false,
             sidebar_open: true,
             difficulty_controls: false,
+            scratchpad_open: false,
+            hint_open: false,
             ds_gallery: false,
             transport,
             last_clock: None,
@@ -253,6 +260,8 @@ impl UiAppState {
         self.show_shortcut_help = false;
         self.sidebar_open = true;
         self.difficulty_controls = false;
+        self.scratchpad_open = false;
+        self.hint_open = false;
         self.ds_gallery = false;
         self.draft = SurfaceDraft::None;
         self.last_view_seq = None;
@@ -342,6 +351,14 @@ impl UiAppState {
 
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_open = !self.sidebar_open;
+    }
+
+    pub fn toggle_scratchpad(&mut self) {
+        self.scratchpad_open = !self.scratchpad_open;
+    }
+
+    pub fn toggle_hint(&mut self) {
+        self.hint_open = !self.hint_open;
     }
 
     pub fn dismiss_unsent_answer(&mut self) {
@@ -600,6 +617,8 @@ impl UiAppState {
                 }
                 self.keep_draft_as_note();
                 self.view_revision = self.view_revision.wrapping_add(1);
+                self.scratchpad_open = false;
+                self.hint_open = false;
                 self.draft = seed_draft_for_surface(&view.surface);
                 self.validation_error = None;
                 self.active_view = Some(view);
