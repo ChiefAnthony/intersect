@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
 use intersect_domain::{
-    BeliefRecord, CodeSpan, DifficultyBias, FlawSpotterArtifact, MasteryLevel, SandboxRunResult,
-    SessionStage, SkillDag, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode,
-    UserSubmission,
+    BeliefRecord, CodeSpan, DifficultyBias, ExcerptInterrogationArtifact, FlawSpotterArtifact,
+    MasteryLevel, SandboxRunResult, SessionStage, SkillDag, SourceChunk, SubskillId, TopicId,
+    TrackPhase, TurnExchange, TurnMode, UserSubmission,
 };
 
 const SOCRATIC_RULES_PREFIX: &str = "\
@@ -60,6 +60,9 @@ pub struct TutorPromptParams<'a> {
     pub flaw_key: Option<&'a FlawSpotterArtifact>,
     /// Deterministic execution result from `intersect-exec`. Only rendered on final sandbox grading.
     pub sandbox_result: Option<&'a SandboxRunResult>,
+    /// The authoritative excerpt under interrogation. Only rendered while grading an
+    /// `ExcerptInterrogation` submission, so the static prefix stays cacheable.
+    pub excerpt_context: Option<&'a ExcerptInterrogationArtifact>,
 }
 
 /// Per-turn rules for the stage and the special turn modes. They live in the dynamic tail
@@ -221,6 +224,20 @@ pub fn assemble_tutor_prompt(
         ));
     }
 
+    // The authoritative excerpt goes out only while grading an ExcerptInterrogation submission.
+    if let (Some(excerpt), Some(UserSubmission::ExcerptInterrogation { .. })) =
+        (params.excerpt_context, params.latest_submission)
+    {
+        dynamic.push_str(&format!(
+            "EXCERPT_CONTEXT=source_id={}; citation={}; highlighted_anchor={}; excerpt_markdown={}; grounding_rubric={}\n",
+            excerpt.source_id,
+            one_line(&excerpt.citation),
+            one_line(&excerpt.highlighted_anchor),
+            one_line(&excerpt.excerpt_markdown),
+            one_line(&excerpt.grounding_rubric),
+        ));
+    }
+
     if let Some(feedback) = params.validation_feedback {
         dynamic.push_str(&format!(
             "\nVALIDATION_RETRY_FEEDBACK: Your previous output violated a hard rule: {}. Fix it and return valid JSON.\n",
@@ -235,6 +252,27 @@ pub fn assemble_architect_prompt(
     topic_id: &TopicId,
     topic_prompt: &str,
     target_level: MasteryLevel,
+    validation_feedback: Option<&str>,
+) -> (String, String) {
+    assemble_architect_prompt_with_sources(
+        topic_id,
+        topic_prompt,
+        target_level,
+        &[],
+        validation_feedback,
+    )
+}
+
+const MAX_SOURCE_EXCERPTS: usize = 12;
+const MAX_SOURCE_EXCERPT_CHARS: usize = 8_000;
+
+/// Appends a bounded excerpt listing plus grounding instructions to the dynamic tail. The
+/// static prefix never changes with the presence or absence of sources.
+pub fn assemble_architect_prompt_with_sources(
+    topic_id: &TopicId,
+    topic_prompt: &str,
+    target_level: MasteryLevel,
+    source_excerpts: &[SourceChunk],
     validation_feedback: Option<&str>,
 ) -> (String, String) {
     let static_prefix = "\
@@ -265,6 +303,39 @@ Every prerequisite must reference an id in the same list with no cycles, and wei
         topic_prompt,
         target_level.as_u8()
     );
+
+    if !source_excerpts.is_empty() {
+        dynamic.push_str("\nSOURCE_EXCERPTS:\n");
+        let mut used = 0usize;
+        for chunk in source_excerpts.iter().take(MAX_SOURCE_EXCERPTS) {
+            let header = format!(
+                "[chunk_index={}] citation={}\n",
+                chunk.chunk_index, chunk.citation
+            );
+            let remaining = MAX_SOURCE_EXCERPT_CHARS.saturating_sub(used);
+            if remaining <= header.chars().count() {
+                break;
+            }
+            let content: String = chunk
+                .content
+                .trim()
+                .chars()
+                .take(remaining - header.chars().count())
+                .collect();
+            if content.is_empty() {
+                continue;
+            }
+            used += header.chars().count() + content.chars().count() + 2;
+            dynamic.push_str(&header);
+            dynamic.push_str(&content);
+            dynamic.push_str("\n\n");
+        }
+        dynamic.push_str(
+            "Ground the 4-10 subskills directly in these excerpts. Reference real sections or \
+             files from the excerpts in each initial_notes.\n",
+        );
+    }
+
     if let Some(feedback) = validation_feedback {
         dynamic.push_str(&format!(
             "\nVALIDATION_RETRY_FEEDBACK: Previous curriculum output was rejected: {}. Fix it and return valid JSON.\n",
@@ -272,6 +343,56 @@ Every prerequisite must reference an id in the same list with no cycles, and wei
         ));
     }
     (static_prefix, dynamic)
+}
+
+const EXCERPT_AUTHOR_PREFIX: &str = "\
+You are Intersect's Exercise & Artifact Author, writing an Excerpt Interrogation: a single \
+Socratic question grounded in one verbatim passage from a real source. Hard rules:
+1. Choose exactly one candidate by source_id and chunk_index, copying both verbatim from its \
+header; never invent a chunk or a source.
+2. highlighted_anchor MUST be copied verbatim from that candidate's excerpt text: one short \
+phrase or sentence, at least 4 words, with no edits, ellipses, or paraphrase.
+3. question MUST ask exactly one focused question (at most one `?`) that forces the learner to \
+explain or apply the highlighted passage. Never reveal the answer.
+4. grounding_rubric is a concise hidden rubric listing the specific ideas a correct answer must \
+contain. It is never shown to the learner.
+5. Match DIFFICULTY: easier = concrete recall; standard = explain the mechanism; harder = apply \
+it to a new edge case.
+Return ONLY raw JSON with no surrounding commentary, matching this exact schema:
+{
+  \"source_id\": \"source-id-from-the-candidate-header\",
+  \"chunk_index\": 0,
+  \"highlighted_anchor\": \"verbatim phrase from the selected chunk\",
+  \"question\": \"single focused question?\",
+  \"grounding_rubric\": \"concise hidden rubric\"
+}";
+
+/// Builds the (static prefix, dynamic prompt) pair for excerpt interrogation authoring.
+pub fn assemble_excerpt_author_prompt_with_feedback(
+    topic_id: &TopicId,
+    subskill: &SubskillId,
+    difficulty: DifficultyBias,
+    candidates: &[SourceChunk],
+    validation_feedback: Option<&str>,
+) -> (String, String) {
+    let mut dynamic = format!(
+        "ROLE=excerpt_author\nTOPIC_ID={topic_id}\nSUBSKILL={subskill}\nDIFFICULTY={}\nCANDIDATE_CHUNKS:\n",
+        enum_snake(&difficulty)
+    );
+    for chunk in candidates {
+        dynamic.push_str(&format!(
+            "[chunk_index={}] source_id={} citation={}\n{}\n\n",
+            chunk.chunk_index,
+            chunk.source_id,
+            chunk.citation,
+            crate::roles::format_chunk_excerpt_markdown(chunk)
+        ));
+    }
+    dynamic.push_str("END_CANDIDATE_CHUNKS\n");
+    if let Some(feedback) = validation_feedback {
+        dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
+    }
+    (EXCERPT_AUTHOR_PREFIX.to_owned(), dynamic)
 }
 
 pub fn assemble_final_exam_prompt(
