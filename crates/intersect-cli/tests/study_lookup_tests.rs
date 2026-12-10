@@ -168,3 +168,22 @@ fn study_by_topic_id_resumes_directly() {
 
     assert_single_placed_topic(tmp.path());
 }
+
+#[test]
+fn study_with_new_topic_preserves_topic_prompt() {
+    let tmp = TempDir::new().unwrap();
+    seed_placed_topic(tmp.path());
+
+    let session = JsonSession::spawn(tmp.path(), &["study", "Raft Consensus"]);
+    assert_eq!(
+        session
+            .first
+            .view
+            .header
+            .topic_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some("raft-consensus")
+    );
+    session.finish();
+}
