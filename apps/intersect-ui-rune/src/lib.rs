@@ -21,11 +21,12 @@ mod tests {
     use intersect_domain::{
         ActiveWorkspaceView, CodeSpan, Command, ConfidencePct, DifficultyBias, DifficultyDirection,
         FlawSpotterArtifact, MasteryLevel, SchedulerConfig, SemanticSurface, SessionId,
-        SessionStage, SourceId, TrackPhase, UserSubmission, validate_flaw_artifact,
+        SessionStage, SourceId, SourceScope, SourceSection, TrackPhase, UserSubmission,
+        validate_flaw_artifact,
     };
     use intersect_protocol::{
-        ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, RpcError,
-        SessionAccepted, StartTrackParams,
+        GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListTopicsResult,
+        RequestId, RpcError, SessionAccepted, StartTrackParams,
     };
     use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 
@@ -35,6 +36,7 @@ mod tests {
         route_key_event,
     };
     use crate::surfaces::flaw_spotter::strip_line_number_prefix;
+    use crate::surfaces::launcher::{topic_groups, topic_meta};
     use crate::transport::fixture::{FixtureTransport, fixture_for_scene, launcher_fixture};
     use crate::transport::{
         ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
@@ -50,6 +52,7 @@ mod tests {
         StartTrack(StartTrackParams),
         ResumeSession(Option<SessionId>),
         StartReview(bool),
+        GetSourceOutline(SourceId),
         Detach,
     }
 
@@ -124,6 +127,10 @@ mod tests {
 
         fn start_review(&self, quick: bool) -> Result<RequestId, TransportError> {
             self.record(RecordedRequest::StartReview(quick))
+        }
+
+        fn get_source_outline(&self, source_id: SourceId) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::GetSourceOutline(source_id))
         }
 
         fn detach_session(&self) -> Result<RequestId, TransportError> {
@@ -1038,6 +1045,14 @@ mod tests {
             vec![ids[1].clone()],
             "selection keeps order and toggles membership"
         );
+        assert_eq!(
+            recorder.take_requests(),
+            vec![
+                RecordedRequest::GetSourceOutline(ids[0].clone()),
+                RecordedRequest::GetSourceOutline(ids[1].clone()),
+            ],
+            "each sole selected source asks for its outline"
+        );
 
         state.launcher.topic_input = TextEdit::new("Raft Consensus");
         state.start_track_from_form();
@@ -1071,6 +1086,194 @@ mod tests {
             },
         ));
         assert_eq!(state.launcher.selected_sources, vec![ids[1].clone()]);
+    }
+
+    #[test]
+    fn launcher_topic_press_starts_that_exact_topic_id() {
+        let (mut state, recorder) = launcher_state();
+        let topic = state.launcher.topics[0].clone();
+        state.start_track_from_topic(0);
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartTrack(StartTrackParams {
+                topic: Some(topic.title.clone()),
+                capture_id: None,
+                target_level: None,
+                ambiguous: false,
+                source_ids: Vec::new(),
+                topic_id: Some(topic.topic_id.clone()),
+                source_scopes: Vec::new(),
+                parent_topic: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn book_container_groups_chapters_and_unmapped_chapters_say_not_started() {
+        let (mut state, recorder) = launcher_state();
+        let fixture = launcher_fixture("launcher_many_chapters").expect("many-chapters fixture");
+        state.apply_transport_event(TransportEvent::TopicsListed(ListTopicsResult {
+            topics: fixture.topics.clone(),
+        }));
+        let groups = topic_groups(&state.launcher.topics);
+        assert_eq!(groups.len(), 2);
+        assert!(state.launcher.topics[groups[0].root].is_book_container);
+        assert_eq!(groups[0].children, vec![1, 2, 3]);
+        assert_eq!(groups[1].children, Vec::<usize>::new());
+
+        // The container itself never starts a track.
+        state.start_track_from_topic(groups[0].root);
+        assert!(recorder.take_requests().is_empty());
+
+        let unmapped = topic_meta(&state, &state.launcher.topics[2]);
+        assert_eq!(unmapped, "Not started");
+        assert!(!unmapped.contains("0 skills"));
+        assert!(
+            topic_meta(&state, &state.launcher.topics[1]).starts_with("4 skills"),
+            "a mapped chapter keeps its skill count"
+        );
+
+        let child_id = state.launcher.topics[1].topic_id.clone();
+        state.start_track_from_topic(1);
+        let requests = recorder.take_requests();
+        let [RecordedRequest::StartTrack(params)] = requests.as_slice() else {
+            panic!("expected one start_track request, got {requests:?}");
+        };
+        assert_eq!(params.topic_id, Some(child_id));
+    }
+
+    #[test]
+    fn chapter_selection_populates_sorted_source_scopes_and_clears_on_bind_or_switch() {
+        let (mut state, recorder) = launcher_state();
+        let source = state.launcher.sources[0].clone();
+        state.toggle_launcher_source(source.source_id.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::GetSourceOutline(source.source_id.clone())],
+            "selecting one source asks for its outline once"
+        );
+
+        let sections = (0..4)
+            .map(|index| SourceSection {
+                source_id: source.source_id.clone(),
+                section_index: index,
+                title: format!("Chapter {}", index + 1),
+                level: 1,
+                page_start: Some(index * 10 + 1),
+                page_end: Some(index * 10 + 10),
+                chunk_start: index * 10,
+                chunk_end: index * 10 + 9,
+            })
+            .collect();
+        state.apply_transport_event(TransportEvent::SourceOutlineLoaded(
+            GetSourceOutlineResult {
+                source: source.clone(),
+                sections,
+            },
+        ));
+        assert!(state.launcher.selected_outline().is_some());
+
+        state.toggle_launcher_chapter(3);
+        state.toggle_launcher_chapter(1);
+        state.launcher.topic_input = TextEdit::new("Raft Consensus");
+        state.start_track_from_form();
+        let requests = recorder.take_requests();
+        let [RecordedRequest::StartTrack(params)] = requests.as_slice() else {
+            panic!("expected one start_track request, got {requests:?}");
+        };
+        assert_eq!(params.source_ids, vec![source.source_id.clone()]);
+        assert_eq!(
+            params.source_scopes,
+            vec![SourceScope {
+                source_id: source.source_id.clone(),
+                source_content_hash: String::new(),
+                section_indices: vec![1, 3],
+                page_start: None,
+                page_end: None,
+            }],
+            "toggled chapter indices travel sorted"
+        );
+
+        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
+            session_id: SessionId::new("sess-chapters").unwrap(),
+            view_seq: 4,
+        }));
+        assert!(state.launcher.selected_chapters.is_empty());
+        assert!(state.launcher.chapter_source.is_none());
+
+        // Re-selecting the first source reuses the cached outline; a second source hides
+        // the chooser and clears the merged scope.
+        state.toggle_launcher_source(source.source_id.clone());
+        assert!(state.launcher.selected_outline().is_some());
+        let other = state.launcher.sources[1].source_id.clone();
+        state.toggle_launcher_source(other.clone());
+        assert!(state.launcher.chapter_source.is_none());
+        assert!(state.launcher.selected_chapters.is_empty());
+        assert!(state.launcher.selected_outline().is_none());
+
+        // Only the other source remains, so its own outline is requested.
+        state.toggle_launcher_source(source.source_id.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::GetSourceOutline(other)]
+        );
+    }
+
+    #[test]
+    fn unavailable_outline_degrades_to_no_chapters_without_blocking_the_source() {
+        let (mut state, recorder) = launcher_state();
+        let source = state.launcher.sources[0].source_id.clone();
+        state.toggle_launcher_source(source.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::GetSourceOutline(source.clone())]
+        );
+
+        state.apply_transport_event(TransportEvent::SourceOutlineUnavailable(source.clone()));
+        assert!(state.launcher.outline_pending.is_none());
+        assert!(state.launcher.selected_outline().is_none());
+        assert!(state.last_error.is_none(), "an old daemon is not an error");
+
+        state.launcher.topic_input = TextEdit::new("Raft Consensus");
+        state.start_track_from_form();
+        let requests = recorder.take_requests();
+        let [RecordedRequest::StartTrack(params)] = requests.as_slice() else {
+            panic!("expected one start_track request, got {requests:?}");
+        };
+        assert_eq!(params.source_ids, vec![source.clone()]);
+        assert!(params.source_scopes.is_empty());
+
+        // The failed source is remembered, so toggling it off and on does not spam the daemon.
+        state.launcher.binding = false;
+        state.toggle_launcher_source(source.clone());
+        state.toggle_launcher_source(source);
+        assert!(recorder.take_requests().is_empty());
+    }
+
+    #[test]
+    fn many_chapters_fixture_has_fifteen_sections_and_a_book_group() {
+        let fixture = launcher_fixture("launcher_many_chapters").expect("many-chapters fixture");
+        assert_eq!(fixture.outlines.len(), 1);
+        assert_eq!(
+            fixture.outlines[0].sections.len(),
+            15,
+            "the chooser fixture must exercise a 15-chapter book"
+        );
+        assert_eq!(fixture.selected_sources.len(), 1);
+        assert_eq!(fixture.selected_chapters, BTreeSet::from([1, 3]));
+        let container = fixture
+            .topics
+            .iter()
+            .find(|topic| topic.is_book_container)
+            .expect("book container");
+        assert_eq!(
+            fixture
+                .topics
+                .iter()
+                .filter(|topic| topic.parent_topic.as_ref() == Some(&container.topic_id))
+                .count(),
+            3
+        );
     }
 
     fn sandbox_fields(

@@ -2,9 +2,9 @@
 //! one next action and the notices; the glass card holds the new-track form; the sidebar's
 //! middle lists what is open (Continue, Review, Captured concepts).
 
-use intersect_domain::{MasteryLevel, SessionStage};
-use intersect_protocol::{SessionKind, SessionSummary};
-use rune::{El, col, el, row, spacer, text};
+use intersect_domain::{MasteryLevel, SessionStage, SourceKind};
+use intersect_protocol::{SessionKind, SessionSummary, TopicSummary};
+use rune::{El, ScrollSpec, col, el, row, spacer, text};
 use rune_kit::{Kit, Switch, TextInput};
 
 use crate::app::{LauncherRow, UiAppState};
@@ -17,6 +17,13 @@ use crate::transport::ConnectionStatus;
 
 const TOPIC_ROW_HEIGHT: f32 = 56.0;
 const SIDEBAR_ROW_HEIGHT: f32 = 28.0;
+/// Four chapter-chip rows (28px) plus their gaps, on the 4px grid.
+const CHAPTERS_MAX_HEIGHT: f32 = layout::SPACE_8 * 4.0;
+/// Two chapter chips fit side by side in the 760px card at this bound.
+const CHAPTER_CHIP_WIDTH: f32 = layout::SPACE_8 * 10.0;
+/// The chooser grows the floating card by four chip rows plus its label and gap. Keep the
+/// Study Desk body clear of the taller card when it is scrolled to the end.
+const CHAPTER_CHOOSER_CLEARANCE: f32 = layout::SPACE_12 * 3.0 + layout::SPACE_6;
 
 /// Rows and buttons act only while the daemon answers and no request is in flight.
 fn launcher_ready(s: &UiAppState) -> bool {
@@ -103,8 +110,21 @@ fn connection_notice(connection: &ConnectionStatus, k: &Kit) -> El {
 }
 
 /// The meta line under a topic: size, the open session's state, and when it was last studied.
-fn topic_meta(s: &UiAppState, topic: &intersect_protocol::TopicSummary) -> String {
-    let mut items = vec![plural(topic.subskill_count, "skill", "skills")];
+pub(crate) fn topic_meta(s: &UiAppState, topic: &TopicSummary) -> String {
+    if topic.is_book_container {
+        let chapters = s
+            .launcher
+            .topics
+            .iter()
+            .filter(|child| child.parent_topic.as_ref() == Some(&topic.topic_id))
+            .count();
+        return format!("Book · {}", plural(chapters, "chapter", "chapters"));
+    }
+    let mut items = if topic.subskill_count == 0 {
+        vec!["Not started".to_owned()]
+    } else {
+        vec![plural(topic.subskill_count, "skill", "skills")]
+    };
     let latest = s
         .launcher
         .sessions
@@ -123,25 +143,58 @@ fn topic_meta(s: &UiAppState, topic: &intersect_protocol::TopicSummary) -> Strin
             "Last studied {}",
             summary.last_activity_at.format("%b %-d")
         ));
-    } else {
+    } else if topic.subskill_count > 0 {
         items.push(format!("Target {}", level_name(topic.target_level)));
     }
     items.join(" · ")
 }
 
-/// A topic as a quiet row: name over meta line. Pressing it puts the topic in the new-track
-/// form.
-fn topic_row(s: &UiAppState, index: usize, k: &Kit) -> El {
+/// One root topic and the child chapters grouped under it, in list order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TopicGroup {
+    pub root: usize,
+    pub children: Vec<usize>,
+}
+
+/// Group book children beneath their parent while leaving unrelated roots in place.
+pub(crate) fn topic_groups(topics: &[TopicSummary]) -> Vec<TopicGroup> {
+    let mut groups = Vec::new();
+    for (root, topic) in topics.iter().enumerate() {
+        let has_known_parent = topic
+            .parent_topic
+            .as_ref()
+            .is_some_and(|parent| topics.iter().any(|candidate| &candidate.topic_id == parent));
+        if has_known_parent {
+            continue;
+        }
+        let children = topics
+            .iter()
+            .enumerate()
+            .filter(|(_, child)| child.parent_topic.as_ref() == Some(&topic.topic_id))
+            .map(|(index, _)| index)
+            .collect();
+        groups.push(TopicGroup { root, children });
+    }
+    groups
+}
+
+/// A topic as a quiet row: name over meta line. Pressing it starts that exact topic; child
+/// chapters indent one step under their book.
+fn topic_row(s: &UiAppState, index: usize, indented: bool, k: &Kit) -> El {
     let topic = &s.launcher.topics[index];
-    let selected = s.launcher.topic_input.text.trim() == topic.title;
-    let title = topic.title.clone();
+    let selected = s.launcher.selected_topic.as_ref() == Some(&topic.topic_id);
     let e = row()
         .key(format!("launcher-topic-{index}"))
         .role("button")
-        .label(format!("Use {} as the topic", topic.title))
+        .label(format!("Start {}", topic.title))
         .w_full()
         .h(TOPIC_ROW_HEIGHT)
         .px(layout::SPACE_3)
+        .pl(if indented {
+            layout::SPACE_6
+        } else {
+            layout::SPACE_3
+        })
         .center_y()
         .radius(layout::RADIUS_SM)
         .fill(if selected {
@@ -175,8 +228,37 @@ fn topic_row(s: &UiAppState, index: usize, k: &Kit) -> El {
                 ),
         );
     focusable(e, true).on_press(move |state: &mut UiAppState| {
-        state.launcher.topic_input = rune::TextEdit::new(title.clone());
+        state.start_track_from_topic(index);
     })
+}
+
+/// A non-startable book row: human title over its chapter count.
+fn book_header(s: &UiAppState, index: usize, k: &Kit) -> El {
+    let topic = &s.launcher.topics[index];
+    row()
+        .key(format!("launcher-book-{index}"))
+        .w_full()
+        .px(layout::SPACE_3)
+        .pt(layout::SPACE_2)
+        .pb(layout::SPACE_1)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(topic.title.clone())
+                        .font(theme::ui_style(k))
+                        .color(theme::ink())
+                        .truncate(),
+                )
+                .child(
+                    text(topic_meta(s, topic))
+                        .font(theme::ui_small_style(k))
+                        .color(theme::ink_muted())
+                        .truncate(),
+                ),
+        )
 }
 
 fn source_chips(s: &UiAppState, k: &Kit) -> El {
@@ -197,6 +279,67 @@ fn source_chips(s: &UiAppState, k: &Kit) -> El {
         );
     }
     chips
+}
+
+/// The bounded chapter chooser: only a single multi-section source offers it.
+fn chapter_chooser_visible(s: &UiAppState) -> bool {
+    s.launcher
+        .selected_outline()
+        .is_some_and(|outline| outline.sections.len() > 1)
+}
+
+fn chapter_chooser(s: &UiAppState, k: &Kit) -> Option<El> {
+    let outline = s.launcher.selected_outline()?;
+    if outline.sections.len() <= 1 {
+        return None;
+    }
+    let label = if matches!(outline.source.kind, SourceKind::Pdf) {
+        "Chapters"
+    } else {
+        "Sections"
+    };
+    let mut chips = row()
+        .key("launcher-chapters")
+        .w_full()
+        .gap(layout::SPACE_2)
+        .flex_wrap();
+    for section in &outline.sections {
+        let index = section.section_index;
+        let selected = s.launcher.selected_chapters.contains(&index);
+        let label = match section.page_start.filter(|page| *page > 0) {
+            Some(page) => format!("{} · p. {page}", section.title),
+            None => section.title.clone(),
+        };
+        chips = chips.child(
+            Chip::new(label)
+                .pressed(selected)
+                .max_width(CHAPTER_CHIP_WIDTH)
+                .on_press(move |state: &mut UiAppState| {
+                    state.toggle_launcher_chapter(index);
+                })
+                .build(k),
+        );
+    }
+    Some(
+        col()
+            .key("launcher-chapter-chooser")
+            .w_full()
+            .gap(layout::SPACE_2)
+            .child(
+                text(label)
+                    .font(theme::label_style(k))
+                    .color(theme::ink_muted()),
+            )
+            .child(
+                col()
+                    .key("launcher-chapter-scroll")
+                    .w_full()
+                    .min_h(0.0)
+                    .h(CHAPTERS_MAX_HEIGHT)
+                    .scroll(ScrollSpec::default())
+                    .child(chips),
+            ),
+    )
 }
 
 fn level_chips(s: &UiAppState, k: &Kit) -> El {
@@ -288,6 +431,9 @@ fn new_track_card(s: &UiAppState, k: &Kit, ready: bool, primary_here: bool) -> E
                 )
                 .child(source_chips(s, k)),
         );
+    }
+    if let Some(chooser) = chapter_chooser(s, k) {
+        card = card.child(chooser);
     }
     card.child(
         row()
@@ -552,10 +698,22 @@ pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut rune::Cx<UiAppState>) ->
                 .px(layout::SPACE_3)
                 .pb(layout::SPACE_1),
         );
-        for index in 0..s.launcher.topics.len() {
-            list = list.child(topic_row(s, index, k));
+        for group in topic_groups(&s.launcher.topics) {
+            let root = &s.launcher.topics[group.root];
+            if root.is_book_container {
+                list = list.child(book_header(s, group.root, k));
+            } else {
+                list = list.child(topic_row(s, group.root, false, k));
+            }
+            for child in group.children {
+                list = list.child(topic_row(s, child, true, k));
+            }
         }
         body = body.child(list);
+    }
+
+    if chapter_chooser_visible(s) {
+        body = body.pb(CHAPTER_CHOOSER_CLEARANCE);
     }
 
     SurfaceLayout {
