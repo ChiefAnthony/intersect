@@ -639,6 +639,7 @@ fn placed_topic(id: &TopicId, title: &str) -> (Topic, Vec<Subskill>) {
         sources: Vec::new(),
         source_scopes: Vec::new(),
         placement_completed: true,
+        study_language: Default::default(),
     };
     let subs = ["reliability", "scalability"]
         .into_iter()

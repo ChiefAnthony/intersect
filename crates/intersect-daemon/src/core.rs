@@ -646,7 +646,13 @@ impl Core {
                     })
                 )
             });
+            let study_language = dag
+                .topics
+                .get(&inv.topic_id)
+                .map(|topic| topic.study_language)
+                .unwrap_or_default();
             let generated = LiveSocraticTutor::new(provider.as_ref(), &model)
+                .with_study_language(study_language)
                 .next_turn(
                     &dag,
                     &beliefs,
@@ -799,6 +805,7 @@ mod grounding_tests {
                 chunk_count: chunked.chunks.len(),
                 topics: Vec::new(),
                 summary_markdown: chunked.outline_markdown.clone(),
+                detected_language: Default::default(),
             })
             .unwrap();
 

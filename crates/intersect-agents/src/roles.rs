@@ -5,16 +5,19 @@ use serde::{Deserialize, Serialize};
 use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, DifficultyBias, ExcerptInterrogationArtifact,
     FinalExamPlan, FlawSpotterArtifact, MappedCurriculum, MasteryLevel, SandboxExerciseArtifact,
-    SkillDag, SourceChunk, SourceId, SubskillId, TopicId, TurnExchange, TutorTurnOutput,
-    validate_and_stamp_grounded_curriculum, validate_excerpt_against_chunk,
+    SkillDag, SourceChunk, SourceId, StudyLanguage, SubskillId, TopicId, TurnExchange,
+    TutorTurnOutput, validate_and_stamp_grounded_curriculum, validate_excerpt_against_chunk,
 };
 
 use crate::prompt::{
-    GroundingPolicy, TutorPromptParams, assemble_architect_prompt_with_rendered_sources,
-    assemble_author_prompt_with_grounding_and_feedback,
-    assemble_excerpt_author_prompt_with_feedback, assemble_extractor_prompt,
-    assemble_final_exam_prompt_with_grounding,
-    assemble_sandbox_author_prompt_with_grounding_and_feedback, assemble_tutor_prompt,
+    GroundingPolicy, TutorPromptParams,
+    assemble_architect_prompt_with_rendered_sources_with_language,
+    assemble_author_prompt_with_grounding_and_feedback_and_language,
+    assemble_excerpt_author_prompt_with_feedback_and_language,
+    assemble_extractor_prompt_with_language,
+    assemble_final_exam_prompt_with_grounding_and_language,
+    assemble_sandbox_author_prompt_with_grounding_and_feedback_and_language,
+    assemble_tutor_prompt_with_language,
 };
 use crate::provider::{AgentError, CompletionRequest, LlmProvider};
 
@@ -116,6 +119,7 @@ pub fn strip_json_fence(raw: &str) -> &str {
 pub struct CurriculumArchitect<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
+    study_language: StudyLanguage,
 }
 
 impl<'a> CurriculumArchitect<'a> {
@@ -123,7 +127,13 @@ impl<'a> CurriculumArchitect<'a> {
         Self {
             provider,
             model: model.into(),
+            study_language: StudyLanguage::English,
         }
+    }
+
+    pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
+        self.study_language = study_language;
+        self
     }
 
     pub async fn map_curriculum(
@@ -186,12 +196,13 @@ impl<'a> CurriculumArchitect<'a> {
             }
         };
         let (static_system_prefix, dynamic_prompt, rendered_excerpts) =
-            assemble_architect_prompt_with_rendered_sources(
+            assemble_architect_prompt_with_rendered_sources_with_language(
                 topic_id,
                 topic_prompt,
                 target_level,
                 source_excerpts,
                 validation_feedback,
+                self.study_language,
             );
         let resp = self
             .provider
@@ -242,7 +253,12 @@ impl<'a> CurriculumArchitect<'a> {
             ));
         }
         let (static_system_prefix, dynamic_prompt) =
-            assemble_final_exam_prompt_with_grounding(topic_id, subskills, grounding);
+            assemble_final_exam_prompt_with_grounding_and_language(
+                topic_id,
+                subskills,
+                grounding,
+                self.study_language,
+            );
         let resp = self
             .provider
             .complete(&CompletionRequest {
@@ -262,6 +278,7 @@ impl<'a> CurriculumArchitect<'a> {
 pub struct LiveSocraticTutor<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
+    study_language: StudyLanguage,
 }
 
 impl<'a> LiveSocraticTutor<'a> {
@@ -269,7 +286,13 @@ impl<'a> LiveSocraticTutor<'a> {
         Self {
             provider,
             model: model.into(),
+            study_language: StudyLanguage::English,
         }
+    }
+
+    pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
+        self.study_language = study_language;
+        self
     }
 
     pub async fn next_turn(
@@ -286,8 +309,13 @@ impl<'a> LiveSocraticTutor<'a> {
                 "closed-source tutoring requires at least one verified source passage".into(),
             ));
         }
-        let (static_system_prefix, dynamic_prompt) =
-            assemble_tutor_prompt(dag, beliefs, exchanges, params);
+        let (static_system_prefix, dynamic_prompt) = assemble_tutor_prompt_with_language(
+            dag,
+            beliefs,
+            exchanges,
+            params,
+            self.study_language,
+        );
         let resp = self
             .provider
             .complete(&CompletionRequest {
@@ -326,6 +354,7 @@ pub struct BeliefExtraction {
 pub struct MemoryBeliefExtractor<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
+    study_language: StudyLanguage,
 }
 
 impl<'a> MemoryBeliefExtractor<'a> {
@@ -333,7 +362,13 @@ impl<'a> MemoryBeliefExtractor<'a> {
         Self {
             provider,
             model: model.into(),
+            study_language: StudyLanguage::English,
         }
+    }
+
+    pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
+        self.study_language = study_language;
+        self
     }
 
     pub async fn extract(
@@ -345,13 +380,14 @@ impl<'a> MemoryBeliefExtractor<'a> {
         verdict_misconceptions: &[String],
         existing_beliefs: &[BeliefRecord],
     ) -> Result<BeliefExtraction, AgentError> {
-        let (static_system_prefix, dynamic_prompt) = assemble_extractor_prompt(
+        let (static_system_prefix, dynamic_prompt) = assemble_extractor_prompt_with_language(
             subskill_id,
             question,
             scratchpad,
             final_answer,
             verdict_misconceptions,
             existing_beliefs,
+            self.study_language,
         );
         let resp = self
             .provider
@@ -378,6 +414,7 @@ impl<'a> MemoryBeliefExtractor<'a> {
 pub struct ExerciseAuthor<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
+    study_language: StudyLanguage,
 }
 
 impl<'a> ExerciseAuthor<'a> {
@@ -385,7 +422,13 @@ impl<'a> ExerciseAuthor<'a> {
         Self {
             provider,
             model: model.into(),
+            study_language: StudyLanguage::English,
         }
+    }
+
+    pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
+        self.study_language = study_language;
+        self
     }
 
     /// Authors one artifact. Does not validate it; callers retry using [`intersect_domain::validate_flaw_artifact`].
@@ -450,12 +493,13 @@ impl<'a> ExerciseAuthor<'a> {
             ));
         }
         let (static_system_prefix, dynamic_prompt) =
-            assemble_author_prompt_with_grounding_and_feedback(
+            assemble_author_prompt_with_grounding_and_feedback_and_language(
                 dag,
                 subskill_id,
                 difficulty,
                 grounding,
                 validation_feedback,
+                self.study_language,
             );
         let resp = self
             .provider
@@ -536,12 +580,13 @@ impl<'a> ExerciseAuthor<'a> {
             ));
         }
         let (static_system_prefix, dynamic_prompt) =
-            assemble_sandbox_author_prompt_with_grounding_and_feedback(
+            assemble_sandbox_author_prompt_with_grounding_and_feedback_and_language(
                 dag,
                 subskill_id,
                 difficulty,
                 grounding,
                 validation_feedback,
+                self.study_language,
             );
         let resp = self
             .provider
@@ -594,13 +639,15 @@ impl<'a> ExerciseAuthor<'a> {
                 "cannot author an ExcerptInterrogation without candidate source chunks".into(),
             ));
         }
-        let (static_system_prefix, dynamic_prompt) = assemble_excerpt_author_prompt_with_feedback(
-            topic_id,
-            subskill_id,
-            difficulty,
-            candidates,
-            validation_feedback,
-        );
+        let (static_system_prefix, dynamic_prompt) =
+            assemble_excerpt_author_prompt_with_feedback_and_language(
+                topic_id,
+                subskill_id,
+                difficulty,
+                candidates,
+                validation_feedback,
+                self.study_language,
+            );
         let resp = self
             .provider
             .complete(&CompletionRequest {

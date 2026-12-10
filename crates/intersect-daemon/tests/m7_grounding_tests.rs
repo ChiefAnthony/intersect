@@ -160,6 +160,7 @@ fn seed_source(
         chunk_count: chunked.chunks.len(),
         topics: Vec::new(),
         summary_markdown: chunked.outline_markdown.clone(),
+        detected_language: Default::default(),
     };
     vault.save_source(&record).unwrap();
     (source_id, chunked, path)
@@ -199,6 +200,7 @@ fn save_topic(
             overview_markdown: format!("# {title}\n"),
             source_scopes: scopes,
             placement_completed: false,
+            study_language: Default::default(),
         })
         .unwrap();
 }
@@ -318,6 +320,7 @@ async fn missing_origin_fails_closed_with_zero_provider_calls_and_no_mastery_cha
         chunk_count: 3,
         topics: Vec::new(),
         summary_markdown: String::new(),
+        detected_language: Default::default(),
     };
     vault.save_source(&record).unwrap();
     let topic_id = TopicId::new("gone-book").unwrap();
@@ -403,6 +406,7 @@ async fn revision_drift_fails_closed_with_zero_provider_calls() {
             chunk_count: reingested.chunks.len(),
             topics: Vec::new(),
             summary_markdown: reingested.outline_markdown.clone(),
+            detected_language: Default::default(),
         })
         .unwrap();
 

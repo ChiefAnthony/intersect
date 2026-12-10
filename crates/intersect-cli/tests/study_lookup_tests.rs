@@ -54,6 +54,7 @@ fn seed_placed_topic(vault_path: &Path) {
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: true,
+            study_language: Default::default(),
         })
         .unwrap();
     for slug in ["reliability", "scalability"] {

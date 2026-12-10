@@ -773,6 +773,7 @@ fn setup_rebuild_vault(dir: &Path) -> PathBuf {
         chunk_count: 1,
         topics: Vec::new(),
         summary_markdown: "# Raft".into(),
+        detected_language: Default::default(),
     };
     vault.save_source(&record).unwrap();
     vault_path

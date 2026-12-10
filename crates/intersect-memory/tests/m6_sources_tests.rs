@@ -120,6 +120,7 @@ fn test_record(id: &SourceId, origin_path: &Path, chunked: &ChunkedSource) -> So
         chunk_count: chunked.chunks.len(),
         topics: Vec::new(),
         summary_markdown: chunked.outline_markdown.clone(),
+        detected_language: Default::default(),
     }
 }
 
@@ -272,6 +273,7 @@ fn vault_sources_round_trip_and_missing_source_is_typed() {
         chunk_count: 3,
         topics: vec![tid("raft-consensus")],
         summary_markdown: "# Raft notes\n\nLeader election summary.\n".into(),
+        detected_language: Default::default(),
     };
     vault.save_source(&record).unwrap();
 
@@ -300,6 +302,7 @@ fn topic_sources_wikilinks_round_trip_and_merge_non_destructively() {
         overview_markdown: "# Raft\n".into(),
         source_scopes: Vec::new(),
         placement_completed: false,
+        study_language: Default::default(),
     };
     vault.save_topic(&topic).unwrap();
     assert_eq!(vault.load_topic(&topic.id).unwrap(), topic);
@@ -340,6 +343,7 @@ fn linking_a_source_and_topic_updates_both_sides_once() {
         chunk_count: 0,
         topics: vec![],
         summary_markdown: String::new(),
+        detected_language: Default::default(),
     };
     vault.save_source(&record).unwrap();
     let topic = Topic {
@@ -352,6 +356,7 @@ fn linking_a_source_and_topic_updates_both_sides_once() {
         overview_markdown: String::new(),
         source_scopes: Vec::new(),
         placement_completed: false,
+        study_language: Default::default(),
     };
     vault.save_topic(&topic).unwrap();
 
@@ -413,6 +418,7 @@ fn source_index_upsert_search_and_delete() {
         chunk_count: 2,
         topics: vec![],
         summary_markdown: String::new(),
+        detected_language: Default::default(),
     };
     let two_record = SourceRecord {
         id: two.clone(),
@@ -424,6 +430,7 @@ fn source_index_upsert_search_and_delete() {
         chunk_count: 2,
         topics: vec![],
         summary_markdown: String::new(),
+        detected_language: Default::default(),
     };
     index
         .upsert_source_with_chunks(
@@ -500,6 +507,7 @@ fn missing_embeddings_are_reported_and_fillable() {
         chunk_count: 2,
         topics: vec![],
         summary_markdown: String::new(),
+        detected_language: Default::default(),
     };
     index
         .upsert_source_with_chunks(&record, &chunks, None)
@@ -592,6 +600,7 @@ fn missing_external_origin_does_not_block_rebuild() {
         chunk_count: 4,
         topics: vec![],
         summary_markdown: String::new(),
+        detected_language: Default::default(),
     };
     vault.save_source(&record).unwrap();
 
@@ -674,6 +683,7 @@ fn changing_embedding_dimensions_recreates_the_vector_table() {
         chunk_count: 1,
         topics: vec![],
         summary_markdown: String::new(),
+        detected_language: Default::default(),
     };
     let eight = vec![vec![0.5f32; 8]];
     index
@@ -722,6 +732,7 @@ fn metadata_only_source_sync_preserves_vectors_and_updates_topics() {
         overview_markdown: String::new(),
         source_scopes: Vec::new(),
         placement_completed: false,
+        study_language: Default::default(),
     };
     vault.save_topic(&topic).unwrap();
     // This is the metadata-only rewrite the audit flagged: same content hash, new topic link.

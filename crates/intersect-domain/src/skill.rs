@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ids::{DomainError, EventSeq, SessionId, SourceId, SubskillId, TopicId, TurnNumber};
+use crate::language::StudyLanguage;
 use crate::source::{SourceChunkRef, SourceScope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
@@ -265,6 +266,10 @@ pub struct Topic {
     pub source_scopes: Vec<SourceScope>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub placement_completed: bool,
+    /// Language the tutoring loop writes prose in. Omitted while English so old topics and
+    /// fixtures serialize byte-identically.
+    #[serde(default, skip_serializing_if = "StudyLanguage::is_english")]
+    pub study_language: StudyLanguage,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

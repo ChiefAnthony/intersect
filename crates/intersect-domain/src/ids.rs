@@ -43,13 +43,48 @@ pub fn validate_slug(raw: &str) -> Result<(), DomainError> {
     Ok(())
 }
 
+/// Transliterates one lowercase Latin character carrying a diacritic to its ASCII form. Some
+/// mappings expand to two letters (`ß` -> `ss`, `æ` -> `ae`).
+fn transliterate(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'å' | 'á' | 'à' | 'â' | 'ã' | 'ä' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'č' => "c",
+        'ð' | 'ď' => "d",
+        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => "e",
+        'ğ' => "g",
+        'í' | 'ì' | 'î' | 'ï' | 'ī' | 'į' => "i",
+        'ł' | 'ĺ' | 'ľ' => "l",
+        'ñ' | 'ń' | 'ň' => "n",
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' | 'œ' => {
+            if ch == 'œ' {
+                "oe"
+            } else {
+                "o"
+            }
+        }
+        'ř' => "r",
+        'ß' => "ss",
+        'š' | 'ś' | 'ş' => "s",
+        'ť' | 'ţ' => "t",
+        'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' => "u",
+        'ý' | 'ÿ' => "y",
+        'ž' | 'ź' | 'ż' => "z",
+        'þ' => "th",
+        _ => return None,
+    })
+}
+
 pub fn slugify(input: &str) -> Result<String, DomainError> {
     let mut out = String::with_capacity(input.len());
     let mut prev_hyphen = true;
     for ch in input.chars() {
-        let lower = ch.to_ascii_lowercase();
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
         if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
             out.push(lower);
+            prev_hyphen = false;
+        } else if let Some(ascii) = transliterate(lower) {
+            out.push_str(ascii);
             prev_hyphen = false;
         } else if !prev_hyphen {
             out.push('-');

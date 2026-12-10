@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 
 use intersect_domain::{
     BeliefRecord, CodeSpan, DifficultyBias, ExcerptInterrogationArtifact, FlawSpotterArtifact,
-    MasteryLevel, SandboxRunResult, SessionStage, SkillDag, SourceChunk, SubskillId, TopicId,
-    TrackPhase, TurnExchange, TurnMode, UserSubmission,
+    MasteryLevel, SandboxRunResult, SessionStage, SkillDag, SourceChunk, StudyLanguage, SubskillId,
+    TopicId, TrackPhase, TurnExchange, TurnMode, UserSubmission,
 };
 
 /// Whether a prompt may fall back on pretrained knowledge or must stay inside verified source
@@ -22,6 +22,13 @@ strictly grounded in GROUNDING_PASSAGES; when you reference a book-specific clai
 file citation. You may freely invent fresh concrete scenarios, counterexamples, and failure traces \
 to test transfer. If the learner asks for a book-specific claim that the passages do not contain, \
 state explicitly that it is not covered in the attached passages instead of guessing.";
+
+/// Shared language contract. The text is identical for every language so the static prefix stays
+/// byte-identical and cacheable; the concrete name arrives in the `LANGUAGE=` dynamic line.
+pub const LANGUAGE_RULE: &str = "\
+LANGUAGE_RULE: Write every question, feedback, foothold, explanation, and authored text in \
+LANGUAGE. Keep all JSON keys and enum values in English. Quote the source passage in its own \
+language.";
 
 const TUTOR_GROUNDING_MAX_CHARS: usize = 6_000;
 const FINAL_EXAM_GROUNDING_MAX_CHARS: usize = 12_000;
@@ -250,10 +257,22 @@ pub fn assemble_tutor_prompt(
     exchanges: &VecDeque<TurnExchange>,
     params: &TutorPromptParams<'_>,
 ) -> (String, String) {
+    assemble_tutor_prompt_with_language(dag, beliefs, exchanges, params, StudyLanguage::English)
+}
+
+pub fn assemble_tutor_prompt_with_language(
+    dag: &SkillDag,
+    beliefs: &[BeliefRecord],
+    exchanges: &VecDeque<TurnExchange>,
+    params: &TutorPromptParams<'_>,
+    language: StudyLanguage,
+) -> (String, String) {
     // 1. Static cacheable prefix: Socratic rules + compact, mastery-free DAG. Mastery levels and
     // focus-filtered beliefs live in the dynamic tail so this prefix is byte-identical across
     // promotions and focus switches within a topic.
     let mut static_prefix = String::from(SOCRATIC_RULES_PREFIX);
+    static_prefix.push_str("\n\n");
+    static_prefix.push_str(LANGUAGE_RULE);
     static_prefix.push_str("\n\n## Active Topic DAG\n");
     for sub in dag.topic_subskills(params.topic_id) {
         let prereqs: Vec<&str> = sub.prerequisites.iter().map(|p| p.as_str()).collect();
@@ -268,6 +287,7 @@ pub fn assemble_tutor_prompt(
     // 2. Dynamic tail: bounded exchange window + active TurnMode constraints + latest submission.
     let mut dynamic = String::new();
     dynamic.push_str("ROLE=tutor\n");
+    dynamic.push_str(&format!("LANGUAGE={}\n", language.display_name()));
     dynamic.push_str(&format!("PHASE={}\n", enum_snake(&params.phase)));
     dynamic.push_str(&format!("MODE={}\n", enum_snake(&params.turn_mode)));
     dynamic.push_str(&format!("DIFFICULTY={}\n", enum_snake(&params.difficulty)));
@@ -485,6 +505,25 @@ pub fn assemble_architect_prompt_with_rendered_sources(
     source_excerpts: &[SourceChunk],
     validation_feedback: Option<&str>,
 ) -> (String, String, Vec<SourceChunk>) {
+    assemble_architect_prompt_with_rendered_sources_with_language(
+        topic_id,
+        topic_prompt,
+        target_level,
+        source_excerpts,
+        validation_feedback,
+        StudyLanguage::English,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_architect_prompt_with_rendered_sources_with_language(
+    topic_id: &TopicId,
+    topic_prompt: &str,
+    target_level: MasteryLevel,
+    source_excerpts: &[SourceChunk],
+    validation_feedback: Option<&str>,
+    language: StudyLanguage,
+) -> (String, String, Vec<SourceChunk>) {
     let static_prefix = "\
 You are Intersect's Curriculum Architect. Decompose the requested subject into a weighted, \
 acyclic prerequisite DAG of 4 to 10 concrete subskills. \
@@ -507,8 +546,10 @@ The topic_id field must equal the given TOPIC_ID exactly. \
 Every id must be unique lowercase ascii [a-z0-9-] with no consecutive hyphens. \
 Every prerequisite must reference an id in the same list with no cycles, and weights must be in 0.0..=1.0."
         .to_owned();
+    let static_prefix = format!("{static_prefix}\n\n{LANGUAGE_RULE}");
     let mut dynamic = format!(
-        "ROLE=architect\nTOPIC_ID={}\nTOPIC_TITLE={}\nTARGET_LEVEL={}\n",
+        "ROLE=architect\nLANGUAGE={}\nTOPIC_ID={}\nTOPIC_TITLE={}\nTARGET_LEVEL={}\n",
+        language.display_name(),
         topic_id,
         topic_prompt,
         target_level.as_u8()
@@ -595,8 +636,27 @@ pub fn assemble_excerpt_author_prompt_with_feedback(
     candidates: &[SourceChunk],
     validation_feedback: Option<&str>,
 ) -> (String, String) {
+    assemble_excerpt_author_prompt_with_feedback_and_language(
+        topic_id,
+        subskill,
+        difficulty,
+        candidates,
+        validation_feedback,
+        StudyLanguage::English,
+    )
+}
+
+pub fn assemble_excerpt_author_prompt_with_feedback_and_language(
+    topic_id: &TopicId,
+    subskill: &SubskillId,
+    difficulty: DifficultyBias,
+    candidates: &[SourceChunk],
+    validation_feedback: Option<&str>,
+    language: StudyLanguage,
+) -> (String, String) {
     let mut dynamic = format!(
-        "ROLE=excerpt_author\nTOPIC_ID={topic_id}\nSUBSKILL={subskill}\nDIFFICULTY={}\nCANDIDATE_CHUNKS:\n",
+        "ROLE=excerpt_author\nLANGUAGE={}\nTOPIC_ID={topic_id}\nSUBSKILL={subskill}\nDIFFICULTY={}\nCANDIDATE_CHUNKS:\n",
+        language.display_name(),
         enum_snake(&difficulty)
     );
     for chunk in candidates {
@@ -612,7 +672,8 @@ pub fn assemble_excerpt_author_prompt_with_feedback(
     if let Some(feedback) = validation_feedback {
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
-    (EXCERPT_AUTHOR_PREFIX.to_owned(), dynamic)
+    let static_prefix = format!("{EXCERPT_AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}");
+    (static_prefix, dynamic)
 }
 
 pub fn assemble_final_exam_prompt(
@@ -626,6 +687,20 @@ pub fn assemble_final_exam_prompt_with_grounding(
     topic_id: &TopicId,
     subskills: &[SubskillId],
     grounding: GroundingPolicy<'_>,
+) -> (String, String) {
+    assemble_final_exam_prompt_with_grounding_and_language(
+        topic_id,
+        subskills,
+        grounding,
+        StudyLanguage::English,
+    )
+}
+
+pub fn assemble_final_exam_prompt_with_grounding_and_language(
+    topic_id: &TopicId,
+    subskills: &[SubskillId],
+    grounding: GroundingPolicy<'_>,
+    language: StudyLanguage,
 ) -> (String, String) {
     let static_prefix = "\
 You are Intersect's Curriculum Architect authoring an integrative Final Assessment. \
@@ -642,14 +717,17 @@ Return ONLY raw JSON matching this exact schema:
   ]
 }"
     .to_owned();
+    let static_prefix = format!("{static_prefix}\n\n{LANGUAGE_RULE}");
     let joined = subskills
         .iter()
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(",");
     let mut dynamic = format!(
-        "ROLE=final_exam\nTOPIC_ID={}\nSUBSKILLS={}\n",
-        topic_id, joined
+        "ROLE=final_exam\nLANGUAGE={}\nTOPIC_ID={}\nSUBSKILLS={}\n",
+        language.display_name(),
+        topic_id,
+        joined
     );
     append_closed_source_tail(&mut dynamic, grounding, FINAL_EXAM_GROUNDING_MAX_CHARS);
     (static_prefix, dynamic)
@@ -695,7 +773,28 @@ pub fn assemble_extractor_prompt(
     verdict_misconceptions: &[String],
     existing_beliefs: &[BeliefRecord],
 ) -> (String, String) {
-    let mut dynamic = String::from("ROLE=extractor\n");
+    assemble_extractor_prompt_with_language(
+        subskill_id,
+        question,
+        scratchpad,
+        final_answer,
+        verdict_misconceptions,
+        existing_beliefs,
+        StudyLanguage::English,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_extractor_prompt_with_language(
+    subskill_id: &SubskillId,
+    question: &str,
+    scratchpad: &str,
+    final_answer: &str,
+    verdict_misconceptions: &[String],
+    existing_beliefs: &[BeliefRecord],
+    language: StudyLanguage,
+) -> (String, String) {
+    let mut dynamic = format!("ROLE=extractor\nLANGUAGE={}\n", language.display_name());
     dynamic.push_str(&format!("SUBSKILL={subskill_id}\n"));
     dynamic.push_str(&format!("QUESTION={}\n", one_line(question)));
     dynamic.push_str(&format!("SCRATCHPAD={}\n", one_line(scratchpad)));
@@ -711,7 +810,8 @@ pub fn assemble_extractor_prompt(
             one_line(&b.proposition)
         ));
     }
-    (EXTRACTOR_PREFIX.to_owned(), dynamic)
+    let static_prefix = format!("{EXTRACTOR_PREFIX}\n\n{LANGUAGE_RULE}");
+    (static_prefix, dynamic)
 }
 
 /// Format of `FlawSpotterArtifact::numbered_artifact`: one line per source line, each written
@@ -783,7 +883,28 @@ pub fn assemble_author_prompt_with_grounding_and_feedback(
     grounding: GroundingPolicy<'_>,
     validation_feedback: Option<&str>,
 ) -> (String, String) {
-    let mut dynamic = format!("ROLE=author\nSUBSKILL={subskill_id}\n");
+    assemble_author_prompt_with_grounding_and_feedback_and_language(
+        dag,
+        subskill_id,
+        difficulty,
+        grounding,
+        validation_feedback,
+        StudyLanguage::English,
+    )
+}
+
+pub fn assemble_author_prompt_with_grounding_and_feedback_and_language(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    grounding: GroundingPolicy<'_>,
+    validation_feedback: Option<&str>,
+    language: StudyLanguage,
+) -> (String, String) {
+    let mut dynamic = format!(
+        "ROLE=author\nLANGUAGE={}\nSUBSKILL={subskill_id}\n",
+        language.display_name()
+    );
     if let Some(sub) = dag.subskills.get(subskill_id) {
         dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
         let prereqs: Vec<&str> = sub.prerequisites.iter().map(|p| p.as_str()).collect();
@@ -794,7 +915,8 @@ pub fn assemble_author_prompt_with_grounding_and_feedback(
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
     append_closed_source_tail(&mut dynamic, grounding, TUTOR_GROUNDING_MAX_CHARS);
-    (AUTHOR_PREFIX.to_owned(), dynamic)
+    let static_prefix = format!("{AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}");
+    (static_prefix, dynamic)
 }
 
 const SANDBOX_AUTHOR_PREFIX: &str = "\
@@ -856,7 +978,28 @@ pub fn assemble_sandbox_author_prompt_with_grounding_and_feedback(
     grounding: GroundingPolicy<'_>,
     validation_feedback: Option<&str>,
 ) -> (String, String) {
-    let mut dynamic = format!("ROLE=sandbox_author\nSUBSKILL={subskill_id}\n");
+    assemble_sandbox_author_prompt_with_grounding_and_feedback_and_language(
+        dag,
+        subskill_id,
+        difficulty,
+        grounding,
+        validation_feedback,
+        StudyLanguage::English,
+    )
+}
+
+pub fn assemble_sandbox_author_prompt_with_grounding_and_feedback_and_language(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    grounding: GroundingPolicy<'_>,
+    validation_feedback: Option<&str>,
+    language: StudyLanguage,
+) -> (String, String) {
+    let mut dynamic = format!(
+        "ROLE=sandbox_author\nLANGUAGE={}\nSUBSKILL={subskill_id}\n",
+        language.display_name()
+    );
     if let Some(sub) = dag.subskills.get(subskill_id) {
         dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
         let prereqs: Vec<&str> = sub.prerequisites.iter().map(|p| p.as_str()).collect();
@@ -867,7 +1010,8 @@ pub fn assemble_sandbox_author_prompt_with_grounding_and_feedback(
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
     append_closed_source_tail(&mut dynamic, grounding, TUTOR_GROUNDING_MAX_CHARS);
-    (SANDBOX_AUTHOR_PREFIX.to_owned(), dynamic)
+    let static_prefix = format!("{SANDBOX_AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}");
+    (static_prefix, dynamic)
 }
 
 fn one_line(s: &str) -> String {

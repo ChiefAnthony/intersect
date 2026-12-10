@@ -150,6 +150,7 @@ fn build_dag(topic: &str, level: u8, rows: &[(&str, &[(&str, f32)])]) -> SkillDa
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for (name, prereqs) in rows {

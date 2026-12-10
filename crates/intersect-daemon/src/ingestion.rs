@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use intersect_agents::{AgentError, EmbedderRegistry};
-use intersect_domain::SourceRecord;
+use intersect_domain::{SourceRecord, StudyLanguage};
 use intersect_memory::{
     ChunkedSource, SourceError, SqliteIndex, VaultConfig, VaultStore, chunk_source_path_with_mode,
     source_id_for,
@@ -251,9 +251,24 @@ async fn ingest(
         }
     }
 
-    let (title, topics) = match existing {
-        Some(record) => (params.title.unwrap_or(record.title), record.topics),
-        None => (params.title.unwrap_or(chunked.title.clone()), Vec::new()),
+    let (title, topics, detected_language) = match existing {
+        Some(record) => (
+            params.title.unwrap_or(record.title),
+            record.topics,
+            record.detected_language,
+        ),
+        None => (
+            params.title.unwrap_or(chunked.title.clone()),
+            Vec::new(),
+            StudyLanguage::detect(
+                &chunked
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        ),
     };
     let record = SourceRecord {
         id: source_id,
@@ -265,6 +280,7 @@ async fn ingest(
         chunk_count: chunked.chunks.len(),
         topics,
         summary_markdown: chunked.outline_markdown,
+        detected_language,
     };
     vault.save_source(&record)?;
     index.upsert_source_with_sections(

@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{SourceId, TopicId};
+use crate::language::StudyLanguage;
 
 pub const HASH_EMBEDDING_DIMS: usize = 256;
 
@@ -27,6 +28,10 @@ pub struct SourceRecord {
     pub topics: Vec<TopicId>,
     #[serde(default)]
     pub summary_markdown: String,
+    /// Language detected from the ingested text. Omitted while English so old notes and fixtures
+    /// serialize byte-identically.
+    #[serde(default, skip_serializing_if = "StudyLanguage::is_english")]
+    pub detected_language: StudyLanguage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,84 +166,150 @@ fn normalize_heading_title(title: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_lowercase();
+        .to_lowercase();
     collapsed
         .trim_matches(|c: char| !c.is_alphanumeric())
         .to_owned()
 }
 
+/// Heading vocabulary for one natural language. Adding a language is one more row.
+struct BookHeadingWords {
+    front_back_exact: &'static [&'static str],
+    front_back_prefixes: &'static [&'static str],
+    chapter_prefixes: &'static [&'static str],
+    part_prefixes: &'static [&'static str],
+}
+
+const BOOK_HEADING_LANGUAGES: &[BookHeadingWords] = &[
+    BookHeadingWords {
+        front_back_exact: &[
+            "cover",
+            "front cover",
+            "back cover",
+            "title page",
+            "half title",
+            "copyright",
+            "copyright page",
+            "table of contents",
+            "contents",
+            "brief contents",
+            "list of figures",
+            "list of tables",
+            "list of listings",
+            "list of examples",
+            "foreword",
+            "preface",
+            "acknowledgments",
+            "acknowledgements",
+            "dedication",
+            "about this book",
+            "about the book",
+            "how to read this book",
+            "who should read this book",
+            "conventions used in this book",
+            "glossary",
+            "index",
+            "bibliography",
+            "references",
+            "further reading",
+            "about the author",
+            "about the authors",
+            "colophon",
+            "afterword",
+            "epilogue",
+            "errata",
+            "credits",
+            "notes",
+            "endnotes",
+            "o'reilly online learning",
+            "o\u{2019}reilly online learning",
+            "how to contact us",
+        ],
+        front_back_prefixes: &[
+            "praise for ",
+            "about the author",
+            "acknowledgment",
+            "acknowledgement",
+            "table of contents",
+        ],
+        chapter_prefixes: &["chapter ", "ch "],
+        part_prefixes: &["part "],
+    },
+    BookHeadingWords {
+        front_back_exact: &[
+            "förord",
+            "innehåll",
+            "innehållsförteckning",
+            "facit",
+            "register",
+            "sakregister",
+            "förteckning",
+            "figurförteckning",
+            "tabellförteckning",
+            "titelsida",
+            "upphovsrätt",
+            "tack",
+            "tackord",
+            "dedikation",
+            "epilog",
+            "efterord",
+            "bilaga",
+            "bilagor",
+            "litteraturförteckning",
+            "källor",
+            "referenser",
+            "om författaren",
+            "kolofon",
+            "rättelser",
+            "slutord",
+        ],
+        front_back_prefixes: &[
+            "tack till ",
+            "om författaren",
+            "innehåll",
+            "förord",
+            "bilaga ",
+        ],
+        chapter_prefixes: &["kapitel ", "kap "],
+        part_prefixes: &["del "],
+    },
+];
+
 /// True when a top-level outline entry is front matter or back matter rather than a study chapter.
-/// Deliberately preserves "Introduction" because many technical books open with a real chapter or
-/// section by that name.
+/// Deliberately preserves "Introduction"/"Inledning" because many technical books open with a real
+/// chapter or section by that name.
 pub fn is_front_or_back_matter(title: &str) -> bool {
     let norm = normalize_heading_title(title);
     if norm.is_empty() {
         return true;
     }
-    const EXACT: &[&str] = &[
-        "cover",
-        "front cover",
-        "back cover",
-        "title page",
-        "half title",
-        "copyright",
-        "copyright page",
-        "table of contents",
-        "contents",
-        "brief contents",
-        "list of figures",
-        "list of tables",
-        "list of listings",
-        "list of examples",
-        "foreword",
-        "preface",
-        "acknowledgments",
-        "acknowledgements",
-        "dedication",
-        "about this book",
-        "about the book",
-        "how to read this book",
-        "who should read this book",
-        "conventions used in this book",
-        "glossary",
-        "index",
-        "bibliography",
-        "references",
-        "further reading",
-        "about the author",
-        "about the authors",
-        "colophon",
-        "afterword",
-        "epilogue",
-        "errata",
-        "credits",
-        "notes",
-        "endnotes",
-        "o'reilly online learning",
-        "o\u{2019}reilly online learning",
-        "how to contact us",
-    ];
-    if EXACT.contains(&norm.as_str()) {
-        return true;
-    }
-    const PREFIXES: &[&str] = &[
-        "praise for ",
-        "about the author",
-        "acknowledgment",
-        "acknowledgement",
-        "table of contents",
-    ];
-    PREFIXES.iter().any(|prefix| norm.starts_with(prefix))
+    BOOK_HEADING_LANGUAGES.iter().any(|words| {
+        words.front_back_exact.contains(&norm.as_str())
+            || words
+                .front_back_prefixes
+                .iter()
+                .any(|prefix| norm.starts_with(prefix))
+    })
+}
+
+fn heading_has_any_prefix(
+    title: &str,
+    prefixes: impl Fn(&BookHeadingWords) -> &'static [&'static str],
+) -> bool {
+    let norm = normalize_heading_title(title);
+    BOOK_HEADING_LANGUAGES.iter().any(|words| {
+        prefixes(words)
+            .iter()
+            .any(|prefix| norm.starts_with(prefix))
+    })
 }
 
 fn looks_like_chapter_heading(title: &str) -> bool {
-    let norm = normalize_heading_title(title);
-    norm.starts_with("chapter ") || norm.starts_with("ch ")
+    heading_has_any_prefix(title, |words| words.chapter_prefixes)
 }
 
 fn looks_like_part_heading(title: &str) -> bool {
-    let norm = normalize_heading_title(title);
-    norm.starts_with("part ")
+    heading_has_any_prefix(title, |words| words.part_prefixes)
 }
 
 /// Groups a source's hierarchical outline into top-level study chapters, folding nested

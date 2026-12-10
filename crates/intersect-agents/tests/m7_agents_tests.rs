@@ -7,10 +7,11 @@ use intersect_agents::{
     assemble_author_prompt_with_grounding, assemble_final_exam_prompt,
     assemble_final_exam_prompt_with_grounding, assemble_sandbox_author_prompt_with_feedback,
     assemble_sandbox_author_prompt_with_grounding, assemble_tutor_prompt,
+    assemble_tutor_prompt_with_language,
 };
 use intersect_domain::{
-    DifficultyBias, MasteryLevel, SkillDag, SourceChunk, SourceChunkRef, SourceId, SubskillId,
-    TopicId, TrackPhase, TurnMode,
+    DifficultyBias, MasteryLevel, SkillDag, SourceChunk, SourceChunkRef, SourceId, StudyLanguage,
+    SubskillId, TopicId, TrackPhase, TurnMode,
 };
 use serde_json::{Value, json};
 
@@ -102,6 +103,7 @@ fn unsourced_tutor_prompt_matches_the_m6_shape() {
     );
     let expected = "\
 ROLE=tutor
+LANGUAGE=English
 PHASE=deep_study_session
 MODE=normal
 DIFFICULTY=standard
@@ -117,6 +119,29 @@ HAS_SUBMISSION=false
     assert_eq!(dynamic, expected);
     assert!(!dynamic.contains("GROUNDING_PASSAGES:"));
     assert!(!dynamic.contains("CLOSED_SOURCE_RULE:"));
+}
+
+#[test]
+fn tutor_static_prefix_is_byte_identical_across_languages() {
+    let topic_id = topic();
+    let subskill_id = focus();
+    let (english_static, english_dynamic) = assemble_tutor_prompt(
+        &SkillDag::new(),
+        &[],
+        &VecDeque::new(),
+        &params(&topic_id, &subskill_id, GroundingPolicy::Unsourced),
+    );
+    let (swedish_static, swedish_dynamic) = assemble_tutor_prompt_with_language(
+        &SkillDag::new(),
+        &[],
+        &VecDeque::new(),
+        &params(&topic_id, &subskill_id, GroundingPolicy::Unsourced),
+        StudyLanguage::Swedish,
+    );
+
+    assert_eq!(english_static, swedish_static);
+    assert!(english_dynamic.contains("LANGUAGE=English"));
+    assert!(swedish_dynamic.contains("LANGUAGE=Swedish"));
 }
 
 #[test]

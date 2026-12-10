@@ -68,6 +68,7 @@ fn source_record_round_trips_and_defaults_optional_fields() {
         chunk_count: 12,
         topics: vec![TopicId::new("raft-consensus").unwrap()],
         summary_markdown: "Overview".into(),
+        detected_language: Default::default(),
     };
     let json = serde_json::to_string(&record).unwrap();
     assert_eq!(serde_json::from_str::<SourceRecord>(&json).unwrap(), record);

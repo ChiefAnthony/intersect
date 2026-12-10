@@ -21,8 +21,8 @@ use crate::pacer::{self, tutor_effect};
 use crate::scheduling::{nominate_weak_prereq, rating_for, schedule_outcome};
 use crate::state::{MAX_REPAIR_DEPTH, SessionState};
 use crate::validation::{
-    ValidationError, validate_single_question, validate_suspected_prereq,
-    validate_turn_fields_in_stage,
+    ValidationError, validate_single_question_with_language, validate_suspected_prereq,
+    validate_turn_fields_in_stage_with_language,
 };
 
 pub const MAX_VALIDATION_RETRIES: u8 = 2;
@@ -475,6 +475,11 @@ fn reduce_active(
 ) -> Result<ReduceOutput, EngineError> {
     let mut eb = EventBuilder::new(state, now);
     let mut effects = Vec::new();
+    let study_language = dag
+        .topics
+        .get(&state.topic_id)
+        .map(|topic| topic.study_language)
+        .unwrap_or_default();
 
     match input {
         EngineInput::Command(Command::StartTrack { .. }) => {
@@ -831,7 +836,7 @@ fn reduce_active(
             } else {
                 SessionStage::FrontierClimb
             };
-            validate_turn_fields_in_stage(
+            validate_turn_fields_in_stage_with_language(
                 &mut output,
                 state.phase,
                 validation_stage,
@@ -840,6 +845,7 @@ fn reduce_active(
                 state.reveal_threshold,
                 state.scaffolds_used_on_subskill,
                 state.pending_submission.is_some(),
+                study_language,
             )?;
 
             // Deep-study handlers validate the nominated prerequisite against the skill they assess.
@@ -921,7 +927,7 @@ fn reduce_active(
                         "integrative item must target at least two subskills".into(),
                     ));
                 }
-                validate_single_question(&item.prompt)
+                validate_single_question_with_language(&item.prompt, study_language)
                     .map_err(|e| EngineError::InvalidFinalExam(format!("item prompt: {e}")))?;
             }
 
@@ -1015,7 +1021,7 @@ fn reduce_active(
                 });
             }
             validate_excerpt_artifact_structure(&artifact).map_err(EngineError::InvalidArtifact)?;
-            validate_single_question(&artifact.question)?;
+            validate_single_question_with_language(&artifact.question, study_language)?;
             let view = ActiveWorkspaceView {
                 header: header_from(state),
                 surface: SemanticSurface::ExcerptInterrogationSurface {

@@ -190,3 +190,30 @@ fn rejects_auxiliary_led_compound_questions() {
         Err(ValidationError::CompoundQuestion)
     );
 }
+
+#[test]
+fn swedish_compound_questions_are_rejected_in_swedish_topics() {
+    use intersect_domain::StudyLanguage;
+    use intersect_engine::validate_single_question_with_language;
+
+    for question in [
+        "Vad är en invariant, och varför gäller den?",
+        "Vad är en invariant och hur bevisar vi den?",
+        "Vilken roll har loggen, samt hur påverkar den läsning?",
+    ] {
+        assert_eq!(
+            validate_single_question_with_language(question, StudyLanguage::Swedish),
+            Err(ValidationError::CompoundQuestion),
+            "expected a compound rejection for: {question}"
+        );
+    }
+
+    assert_eq!(
+        validate_single_question_with_language(
+            "Vad är en invariant, och varför?",
+            StudyLanguage::Swedish
+        ),
+        Ok(()),
+        "short coordinated tags stay allowed"
+    );
+}

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use intersect_domain::{SourceId, SourceKind, SourceRecord, TopicId};
+use intersect_domain::{SourceId, SourceKind, SourceRecord, StudyLanguage, TopicId};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -20,6 +20,8 @@ struct SourceFrontmatter {
     chunk_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     topics: Vec<String>,
+    #[serde(default, skip_serializing_if = "StudyLanguage::is_english")]
+    detected_language: StudyLanguage,
 }
 
 /// Deterministic source id: slug of the file or directory name plus 8 hex characters of
@@ -53,6 +55,7 @@ fn source_document(record: &SourceRecord, path: &Path) -> Result<String, VaultEr
             .iter()
             .map(|topic| format_id_wikilink(topic.as_str()))
             .collect(),
+        detected_language: record.detected_language,
     };
     let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
         path: path.to_path_buf(),
@@ -114,6 +117,7 @@ impl VaultStore {
             chunk_count: fm.chunk_count,
             topics,
             summary_markdown: body.to_owned(),
+            detected_language: fm.detected_language,
         })
     }
 

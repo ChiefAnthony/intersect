@@ -323,6 +323,7 @@ async fn standalone_review_grading_turn_sends_current_question() {
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         })
         .unwrap();
 
@@ -425,6 +426,7 @@ fn seed_sourced_markdown(vault: &VaultStore, dir: &Path) -> SourceScope {
             chunk_count: chunked.chunks.len(),
             topics: Vec::new(),
             summary_markdown: chunked.outline_markdown.clone(),
+            detected_language: Default::default(),
         })
         .unwrap();
     assert!(
@@ -490,6 +492,7 @@ fn seed_sourced_markdown(vault: &VaultStore, dir: &Path) -> SourceScope {
             sources: vec![scope.source_id.clone()],
             source_scopes: vec![scope.clone()],
             placement_completed: false,
+            study_language: Default::default(),
         })
         .unwrap();
     scope
