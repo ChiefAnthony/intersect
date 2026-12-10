@@ -27,6 +27,13 @@ pub mod layout {
     /// Gap the window's own titlebar controls need past `cx.titlebar_inset()`.
     pub const TITLEBAR_CLEARANCE: f32 = SPACE_3;
     pub const SIDEBAR_WIDTH: f32 = 264.0;
+    /// The sidebar's chrome row (traffic lights and toggle), and the space above it.
+    pub const CHROME_ROW_HEIGHT: f32 = 28.0;
+    pub const CHROME_ROW_TOP: f32 = 18.0;
+    /// Status dots (connection, notices).
+    pub const STATUS_DOT: f32 = 6.0;
+    /// Room the lesson column keeps at its end for the floating answer card to sit over.
+    pub const CARD_HEIGHT_ESTIMATE: f32 = 320.0;
     pub const CONTENT_WIDTH: f32 = 720.0;
     pub const CARD_WIDTH: f32 = 760.0;
     /// The confidence slider's width where it shares a row with other controls; in the
