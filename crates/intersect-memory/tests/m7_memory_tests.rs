@@ -1303,3 +1303,107 @@ fn pdf_outline_handles_zero_based_integer_dests_and_structural_parents() {
     );
     assert_eq!(by_title("Child B").page_start, Some(2));
 }
+
+#[test]
+fn pdf_page_with_empty_cs_operator_and_pdf_doc_encoding_outline_extract_cleanly() {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+
+    // Page 1 contains a zero-operand CS operator that panics pdf-extract 0.12.1.
+    let p1_content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf 72 720 Td (Page one survives malformed colorspace op) Tj ET\nCS\n".to_vec(),
+    ));
+    let p1_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => resources_id,
+        "Contents" => p1_content,
+    });
+    let p2_content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf 72 720 Td (Page two stays aligned after page one) Tj ET\n".to_vec(),
+    ));
+    let p2_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => resources_id,
+        "Contents" => p2_content,
+    });
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![p1_id.into(), p2_id.into()],
+            "Count" => 2,
+        }),
+    );
+
+    // PDFDocEncoding: 0x90 is U+2019 RIGHT SINGLE QUOTATION MARK in ISO 32000-1 Annex D.2.
+    let outlines_id = doc.new_object_id();
+    let item1 = doc.add_object(dictionary! {
+        "Title" => Object::string_literal(b"O\x90Reilly Overview".as_slice()),
+        "Parent" => outlines_id,
+        "Dest" => vec![p1_id.into(), Object::Name(b"Fit".to_vec())],
+    });
+    let item2 = doc.add_object(dictionary! {
+        "Title" => Object::string_literal("Second Chapter"),
+        "Parent" => outlines_id,
+        "Dest" => vec![p2_id.into(), Object::Name(b"Fit".to_vec())],
+    });
+    doc.objects
+        .get_mut(&item1)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Next", item2);
+    doc.objects.insert(
+        outlines_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Outlines",
+            "First" => item1,
+            "Last" => item2,
+            "Count" => 2,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "Outlines" => outlines_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("malformed_cs.pdf");
+    fs::write(&path, bytes).unwrap();
+
+    let chunked = chunk_source_path(&sid("src-cs"), &path).unwrap();
+    assert_eq!(chunked.chunks.len(), 2);
+    assert_eq!(chunked.chunks[0].page, Some(1));
+    assert!(
+        chunked.chunks[0]
+            .content
+            .contains("Page one survives malformed colorspace op")
+    );
+    assert_eq!(chunked.chunks[1].page, Some(2));
+    assert!(
+        chunked.chunks[1]
+            .content
+            .contains("Page two stays aligned after page one")
+    );
+    assert_eq!(chunked.sections[0].title, "O\u{2019}Reilly Overview");
+    assert_eq!(chunked.sections[1].title, "Second Chapter");
+}
