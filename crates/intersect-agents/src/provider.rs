@@ -594,6 +594,67 @@ impl MockLlmProvider {
             .is_some_and(|l| l.trim() == format!("ROLE={role}"))
     }
 
+    /// Returns `(chunk_index, formatted body)` for the first candidate in an
+    /// `ROLE=excerpt_author` prompt.
+    fn first_candidate(prompt: &str) -> Option<(u32, String)> {
+        let mut lines = prompt.lines();
+        let mut in_block = false;
+        while let Some(line) = lines.next() {
+            if line.trim() == "CANDIDATE_CHUNKS:" {
+                in_block = true;
+                continue;
+            }
+            if !in_block {
+                continue;
+            }
+            if line.trim() == "END_CANDIDATE_CHUNKS" {
+                return None;
+            }
+            let Some(rest) = line.strip_prefix("[chunk_index=") else {
+                continue;
+            };
+            let (index, _) = rest.split_once(']')?;
+            let Ok(index) = index.parse::<u32>() else {
+                continue;
+            };
+            let mut body = Vec::new();
+            for next in lines.by_ref() {
+                if next.starts_with("[chunk_index=") || next.trim() == "END_CANDIDATE_CHUNKS" {
+                    break;
+                }
+                body.push(next);
+            }
+            return Some((index, body.join("\n")));
+        }
+        None
+    }
+
+    /// Picks a verbatim phrase from the candidate body for the mock anchor.
+    fn mock_anchor(body: &str) -> Option<String> {
+        let mut fallback = None;
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("```") {
+                continue;
+            }
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            if words.len() >= 4 {
+                return Some(words[..words.len().min(8)].join(" "));
+            }
+            fallback.get_or_insert_with(|| words.join(" "));
+        }
+        fallback
+    }
+
+    /// The first `[chunk_index=N] citation=...` line in the architect prompt.
+    fn first_source_citation(prompt: &str) -> Option<&str> {
+        prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("[chunk_index="))
+            .and_then(|rest| rest.split_once("citation="))
+            .map(|(_, citation)| citation.trim())
+    }
+
     /// Deterministic responses for the extractor and author roles (first-line `ROLE=` marker).
     fn role_response(req: &CompletionRequest) -> Option<String> {
         let prompt = &req.dynamic_prompt;
@@ -620,6 +681,9 @@ impl MockLlmProvider {
         if Self::has_role(prompt, "author") {
             return Some(mock_flaw_artifact_json());
         }
+        if Self::has_role(prompt, "excerpt_author") {
+            return Some(mock_excerpt_interrogation_json(prompt));
+        }
         if Self::has_role(prompt, "sandbox_author") {
             let sub = Self::extract_marker(prompt, "SUBSKILL=").unwrap_or("core");
             return Some(mock_sandbox_artifact_for(sub));
@@ -640,6 +704,16 @@ impl MockLlmProvider {
                 Self::extract_marker(&req.dynamic_prompt, "TOPIC_ID=").unwrap_or("study-topic");
             let topic_title =
                 Self::extract_marker(&req.dynamic_prompt, "TOPIC_TITLE=").unwrap_or("Study Topic");
+            let source_citation = Self::first_source_citation(&req.dynamic_prompt);
+            let grounding = source_citation
+                .map(|citation| format!(" Grounded in {citation}."))
+                .unwrap_or_default();
+            let overview = match source_citation {
+                Some(citation) => {
+                    format!("# {topic_title}\n\nStructured mastery DAG grounded in {citation}.\n")
+                }
+                None => format!("# {topic_title}\n\nStructured mastery DAG.\n"),
+            };
             let w = PrerequisiteWeight::new(0.7).unwrap();
             let s1 = SubskillId::new(format!("{topic_slug}-foundations")).unwrap();
             let s2 = SubskillId::new(format!("{topic_slug}-mechanics")).unwrap();
@@ -655,31 +729,39 @@ impl MockLlmProvider {
                         title: format!("{topic_title} Foundations"),
                         prerequisites: vec![],
                         prerequisite_weights: BTreeMap::new(),
-                        initial_notes: format!("Core mental models for {topic_title}.\n"),
+                        initial_notes: format!(
+                            "Core mental models for {topic_title}.{grounding}\n"
+                        ),
                     },
                     ProposedSubskill {
                         id: s2.clone(),
                         title: format!("{topic_title} Core Mechanics"),
                         prerequisites: vec![s1.clone()],
                         prerequisite_weights: BTreeMap::from([(s1.clone(), w)]),
-                        initial_notes: format!("Primary state transitions in {topic_title}.\n"),
+                        initial_notes: format!(
+                            "Primary state transitions in {topic_title}.{grounding}\n"
+                        ),
                     },
                     ProposedSubskill {
                         id: s3.clone(),
                         title: format!("{topic_title} Failure Modes"),
                         prerequisites: vec![s2.clone()],
                         prerequisite_weights: BTreeMap::from([(s2.clone(), w)]),
-                        initial_notes: format!("Edge cases and invariants in {topic_title}.\n"),
+                        initial_notes: format!(
+                            "Edge cases and invariants in {topic_title}.{grounding}\n"
+                        ),
                     },
                     ProposedSubskill {
                         id: s4,
                         title: format!("{topic_title} Integrative Synthesis"),
                         prerequisites: vec![s3.clone()],
                         prerequisite_weights: BTreeMap::from([(s3, w)]),
-                        initial_notes: format!("End-to-end reasoning across {topic_title}.\n"),
+                        initial_notes: format!(
+                            "End-to-end reasoning across {topic_title}.{grounding}\n"
+                        ),
                     },
                 ],
-                overview_markdown: format!("# {topic_title}\n\nStructured mastery DAG.\n"),
+                overview_markdown: overview,
                 sources: Vec::new(),
             };
             return serde_json::to_string(&curr).unwrap();
@@ -836,6 +918,19 @@ impl LlmProvider for MockLlmProvider {
             })
         })
     }
+}
+
+fn mock_excerpt_interrogation_json(prompt: &str) -> String {
+    let (chunk_index, body) = MockLlmProvider::first_candidate(prompt).unwrap_or_default();
+    let anchor =
+        MockLlmProvider::mock_anchor(&body).unwrap_or_else(|| "candidate excerpt".to_owned());
+    json!({
+        "chunk_index": chunk_index,
+        "highlighted_anchor": anchor,
+        "question": format!("What does \"{anchor}\" imply about the author's claim?"),
+        "grounding_rubric": "The answer must explain the quoted passage in its own words and connect it to the cited section."
+    })
+    .to_string()
 }
 
 /// The deterministic artifact returned for `ROLE=author`: an off-by-one on line 3.

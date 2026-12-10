@@ -1,8 +1,12 @@
 use intersect_agents::{
-    AgentError, EMBEDDING_BATCH_SIZE, Embedder, EmbedderRegistry, HashEmbedder,
-    OpenAiCompatibleEmbedder, batch_texts,
+    AgentError, CurriculumArchitect, EMBEDDING_BATCH_SIZE, Embedder, EmbedderRegistry,
+    ExerciseAuthor, HashEmbedder, MockLlmProvider, OpenAiCompatibleEmbedder, batch_texts,
+    format_chunk_excerpt_markdown,
 };
-use intersect_domain::HASH_EMBEDDING_DIMS;
+use intersect_domain::{
+    DifficultyBias, HASH_EMBEDDING_DIMS, MasteryLevel, SourceChunk, SourceId, SubskillId, TopicId,
+    validate_excerpt_against_chunk,
+};
 use intersect_memory::{EmbeddingConfig, ProviderConfig, VaultConfig, WireProtocol};
 
 fn unset_missing_key() -> &'static str {
@@ -209,4 +213,153 @@ fn response_parsing_rejects_malformed_data() {
     assert!(OpenAiCompatibleEmbedder::parse_response(duplicate_index, 2, Some(1)).is_err());
 
     assert!(OpenAiCompatibleEmbedder::parse_response("not json", 0, None).is_err());
+}
+
+fn source_chunk(index: u32, citation: &str, path: Option<&str>, content: &str) -> SourceChunk {
+    SourceChunk {
+        source_id: SourceId::new("raft-notes").unwrap(),
+        chunk_index: index,
+        citation: citation.into(),
+        file_path: path.map(Into::into),
+        start_line: Some(1),
+        end_line: Some(3),
+        page: None,
+        heading: None,
+        content: content.into(),
+        content_hash: format!("hash-{index}"),
+    }
+}
+
+fn candidates() -> Vec<SourceChunk> {
+    vec![
+        source_chunk(
+            2,
+            "src/election.rs:10-12",
+            Some("src/election.rs"),
+            "pub fn elect(timeout: u64) -> bool {\n    timeout > 0\n}",
+        ),
+        source_chunk(
+            7,
+            "notes.md:1-2 (# Elections)",
+            Some("notes.md"),
+            "Randomized timeouts avoid split votes.",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn grounded_architect_cites_the_first_source_in_overview_and_notes() {
+    let mock = MockLlmProvider::new();
+    let architect = CurriculumArchitect::new(&mock, "mock-architect");
+    let topic = TopicId::new("raft-consensus").unwrap();
+    let sources = candidates();
+    let curriculum = architect
+        .map_curriculum_with_sources(
+            &topic,
+            "Raft Consensus",
+            MasteryLevel::INDEPENDENT,
+            &sources,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(curriculum.subskills.len(), 4);
+    assert!(
+        curriculum
+            .overview_markdown
+            .contains("src/election.rs:10-12"),
+        "overview was {}",
+        curriculum.overview_markdown
+    );
+    for subskill in &curriculum.subskills {
+        assert!(
+            subskill.initial_notes.contains("src/election.rs:10-12"),
+            "notes for {} were {}",
+            subskill.id,
+            subskill.initial_notes
+        );
+    }
+}
+
+#[tokio::test]
+async fn excerpt_author_stamps_authoritative_source_citation_and_excerpt() {
+    let mock = MockLlmProvider::new();
+    let author = ExerciseAuthor::new(&mock, "mock-author");
+    let topic = TopicId::new("raft-consensus").unwrap();
+    let subskill = SubskillId::new("raft-elections").unwrap();
+    let sources = candidates();
+
+    let artifact = author
+        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
+        .await
+        .unwrap();
+
+    let chosen = &sources[0];
+    assert_eq!(artifact.source_id, chosen.source_id);
+    assert_eq!(artifact.chunk_index, chosen.chunk_index);
+    assert_eq!(artifact.citation, chosen.citation);
+    assert_eq!(
+        artifact.excerpt_markdown,
+        format_chunk_excerpt_markdown(chosen)
+    );
+    assert!(artifact.excerpt_markdown.starts_with("```rust\n"));
+    assert!(!artifact.highlighted_anchor.is_empty());
+    assert!(!artifact.question.is_empty());
+    assert!(!artifact.grounding_rubric.is_empty());
+    validate_excerpt_against_chunk(&artifact, chosen).unwrap();
+}
+
+#[tokio::test]
+async fn excerpt_author_rejects_empty_candidates_fabricated_chunks_and_fake_anchors() {
+    let mock = MockLlmProvider::new();
+    let author = ExerciseAuthor::new(&mock, "mock-author");
+    let topic = TopicId::new("raft-consensus").unwrap();
+    let subskill = SubskillId::new("raft-elections").unwrap();
+
+    let empty = author
+        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &[])
+        .await
+        .unwrap_err();
+    assert!(empty.to_string().contains("without candidate"), "{empty}");
+
+    let sources = candidates();
+    mock.push_response(
+        r#"{"chunk_index":99,"highlighted_anchor":"x y z w","question":"Why?","grounding_rubric":"r"}"#,
+    );
+    let fabricated = author
+        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
+        .await
+        .unwrap_err();
+    assert!(fabricated.to_string().contains("not among"), "{fabricated}");
+
+    mock.push_response(
+        r#"{"chunk_index":7,"highlighted_anchor":"this phrase never appears","question":"Why?","grounding_rubric":"r"}"#,
+    );
+    let fake_anchor = author
+        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
+        .await
+        .unwrap_err();
+    assert!(
+        fake_anchor.to_string().contains("does not occur"),
+        "{fake_anchor}"
+    );
+}
+
+#[test]
+fn code_chunks_are_fenced_and_markdown_chunks_are_returned_verbatim() {
+    let code = source_chunk(0, "src/lib.rs:1-2", Some("src/lib.rs"), "fn main() {}");
+    assert_eq!(
+        format_chunk_excerpt_markdown(&code),
+        "```rust\nfn main() {}\n```"
+    );
+
+    let markdown = source_chunk(0, "notes.md:1-2", Some("notes.md"), "# Notes\n\nBody");
+    assert_eq!(format_chunk_excerpt_markdown(&markdown), "# Notes\n\nBody");
+
+    let pdf = source_chunk(0, "paper.pdf p.3", Some("paper.pdf"), "Page text");
+    assert_eq!(format_chunk_excerpt_markdown(&pdf), "Page text");
+
+    let no_path = source_chunk(0, "inline", None, "Inline text");
+    assert_eq!(format_chunk_excerpt_markdown(&no_path), "Inline text");
 }
