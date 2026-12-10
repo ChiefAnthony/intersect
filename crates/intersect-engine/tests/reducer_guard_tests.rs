@@ -301,10 +301,11 @@ fn exam_plan_rejects_multi_question_prompts() {
 }
 
 #[test]
-fn exam_view_shows_validated_tutor_question_not_stored_prompt() {
+fn exam_view_shows_the_next_item_prompt_verbatim_not_the_tutor_question() {
     let (state, dag) = bootstrap_deep_study();
     let exam = generate_exam(&state, &dag, valid_items(&state)).unwrap();
     let exam = submit(&exam, &dag);
+    let expected = format!("Verify {}.", state.topic_subskills[1]);
     let out = reduce(
         Some(&exam),
         &dag,
@@ -330,7 +331,12 @@ fn exam_view_shows_validated_tutor_question_not_stored_prompt() {
             _ => None,
         })
         .expect("exam turn should update the surface");
-    assert_eq!(shown, "Tutor-validated next exam question?");
+    assert_eq!(shown, expected, "the engine owns the exam prompt");
+    assert_ne!(shown, "Tutor-validated next exam question?");
+    assert_eq!(
+        out.state.active_question.as_deref(),
+        Some(expected.as_str())
+    );
 }
 
 // ---------- Bug 2: SubmitAnswer while a tutor turn is owed ----------

@@ -83,6 +83,12 @@ pub struct TutorPromptParams<'a> {
     /// The authoritative excerpt under interrogation. Only rendered while grading an
     /// `ExcerptInterrogation` submission, so the static prefix stays cacheable.
     pub excerpt_context: Option<&'a ExcerptInterrogationArtifact>,
+    /// The question the learner is answering this turn. Rendered only while grading a
+    /// submission, so the tutor grades against what was actually shown.
+    pub current_question: Option<&'a str>,
+    /// The next diagnostic target. Rendered only while grading a Diagnostic turn that has a
+    /// further diagnostic question to write.
+    pub next_subskill: Option<&'a SubskillId>,
     /// Whether this turn may use pretrained knowledge or must stay inside verified passages.
     pub grounding: GroundingPolicy<'a>,
 }
@@ -182,34 +188,19 @@ pub fn assemble_tutor_prompt(
     exchanges: &VecDeque<TurnExchange>,
     params: &TutorPromptParams<'_>,
 ) -> (String, String) {
-    // 1. Static cacheable prefix: Socratic rules + compact DAG + neighborhood misconceptions.
+    // 1. Static cacheable prefix: Socratic rules + compact, mastery-free DAG. Mastery levels and
+    // focus-filtered beliefs live in the dynamic tail so this prefix is byte-identical across
+    // promotions and focus switches within a topic.
     let mut static_prefix = String::from(SOCRATIC_RULES_PREFIX);
     static_prefix.push_str("\n\n## Active Topic DAG\n");
     for sub in dag.topic_subskills(params.topic_id) {
         let prereqs: Vec<&str> = sub.prerequisites.iter().map(|p| p.as_str()).collect();
         static_prefix.push_str(&format!(
-            "- {} (level {}/{}, prereqs: [{}])\n",
+            "- {} (target {}, prereqs: [{}])\n",
             sub.id,
-            sub.mastery_level.as_u8(),
             sub.target_level.as_u8(),
             prereqs.join(", ")
         ));
-    }
-
-    if let Some(sub_id) = params.subskill_id {
-        let relevant: Vec<&BeliefRecord> = beliefs
-            .iter()
-            .filter(|b| b.subskills.contains(sub_id))
-            .collect();
-        if !relevant.is_empty() {
-            static_prefix.push_str("\n## Neighborhood Beliefs & Misconceptions\n");
-            for b in relevant {
-                static_prefix.push_str(&format!(
-                    "- [{:?}] {} (pattern: {})\n",
-                    b.status, b.proposition, b.reasoning_pattern
-                ));
-            }
-        }
     }
 
     // 2. Dynamic tail: bounded exchange window + active TurnMode constraints + latest submission.
@@ -237,6 +228,44 @@ pub fn assemble_tutor_prompt(
             .join(",");
         dynamic.push_str(&format!("SYNTHESIS_TARGETS={joined}\n"));
     }
+    if params.phase == TrackPhase::Diagnostic
+        && let Some(next) = params.next_subskill
+    {
+        dynamic.push_str(&format!("NEXT_SUBSKILL={next}\n"));
+        dynamic.push_str(
+            "STAGE_RULE: Diagnostic turn: grade the learner's answer against SUBSKILL, then \
+             write your next diagnostic question in `question` targeting NEXT_SUBSKILL (zero \
+             hints, scaffolds, or explanations).\n",
+        );
+    }
+
+    let topic_subskills = dag.topic_subskills(params.topic_id);
+    if !topic_subskills.is_empty() {
+        dynamic.push_str("\n## Current Mastery\n");
+        for sub in topic_subskills {
+            dynamic.push_str(&format!(
+                "- {} (level {}/{})\n",
+                sub.id,
+                sub.mastery_level.as_u8(),
+                sub.target_level.as_u8()
+            ));
+        }
+    }
+    if let Some(sub_id) = params.subskill_id {
+        let relevant: Vec<&BeliefRecord> = beliefs
+            .iter()
+            .filter(|b| b.subskills.contains(sub_id))
+            .collect();
+        if !relevant.is_empty() {
+            dynamic.push_str("\n## Neighborhood Beliefs & Misconceptions\n");
+            for b in relevant {
+                dynamic.push_str(&format!(
+                    "- [{:?}] {} (pattern: {})\n",
+                    b.status, b.proposition, b.reasoning_pattern
+                ));
+            }
+        }
+    }
 
     if !exchanges.is_empty() {
         dynamic.push_str("\n## Recent Exchange Window\n");
@@ -261,6 +290,12 @@ pub fn assemble_tutor_prompt(
             "CONFIDENCE_PCT={}\n",
             sub.confidence_pct().as_u8()
         ));
+        if let Some(question) = params.current_question {
+            let question = one_line(question);
+            if !question.trim().is_empty() {
+                dynamic.push_str(&format!("CURRENT_QUESTION={question}\n"));
+            }
+        }
     } else {
         dynamic.push_str("\nHAS_SUBMISSION=false\n");
     }
