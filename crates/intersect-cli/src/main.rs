@@ -25,7 +25,7 @@ use intersect_domain::{
 use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher};
 use intersect_protocol::{
     IngestSourceParams, InspectWorkspaceParams, ResumeSessionParams, SessionKind,
-    StartReviewParams, StartTrackParams, StartTrackWithSourcesParams, default_socket_path,
+    StartReviewParams, StartTrackParams, default_socket_path,
 };
 use serde_json::json;
 
@@ -1123,19 +1123,15 @@ async fn run() -> Result<(), BoxError> {
                     source_ids.push(source_id);
                 }
             }
-            let base = StartTrackParams {
-                topic,
-                capture_id,
-                target_level: Some(target_level),
-                ambiguous,
-            };
-            if source_ids.is_empty() {
-                client.start_track(base).await?;
-            } else {
-                client
-                    .start_track_with_sources(StartTrackWithSourcesParams { base, source_ids })
-                    .await?;
-            }
+            client
+                .start_track(StartTrackParams {
+                    topic,
+                    capture_id,
+                    target_level: Some(target_level),
+                    ambiguous,
+                    source_ids,
+                })
+                .await?;
             drive_session(client, config.json).await?;
         }
         Commands::Study { topic } => {
@@ -1158,6 +1154,7 @@ async fn run() -> Result<(), BoxError> {
                             capture_id: None,
                             target_level: None,
                             ambiguous: false,
+                            source_ids: Vec::new(),
                         })
                         .await?;
                 }

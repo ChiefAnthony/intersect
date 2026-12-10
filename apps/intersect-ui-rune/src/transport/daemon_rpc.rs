@@ -53,6 +53,7 @@ enum PendingKind {
     ListSessions,
     ListCaptures,
     ListTopics,
+    ListSources,
     Detach,
     ReconnectAttach,
     ReconnectResume,
@@ -242,6 +243,14 @@ impl WorkspaceTransport for DaemonRpcTransport {
 
     fn list_topics(&self) -> Result<RequestId, TransportError> {
         self.send_request(methods::LIST_TOPICS, ListParams {}, PendingKind::ListTopics)
+    }
+
+    fn list_sources(&self) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::LIST_SOURCES,
+            ListParams {},
+            PendingKind::ListSources,
+        )
     }
 
     fn start_track(&self, params: StartTrackParams) -> Result<RequestId, TransportError> {
@@ -607,6 +616,7 @@ fn response_event(
         PendingKind::ListSessions => (map_result(result, TransportEvent::SessionsListed), None),
         PendingKind::ListCaptures => (map_result(result, TransportEvent::CapturesListed), None),
         PendingKind::ListTopics => (map_result(result, TransportEvent::TopicsListed), None),
+        PendingKind::ListSources => (map_result(result, TransportEvent::SourcesListed), None),
         PendingKind::Detach => match serde_json::from_value::<DetachSessionResult>(result) {
             Ok(detached) => {
                 if let Ok(mut slot) = io.last_session.lock() {

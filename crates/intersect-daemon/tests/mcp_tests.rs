@@ -157,6 +157,7 @@ async fn mcp_tools_drive_frontier_captures_misconceptions_and_live_open_surface(
             capture_id: None,
             target_level: Some(MasteryLevel::INDEPENDENT),
             ambiguous: false,
+            source_ids: Vec::new(),
         })
         .unwrap();
     let mut sub = handle.subscribe(&started.session_id).unwrap();

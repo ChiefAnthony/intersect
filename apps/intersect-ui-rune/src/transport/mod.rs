@@ -3,8 +3,8 @@ pub mod fixture;
 
 use intersect_domain::{ActiveWorkspaceView, Command, SessionId};
 use intersect_protocol::{
-    ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, RpcError, SessionAccepted,
-    StartTrackParams,
+    ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult, RequestId,
+    RpcError, SessionAccepted, StartTrackParams,
 };
 use thiserror::Error;
 
@@ -93,6 +93,7 @@ pub enum TransportEvent {
     SessionsListed(ListSessionsResult),
     CapturesListed(ListCapturesResult),
     TopicsListed(ListTopicsResult),
+    SourcesListed(ListSourcesResult),
     /// A binding call (`start_track`, `resume_session`, `start_review`, or `attach_session`)
     /// succeeded. The transport has already recorded the session for reconnect.
     SessionBound(SessionAccepted),
@@ -132,6 +133,9 @@ pub trait WorkspaceTransport: Send + Sync {
         unsupported()
     }
     fn list_topics(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn list_sources(&self) -> Result<RequestId, TransportError> {
         unsupported()
     }
     fn start_track(&self, _params: StartTrackParams) -> Result<RequestId, TransportError> {

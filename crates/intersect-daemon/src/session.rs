@@ -26,8 +26,8 @@ use intersect_protocol::{
     ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult,
     LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult,
     PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted, SessionKind,
-    SessionStatusParams, SessionSummary, StartReviewParams, StartTrackParams,
-    StartTrackWithSourcesParams, TopicFrontierSummary, TopicSummary, ViewUpdatedParams,
+    SessionStatusParams, SessionSummary, StartReviewParams, StartTrackParams, TopicFrontierSummary,
+    TopicSummary, ViewUpdatedParams,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -325,16 +325,6 @@ impl Connection {
     }
 
     pub fn start_track(&self, params: StartTrackParams) -> Result<SessionAccepted, RpcError> {
-        self.start_track_with_sources(StartTrackWithSourcesParams {
-            base: params,
-            source_ids: Vec::new(),
-        })
-    }
-
-    pub fn start_track_with_sources(
-        &self,
-        params: StartTrackWithSourcesParams,
-    ) -> Result<SessionAccepted, RpcError> {
         let handle = self.daemon.inner.spawn_study(params)?;
         let accepted = SessionAccepted {
             session_id: handle.id.clone(),
@@ -878,10 +868,7 @@ impl DaemonInner {
             .unwrap_or(0)
     }
 
-    fn spawn_study(
-        &self,
-        params: StartTrackWithSourcesParams,
-    ) -> Result<Arc<SessionHandle>, RpcError> {
+    fn spawn_study(&self, params: StartTrackParams) -> Result<Arc<SessionHandle>, RpcError> {
         for source_id in &params.source_ids {
             self.vault
                 .load_source(source_id)
@@ -889,7 +876,7 @@ impl DaemonInner {
                     what: format!("source {source_id}"),
                 })?;
         }
-        let (topic_prompt, capture_id) = match (params.base.topic, params.base.capture_id) {
+        let (topic_prompt, capture_id) = match (params.topic, params.capture_id) {
             (Some(topic), _) => (topic, None),
             (None, Some(capture_id)) => {
                 let capture =
@@ -910,8 +897,8 @@ impl DaemonInner {
         let (mut runtime, effects) = SessionRuntime::start_track_pending(
             core,
             topic_prompt,
-            params.base.target_level,
-            params.base.ambiguous,
+            params.target_level,
+            params.ambiguous,
             params.source_ids,
         )
         .map_err(|err| self.map_runtime_error(err))?;

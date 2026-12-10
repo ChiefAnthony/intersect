@@ -265,6 +265,14 @@ cargo run -- --fixture prompt_reason --scene prompt_reason --size 1280x800 \
 - **Attach first.** Any launcher row attaches to a session the daemon still holds; a paused row then resumes it. `NotFound` falls back to `resume_session`, the only call that reopens a session after a daemon restart.
 - **Reconnect.** Re-hello, re-attach, resume on `NotFound`, attach on `SessionHeld`/`already open`, then `inspect_workspace` to hydrate. The handshake retries are bounded so two clients can reopen one session concurrently.
 
+## Milestone 6 sources and excerpt interrogation
+- `transport::WorkspaceTransport::list_sources` maps to `methods::LIST_SOURCES` and `TransportEvent::SourcesListed`; the Study Desk refreshes it with sessions, captures, and topics.
+- The new-track card shows a sentence-case "Sources" row directly below "Target level" only when `launcher.sources` is non-empty. Chips are `ds::Chip` toggles labelled with `SourceSummary.title`, preserve selection order, and wrap inside the card width. The status line appends "N sources".
+- `start_track` sends `StartTrackParams.source_ids` directly; the selection is cleared on `SessionBound`. Empty desks render exactly as before.
+- Sandbox `Run Tests`: an echoed `SandboxExerciseSurface` with the same `exercise_prompt` and `language` keeps the edited artifact and confidence and does not create an unsent-answer note; a different exercise still records the displaced draft and resets confidence to 50%.
+- Headless evidence: `launcher`, `launcher_empty`, `sandbox_exercise`, and `excerpt_interrogation` at `1280x800` dark render 23/14/8/8 interactive elements with zero off-viewport or traffic-light-overlapping elements; the `launcher` tree shows the two source chips, and `launcher_empty` has no Sources row.
+- `crates/intersect-ui-rune/tests/live_daemon.rs` now has two ignored live tests: the M4 session/reconnect flow and an M6 flow that ingests a real repo, selects it, drives to an `ExcerptInterrogationSurface`, verifies the citation/anchor, and grades it over the real Unix socket.
+
 ## Open product question
 The intent guard's quick path ("Skip the mastery track") still produces no answer. `ConfirmIntent { mastery_track: false }` ends the session with a track-completed debrief and no tutor effect. If the quick path should answer the question, that requires an engine/tutor effect, not UI work. The UI card describes the actual outcome so it does not promise an answer.
 

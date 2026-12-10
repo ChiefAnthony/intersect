@@ -126,14 +126,7 @@ pub struct StartTrackParams {
     /// Trigger the Intent Guard disambiguation before mapping, matching `start --ambiguous`.
     #[serde(default)]
     pub ambiguous: bool,
-}
-
-/// `start_track` params with attached sources. Flattening keeps the wire JSON identical to
-/// [`StartTrackParams`] when no sources are attached, so v1 clients deserialize unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartTrackWithSourcesParams {
-    #[serde(flatten)]
-    pub base: StartTrackParams,
+    /// Attached sources that ground curriculum mapping and excerpt interrogation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_ids: Vec<SourceId>,
 }

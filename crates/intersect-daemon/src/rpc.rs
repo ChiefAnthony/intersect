@@ -10,7 +10,7 @@ use intersect_protocol::{
     GetKnowledgeFrontierParams, HelloParams, INVALID_REQUEST, IngestSourceParams,
     InspectWorkspaceParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     ListParams, LogMisconceptionParams, METHOD_NOT_FOUND, OpenSurfaceParams, PARSE_ERROR,
-    ResumeSessionParams, RpcError, StartReviewParams, StartTrackWithSourcesParams, methods,
+    ResumeSessionParams, RpcError, StartReviewParams, StartTrackParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -287,11 +287,11 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
             success(connection.inspect_workspace(params), BindingChange::None)
         }
         methods::START_TRACK => {
-            let params = match parse_required::<StartTrackWithSourcesParams>(params) {
+            let params = match parse_required::<StartTrackParams>(params) {
                 Ok(params) => params,
                 Err(error) => return failure(error),
             };
-            match connection.start_track_with_sources(params) {
+            match connection.start_track(params) {
                 Ok(accepted) => {
                     let session_id = accepted.session_id.clone();
                     MethodOutcome {

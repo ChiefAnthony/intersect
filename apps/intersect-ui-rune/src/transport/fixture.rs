@@ -5,12 +5,12 @@ use chrono::{TimeZone, Utc};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DebriefSummary,
     DifficultyBias, DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage,
-    SkillMapEdge, SkillMapNode, SourceId, SourceRef, SubskillId, TestSpec, TopicId, TrackPhase,
-    TurnMode, UserSubmission, WorkspaceHeader,
+    SkillMapEdge, SkillMapNode, SourceId, SourceKind, SourceRef, SubskillId, TestSpec, TopicId,
+    TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
 use intersect_protocol::{
-    ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, SessionAccepted,
-    SessionKind, SessionSummary, StartTrackParams, TopicSummary,
+    ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult, RequestId,
+    SessionAccepted, SessionKind, SessionSummary, SourceSummary, StartTrackParams, TopicSummary,
 };
 
 use super::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
@@ -21,6 +21,7 @@ pub struct LauncherFixture {
     pub sessions: Vec<SessionSummary>,
     pub captures: Vec<CaptureItem>,
     pub topics: Vec<TopicSummary>,
+    pub sources: Vec<SourceSummary>,
     pub notice: Option<String>,
 }
 
@@ -87,6 +88,11 @@ impl FixtureTransport {
                 .queue
                 .push_back(TransportEvent::TopicsListed(ListTopicsResult {
                     topics: launcher.topics,
+                }));
+            inner
+                .queue
+                .push_back(TransportEvent::SourcesListed(ListSourcesResult {
+                    sources: launcher.sources,
                 }));
         } else {
             let event = inner.emit(initial, false);
@@ -262,6 +268,22 @@ impl WorkspaceTransport for FixtureTransport {
             inner
                 .queue
                 .push_back(TransportEvent::TopicsListed(ListTopicsResult { topics }));
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
+    }
+
+    fn list_sources(&self) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let sources = inner.launcher.sources.clone();
+            inner
+                .queue
+                .push_back(TransportEvent::SourcesListed(ListSourcesResult { sources }));
             (id, inner.waker.clone())
         };
         if let Some(wake) = waker {
@@ -1022,6 +1044,26 @@ pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
                     title: "Rust Ownership".to_owned(),
                     target_level: MasteryLevel::GUIDED,
                     subskill_count: 6,
+                },
+            ],
+            sources: vec![
+                SourceSummary {
+                    source_id: SourceId::new("raft-consensus-paper").expect("valid source id"),
+                    title: "Raft consensus paper".to_owned(),
+                    kind: SourceKind::Pdf,
+                    origin_path: "/notes/raft-consensus.pdf".to_owned(),
+                    chunk_count: 12,
+                    ingested_at: at,
+                    topics: vec![topic("raft-consensus")],
+                },
+                SourceSummary {
+                    source_id: SourceId::new("intersect-core").expect("valid source id"),
+                    title: "intersect-core".to_owned(),
+                    kind: SourceKind::Codebase,
+                    origin_path: "/src/intersect".to_owned(),
+                    chunk_count: 84,
+                    ingested_at: at,
+                    topics: Vec::new(),
                 },
             ],
             notice: None,

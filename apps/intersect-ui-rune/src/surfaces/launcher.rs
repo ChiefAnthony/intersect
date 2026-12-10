@@ -179,6 +179,26 @@ fn topic_row(s: &UiAppState, index: usize, k: &Kit) -> El {
     })
 }
 
+fn source_chips(s: &UiAppState, k: &Kit) -> El {
+    let mut chips = row()
+        .key("launcher-sources")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(layout::SPACE_2)
+        .flex_wrap();
+    for source in &s.launcher.sources {
+        let id = source.source_id.clone();
+        let selected = s.launcher.selected_sources.contains(&id);
+        chips = chips.child(
+            Chip::new(source.title.clone())
+                .pressed(selected)
+                .on_press(move |state: &mut UiAppState| state.toggle_launcher_source(id.clone()))
+                .build(k),
+        );
+    }
+    chips
+}
+
 fn level_chips(s: &UiAppState, k: &Kit) -> El {
     let mut chips = row()
         .key("launcher-levels")
@@ -224,7 +244,7 @@ fn new_track_card(s: &UiAppState, k: &Kit, ready: bool, primary_here: bool) -> E
     }
     .key("btn-launcher-start-track");
 
-    col()
+    let mut card = col()
         .key("launcher-new-track")
         .w_full()
         .gap(layout::SPACE_3)
@@ -254,28 +274,42 @@ fn new_track_card(s: &UiAppState, k: &Kit, ready: bool, primary_here: bool) -> E
                         .color(theme::ink_muted()),
                 )
                 .child(level_chips(s, k)),
-        )
-        .child(
+        );
+    if !s.launcher.sources.is_empty() {
+        card = card.child(
             row()
                 .w_full()
                 .gap(layout::SPACE_3)
                 .center_y()
                 .child(
-                    Switch::new(s.launcher.ambiguous)
-                        .label("Ambiguous intent")
-                        .on_toggle(|state: &mut UiAppState| state.toggle_launcher_ambiguous())
-                        .build(k)
-                        .key("launcher-ambiguous"),
+                    text("Sources")
+                        .font(theme::label_style(k))
+                        .color(theme::ink_muted()),
                 )
-                .child(
-                    text("Ask one disambiguation question before mapping.")
-                        .font(theme::ui_small_style(k))
-                        .color(theme::ink_muted())
-                        .truncate(),
-                )
-                .child(spacer())
-                .child(start),
-        )
+                .child(source_chips(s, k)),
+        );
+    }
+    card.child(
+        row()
+            .w_full()
+            .gap(layout::SPACE_3)
+            .center_y()
+            .child(
+                Switch::new(s.launcher.ambiguous)
+                    .label("Ambiguous intent")
+                    .on_toggle(|state: &mut UiAppState| state.toggle_launcher_ambiguous())
+                    .build(k)
+                    .key("launcher-ambiguous"),
+            )
+            .child(
+                text("Ask one disambiguation question before mapping.")
+                    .font(theme::ui_small_style(k))
+                    .color(theme::ink_muted())
+                    .truncate(),
+            )
+            .child(spacer())
+            .child(start),
+    )
 }
 
 // ---- Sidebar ------------------------------------------------------------------------------
@@ -461,6 +495,9 @@ fn status_items(s: &UiAppState) -> Vec<String> {
     }
     if !s.launcher.captures.is_empty() {
         items.push(format!("{} captured", s.launcher.captures.len()));
+    }
+    if !s.launcher.sources.is_empty() {
+        items.push(plural(s.launcher.sources.len(), "source", "sources"));
     }
     items
 }
