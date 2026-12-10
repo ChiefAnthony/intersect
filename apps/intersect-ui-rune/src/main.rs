@@ -107,6 +107,7 @@ fn main() {
     };
 
     configure_initial_transport(transport);
+    intersect_ui_rune::theme::register_fonts();
     rune::App::new(app_spec())
         .chrome(rune::Chrome {
             traffic_lights: Some(intersect_ui_rune::theme::layout::TRAFFIC_LIGHTS),
