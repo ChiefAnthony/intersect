@@ -66,6 +66,8 @@ pub struct ReviewSessionState {
     pub completed: bool,
     pub last_seq: EventSeq,
     pub active_view: ActiveWorkspaceView,
+    /// The question the learner is answering, derived purely from committed events.
+    pub active_question: Option<String>,
     /// Ancestors refreshed by FIRe, in first-seen order, for the debrief.
     pub implicit_refreshes: Vec<SubskillId>,
     /// Misconceptions named by assessed verdicts, in first-seen order.
@@ -136,6 +138,7 @@ impl ReviewSessionState {
             completed: false,
             last_seq: first.seq,
             active_view: view.clone(),
+            active_question: None,
             implicit_refreshes: Vec::new(),
             fsrs_touched: BTreeSet::new(),
             skipped: Vec::new(),
@@ -217,6 +220,11 @@ impl ReviewSessionState {
                 // A graded turn owes the opening question for the next target.
                 self.awaiting_tutor_turn = assessed;
                 self.active_view = view.clone();
+                self.active_question = if assessed {
+                    None
+                } else {
+                    Some(output.question.clone())
+                };
             }
             DomainEvent::FsrsUpdated {
                 subskill_id,
@@ -266,6 +274,7 @@ impl ReviewSessionState {
                 self.prereq_check = None;
                 self.turn_mode = TurnMode::Normal;
                 self.active_view = view.clone();
+                self.active_question = None;
             }
             _ => {
                 return Err(EngineError::Replay(
@@ -507,6 +516,7 @@ fn tutor_effect(
         attempt,
         stage: SessionStage::ColdRecall,
         synthesis_targets: Vec::new(),
+        next_subskill: None,
     })
 }
 

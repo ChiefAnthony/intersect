@@ -28,6 +28,16 @@ fn prompt_surface(q: &str) -> SemanticSurface {
     }
 }
 
+fn opener(question: &str) -> TutorTurnOutput {
+    TutorTurnOutput {
+        verdict: None,
+        scaffold_markdown: None,
+        explanation_markdown: None,
+        question: question.into(),
+        surface: prompt_surface(question),
+    }
+}
+
 fn sample_curriculum() -> MappedCurriculum {
     let w = PrerequisiteWeight::new(0.7).unwrap();
     MappedCurriculum {
@@ -646,6 +656,27 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     state = out.state;
     assert_eq!(state.turn_mode, TurnMode::DevilsAdvocate);
     assert!(dag.subskills[&focus].evidence_at_current_level.is_empty());
+    assert!(state.awaiting_tutor_turn, "a new mode owes its opener");
+    assert!(out.effects.iter().any(|e| matches!(
+        e,
+        Effect::InvokeTutorAgent {
+            turn_mode: TurnMode::DevilsAdvocate,
+            ..
+        }
+    )));
+
+    // The engine discarded the old-mode question, so the opener must arrive before answering.
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(opener("Defend that claim against a partitioned leader?")),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
+    assert!(!state.awaiting_tutor_turn);
 
     // 2) Fail Devil's Advocate -> held credit dropped, failed_attempts incremented.
     let out = reduce(
@@ -719,6 +750,17 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     .unwrap();
     state = out.state;
     assert_eq!(state.turn_mode, TurnMode::DevilsAdvocate);
+    assert!(state.awaiting_tutor_turn);
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(opener("Defend that against a partitioned leader?")),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
 
     let out = reduce(
         Some(&state),
@@ -758,6 +800,27 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
         dag.subskills[&focus].mastery_level,
         MasteryLevel::INDEPENDENT
     );
+    assert_eq!(state.turn_mode, TurnMode::EdgeCaseProbe);
+    assert!(state.awaiting_tutor_turn);
+    assert!(out.effects.iter().any(|e| matches!(
+        e,
+        Effect::InvokeTutorAgent {
+            turn_mode: TurnMode::EdgeCaseProbe,
+            ..
+        }
+    )));
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(opener(
+                "Identify the nastiest boundary condition in that rule.",
+            )),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
 
     // 4) Second EdgeCase alone is NOT enough for Level 5 (needs TeachBack too).
     let out = reduce(
@@ -797,6 +860,25 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
         dag.subskills[&focus].mastery_level,
         MasteryLevel::INDEPENDENT
     );
+    assert_eq!(state.turn_mode, TurnMode::TeachBack);
+    assert!(state.awaiting_tutor_turn);
+    assert!(out.effects.iter().any(|e| matches!(
+        e,
+        Effect::InvokeTutorAgent {
+            turn_mode: TurnMode::TeachBack,
+            ..
+        }
+    )));
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(opener("Teach that rule to a peer from scratch.")),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
 
     // 5) Passing TeachBack promotes Level 4 -> Level 5 and clears evidence_at_current_level.
     let out = reduce(
@@ -833,6 +915,144 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     apply_mutations(&mut dag, &out.effects);
     assert_eq!(dag.subskills[&focus].mastery_level, MasteryLevel::CAN_TEACH);
     assert!(dag.subskills[&focus].evidence_at_current_level.is_empty());
+}
+
+#[test]
+fn turn_exchange_pairs_the_shown_question_with_its_answer_not_the_next_one() {
+    let (state, dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
+    let now = fixed_time();
+    let shown = state
+        .active_question
+        .clone()
+        .expect("the deep-study opener is the active question");
+    assert_eq!(shown, "Why does a candidate bump its term?");
+
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Command(Command::SubmitAnswer {
+            submission: submission("because it observes a higher term", 85),
+        }),
+        now,
+    )
+    .unwrap();
+    let out = reduce(
+        Some(&out.state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(TutorTurnOutput {
+                verdict: Some(AssessmentVerdict {
+                    verdict: VerdictKind::Correct,
+                    check_kind: CheckKind::CausalExplanation,
+                    explanation_of_gap: None,
+                    suspected_weak_prereq: None,
+                    detected_misconceptions: vec![],
+                }),
+                scaffold_markdown: None,
+                explanation_markdown: None,
+                question: "Follow-up question Q2?".into(),
+                surface: prompt_surface("Follow-up question Q2?"),
+            }),
+        }),
+        now,
+    )
+    .unwrap();
+
+    let exchange = out.state.exchange_window.back().expect("one exchange");
+    assert_eq!(exchange.question, shown, "Q1 must pair with A1");
+    assert_eq!(exchange.final_answer, "because it observes a higher term");
+    assert_ne!(exchange.question, "Follow-up question Q2?");
+    assert_eq!(
+        out.state.active_question.as_deref(),
+        Some("Follow-up question Q2?"),
+        "the next turn grades against Q2"
+    );
+}
+
+fn shown_prompt(state: &SessionState) -> Option<String> {
+    match &state.active_view.surface {
+        SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown, ..
+        } => Some(prompt_markdown.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn final_assessment_displays_every_item_prompt_verbatim() {
+    let (mut state, mut dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
+    let now = fixed_time();
+    for sub in dag.subskills.values_mut() {
+        sub.mastery_level = MasteryLevel::INDEPENDENT;
+    }
+    let items: Vec<FinalExamItem> = state
+        .topic_subskills
+        .iter()
+        .enumerate()
+        .map(|(i, s)| FinalExamItem {
+            target_subskills: vec![s.clone()],
+            prompt: format!("Exam item {i} on {s}?"),
+            integrative: false,
+        })
+        .chain(std::iter::once(FinalExamItem {
+            target_subskills: vec![
+                SubskillId::new("leader-election").unwrap(),
+                SubskillId::new("log-replication").unwrap(),
+            ],
+            prompt: "Integrative final item?".into(),
+            integrative: true,
+        }))
+        .collect();
+
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::FinalExamGenerated {
+            plan: FinalExamPlan {
+                items: items.clone(),
+            },
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
+
+    for item in &items {
+        assert_eq!(shown_prompt(&state).as_deref(), Some(item.prompt.as_str()));
+        assert_eq!(state.active_question.as_deref(), Some(item.prompt.as_str()));
+        let out = reduce(
+            Some(&state),
+            &dag,
+            EngineInput::Command(Command::SubmitAnswer {
+                submission: submission("exam answer", 85),
+            }),
+            now,
+        )
+        .unwrap();
+        let out = reduce(
+            Some(&out.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+                output: Box::new(TutorTurnOutput {
+                    verdict: Some(AssessmentVerdict {
+                        verdict: VerdictKind::Correct,
+                        check_kind: CheckKind::TransferApplication,
+                        explanation_of_gap: None,
+                        suspected_weak_prereq: None,
+                        detected_misconceptions: vec![],
+                    }),
+                    scaffold_markdown: None,
+                    explanation_markdown: None,
+                    question: "Not an exam prompt -- ignore me.".into(),
+                    surface: prompt_surface("Not an exam prompt -- ignore me."),
+                }),
+            }),
+            now,
+        )
+        .unwrap();
+        state = out.state;
+    }
+    assert_eq!(state.phase, TrackPhase::Completed);
 }
 
 #[test]

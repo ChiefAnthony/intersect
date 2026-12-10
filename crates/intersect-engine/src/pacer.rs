@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use intersect_domain::{
     CodeSpan, DebriefSummary, Effect, MasteryLevel, SchedulerConfig, SessionStage, SkillDag,
-    Subskill, SubskillId, TopicId, TurnMode,
+    Subskill, SubskillId, TopicId, TrackPhase, TurnMode,
 };
 
 use crate::fsrs::retrievability;
@@ -351,6 +351,22 @@ pub fn tutor_effect(
     attempt: u8,
 ) -> Effect {
     let ctx = tutor_context(state);
+    let next_subskill = if state.phase == TrackPhase::Diagnostic
+        && state.pending_submission.is_some()
+        && !state.topic_subskills.is_empty()
+    {
+        let next_completed = state.diagnostic_completed_turns.saturating_add(1);
+        if next_completed < state.diagnostic_target_turns {
+            Some(
+                state.topic_subskills[(next_completed as usize) % state.topic_subskills.len()]
+                    .clone(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Effect::InvokeTutorAgent {
         topic_id: state.topic_id.clone(),
         subskill_id: ctx.subskill_id,
@@ -358,6 +374,7 @@ pub fn tutor_effect(
         turn_mode: ctx.turn_mode,
         stage: ctx.stage,
         synthesis_targets: ctx.synthesis_targets,
+        next_subskill,
         difficulty: state.difficulty,
         failed_attempts: state.failed_attempts,
         reveal_threshold: state.reveal_threshold,

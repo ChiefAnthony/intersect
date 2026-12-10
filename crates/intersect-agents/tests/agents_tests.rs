@@ -204,6 +204,8 @@ async fn mock_architect_and_tutor_produce_valid_domain_payloads() {
                 flaw_key: None,
                 sandbox_result: None,
                 excerpt_context: None,
+                current_question: None,
+                next_subskill: None,
                 grounding: GroundingPolicy::Unsourced,
             },
         )

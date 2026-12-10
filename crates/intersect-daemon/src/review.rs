@@ -302,7 +302,12 @@ impl ReviewRuntime {
             self.core
                 .effective_source_scopes(&dag, None, &explicit_ids, &explicit_scopes)?;
         let targets: Vec<SubskillId> = target.iter().cloned().collect();
-        let mut query = self.core.answered_question(&state.active_view);
+        // Only a grading turn may retrieve with the answered question. Openers describe the target.
+        let mut query = if state.pending_submission.is_some() {
+            state.active_question.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
         if query.trim().is_empty()
             && let Some(subskill_id) = &target
             && let Some(subskill) = dag.subskills.get(subskill_id)
@@ -336,13 +341,12 @@ impl ReviewRuntime {
                 None,
                 None,
                 None,
-                &state.active_view,
+                state.active_question.as_deref(),
                 grounding,
                 |dag, input| reduce_review(Some(state), dag, input, Utc::now()),
             )
             .await?;
         let rest = self.commit_output(out, &answered_question)?;
-        self.core.note_view_question(&self.state.active_view);
         Ok(rest)
     }
 }

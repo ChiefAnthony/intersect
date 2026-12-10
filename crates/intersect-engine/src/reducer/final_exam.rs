@@ -66,7 +66,7 @@ pub(super) fn handle_final_assessment_turn(
         let mut header = header_from(state);
         header.phase = TrackPhase::FinalAssessment;
         header.visible_focus = next_item.target_subskills.first().cloned();
-        let view = prompt_view(header, output.question.clone(), true);
+        let view = prompt_view(header, next_item.prompt.clone(), true);
         eb.push(DomainEvent::TutorTurnCommitted {
             turn: state.turn,
             subskill_id: next_item.target_subskills.first().cloned(),
