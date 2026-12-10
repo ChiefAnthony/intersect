@@ -404,8 +404,9 @@ impl SkillDag {
     }
 }
 
-/// Whether a topic has been placed: explicitly marked, or carrying mastery or FSRS evidence from
-/// an earlier diagnostic. A mapped topic the learner quit mid-diagnostic stays unplaced.
+/// Whether a topic has been placed: explicitly marked, or carrying mastery above `UNSEEN` from
+/// a legacy placement before `placement_completed` existed. A mapped topic the learner quit
+/// mid-diagnostic stays unplaced even if diagnostic turns already seeded FSRS stability.
 pub fn is_topic_placed(dag: &SkillDag, topic_id: &TopicId) -> bool {
     let Some(topic) = dag.topics.get(topic_id) else {
         return false;
@@ -417,8 +418,5 @@ pub fn is_topic_placed(dag: &SkillDag, topic_id: &TopicId) -> bool {
     if nodes.is_empty() {
         return false;
     }
-    topic.placement_completed
-        || nodes
-            .iter()
-            .any(|s| s.mastery_level > MasteryLevel::UNSEEN || s.fsrs.stability > 0.0)
+    topic.placement_completed || nodes.iter().any(|s| s.mastery_level > MasteryLevel::UNSEEN)
 }

@@ -145,4 +145,48 @@ fn allows_temporal_and_when_setup_clause_before_the_only_question() {
         ),
         Ok(())
     );
+    assert_eq!(
+        validate_single_question(
+            "What does the follower do when the leader crashes and when a new leader is elected?"
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_question(
+            "When a node restarts and when its log lags, what must the leader send?"
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_question(
+            "What is the invariant which must hold and which breaks under partition?"
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_question("Does this violate linearizability, or not?"),
+        Ok(())
+    );
+}
+
+#[test]
+fn rejects_auxiliary_led_compound_questions() {
+    assert_eq!(
+        validate_single_question(
+            "Is the log append-only, and would a follower accept a stale read?"
+        ),
+        Err(ValidationError::CompoundQuestion)
+    );
+    assert_eq!(
+        validate_single_question(
+            "Does the snapshot isolate reads, and can a stale read be visible?"
+        ),
+        Err(ValidationError::CompoundQuestion)
+    );
+    assert_eq!(
+        validate_single_question(
+            "Can a leader commit without a quorum, and should the follower reject?"
+        ),
+        Err(ValidationError::CompoundQuestion)
+    );
 }

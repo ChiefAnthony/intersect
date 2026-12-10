@@ -1498,6 +1498,9 @@ impl DaemonInner {
                 (shared.view.header.paused, shared.busy)
             };
             if !paused {
+                if !busy {
+                    let _ = handle.tx.send(ActorCommand::Recover);
+                }
                 return Ok(());
             }
             if busy && waited < 250 {
@@ -1593,7 +1596,13 @@ impl DaemonInner {
         runtime.set_view_observer(make_observer(Arc::clone(&handle), self.vault.clone()));
         // Bracket the cascade before the actor task can finish it.
         handle.set_busy(true);
-        let task = spawn_actor(runtime, initial, Arc::clone(&handle), rx);
+        let task = spawn_actor(
+            runtime,
+            initial,
+            Arc::clone(&handle),
+            self.vault.clone(),
+            rx,
+        );
         if let Ok(mut slot) = handle.task.lock() {
             *slot = Some(task);
         }
@@ -1790,6 +1799,7 @@ enum ActorCommand {
         flaw_artifact: Option<Box<FlawSpotterArtifact>>,
         reply: oneshot::Sender<Result<OpenSurfaceResult, RpcError>>,
     },
+    Recover,
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -1872,6 +1882,26 @@ impl ActiveRuntime {
         }
     }
 
+    fn has_pending_work(&self) -> bool {
+        match self {
+            Self::Study(runtime) => {
+                let state = runtime.state();
+                !state.paused
+                    && state.phase != intersect_domain::TrackPhase::Completed
+                    && (state.awaiting_tutor_turn
+                        || state.pending_submission.is_some()
+                        || state.awaiting_sandbox_check
+                        || state.phase == intersect_domain::TrackPhase::CurriculumMapping)
+            }
+            Self::Review(runtime) => {
+                let state = runtime.state();
+                !state.paused
+                    && !state.completed
+                    && (state.awaiting_tutor_turn || state.pending_submission.is_some())
+            }
+        }
+    }
+
     async fn recover(&mut self) -> Result<(), RuntimeError> {
         match self {
             Self::Study(runtime) => runtime.as_mut().recover().await,
@@ -1884,6 +1914,7 @@ fn spawn_actor(
     mut runtime: ActiveRuntime,
     initial: InitialWork,
     handle: Arc<SessionHandle>,
+    vault: VaultStore,
     mut commands: mpsc::UnboundedReceiver<ActorCommand>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1942,10 +1973,12 @@ fn spawn_actor(
                         flaw_artifact.map(|b| *b),
                     ) {
                         Ok(effects) => {
+                            let mut view = runtime.active_view().clone();
+                            enrich_skill_map_misconceptions(&vault, &mut view);
                             let result = OpenSurfaceResult {
                                 session_id: handle.id.clone(),
                                 view_seq: handle.view_seq(),
-                                view: runtime.active_view().clone(),
+                                view,
                             };
                             let _ = reply.send(Ok(result));
                             if let Err(err) = runtime.drain_effects(effects).await {
@@ -1960,6 +1993,18 @@ fn spawn_actor(
                         }
                     }
                     handle.set_busy(false);
+                }
+                ActorCommand::Recover => {
+                    if runtime.has_pending_work() {
+                        handle.set_busy(true);
+                        if let Err(err) = runtime.recover().await {
+                            eprintln!(
+                                "intersect daemon: session {} resume recovery failed: {err}",
+                                handle.id
+                            );
+                        }
+                        handle.set_busy(false);
+                    }
                 }
                 ActorCommand::Shutdown { reply } => {
                     let _ = reply.send(());
