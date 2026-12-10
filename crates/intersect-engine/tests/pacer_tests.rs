@@ -1141,6 +1141,10 @@ fn surprise_review_is_stealth_and_a_pass_returns_silently() {
         "silent return to the old question"
     );
     assert_eq!(h.state.active_view.header, before.header);
+    assert!(
+        h.state.active_view.last_feedback.is_none(),
+        "a passing surprise review never leaks feedback into the restored view"
+    );
     assert_eq!(h.state.active_subskill, Some(sid(ELECTION)));
     assert_eq!(h.state.turn_mode, TurnMode::Normal);
     assert_eq!(
@@ -2361,6 +2365,108 @@ fn failed_final_assessment_resets_pacer_block_for_missed_skills() {
         vec![sid("safety-commit-rule")]
     );
     assert_eq!(h.state.pacer.frontier_turns_used, 0);
+}
+
+#[test]
+fn assessed_answers_carry_feedback_and_openers_do_not() {
+    let mut h = Harness::start(
+        MasteryLevel::INDEPENDENT,
+        sched(|c| c.cold_recall_max = 0),
+        decayed_root_guided_frontier,
+    );
+    h.confirm(None);
+    h.opener();
+    assert!(
+        h.state.active_view.last_feedback.is_none(),
+        "an unassessed opener carries no feedback"
+    );
+
+    let mut partial = verdict(VerdictKind::Partial);
+    partial.explanation_of_gap = Some("You named the symptom, not the cause.".into());
+    let out = h.answer_with(partial, GOOD_CONF);
+    let feedback = out
+        .state
+        .active_view
+        .last_feedback
+        .as_ref()
+        .expect("an assessed answer carries feedback");
+    assert_eq!(feedback.verdict, VerdictKind::Partial);
+    assert_eq!(feedback.summary, "You named the symptom, not the cause.");
+
+    h.opener();
+    assert!(
+        h.state.active_view.last_feedback.is_none(),
+        "the next opener clears the feedback line"
+    );
+}
+
+#[test]
+fn feedback_falls_back_to_a_short_line_when_no_gap_explanation_is_given() {
+    let mut h = Harness::start(
+        MasteryLevel::INDEPENDENT,
+        sched(|c| c.cold_recall_max = 0),
+        decayed_root_guided_frontier,
+    );
+    h.confirm(None);
+    h.opener();
+
+    let out = h.answer(VerdictKind::Incorrect, GOOD_CONF);
+    let feedback = out
+        .state
+        .active_view
+        .last_feedback
+        .as_ref()
+        .expect("an assessed answer carries feedback");
+    assert_eq!(feedback.verdict, VerdictKind::Incorrect);
+    assert_eq!(feedback.summary, "Not quite — recheck the invariant.");
+}
+
+#[test]
+fn teach_back_opener_projects_a_teach_back_surface() {
+    let mut h = Harness::start(
+        MasteryLevel::CAN_TEACH,
+        sched(|c| c.cold_recall_max = 0),
+        |dag| {
+            seed(dag, TERMS, 5, None);
+            seed(dag, ELECTION, 4, None);
+        },
+    );
+    h.confirm(None);
+    assert_eq!(h.state.active_subskill, Some(sid(ELECTION)));
+    assert_eq!(h.state.turn_mode, TurnMode::EdgeCaseProbe);
+    h.opener();
+
+    let graded = h.answer(VerdictKind::Correct, EASY_CONF);
+    assert_eq!(
+        graded.state.turn_mode,
+        TurnMode::TeachBack,
+        "a passed edge-case probe moves the engine into teach-back"
+    );
+    assert!(graded.state.awaiting_tutor_turn);
+
+    let out = h.opener();
+    match &out.state.active_view.surface {
+        SemanticSurface::TeachBackSurface {
+            target_concept,
+            evaluation_criteria,
+        } => {
+            assert_eq!(target_concept, "Leader Election");
+            assert_eq!(
+                evaluation_criteria,
+                &vec![
+                    "Here is your next question.".to_owned(),
+                    "State the core invariant clearly enough for a peer to apply without notes."
+                        .into(),
+                    "Explain a concrete failure case or edge case.".into(),
+                ]
+            );
+        }
+        other => panic!("expected a TeachBackSurface, got {other:?}"),
+    }
+    assert!(
+        out.state.active_view.last_feedback.is_none(),
+        "the teach-back opener is not an assessed answer"
+    );
 }
 
 proptest! {

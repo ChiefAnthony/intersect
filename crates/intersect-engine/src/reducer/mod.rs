@@ -6,9 +6,9 @@ use intersect_domain::{
     DifficultyDirection, DomainError, DomainEvent, EVENT_SCHEMA_VERSION, Effect, EventEnvelope,
     EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface,
     SessionStage, SkillDag, SkillMapEdge, SkillMapNode, SourceId, SourceScope, Subskill,
-    SubskillId, TopicId, TrackPhase, TurnMode, TurnNumber, TutorTurnOutput, UserSubmission,
-    VaultMutation, VerdictKind, WorkspaceHeader, validate_excerpt_artifact_structure,
-    validate_flaw_artifact, validate_sandbox_artifact,
+    SubskillId, TopicId, TrackPhase, TurnFeedback, TurnMode, TurnNumber, TutorTurnOutput,
+    UserSubmission, VaultMutation, VerdictKind, WorkspaceHeader,
+    validate_excerpt_artifact_structure, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use thiserror::Error;
 
@@ -208,6 +208,7 @@ fn build_skill_map_view(
             proposed_focus,
             placement_review,
         },
+        last_feedback: None,
     }
 }
 
@@ -289,6 +290,7 @@ fn prompt_view(header: WorkspaceHeader, text: String, hint_locked: bool) -> Acti
             timer_seconds: None,
             hint_locked,
         },
+        last_feedback: None,
     }
 }
 
@@ -368,6 +370,7 @@ pub fn reduce(
                     paused: false,
                 },
                 surface,
+                last_feedback: None,
             };
 
             let events = vec![EventEnvelope {
@@ -466,7 +469,11 @@ fn reduce_active(
             };
             let mut header = header_from(state);
             header.phase = next_phase;
-            let view = ActiveWorkspaceView { header, surface };
+            let view = ActiveWorkspaceView {
+                header,
+                surface,
+                last_feedback: None,
+            };
             eb.push(DomainEvent::IntentResolved {
                 chosen_mastery_track: mastery_track,
                 next_phase,
@@ -896,6 +903,7 @@ fn reduce_active(
                     language_or_domain: artifact.language_or_domain.clone(),
                     prompt_question: artifact.prompt_question.clone(),
                 },
+                last_feedback: None,
             };
             // The answer key travels in the event only. The view never carries it.
             eb.push(DomainEvent::FlawSpotterPresented {
@@ -928,6 +936,7 @@ fn reduce_active(
                     test_specs: artifact.test_specs.clone(),
                     last_runner_output: None,
                 },
+                last_feedback: None,
             };
             eb.push(DomainEvent::SandboxExercisePresented {
                 artifact,
@@ -960,6 +969,7 @@ fn reduce_active(
                     highlighted_anchor: artifact.highlighted_anchor.clone(),
                     question: artifact.question.clone(),
                 },
+                last_feedback: None,
             };
             // The rubric travels in the event only. The view never carries it.
             eb.push(DomainEvent::ExcerptInterrogationPresented {
@@ -1005,6 +1015,7 @@ fn reduce_active(
                     test_specs: artifact.test_specs.clone(),
                     last_runner_output: Some(result.summary.clone()),
                 },
+                last_feedback: None,
             };
             eb.push(DomainEvent::SandboxRunRecorded {
                 result,
@@ -1051,6 +1062,7 @@ fn reduce_active(
             let view = ActiveWorkspaceView {
                 header: header_from(state),
                 surface: surface.clone(),
+                last_feedback: None,
             };
             eb.push(DomainEvent::ExternalSurfaceOpened {
                 surface,

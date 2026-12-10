@@ -24,6 +24,11 @@ enum CommitSurface {
     Notice(String),
     /// Return to a view the learner already saw (silent surprise return).
     Resume(SemanticSurface),
+    /// A teach-back prompt with its evaluation criteria.
+    TeachBack {
+        target_concept: String,
+        evaluation_criteria: Vec<String>,
+    },
 }
 
 struct CommitPlan {
@@ -143,6 +148,11 @@ impl TurnCx<'_> {
             SessionStage::ColdRecall | SessionStage::CompressedSynthesis
         );
         let awaiting_opener = matches!(plan.surface, CommitSurface::Transition(_));
+        let last_feedback = if matches!(plan.surface, CommitSurface::Resume(_)) {
+            None
+        } else {
+            feedback_for(&output)
+        };
         let surface = match plan.surface {
             CommitSurface::Tutor => match &output.surface {
                 SemanticSurface::PromptAndReasonSurface { timer_seconds, .. } => {
@@ -171,8 +181,19 @@ impl TurnCx<'_> {
                 hint_locked: true,
             },
             CommitSurface::Resume(surface) => surface,
+            CommitSurface::TeachBack {
+                target_concept,
+                evaluation_criteria,
+            } => SemanticSurface::TeachBackSurface {
+                target_concept,
+                evaluation_criteria,
+            },
         };
-        let view = ActiveWorkspaceView { header, surface };
+        let view = ActiveWorkspaceView {
+            header,
+            surface,
+            last_feedback,
+        };
         self.eb.push(DomainEvent::TutorTurnCommitted {
             turn,
             subskill_id: Some(plan.subskill),
@@ -193,6 +214,31 @@ impl TurnCx<'_> {
     fn ask_tutor(&mut self) {
         self.effects.push(tutor_effect(&self.eb.state, None, 0));
     }
+}
+
+/// The verdict line shown after an assessed answer: the tutor's gap explanation when it wrote
+/// one, otherwise a short line for the verdict kind.
+fn feedback_for(output: &TutorTurnOutput) -> Option<TurnFeedback> {
+    let assessment = output.verdict.as_ref()?;
+    let summary = assessment
+        .explanation_of_gap
+        .as_deref()
+        .map(str::trim)
+        .filter(|gap| !gap.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            match assessment.verdict {
+                VerdictKind::Correct => "Solid.",
+                VerdictKind::Partial => "Partially right — tighten the mechanism.",
+                VerdictKind::Vague => "Too vague — be specific.",
+                VerdictKind::Incorrect => "Not quite — recheck the invariant.",
+            }
+            .to_owned()
+        });
+    Some(TurnFeedback {
+        verdict: assessment.verdict,
+        summary,
+    })
 }
 
 /// Scaffold bookkeeping shared by every turn: a scaffold in the output uses up the one allowed
@@ -283,6 +329,24 @@ fn plain_commit(
 ) -> Result<(), EngineError> {
     let state = cx.state;
     let (scaffolds, hint_turn, next_mode) = scaffold_state(state, &output);
+    let surface = if state.turn_mode == TurnMode::TeachBack {
+        let target_concept = cx
+            .work
+            .subskills
+            .get(&current)
+            .map(|subskill| subskill.title.clone())
+            .unwrap_or_else(|| current.to_string());
+        CommitSurface::TeachBack {
+            target_concept,
+            evaluation_criteria: vec![
+                output.question.clone(),
+                "State the core invariant clearly enough for a peer to apply without notes.".into(),
+                "Explain a concrete failure case or edge case.".into(),
+            ],
+        }
+    } else {
+        CommitSurface::Tutor
+    };
     cx.commit(
         state.turn,
         output,
@@ -294,7 +358,7 @@ fn plain_commit(
             failed_attempts: state.failed_attempts,
             scaffolds_used: scaffolds,
             hint_turn,
-            surface: CommitSurface::Tutor,
+            surface,
         },
     );
     Ok(())
@@ -1259,6 +1323,7 @@ fn end_block(cx: &mut TurnCx<'_>) {
             debrief: debrief.clone(),
             track_completed: false,
         },
+        last_feedback: None,
     };
     cx.eb.push(DomainEvent::BlockDebriefed {
         debrief,

@@ -35,6 +35,7 @@ fn starter_view(topic: &str, paused: bool) -> ActiveWorkspaceView {
             timer_seconds: None,
             hint_locked: true,
         },
+        last_feedback: None,
     }
 }
 

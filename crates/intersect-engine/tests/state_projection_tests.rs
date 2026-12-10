@@ -35,6 +35,7 @@ fn view(stage: SessionStage, mode: TurnMode, focus: Option<&str>) -> ActiveWorks
             timer_seconds: None,
             hint_locked: true,
         },
+        last_feedback: None,
     }
 }
 

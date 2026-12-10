@@ -3,8 +3,8 @@ use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, CodeSpan, DebriefSummary,
     DifficultyBias, DomainEvent, Effect, EventSeq, FSRS5_DEFAULT_WEIGHTS, FlawSpotterArtifact,
     FsrsRating, FsrsState, MasteryLevel, ReviewCredit, RuntimeEvent, SchedulerConfig,
-    SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId, TopicId, TrackPhase, TurnMode,
-    TurnNumber, VaultMutation, WorkspaceHeader,
+    SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId, TopicId, TrackPhase,
+    TurnFeedback, TurnMode, TurnNumber, VaultMutation, VerdictKind, WorkspaceHeader,
 };
 
 fn sub(s: &str) -> SubskillId {
@@ -29,6 +29,7 @@ fn view() -> ActiveWorkspaceView {
             timer_seconds: None,
             hint_locked: true,
         },
+        last_feedback: None,
     }
 }
 
@@ -240,6 +241,26 @@ fn rating_serializes_snake_case_with_fsrs_numeric_values() {
     );
     assert_eq!(FsrsRating::Again as u8, 1);
     assert_eq!(FsrsRating::Easy as u8, 4);
+}
+
+#[test]
+fn absent_feedback_is_omitted_and_present_feedback_round_trips() {
+    let absent = serde_json::to_value(view()).unwrap();
+    assert!(
+        absent.get("last_feedback").is_none(),
+        "an unassessed view must serialize exactly as before"
+    );
+
+    let mut assessed = view();
+    assessed.last_feedback = Some(TurnFeedback {
+        verdict: VerdictKind::Partial,
+        summary: "You named the symptom, not the cause.".into(),
+    });
+    let json = serde_json::to_string(&assessed).unwrap();
+    let back: ActiveWorkspaceView = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, assessed);
+    assert!(json.contains("\"last_feedback\""));
+    assert!(json.contains("\"partial\""));
 }
 
 #[test]

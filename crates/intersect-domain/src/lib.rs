@@ -33,7 +33,7 @@ pub use source::{
 pub use surface::{
     ActiveWorkspaceView, CodeSpan, DebriefSummary, ExcerptInterrogationArtifact,
     FlawSpotterArtifact, SandboxExerciseArtifact, SandboxLanguage, SandboxRunResult,
-    SemanticSurface, SkillMapEdge, SkillMapNode, TestSpec, UserSubmission, WorkspaceHeader,
-    validate_excerpt_against_chunk, validate_excerpt_artifact_structure, validate_flaw_artifact,
-    validate_sandbox_artifact,
+    SemanticSurface, SkillMapEdge, SkillMapNode, TestSpec, TurnFeedback, UserSubmission,
+    WorkspaceHeader, validate_excerpt_against_chunk, validate_excerpt_artifact_structure,
+    validate_flaw_artifact, validate_sandbox_artifact,
 };

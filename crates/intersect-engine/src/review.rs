@@ -442,6 +442,7 @@ fn prompt_view(
             timer_seconds,
             hint_locked: true,
         },
+        last_feedback: None,
     }
 }
 
@@ -460,6 +461,7 @@ fn debrief_view(debrief: DebriefSummary, paused: bool) -> ActiveWorkspaceView {
             debrief,
             track_completed: false,
         },
+        last_feedback: None,
     }
 }
 
