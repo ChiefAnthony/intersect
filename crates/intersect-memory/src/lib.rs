@@ -1,6 +1,7 @@
 pub mod chunker;
 pub mod config;
 pub mod index;
+mod toc;
 pub mod vault;
 pub mod vec_ext;
 pub mod watcher;

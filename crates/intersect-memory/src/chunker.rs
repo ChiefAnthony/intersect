@@ -12,6 +12,7 @@ use pdf_extract::{Dictionary, Document, Object, ObjectId};
 use thiserror::Error;
 
 use crate::config::PdfExtractorMode;
+use crate::toc::{sections_from_toc, toc_pages};
 use crate::vault::fnv1a64;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -593,20 +594,23 @@ pub fn parse_pdftotext_pages(raw: &str) -> Vec<String> {
 }
 
 #[derive(Debug, Clone)]
-struct RawSection {
-    title: String,
-    level: u8,
-    page_start: u32,
-    page_end: u32,
+pub(crate) struct RawSection {
+    pub(crate) title: String,
+    pub(crate) level: u8,
+    pub(crate) page_start: u32,
+    pub(crate) page_end: u32,
 }
 
-/// Reads the PDF `/Outlines` tree losslessly, falling back to chapter headings or 12-page
-/// windows when no bookmark has a usable target.
+/// Reads the PDF `/Outlines` tree losslessly, falling back to the printed table of contents,
+/// then chapter headings, then 12-page windows when no bookmark has a usable target.
 fn pdf_outline_sections(document: &Document, pages: &[String]) -> Vec<RawSection> {
     let total_pages = pages.len() as u32;
     let from_outline = read_pdf_outline(document, total_pages);
     if !from_outline.is_empty() {
         return from_outline;
+    }
+    if let Some(sections) = sections_from_toc(pages) {
+        return sections;
     }
     fallback_pdf_sections(pages)
 }
@@ -977,8 +981,13 @@ fn finalize_pdf_sections(mut raw: Vec<RawSection>, total_pages: u32) -> Vec<RawS
 
 fn fallback_pdf_sections(pages: &[String]) -> Vec<RawSection> {
     let total_pages = pages.len() as u32;
+    // Contents lines such as `1.  Title  8` look like chapter headings but are not.
+    let contents_pages = toc_pages(pages);
     let mut detected = Vec::new();
     for (index, text) in pages.iter().enumerate() {
+        if contents_pages.contains(&(index as u32 + 1)) {
+            continue;
+        }
         if let Some(title) = detect_chapter_heading(text) {
             let page = index as u32 + 1;
             if detected.last().map(|(last, _)| *last) != Some(page) {
