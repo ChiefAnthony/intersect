@@ -76,6 +76,8 @@ fn params<'a>(
         flaw_key: None,
         sandbox_result: None,
         excerpt_context: None,
+        current_question: None,
+        next_subskill: None,
         grounding,
     }
 }

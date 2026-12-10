@@ -406,7 +406,6 @@ impl SessionRuntime {
             Utc::now(),
         )?;
         self.commit_step(out.state, &out.events, &out.effects)?;
-        self.core.note_view_question(&self.state.active_view);
         Ok(out.effects)
     }
 
@@ -464,7 +463,7 @@ impl SessionRuntime {
                 Effect::ExtractBeliefs { .. } => {
                     // Normally intercepted at commit time. This arm covers an extraction that
                     // reaches the queue some other way.
-                    let question = self.core.answered_question(&self.state.active_view);
+                    let question = self.state.active_question.clone().unwrap_or_default();
                     let rest = self.core.dispatch_extractions(vec![effect], &question);
                     queue.extend(rest);
                 }
@@ -692,15 +691,26 @@ impl SessionRuntime {
             &state.source_scopes,
         )?;
         let targets = Self::tutor_targets(&inv, state);
-        let mut query = self.core.answered_question(&state.active_view);
-        if query.trim().is_empty() {
-            query = targets
+        // Retrieval must describe the turn's target. Only a grading turn may use the question the
+        // learner is answering; an opener or focus change must never inherit the old question.
+        let target_query = || {
+            targets
                 .iter()
                 .filter_map(|target| dag.subskills.get(target))
                 .map(|subskill| format!("{} {}", subskill.title, subskill.notes_markdown))
                 .collect::<Vec<_>>()
-                .join(" ");
-        }
+                .join(" ")
+        };
+        let query = if state.pending_submission.is_some() {
+            let answering = state.active_question.clone().unwrap_or_default();
+            if answering.trim().is_empty() {
+                target_query()
+            } else {
+                answering
+            }
+        } else {
+            target_query()
+        };
         let passages = if scopes.is_empty() {
             None
         } else {
@@ -728,13 +738,12 @@ impl SessionRuntime {
                 state.pending_flaw_key.as_ref(),
                 state.pending_sandbox_result.as_ref(),
                 state.pending_excerpt.as_ref(),
-                &state.active_view,
+                state.active_question.as_deref(),
                 grounding,
                 |dag, input| reduce(Some(state), dag, input, Utc::now()),
             )
             .await?;
         let rest = self.commit_output(out, &answered_question)?;
-        self.core.note_view_question(&self.state.active_view);
         Ok(rest)
     }
 
@@ -834,7 +843,6 @@ impl SessionRuntime {
             eprintln!("intersect: FlawSpotter authoring for {subskill_id} failed: {reason}");
             return Ok(None);
         };
-        let prompt = artifact.prompt_question.clone();
         match reduce(
             Some(&self.state),
             &dag,
@@ -843,7 +851,6 @@ impl SessionRuntime {
         ) {
             Ok(out) => {
                 let rest = self.commit_output(out, "")?;
-                self.core.note_question(&prompt);
                 Ok(Some(rest))
             }
             Err(err) => {
@@ -945,7 +952,6 @@ impl SessionRuntime {
             eprintln!("intersect: SandboxExercise authoring for {subskill_id} failed: {reason}");
             return Ok(None);
         };
-        let prompt = artifact.exercise_prompt.clone();
         match reduce(
             Some(&self.state),
             &dag,
@@ -954,7 +960,6 @@ impl SessionRuntime {
         ) {
             Ok(out) => {
                 let rest = self.commit_output(out, "")?;
-                self.core.note_question(&prompt);
                 Ok(Some(rest))
             }
             Err(err) => {
@@ -1044,7 +1049,6 @@ impl SessionRuntime {
             );
             return Ok(None);
         };
-        let prompt = artifact.question.clone();
         match reduce(
             Some(&self.state),
             &dag,
@@ -1053,7 +1057,6 @@ impl SessionRuntime {
         ) {
             Ok(out) => {
                 let rest = self.commit_output(out, "")?;
-                self.core.note_question(&prompt);
                 Ok(Some(rest))
             }
             Err(err) => {

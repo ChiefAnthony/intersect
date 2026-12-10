@@ -744,14 +744,35 @@ fn finish_frontier_turn(
         _ => focus.clone(),
     };
 
+    let mode_requires_opener = matches!(&res.transition, TurnTransition::Continue)
+        && !end_climb
+        && res.next_mode != state.turn_mode
+        && matches!(
+            res.next_mode,
+            TurnMode::DevilsAdvocate
+                | TurnMode::EdgeCaseProbe
+                | TurnMode::TeachBack
+                | TurnMode::MicroScaffold
+        );
+    let mode_opener = match res.next_mode {
+        TurnMode::DevilsAdvocate => "Challenging your reasoning...",
+        TurnMode::EdgeCaseProbe => "Checking an edge case...",
+        TurnMode::TeachBack => "Time to teach it back...",
+        TurnMode::MicroScaffold => "Starting with a foothold...",
+        _ => "Preparing the next question...",
+    };
     let surface = if end_climb {
         CommitSurface::Transition("Frontier climb done. Time to connect the pieces.".into())
     } else if let Some(text) = transition_text.clone() {
         CommitSurface::Transition(text)
+    } else if mode_requires_opener {
+        // The grading call answered under the old mode. Its question is stale, so the tutor owes
+        // a fresh opener in the mode the engine just switched into.
+        CommitSurface::Transition(mode_opener.into())
     } else {
         CommitSurface::Tutor
     };
-    let owes_opener = end_climb || transition_text.is_some();
+    let owes_opener = end_climb || transition_text.is_some() || mode_requires_opener;
 
     cx.commit(
         state.turn,

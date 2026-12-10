@@ -418,6 +418,10 @@ pub enum Effect {
         /// The multi-skill item during `CompressedSynthesis`, lead skill first. Empty otherwise.
         #[serde(default)]
         synthesis_targets: Vec<SubskillId>,
+        /// The next diagnostic subskill, so a Diagnostic grading turn can write its question for
+        /// the target the engine will ask about next.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_subskill: Option<SubskillId>,
         difficulty: DifficultyBias,
         failed_attempts: u8,
         reveal_threshold: u8,

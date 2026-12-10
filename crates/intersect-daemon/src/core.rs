@@ -11,9 +11,9 @@ use intersect_agents::{
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect,
     ExcerptInterrogationArtifact, FlawSpotterArtifact, HASH_EMBEDDING_DIMS, MasteryLevel,
-    SandboxRunResult, SemanticSurface, SessionStage, SkillDag, SourceChunk, SourceChunkRef,
-    SourceId, SourceScope, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, UserSubmission,
-    VaultMutation, hash_embed,
+    SandboxRunResult, SessionStage, SkillDag, SourceChunk, SourceChunkRef, SourceId, SourceScope,
+    SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, UserSubmission, VaultMutation,
+    hash_embed,
 };
 use intersect_exec::{EvaluatorRegistry, ExecutionLimits};
 use intersect_memory::{SqliteIndex, VaultConfig, VaultStore};
@@ -77,6 +77,7 @@ pub(crate) struct TutorInvocation {
     pub turn_mode: TurnMode,
     pub stage: SessionStage,
     pub synthesis_targets: Vec<SubskillId>,
+    pub next_subskill: Option<SubskillId>,
     pub difficulty: DifficultyBias,
     pub failed_attempts: u8,
     pub reveal_threshold: u8,
@@ -95,6 +96,7 @@ impl TutorInvocation {
                 turn_mode,
                 stage,
                 synthesis_targets,
+                next_subskill,
                 difficulty,
                 failed_attempts,
                 reveal_threshold,
@@ -108,6 +110,7 @@ impl TutorInvocation {
                 turn_mode,
                 stage,
                 synthesis_targets,
+                next_subskill,
                 difficulty,
                 failed_attempts,
                 reveal_threshold,
@@ -129,8 +132,6 @@ pub(crate) struct Core {
     pub evaluators: Arc<EvaluatorRegistry>,
     /// Whether the daemon runs the deterministic mock provider, which enables offline hashing.
     pub mock: bool,
-    /// The question the learner is currently answering, when the runtime saw the tutor ask it.
-    last_question: Option<String>,
 }
 
 impl Core {
@@ -171,7 +172,6 @@ impl Core {
             beliefs,
             evaluators: Arc::new(EvaluatorRegistry::default_local()),
             mock,
-            last_question: None,
         }
     }
 
@@ -236,23 +236,6 @@ impl Core {
             }
         }
         Ok(())
-    }
-
-    /// The question text behind the view the learner is looking at.
-    fn view_question(view: &ActiveWorkspaceView) -> String {
-        match &view.surface {
-            SemanticSurface::PromptAndReasonSurface {
-                prompt_markdown, ..
-            } => prompt_markdown.clone(),
-            SemanticSurface::FlawSpotterSurface {
-                prompt_question, ..
-            } => prompt_question.clone(),
-            SemanticSurface::SandboxExerciseSurface {
-                exercise_prompt, ..
-            } => exercise_prompt.clone(),
-            SemanticSurface::ExcerptInterrogationSurface { question, .. } => question.clone(),
-            _ => String::new(),
-        }
     }
 
     /// Resolves the revision-pinned scopes a session should learn inside.
@@ -541,27 +524,6 @@ impl Core {
         Ok(hits)
     }
 
-    /// The question the pending submission answers. Prefers what the tutor last asked, which
-    /// differs from the banner during a stealth surprise review.
-    pub(crate) fn answered_question(&self, view: &ActiveWorkspaceView) -> String {
-        self.last_question
-            .clone()
-            .unwrap_or_else(|| Self::view_question(view))
-    }
-
-    pub(crate) fn note_question(&mut self, question: &str) {
-        self.last_question = Some(question.to_owned());
-    }
-
-    pub(crate) fn note_view_question(&mut self, view: &ActiveWorkspaceView) {
-        let question = Self::view_question(view);
-        if !question.is_empty() {
-            self.last_question = Some(question);
-        } else {
-            self.last_question = None;
-        }
-    }
-
     /// Persists appended events to the session log, SQLite index, and vault mutations.
     pub(crate) fn commit_events(
         &mut self,
@@ -592,7 +554,7 @@ impl Core {
         flaw_key: Option<&'a FlawSpotterArtifact>,
         sandbox_result: Option<&'a SandboxRunResult>,
         excerpt_context: Option<&'a ExcerptInterrogationArtifact>,
-        active_view: &'a ActiveWorkspaceView,
+        active_question: Option<&'a str>,
         grounding: GroundingPolicy<'a>,
         mut step: F,
     ) -> impl std::future::Future<Output = Result<(O, String), RuntimeError>> + Send + 'a
@@ -608,7 +570,7 @@ impl Core {
         let provider = Arc::clone(&self.provider);
         let model = self.config.models.tutor.clone();
         let vault = self.vault.clone();
-        let answered_question = self.answered_question(active_view);
+        let answered_question = active_question.unwrap_or_default().to_owned();
 
         async move {
             let dag = vault.load_dag()?;
@@ -646,6 +608,8 @@ impl Core {
                         flaw_key,
                         sandbox_result,
                         excerpt_context,
+                        current_question: active_question,
+                        next_subskill: inv.next_subskill.as_ref(),
                         grounding,
                     },
                 )
