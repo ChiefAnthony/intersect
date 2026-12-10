@@ -25,6 +25,7 @@ pub use session::{
 pub use skill::{
     CheckKind, ConfidencePct, EvidenceRecord, FSRS5_DEFAULT_WEIGHTS, FsrsRating, FsrsState,
     MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig, SkillDag, Subskill, Topic,
+    is_topic_placed,
 };
 pub use source::{
     HASH_EMBEDDING_DIMS, ProposedSourceAnchor, SourceChunk, SourceChunkRef, SourceKind,

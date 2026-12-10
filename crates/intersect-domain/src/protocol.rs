@@ -94,6 +94,10 @@ pub enum DomainEvent {
         source_scopes: Vec<SourceScope>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_topic: Option<TopicId>,
+        /// Subskills of an already-placed topic entered directly in `DeepStudySession`.
+        /// Legacy logs omit it and replay with an empty list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        topic_subskills: Vec<SubskillId>,
         view: ActiveWorkspaceView,
     },
     IntentResolved {
@@ -403,6 +407,11 @@ pub enum VaultMutation {
         subskill_id: SubskillId,
         before: FsrsState,
         after: FsrsState,
+    },
+    /// Marks a topic as explicitly placed so later sessions skip CurriculumMapping and
+    /// Diagnostic. Idempotent: re-applying to an already placed topic rewrites the same value.
+    MarkTopicPlaced {
+        topic_id: TopicId,
     },
 }
 

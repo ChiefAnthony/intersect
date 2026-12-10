@@ -773,6 +773,7 @@ fn save_grounded_topic(
                 page_start: None,
                 page_end: None,
             }],
+            placement_completed: false,
         })
         .unwrap();
 }

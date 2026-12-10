@@ -129,6 +129,7 @@ fn computes_knowledge_frontier_with_shared_multi_topic_subskills() {
             overview_markdown: String::new(),
             sources: Vec::new(),
             source_scopes: Vec::new(),
+            placement_completed: false,
         },
     );
     dag.topics.insert(
@@ -145,6 +146,7 @@ fn computes_knowledge_frontier_with_shared_multi_topic_subskills() {
             overview_markdown: String::new(),
             sources: Vec::new(),
             source_scopes: Vec::new(),
+            placement_completed: false,
         },
     );
 

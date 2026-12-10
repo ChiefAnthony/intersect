@@ -76,6 +76,7 @@ fn started(scheduler: SchedulerConfig) -> DomainEvent {
         source_scopes: Vec::new(),
         parent_topic: None,
         view: view(SessionStage::FrontierClimb, TurnMode::Normal, None),
+        topic_subskills: Vec::new(),
     }
 }
 

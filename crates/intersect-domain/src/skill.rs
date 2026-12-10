@@ -263,6 +263,8 @@ pub struct Topic {
     pub sources: Vec<SourceId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_scopes: Vec<SourceScope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placement_completed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -400,4 +402,23 @@ impl SkillDag {
         let nodes = self.topic_subskills(topic_id);
         !nodes.is_empty() && nodes.iter().all(|s| s.mastery_level >= s.target_level)
     }
+}
+
+/// Whether a topic has been placed: explicitly marked, or carrying mastery or FSRS evidence from
+/// an earlier diagnostic. A mapped topic the learner quit mid-diagnostic stays unplaced.
+pub fn is_topic_placed(dag: &SkillDag, topic_id: &TopicId) -> bool {
+    let Some(topic) = dag.topics.get(topic_id) else {
+        return false;
+    };
+    if topic.subskills.is_empty() {
+        return false;
+    }
+    let nodes = dag.topic_subskills(topic_id);
+    if nodes.is_empty() {
+        return false;
+    }
+    topic.placement_completed
+        || nodes
+            .iter()
+            .any(|s| s.mastery_level > MasteryLevel::UNSEEN || s.fsrs.stability > 0.0)
 }
