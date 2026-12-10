@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1113,10 +1114,13 @@ async fn run() -> Result<(), BoxError> {
             let target_level = MasteryLevel::new(target)?;
             let mut client = client_for(&config, &vault_path).await?;
             let mut source_ids = Vec::new();
+            let mut seen = BTreeSet::new();
             for entry in &sources {
-                source_ids.push(ingest_source_entry(&mut client, entry, embedder.clone()).await?);
+                let source_id = ingest_source_entry(&mut client, entry, embedder.clone()).await?;
+                if seen.insert(source_id.clone()) {
+                    source_ids.push(source_id);
+                }
             }
-            source_ids.dedup();
             let base = StartTrackParams {
                 topic,
                 capture_id,
