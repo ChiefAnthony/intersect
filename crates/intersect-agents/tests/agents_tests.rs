@@ -82,6 +82,51 @@ fn builds_harness_args_and_parses_opencode_and_claude_json_output() {
 }
 
 #[test]
+fn claude_code_headless_args_skip_local_settings_hooks_and_mcp() {
+    let req = req_with_model("claude-sonnet-5-5");
+    let cc = CliHarnessClient::build_command_args(HarnessKind::ClaudeCode, &req);
+
+    assert!(
+        cc.windows(2).any(|w| w == ["--setting-sources", ""]),
+        "--setting-sources must be empty so local settings do not load: {cc:?}"
+    );
+    assert!(
+        cc.iter().any(|a| a == "--strict-mcp-config"),
+        "--strict-mcp-config must be present: {cc:?}"
+    );
+    assert!(
+        cc.iter().any(|a| a == "--disable-slash-commands"),
+        "--disable-slash-commands must be present: {cc:?}"
+    );
+
+    assert_eq!(&cc[0..2], &["-p", "--output-format"]);
+    assert_eq!(&cc[2..4], &["json", "--tools"]);
+    assert_eq!(&cc[4..5], &[""]);
+    assert!(cc.windows(2).any(|w| w == ["--system-prompt", "System"]));
+    assert!(cc.windows(2).any(|w| w == ["--model", "claude-sonnet-5-5"]));
+    assert!(cc.iter().any(|a| a == "--no-session-persistence"), "{cc:?}");
+    assert_eq!(cc.last().map(String::as_str), Some("Prompt"));
+
+    for harness in [HarnessKind::Opencode, HarnessKind::Agy, HarnessKind::Codex] {
+        let args = CliHarnessClient::build_command_args(harness, &req);
+        assert!(
+            !args.iter().any(|a| a == "--setting-sources"),
+            "{harness:?} must not gain --setting-sources: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--strict-mcp-config"),
+            "{harness:?} must not gain --strict-mcp-config: {args:?}"
+        );
+    }
+
+    let agy = CliHarnessClient::build_command_args(HarnessKind::Agy, &req);
+    assert!(
+        agy.iter().any(|a| a == "--disable-slash-commands"),
+        "--disable-slash-commands pre-exists on Agy and must stay: {agy:?}"
+    );
+}
+
+#[test]
 fn formats_anthropic_cache_control_and_openai_payloads() {
     let req = CompletionRequest {
         model: "claude-sonnet-4-5".into(),
