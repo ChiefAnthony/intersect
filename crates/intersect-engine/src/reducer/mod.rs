@@ -729,6 +729,11 @@ fn reduce_active(
                 view: view.clone(),
             });
             if state.phase == TrackPhase::PlacementReview {
+                effects.push(Effect::PersistVaultMutation {
+                    mutation: VaultMutation::MarkTopicPlaced {
+                        topic_id: state.topic_id.clone(),
+                    },
+                });
                 start_block(
                     &mut eb,
                     &mut effects,
@@ -1314,6 +1319,8 @@ fn gate_flaw_spotter_verdict(state: &SessionState, output: &mut TutorTurnOutput)
     verdict.check_kind = CheckKind::FlawDetection;
     if !pacer::flaw_spans_overlap(selected_spans, &key.flaw_spans) {
         verdict.verdict = VerdictKind::Incorrect;
+        verdict.explanation_of_gap =
+            Some("The selected lines do not overlap the planted flaw.".into());
     }
 }
 
@@ -1336,6 +1343,7 @@ fn gate_sandbox_verdict(state: &SessionState, output: &mut TutorTurnOutput) {
     verdict.check_kind = CheckKind::SandboxVerified;
     if !result.passed && verdict.verdict == VerdictKind::Correct {
         verdict.verdict = VerdictKind::Incorrect;
+        verdict.explanation_of_gap = Some("The deterministic sandbox tests did not pass.".into());
     }
 }
 

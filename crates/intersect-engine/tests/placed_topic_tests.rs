@@ -130,22 +130,12 @@ fn explicit_placement_completed_starts_in_deep_study_without_mapping_or_diagnost
 }
 
 #[test]
-fn legacy_mastery_or_fsrs_evidence_counts_as_placed() {
+fn legacy_mastery_evidence_counts_as_placed() {
     for mastery in [MasteryLevel::NOVICE, MasteryLevel::GUIDED] {
         let dag = dag(false, mastery, FsrsState::default());
         let out = start(&dag);
         assert_direct_deep_study(&out, intersect_domain::SessionStage::FrontierClimb);
     }
-
-    let reviewed = FsrsState {
-        stability: 4.0,
-        difficulty: 5.0,
-        last_reviewed: Some(at() - Duration::days(1)),
-        due: Some(at() + Duration::days(4)),
-    };
-    let dag = dag(false, MasteryLevel::UNSEEN, reviewed);
-    let out = start(&dag);
-    assert_direct_deep_study(&out, intersect_domain::SessionStage::FrontierClimb);
 }
 
 #[test]
@@ -175,19 +165,27 @@ fn a_fully_mastered_placed_topic_queues_the_final_exam_cleanly() {
 
 #[test]
 fn quitting_mid_diagnostic_still_runs_the_diagnostic_next_time() {
-    let dag = dag(false, MasteryLevel::UNSEEN, FsrsState::default());
-    let out = start(&dag);
-    assert_eq!(out.state.phase, TrackPhase::CurriculumMapping);
-    assert!(
-        out.events
-            .iter()
-            .all(|event| !matches!(event.event, DomainEvent::StudyBlockStarted { .. }))
-    );
-    assert!(
-        out.effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::GenerateCurriculum { .. }))
-    );
+    let seeded_by_diagnostic = FsrsState {
+        stability: 4.0,
+        difficulty: 5.0,
+        last_reviewed: Some(at() - Duration::minutes(5)),
+        due: Some(at() + Duration::days(4)),
+    };
+    for fsrs in [FsrsState::default(), seeded_by_diagnostic] {
+        let dag = dag(false, MasteryLevel::UNSEEN, fsrs);
+        let out = start(&dag);
+        assert_eq!(out.state.phase, TrackPhase::CurriculumMapping);
+        assert!(
+            out.events
+                .iter()
+                .all(|event| !matches!(event.event, DomainEvent::StudyBlockStarted { .. }))
+        );
+        assert!(
+            out.effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::GenerateCurriculum { .. }))
+        );
+    }
 }
 
 #[test]

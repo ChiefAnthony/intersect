@@ -122,46 +122,96 @@ fn is_list_item_prefix(line: &str) -> bool {
     false
 }
 
-/// Interrogative words that open a second clause after `and`.
+/// Interrogative words that open a question clause.
 const INTERROGATIVE_WORDS: &[&str] = &[
-    "what", "how", "which", "when", "why", "who", "whom", "whose", "where", "would",
+    "what", "how", "which", "when", "why", "who", "whom", "whose", "where",
 ];
 
-/// Detects a two-clause compound interrogative: an `and` followed by a second interrogative
-/// that asks for a distinct target with real content (", and how would ..."), only after an
-/// interrogative clause has already begun (so setup clauses like "Suppose a leader crashes and
-/// when it recovers its log is empty, what breaks?" stay allowed). Short single-target tags such
-/// as ", and why?" or ", and where?" stay allowed.
+/// Strict wh-words that indicate a new independent question even without a preceding comma
+/// (excludes subordinate/relative `when`, `which`, `where`, `who` to avoid false positives on
+/// "when X crashes and when Y recovers" or "which must hold and which breaks").
+const UNCOMMA_COMPOUND_WH: &[&str] = &["what", "how", "why"];
+
+/// Auxiliary/modal verbs that can open a yes/no question clause (e.g. "Is X..., and would Y...?").
+const AUXILIARY_STARTERS: &[&str] = &[
+    "is", "are", "was", "were", "do", "does", "did", "can", "could", "should", "would", "will",
+    "has", "have",
+];
+
+fn alpha_word(token: &str) -> String {
+    token
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn is_question_word(word: &str) -> bool {
+    INTERROGATIVE_WORDS.contains(&word) || AUXILIARY_STARTERS.contains(&word)
+}
+
+/// Detects a two-clause compound question inside one `?`:
+/// - comma/semicolon-coordinated second question (`, and/or <q-word> ...`, `; [and] <q-word> ...`),
+///   or uncomma'd `and what/how/why ...` with at least two substantive words before `?`,
+/// - only after a question clause has already started (via an interrogative or a sentence-initial
+///   auxiliary verb).
+///
+/// Short single-target tags (", and why?", ", and where?") and subordinate/relative clauses
+/// ("when X crashes and when Y recovers", "which must hold and which breaks") stay allowed.
 fn has_compound_question(cleaned: &str) -> bool {
-    let normalized = cleaned.replace(',', " , ");
+    let normalized = cleaned.replace(',', " , ").replace(';', " ; ");
     let tokens: Vec<&str> = normalized.split_whitespace().collect();
-    let mut saw_interrogative = false;
+    let mut saw_question_head = false;
     for (i, token) in tokens.iter().enumerate() {
-        let lower: String = token
-            .chars()
-            .filter(|c| c.is_alphabetic())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if INTERROGATIVE_WORDS.contains(&lower.as_str()) {
-            saw_interrogative = true;
+        let lower = alpha_word(token);
+        let at_sentence_start = i == 0
+            || tokens[i - 1].ends_with('.')
+            || tokens[i - 1].ends_with('!')
+            || tokens[i - 1].ends_with(':');
+        if INTERROGATIVE_WORDS.contains(&lower.as_str())
+            || (at_sentence_start && AUXILIARY_STARTERS.contains(&lower.as_str()))
+        {
+            saw_question_head = true;
             continue;
         }
-        if !saw_interrogative || !token.eq_ignore_ascii_case("and") {
+        if !saw_question_head {
             continue;
         }
-        let Some(next) = tokens.get(i + 1) else {
+
+        let preceded_by_punct = i > 0 && matches!(tokens[i - 1], "," | ";");
+        let second_q_idx = if token.eq_ignore_ascii_case("and") || token.eq_ignore_ascii_case("or")
+        {
+            let Some(next) = tokens.get(i + 1) else {
+                continue;
+            };
+            let next_word = alpha_word(next);
+            let is_second_q = if preceded_by_punct {
+                is_question_word(&next_word)
+            } else {
+                token.eq_ignore_ascii_case("and")
+                    && UNCOMMA_COMPOUND_WH.contains(&next_word.as_str())
+            };
+            if !is_second_q {
+                continue;
+            }
+            i + 1
+        } else if *token == ";" {
+            let Some(next) = tokens.get(i + 1) else {
+                continue;
+            };
+            if next.eq_ignore_ascii_case("and") || next.eq_ignore_ascii_case("or") {
+                continue;
+            }
+            if !is_question_word(&alpha_word(next)) {
+                continue;
+            }
+            i + 1
+        } else {
             continue;
         };
-        let word: String = next
-            .chars()
-            .filter(|c| c.is_alphabetic())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if !INTERROGATIVE_WORDS.contains(&word.as_str()) {
-            continue;
-        }
+
         let mut substantive = 0usize;
-        for tail in &tokens[i + 2..] {
+        for tail in &tokens[second_q_idx + 1..] {
             if tail.contains('?') {
                 break;
             }

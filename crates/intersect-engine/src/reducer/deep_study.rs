@@ -148,7 +148,9 @@ impl TurnCx<'_> {
             SessionStage::ColdRecall | SessionStage::CompressedSynthesis
         );
         let awaiting_opener = matches!(plan.surface, CommitSurface::Transition(_));
-        let last_feedback = if matches!(plan.surface, CommitSurface::Resume(_)) {
+        let last_feedback = if self.state.pending_submission.is_none()
+            || matches!(plan.surface, CommitSurface::Resume(_))
+        {
             None
         } else {
             feedback_for(&output)
