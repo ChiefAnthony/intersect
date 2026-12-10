@@ -72,6 +72,8 @@ struct Spec<'a> {
     submission: Option<&'a UserSubmission>,
     key: Option<&'a FlawSpotterArtifact>,
     excerpt: Option<&'a ExcerptInterrogationArtifact>,
+    current_question: Option<&'a str>,
+    next_subskill: Option<&'a SubskillId>,
 }
 
 fn prompt(spec: Spec<'_>) -> (String, String) {
@@ -97,6 +99,8 @@ fn prompt(spec: Spec<'_>) -> (String, String) {
             flaw_key: spec.key,
             sandbox_result: None,
             excerpt_context: spec.excerpt,
+            current_question: spec.current_question,
+            next_subskill: spec.next_subskill,
             grounding: GroundingPolicy::Unsourced,
         },
     )
@@ -110,6 +114,8 @@ fn plain(stage: SessionStage, mode: TurnMode) -> Spec<'static> {
         submission: None,
         key: None,
         excerpt: None,
+        current_question: None,
+        next_subskill: None,
     }
 }
 
@@ -262,6 +268,8 @@ fn sandbox_result_stays_in_dynamic_tail_and_preserves_static_prefix() {
             flaw_key: None,
             sandbox_result: Some(&sandbox_res),
             excerpt_context: None,
+            current_question: None,
+            next_subskill: None,
             grounding: GroundingPolicy::Unsourced,
         },
     );
@@ -429,4 +437,194 @@ fn excerpt_author_prompt_lists_candidates_with_the_json_schema() {
     assert!(static_prefix.contains("\"chunk_index\": 0"));
     assert!(static_prefix.contains("\"highlighted_anchor\""));
     assert!(static_prefix.contains("\"grounding_rubric\""));
+}
+
+fn mastery_dag(level: MasteryLevel) -> SkillDag {
+    let topic = TopicId::new("topic").unwrap();
+    let mut dag = SkillDag::new();
+    dag.topics.insert(
+        topic.clone(),
+        intersect_domain::Topic {
+            id: topic.clone(),
+            title: "Topic".into(),
+            target_level: MasteryLevel::CAN_TEACH,
+            subskills: vec![sub("alpha"), sub("beta")],
+            parent_topic: None,
+            overview_markdown: String::new(),
+            sources: Vec::new(),
+            source_scopes: Vec::new(),
+        },
+    );
+    for (id, title, prereqs) in [
+        ("alpha", "Alpha", Vec::new()),
+        ("beta", "Beta", vec![sub("alpha")]),
+    ] {
+        dag.subskills.insert(
+            sub(id),
+            intersect_domain::Subskill {
+                id: sub(id),
+                title: title.into(),
+                topics: vec![topic.clone()],
+                mastery_level: if id == "alpha" {
+                    level
+                } else {
+                    MasteryLevel::UNSEEN
+                },
+                target_level: MasteryLevel::CAN_TEACH,
+                prerequisites: prereqs,
+                prerequisite_weights: Default::default(),
+                fsrs: Default::default(),
+                evidence_at_current_level: Vec::new(),
+                last_applied_events: Default::default(),
+                notes_markdown: String::new(),
+                source_anchors: Vec::new(),
+            },
+        );
+    }
+    dag
+}
+
+fn belief() -> intersect_domain::BeliefRecord {
+    intersect_domain::BeliefRecord {
+        id: intersect_domain::BeliefId::new("belief-1").unwrap(),
+        subskills: vec![sub("alpha")],
+        proposition: "Terms can be reused after a restart".into(),
+        reasoning_pattern: "Confused persistence with term ordering".into(),
+        status: intersect_domain::BeliefStatus::ActiveMisconception,
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+fn prompt_for(
+    dag: &SkillDag,
+    beliefs: &[intersect_domain::BeliefRecord],
+    focus: &SubskillId,
+) -> (String, String) {
+    let topic = TopicId::new("topic").unwrap();
+    assemble_tutor_prompt(
+        dag,
+        beliefs,
+        &VecDeque::new(),
+        &TutorPromptParams {
+            topic_id: &topic,
+            subskill_id: Some(focus),
+            phase: TrackPhase::DeepStudySession,
+            turn_mode: TurnMode::Normal,
+            difficulty: DifficultyBias::Standard,
+            failed_attempts: 0,
+            reveal_threshold: 3,
+            scaffolds_used: 0,
+            latest_submission: None,
+            validation_feedback: None,
+            stage: SessionStage::FrontierClimb,
+            synthesis_targets: &[],
+            flaw_key: None,
+            sandbox_result: None,
+            excerpt_context: None,
+            current_question: None,
+            next_subskill: None,
+            grounding: GroundingPolicy::Unsourced,
+        },
+    )
+}
+
+#[test]
+fn static_prefix_is_byte_identical_across_mastery_promotions_and_focus_switches() {
+    let beliefs = [belief()];
+    let (base, base_dynamic) =
+        prompt_for(&mastery_dag(MasteryLevel::NOVICE), &beliefs, &sub("alpha"));
+    let (promoted, promoted_dynamic) = prompt_for(
+        &mastery_dag(MasteryLevel::INDEPENDENT),
+        &beliefs,
+        &sub("alpha"),
+    );
+    assert_eq!(
+        base, promoted,
+        "a mastery promotion must not change the static prefix"
+    );
+    assert!(promoted_dynamic.contains("## Current Mastery"));
+    assert!(promoted_dynamic.contains("level 4/5"));
+
+    let (switched, switched_dynamic) =
+        prompt_for(&mastery_dag(MasteryLevel::NOVICE), &beliefs, &sub("beta"));
+    assert_eq!(
+        base, switched,
+        "a focus switch must not change the static prefix"
+    );
+
+    // The focus-filtered belief lives in the dynamic tail, not the static prefix.
+    assert!(!base.contains("Terms can be reused"));
+    assert!(base_dynamic.contains("Terms can be reused"));
+    assert!(!switched_dynamic.contains("Terms can be reused"));
+}
+
+#[test]
+fn current_question_is_rendered_only_while_grading_a_submission() {
+    let submission = UserSubmission::PromptAndReason {
+        reasoning_scratchpad: "thinking".into(),
+        final_answer: "an answer".into(),
+        confidence_pct: ConfidencePct::new(80).unwrap(),
+    };
+    let (_, graded) = prompt(Spec {
+        submission: Some(&submission),
+        current_question: Some("What does a term order?\nAcross restarts?"),
+        ..plain(SessionStage::FrontierClimb, TurnMode::Normal)
+    });
+    assert!(graded.contains("HAS_SUBMISSION=true"));
+    assert!(graded.contains("CURRENT_QUESTION=What does a term order? Across restarts?\n"));
+
+    let (_, opener) = prompt(Spec {
+        current_question: Some("What does a term order?"),
+        ..plain(SessionStage::FrontierClimb, TurnMode::Normal)
+    });
+    assert!(opener.contains("HAS_SUBMISSION=false"));
+    assert!(!opener.contains("CURRENT_QUESTION="));
+}
+
+#[test]
+fn diagnostic_tail_targets_the_next_subskill() {
+    let next = sub("subskill-2");
+    let submission = UserSubmission::PromptAndReason {
+        reasoning_scratchpad: "thinking".into(),
+        final_answer: "an answer".into(),
+        confidence_pct: ConfidencePct::new(80).unwrap(),
+    };
+    let (static_prefix, dynamic) = assemble_tutor_prompt(
+        &SkillDag::new(),
+        &[],
+        &VecDeque::new(),
+        &TutorPromptParams {
+            topic_id: &TopicId::new("topic").unwrap(),
+            subskill_id: Some(&sub("subskill-1")),
+            phase: TrackPhase::Diagnostic,
+            turn_mode: TurnMode::Normal,
+            difficulty: DifficultyBias::Standard,
+            failed_attempts: 0,
+            reveal_threshold: 3,
+            scaffolds_used: 0,
+            latest_submission: Some(&submission),
+            validation_feedback: None,
+            stage: SessionStage::FrontierClimb,
+            synthesis_targets: &[],
+            flaw_key: None,
+            sandbox_result: None,
+            excerpt_context: None,
+            current_question: Some("Diagnostic opener?"),
+            next_subskill: Some(&next),
+            grounding: GroundingPolicy::Unsourced,
+        },
+    );
+    assert!(dynamic.contains("NEXT_SUBSKILL=subskill-2\n"));
+    assert!(
+        dynamic
+            .contains("STAGE_RULE: Diagnostic turn: grade the learner's answer against SUBSKILL")
+    );
+    assert!(!static_prefix.contains("NEXT_SUBSKILL"));
+
+    let (_, none) = prompt(Spec {
+        submission: Some(&submission),
+        current_question: Some("Diagnostic opener?"),
+        ..plain(SessionStage::FrontierClimb, TurnMode::Normal)
+    });
+    assert!(!none.contains("NEXT_SUBSKILL="));
 }

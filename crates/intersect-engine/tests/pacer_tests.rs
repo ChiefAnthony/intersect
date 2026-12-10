@@ -688,6 +688,10 @@ fn a_held_devils_advocate_defers_the_rating_until_it_resolves() {
     assert!(has_event(&out.events, "DevilsAdvocateHeld"));
     assert!(fsrs_updates(&out.events).is_empty());
     assert_eq!(h.state.turn_mode, TurnMode::DevilsAdvocate);
+    assert!(h.state.awaiting_tutor_turn);
+
+    // The new mode owes an opener before the learner can defend the held claim.
+    h.opener();
 
     // The defence resolves it, and the deferred review lands then.
     let out = h.answer(VerdictKind::Correct, GOOD_CONF);
