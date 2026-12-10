@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use intersect_agents::{GroundingPolicy, LiveSocraticTutor, LlmProvider, TutorPromptParams};
+use intersect_agents::{
+    EmbedderRegistry, GroundingPolicy, LiveSocraticTutor, LlmProvider, TutorPromptParams,
+};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect,
     ExcerptInterrogationArtifact, FlawSpotterArtifact, HASH_EMBEDDING_DIMS, MasteryLevel,
@@ -49,6 +51,20 @@ impl<T: LlmProvider + 'static> IntoSharedProvider for Box<T> {
 impl<T: LlmProvider + 'static> IntoSharedProvider for Arc<T> {
     fn into_shared(self) -> Arc<dyn LlmProvider> {
         self
+    }
+}
+
+/// The embedder half of a retrieval query, owned so it can be awaited without borrowing `Core`.
+pub(crate) struct RetrievalPlan {
+    embedder: Option<Arc<dyn intersect_agents::Embedder>>,
+}
+
+impl RetrievalPlan {
+    /// Embeds the query. `None` lets the caller fall back to hash or FTS retrieval.
+    pub(crate) async fn query_vector(mut self, query: &str) -> Option<Vec<f32>> {
+        let embedder = self.embedder.take()?;
+        let mut vectors = embedder.embed_batch(&[query]).await.ok()?;
+        vectors.pop()
     }
 }
 
@@ -308,6 +324,17 @@ impl Core {
         }
     }
 
+    /// The embedder that turns a retrieval query into a vector. Kept separate from the resolver
+    /// so no `&Core` lives across the embedder await: `SqliteIndex` is `Send` but not `Sync`.
+    pub(crate) fn retrieval_plan(&self) -> RetrievalPlan {
+        match EmbedderRegistry::resolve(&self.config, self.mock, None) {
+            Ok(embedder) => RetrievalPlan {
+                embedder: Some(embedder),
+            },
+            Err(_) => RetrievalPlan { embedder: None },
+        }
+    }
+
     /// Resolves at least one verified passage for every target subskill, strictly inside
     /// `scopes`, then fills the remaining budget from scoped search on `query`.
     pub(crate) fn resolve_closed_source_passages(
@@ -316,6 +343,7 @@ impl Core {
         targets: &[SubskillId],
         scopes: &[SourceScope],
         query: &str,
+        query_vector: Option<&[f32]>,
         budget: usize,
     ) -> Result<Vec<SourceChunk>, RuntimeError> {
         if scopes.is_empty() {
@@ -369,10 +397,10 @@ impl Core {
                 }
                 if candidates.is_empty() {
                     let target_query = format!("{} {}", subskill.title, subskill.notes_markdown);
-                    candidates = self.scoped_retrieval(scopes, &target_query, 8)?;
+                    candidates = self.scoped_retrieval(scopes, &target_query, query_vector, 8)?;
                 }
             } else {
-                candidates = self.scoped_retrieval(scopes, target.as_str(), 8)?;
+                candidates = self.scoped_retrieval(scopes, target.as_str(), query_vector, 8)?;
             }
 
             if candidates.is_empty() {
@@ -416,7 +444,7 @@ impl Core {
             } else {
                 query.to_owned()
             };
-            for chunk in self.scoped_retrieval(scopes, &query, remaining)? {
+            for chunk in self.scoped_retrieval(scopes, &query, query_vector, remaining)? {
                 let key = (chunk.source_id.clone(), chunk.chunk_index);
                 if !seen.contains(&key) {
                     seen.push(key);
@@ -466,6 +494,7 @@ impl Core {
         &self,
         scopes: &[SourceScope],
         query: &str,
+        query_vector: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<SourceChunk>, RuntimeError> {
         if limit == 0 || scopes.is_empty() {
@@ -479,18 +508,19 @@ impl Core {
             .flatten()
             .unwrap_or(HASH_EMBEDDING_DIMS);
         let use_hash = model.as_deref() == Some("hash-v1") || (model.is_none() && self.mock);
-        let query_vector = if use_hash {
-            hash_embed(query, dims)
-        } else {
-            Vec::new()
+        let query_vector = match query_vector {
+            Some(vector) if !vector.is_empty() => Some(vector.to_vec()),
+            Some(_) => None,
+            None if use_hash => Some(hash_embed(query, dims)),
+            None => None,
         };
 
-        let mut hits = if query_vector.is_empty() {
-            Vec::new()
-        } else {
-            self.index
-                .search_source_chunks_vec_scoped(scopes, &query_vector, limit)
-                .unwrap_or_default()
+        let mut hits = match &query_vector {
+            Some(vector) => self
+                .index
+                .search_source_chunks_vec_scoped(scopes, vector, limit)
+                .unwrap_or_default(),
+            None => Vec::new(),
         };
         if hits.is_empty() {
             hits = self
@@ -791,7 +821,7 @@ mod grounding_tests {
         }
 
         let passages = core
-            .resolve_closed_source_passages(&dag, &targets, &scopes, "synthesis query", 3)
+            .resolve_closed_source_passages(&dag, &targets, &scopes, "synthesis query", None, 3)
             .unwrap();
         assert_eq!(passages.len(), 3);
         let mut indices: Vec<u32> = passages.iter().map(|chunk| chunk.chunk_index).collect();

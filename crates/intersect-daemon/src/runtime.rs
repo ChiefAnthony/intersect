@@ -586,8 +586,14 @@ impl SessionRuntime {
                         .await?
                     } else {
                         let budget = (subskills.len() * 2).max(12);
+                        let query_vector = self.core.retrieval_plan().query_vector(&query).await;
                         let passages = self.core.resolve_closed_source_passages(
-                            dag, &subskills, &scopes, &query, budget,
+                            dag,
+                            &subskills,
+                            &scopes,
+                            &query,
+                            query_vector.as_deref(),
+                            budget,
                         )?;
                         let grounding = GroundingPolicy::ClosedSource {
                             passages: &passages,
@@ -699,10 +705,15 @@ impl SessionRuntime {
             None
         } else {
             let budget = targets.len().max(5);
-            Some(
-                self.core
-                    .resolve_closed_source_passages(&dag, &targets, &scopes, &query, budget)?,
-            )
+            let query_vector = self.core.retrieval_plan().query_vector(&query).await;
+            Some(self.core.resolve_closed_source_passages(
+                &dag,
+                &targets,
+                &scopes,
+                &query,
+                query_vector.as_deref(),
+                budget,
+            )?)
         };
         let grounding = match &passages {
             Some(passages) => GroundingPolicy::ClosedSource { passages },
@@ -775,11 +786,13 @@ impl SessionRuntime {
                 .get(subskill_id)
                 .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
                 .unwrap_or_else(|| subskill_id.to_string());
+            let query_vector = self.core.retrieval_plan().query_vector(&query).await;
             Some(self.core.resolve_closed_source_passages(
                 &dag,
                 std::slice::from_ref(subskill_id),
                 &scopes,
                 &query,
+                query_vector.as_deref(),
                 5,
             )?)
         };
@@ -862,11 +875,13 @@ impl SessionRuntime {
                 .get(subskill_id)
                 .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
                 .unwrap_or_else(|| subskill_id.to_string());
+            let query_vector = self.core.retrieval_plan().query_vector(&query).await;
             Some(self.core.resolve_closed_source_passages(
                 &dag,
                 std::slice::from_ref(subskill_id),
                 &scopes,
                 &query,
+                query_vector.as_deref(),
                 5,
             )?)
         };
