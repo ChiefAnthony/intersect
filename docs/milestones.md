@@ -18,7 +18,7 @@ Use this checklist to resume work cleanly in a new session. Read [roadmap.md](ro
    INTERSECT_BIN=$PWD/../../target/debug/intersect \
      cargo run -- --vault /tmp/intersect-demo --daemon-socket /tmp/intersect-demo.sock
    ```
-3. Pick up at **Milestone 6** below. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M2 and M5 plans live in [m2-plan.md](m2-plan.md) and [m5-plan.md](m5-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
+3. All seven milestones are implemented. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M7 plan lives in [m7-plan.md](m7-plan.md); the M2 and M5 plans live in [m2-plan.md](m2-plan.md) and [m5-plan.md](m5-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
 
 ---
 
@@ -108,7 +108,7 @@ Not yet proven, carried forward:
 
 ---
 
-## Milestone 6: Source ingestion and excerpt interrogation
+## Milestone 6: Source ingestion and excerpt interrogation (DONE)
 
 - [x] `sqlite-vec` vector index in `intersect-memory` (schema v3; rebuildable from `vault/sources/*.md` + linked origin paths). `sqlite-vec 0.1.9` registers per `SqliteIndex` connection via `register_vec0`; `sqlite3_auto_extension` is never called, so `intersect-exec` connections stay isolated.
 - [x] `Embedder` trait using cloud OpenAI-compatible `/v1/embeddings` plus deterministic offline hash embedder. Resolution fails fast when no provider/key is configured unless `--embedder hash`, `--mock`, or `[embeddings] provider = "hash"` is set; blank API-key env vars count as unset.
@@ -118,3 +118,21 @@ Not yet proven, carried forward:
 - [x] Verification: `crates/intersect-cli/tests/m6_e2e_tests.rs` runs the real binary: fail-fast ingest, repo + synthetic 2-page PDF ingest, idempotent reuse, index delete + hash rebuild with vector backfill and restored KNN results, sourced grounded track, a verified excerpt citation/anchor with no rubric on the JSON stream, and clean excerpt grading with mastery/FSRS advance.
 - [x] Audit hardening: metadata-only `vault/sources/*.md` writes preserve existing vectors; ingest reuse compares indexed source/chunk hashes rather than trusting the vault note alone; a per-source model/dimension change fails fast instead of dropping other sources' vectors.
 - [x] **Wave 4b (Rune UI):** Study Desk source chips from `list_sources` (human titles, selection order, cleared on bind, hidden when empty), `StartTrackParams.source_ids` sent directly on start, and the M5 `Run Tests` polish (a non-final rerun preserves edited code and confidence and never fills the unsent-answer note; a different exercise still does). A second ignored live-daemon test ingests a real repo and drives a verified `ExcerptInterrogationSurface` over the Unix socket. Headless `launcher`, `launcher_empty`, `sandbox_exercise`, and `excerpt_interrogation` snapshots at 1280x800 dark have zero off-viewport or traffic-light-overlapping interactive elements.
+
+---
+
+## Milestone 7: Book-first closed-source learning (DONE)
+
+Implemented on `m7` and verified. The plan lives in [m7-plan.md](m7-plan.md).
+
+- [x] Lossless PDF outline extraction: manual `lopdf` `/Outlines` traversal preserving sibling order, duplicate titles, `/Dest` arrays, named destinations, and `/A /GoTo` actions; Markdown heading and codebase module sections; deterministic chapter-heading or 12-page fallback. An optional `pdftotext -layout` adapter preserves interior blank pages and checks physical page count before falling back to pure Rust.
+- [x] Schema v4 source index (`source_sections`, scoped chunks, `subskill_sources`) with section/page-scoped vector and FTS retrieval, pinned content-hash verification, and metadata-only source sync that never wipes chunks or vectors.
+- [x] Revision-pinned `SourceScope` and `SourceChunkRef` across wire, events, persisted topics, sessions, and resume. `Subskill.source_anchors` are validated against Rust-held candidate chunks and stamped with authoritative citations and hashes.
+- [x] `GroundingPolicy::Unsourced` vs `ClosedSource` on tutor, architect, exercise, exam, and review paths. Empty `ClosedSource` fails before any provider call and without advancing mastery or FSRS. `GROUNDING_PASSAGES` and `CLOSED_SOURCE_RULE` stay in the dynamic prompt tail, so static cacheable prefixes remain byte-identical.
+- [x] Book planning: `plan_book` creates a parent container with deterministic namespaced child chapter ids, pinned single-section `SourceScope`s, and preserved mapped subskills. Direct starts on a container are rejected with the child chapters listed.
+- [x] Explicit `topic_id` start inheritance: exact planned topic identity, inherited sources/scopes/parent, hash stamping, and `verify_source_scopes` fail-fast on missing or drifted revisions.
+- [x] CLI `intersect sources {list, outline}`, `intersect book plan`, and `intersect start --topic-id / --chapter / --pages`; daemon RPCs `get_source_outline` and `plan_book`.
+- [x] Rune Study Desk book grouping with non-startable headers, `"Not started"` for unmapped planned chapters, exact `topic_id` launch, and a bounded scrollable `ds::Chip` chapter chooser. A third ignored live-daemon test plans and launches a chapter over the real socket.
+- [x] Verification: `m7_memory_tests` (outline traversal, fallback, scoped retrieval, index rebuild), `m7_grounding_tests` (missing origin, revision drift, page subranges, chapter-scoped anchors, review provenance, authored surfaces), `m7_book_rpc_tests` (outline, plan, container guard, inherited scopes, drift refusal), and three ignored live daemon tests in `apps/intersect-ui-rune`. The `launcher_many_chapters` scene renders 15 long chapter titles at 1280x800 dark with the chooser bounded to three chip rows and no off-viewport card content.
+
+**What Rust guarantees and what it does not.** Rust structurally guarantees that passages come from authoritative indexed chunks, citations are stamped from those chunks, pinned revision hashes match, every grounded subskill has non-empty verified anchors, excerpt anchors occur verbatim, and a sourced turn with no valid passage fails closed before the provider runs. It does not formally prove that free-text tutor prose is entailed by those passages. That semantic boundary rests on `CLOSED_SOURCE_RULE` plus the injected `GROUNDING_PASSAGES`, and is covered by prompt construction and tests rather than a verifier.
