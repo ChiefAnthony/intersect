@@ -9,16 +9,19 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use intersect_daemon::{Daemon, DaemonOptions, McpBackend, spawn_duplex_connection};
-use intersect_domain::{ActiveWorkspaceView, CaptureItem, CaptureStatus, Command, SessionId};
+use intersect_domain::{
+    ActiveWorkspaceView, CaptureItem, CaptureStatus, Command, SessionId, SourceId,
+};
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionParams,
     DetachSessionResult, DispatchCommandEnvelope, DispatchCommandParams, DispatchCommandResult,
-    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams, HelloResult,
-    IngestSourceParams, IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult,
-    JsonRpcRequest, ListCapturesResult, ListParams, ListSessionsResult, ListSourcesResult,
-    ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams,
-    OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted,
-    SessionStatusParams, StartReviewParams, StartTrackParams, ViewUpdatedParams, methods,
+    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSourceOutlineParams,
+    GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams, IngestSourceResult,
+    InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcRequest, ListCapturesResult, ListParams,
+    ListSessionsResult, ListSourcesResult, ListTopicsResult, LogMisconceptionParams,
+    LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams,
+    PlanBookResult, ResumeSessionParams, RpcError, SessionAccepted, SessionStatusParams,
+    StartReviewParams, StartTrackParams, ViewUpdatedParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -231,6 +234,26 @@ impl DaemonClient {
 
     pub async fn list_sources(&mut self) -> Result<ListSourcesResult, ClientError> {
         self.request(methods::LIST_SOURCES, ListParams {}).await
+    }
+
+    pub async fn get_source_outline(
+        &mut self,
+        source_id: &SourceId,
+    ) -> Result<GetSourceOutlineResult, ClientError> {
+        self.request(
+            methods::GET_SOURCE_OUTLINE,
+            GetSourceOutlineParams {
+                source_id: source_id.clone(),
+            },
+        )
+        .await
+    }
+
+    pub async fn plan_book(
+        &mut self,
+        params: PlanBookParams,
+    ) -> Result<PlanBookResult, ClientError> {
+        self.request(methods::PLAN_BOOK, params).await
     }
 
     pub async fn resume_session(
