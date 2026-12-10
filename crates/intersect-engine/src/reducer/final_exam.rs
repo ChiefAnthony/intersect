@@ -109,6 +109,7 @@ pub(super) fn handle_final_assessment_turn(
                 debrief: debrief.clone(),
                 track_completed: true,
             },
+            last_feedback: None,
         };
         eb.push(DomainEvent::TrackCompleted {
             debrief: debrief.clone(),

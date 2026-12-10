@@ -14,8 +14,8 @@ use intersect_cli::render::{
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, CodeSpan, Command, DebriefSummary,
     DifficultyBias, MasteryLevel, SemanticSurface, SessionStage, SourceId, SourceKind,
-    SourceRecord, SourceSection, SubskillId, TestSpec, TopicId, TrackPhase, TurnMode,
-    UserSubmission, WorkspaceHeader,
+    SourceRecord, SourceSection, SubskillId, TestSpec, TopicId, TrackPhase, TurnFeedback, TurnMode,
+    UserSubmission, VerdictKind, WorkspaceHeader,
 };
 use intersect_memory::{SqliteIndex, VaultStore};
 use intersect_protocol::{
@@ -83,6 +83,7 @@ fn view(stage: SessionStage, mode: TurnMode, surface: SemanticSurface) -> Active
             paused: false,
         },
         surface,
+        last_feedback: None,
     }
 }
 
@@ -102,6 +103,48 @@ fn header_shows_stage_focus_and_mode_from_the_masked_view_only() {
     assert!(text.contains("Focus: log-matching"));
     assert!(text.contains("Mode: Normal"));
     assert!(!text.to_lowercase().contains("surprise"));
+}
+
+#[test]
+fn feedback_prints_before_the_surface() {
+    let mut v = view(
+        SessionStage::FrontierClimb,
+        TurnMode::Normal,
+        SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown: "Why does the borrow end here?".into(),
+            scaffold_card: None,
+            explanation_card: None,
+            timer_seconds: None,
+            hint_locked: false,
+        },
+    );
+    v.last_feedback = Some(TurnFeedback {
+        verdict: VerdictKind::Partial,
+        summary: "You named the symptom, not the cause.".into(),
+    });
+    let text = render_view(&v, &[]);
+    let feedback = text
+        .find("[Feedback: Partial] You named the symptom, not the cause.")
+        .expect("the verdict and gap line are rendered");
+    let prompt = text.find("[Prompt]").expect("the prompt is rendered");
+    assert!(feedback < prompt, "feedback comes before the prompt");
+}
+
+#[test]
+fn teach_back_surface_renders_headings_not_raw_json() {
+    let v = view(
+        SessionStage::CompressedSynthesis,
+        TurnMode::TeachBack,
+        SemanticSurface::TeachBackSurface {
+            target_concept: "Leader Election".into(),
+            evaluation_criteria: vec!["Define a term.".into(), "Explain a split vote.".into()],
+        },
+    );
+    let text = render_view(&v, &[]);
+    assert!(text.contains("[Teach Back] Leader Election"));
+    assert!(text.contains("  * Define a term."));
+    assert!(text.contains("  * Explain a split vote."));
+    assert!(!text.contains("\"target_concept\""));
 }
 
 #[test]
