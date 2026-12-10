@@ -772,6 +772,7 @@ fn seed_notes_folder(
         chunk_count: chunked.chunks.len(),
         topics: Vec::new(),
         summary_markdown: chunked.outline_markdown.clone(),
+        detected_language: Default::default(),
     };
     vault.save_source(&record).unwrap();
     (source_id, chunked, canonical)
