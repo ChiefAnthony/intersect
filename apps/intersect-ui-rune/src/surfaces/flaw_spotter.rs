@@ -1,11 +1,13 @@
-use rune::{Align, Cx, ScrollSpec, col, oklch, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
+use intersect_domain::{CodeSpan, Command};
+use rune::{Cx, col, row, spacer, text};
+use rune_kit::{Kit, TextArea};
 
 use crate::app::{SurfaceDraft, UiAppState, coalesce_line_spans};
 use crate::components::confidence::confidence_slider;
-use crate::components::markdown_view::markdown_view;
+use crate::components::ds::{CodeBlock, PrimaryButton, QuietButton};
+use crate::components::markdown_view::{inline_markdown, markdown_title, markdown_view};
 use crate::components::shell::SurfaceLayout;
-use crate::theme;
+use crate::theme::{self, layout};
 
 pub fn strip_line_number_prefix(line: &str, line_no: u32) -> &str {
     let prefix = format!("{line_no}:");
@@ -16,10 +18,52 @@ pub fn strip_line_number_prefix(line: &str, line_no: u32) -> &str {
     }
 }
 
+/// "Line 2 selected", "Lines 2–3, 5 selected", or a nudge when nothing is selected yet.
+fn selection_summary(spans: &[CodeSpan]) -> String {
+    if spans.is_empty() {
+        return "Select the lines that hold the flaw".to_owned();
+    }
+    let parts: Vec<String> = spans
+        .iter()
+        .map(|span| {
+            if span.start_line == span.end_line {
+                span.start_line.to_string()
+            } else {
+                format!("{}\u{2013}{}", span.start_line, span.end_line)
+            }
+        })
+        .collect();
+    let single = spans.len() == 1 && spans[0].start_line == spans[0].end_line;
+    let noun = if single { "Line" } else { "Lines" };
+    format!("{noun} {} selected", parts.join(", "))
+}
+
+/// The artifact's lines as displayed: the `N:` prefix the domain adds is dropped.
+fn display_code(numbered_artifact: &str) -> String {
+    numbered_artifact
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| strip_line_number_prefix(line, (idx + 1) as u32))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Width the answer card's content gets: the card's width in the main area, less its padding.
+fn card_inner_width(s: &UiAppState, cx: &Cx<UiAppState>) -> f32 {
+    let (window_width, _) = cx.window_size();
+    let sidebar = if s.sidebar_open {
+        layout::SIDEBAR_WIDTH
+    } else {
+        0.0
+    };
+    let card = (window_width - sidebar - 2.0 * layout::SPACE_6).min(layout::CARD_WIDTH);
+    card - 2.0 * layout::SPACE_5
+}
+
 pub fn view_flaw_spotter(
     s: &UiAppState,
     k: &Kit,
-    _cx: &mut Cx<UiAppState>,
+    cx: &mut Cx<UiAppState>,
     numbered_artifact: &str,
     language_or_domain: &str,
     prompt_question: &str,
@@ -32,244 +76,148 @@ pub fn view_flaw_spotter(
         ..
     } = &s.draft
     else {
-        return SurfaceLayout::legacy(
-            s,
-            col()
-                .key("flaw-spotter-loading")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0),
-        );
+        return SurfaceLayout {
+            title: None,
+            status: Vec::new(),
+            status_right: None,
+            body: col().key("flaw-spotter-loading").w_full().min_h(0.0),
+            card: None,
+            wide: false,
+        };
     };
 
     let spans = coalesce_line_spans(selected_lines);
     let explanation_invalid = s.validation_error.is_some() && explanation.text.trim().is_empty();
+    let line_count = numbered_artifact.lines().count();
 
-    let mut content = col()
+    // The prompt's own `##` heading is the title; without one the question reads as the
+    // lesson's question above the code.
+    let (title, instructions) = markdown_title(prompt_question);
+    let mut body = col()
         .key("flaw-spotter-content")
         .w_full()
-        .max_w(theme::layout::MAX_SURFACE_WIDTH)
-        .self_center()
-        .gap(theme::layout::SECTION_GAP);
-
-    // Header + Question card
-    content = content.child(
-        col()
-            .key("flaw-question-card")
-            .w_full()
-            .padding(theme::layout::CARD_PADDING)
-            .gap(10.0)
-            .radius(theme::layout::CARD_RADIUS)
-            .fill(theme::panel_bg())
-            .border(1.0, theme::border_subtle())
-            .child(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .center_y()
-                    .child(
-                        text("Flaw Spotter")
-                            .font(theme::title_style(k))
-                            .color(theme::text_primary()),
-                    )
-                    .child(
-                        row()
-                            .key("flaw-domain-badge")
-                            .px(8.0)
-                            .py(3.0)
-                            .radius(6.0)
-                            .fill(theme::elevated_bg())
-                            .child(
-                                text(language_or_domain)
-                                    .font(theme::mono_style(k))
-                                    .color(theme::accent_color()),
-                            ),
-                    ),
+        .gap(layout::SPACE_4);
+    if !instructions.trim().is_empty() {
+        body = body.child(if title.is_some() {
+            markdown_view(&instructions, k)
+        } else {
+            inline_markdown(
+                instructions.trim(),
+                theme::lesson_question_style(k),
+                theme::ink_strong(),
             )
-            .child(markdown_view(prompt_question, k)),
+        });
+    }
+    body = body.child(
+        CodeBlock::new(display_code(numbered_artifact))
+            .key_prefix("flaw-line")
+            .selected(&selected_lines.iter().copied().collect::<Vec<_>>())
+            .disabled(disabled)
+            .build_selectable(k, |st: &mut UiAppState, line, shift| {
+                st.toggle_line_selection(line, shift);
+            })
+            .key("flaw-artifact-lines"),
     );
 
-    // Clickable numbered code/proof lines
-    let mut code_box = col()
-        .key("flaw-artifact-lines")
-        .w_full()
-        .padding(12.0)
-        .gap(2.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(theme::code_bg())
-        .border(1.0, theme::border_subtle());
+    let status = vec![
+        language_or_domain.to_owned(),
+        match line_count {
+            1 => "1 line".to_owned(),
+            n => format!("{n} lines"),
+        },
+    ];
 
-    let selected_bg = oklch(0.28, 0.08, 25.0);
-    for (idx, line_text) in numbered_artifact.lines().enumerate() {
-        let line_no = (idx + 1) as u32;
-        let display_text = strip_line_number_prefix(line_text, line_no);
-        let is_selected = selected_lines.contains(&line_no);
-        let mut line_row = row()
-            .key(format!("flaw-line-{line_no}"))
-            .role("checkbox")
-            .label(format!("Line {line_no}: {display_text}"))
-            .checked(is_selected)
-            .focusable(!disabled)
+    let width = card_inner_width(s, cx);
+    let mut card = col().w_full().gap(layout::SPACE_3);
+    card = card.child(
+        row()
             .w_full()
-            .px(8.0)
-            .py(4.0)
-            .gap(12.0)
-            .radius(4.0)
-            .fill(if is_selected {
-                selected_bg
-            } else {
-                rune::Color::TRANSPARENT
-            })
+            .gap(layout::SPACE_2)
+            .center_y()
             .child(
-                text(format!("{line_no:>3}"))
-                    .w(28.0)
-                    .font(theme::mono_style(k))
-                    .color(if is_selected {
-                        theme::danger_color()
-                    } else {
-                        theme::text_muted()
-                    }),
+                text("Your answer")
+                    .font(theme::label_style(k))
+                    .color(theme::ink_muted()),
             )
+            .child(spacer())
             .child(
-                text(display_text)
-                    .grow(1.0)
-                    .font(theme::mono_style(k))
-                    .color(theme::text_primary()),
-            );
-
-        if !disabled {
-            line_row = line_row.on_press_tx(move |st: &mut UiAppState, tx| {
-                st.toggle_line_selection(line_no, tx.mods().shift);
-            });
-        }
-        code_box = code_box.child(line_row);
-    }
-
-    content = content.child(code_box);
-
-    // Coalesced span preview chips
-    let mut span_row = row()
-        .key("flaw-selected-spans")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text("Selected spans:")
-                .font(theme::caption_style(k))
-                .color(theme::text_secondary()),
-        );
-
-    if spans.is_empty() {
-        span_row = span_row.child(
-            text("None (click lines above to mark the flaw)")
-                .font(theme::caption_style(k))
-                .color(theme::text_muted()),
-        );
-    } else {
-        for span in &spans {
-            let label = if span.start_line == span.end_line {
-                format!("L{}", span.start_line)
-            } else {
-                format!("L{}-L{}", span.start_line, span.end_line)
-            };
-            span_row = span_row.child(
-                row()
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(6.0)
-                    .fill(selected_bg)
-                    .border(1.0, theme::danger_color())
-                    .child(
-                        text(label)
-                            .font(theme::mono_style(k))
-                            .color(theme::text_primary()),
-                    ),
-            );
-        }
-    }
-    content = content.child(span_row);
-
-    // Explanation editor
-    content = content.child(
-        col()
-            .key("flaw-explanation-section")
-            .w_full()
-            .gap(6.0)
-            .child(
-                text("Explain the Flaw")
-                    .font(theme::caption_style(k))
-                    .color(theme::text_primary()),
-            )
-            .child(
-                TextArea::new(explanation)
-                    .label("Flaw explanation")
-                    .placeholder("Explain why the selected lines are flawed and how to fix them…")
-                    .width(None)
-                    .rows(4)
-                    .auto_grow(3, 10)
-                    .max_height(220.0)
-                    .scroll_bar(true)
-                    .invalid(explanation_invalid)
-                    .disabled(disabled)
-                    .on_edit(|st: &mut UiAppState| match &mut st.draft {
-                        SurfaceDraft::FlawSpotter { explanation, .. } => explanation,
-                        _ => unreachable!("explanation edited outside FlawSpotter"),
-                    })
-                    .on_change(|st: &mut UiAppState, _| {
-                        st.validation_error = None;
-                    })
-                    .build(k)
-                    .key("flaw-explanation"),
+                text(selection_summary(&spans))
+                    .key("flaw-selected-spans")
+                    .font(theme::label_style(k))
+                    .color(theme::ink_muted()),
             ),
     );
-
+    card = card.child(
+        TextArea::new(explanation)
+            .label("Flaw explanation")
+            .placeholder("Explain why the selected lines are flawed and how to fix them…")
+            .plain()
+            .width(None)
+            .rows(3)
+            .auto_grow(3, 6)
+            .scroll_bar(true)
+            .invalid(explanation_invalid)
+            .disabled(disabled)
+            .on_edit(|st: &mut UiAppState| match &mut st.draft {
+                SurfaceDraft::FlawSpotter { explanation, .. } => explanation,
+                _ => unreachable!("explanation edited outside FlawSpotter"),
+            })
+            .on_change(|st: &mut UiAppState, _| {
+                st.validation_error = None;
+            })
+            .build(k)
+            .key("flaw-explanation"),
+    );
     if let Some(err) = &s.validation_error {
-        content = content.child(
+        card = card.child(
             text(err)
                 .key("flaw-validation-error")
-                .font(theme::caption_style(k))
+                .w_full()
+                .wrap()
+                .font(theme::ui_small_style(k))
                 .color(theme::danger_color()),
         );
     }
+    card = card.child(confidence_slider(
+        "flaw-confidence",
+        *confidence_pct,
+        disabled,
+        width,
+        k,
+    ));
 
-    // Confidence + Submit row
-    content = content.child(
-        row()
-            .key("flaw-actions")
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(confidence_slider(
-                "flaw-confidence",
-                *confidence_pct,
-                disabled,
-                theme::layout::CONFIDENCE_WIDTH,
-                k,
-            ))
-            .child(spacer())
-            .child(
-                Button::new("Submit Flaw Diagnosis")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Large)
-                    .shortcut("cmd+enter")
-                    .show_shortcut()
-                    .disabled(disabled)
-                    .on_press(|st: &mut UiAppState| st.submit_active_surface())
-                    .build(k)
-                    .key("btn-submit-flaw"),
-            ),
+    let mut actions = row()
+        .key("flaw-actions")
+        .w_full()
+        .gap(layout::SPACE_2)
+        .center_y()
+        .child(spacer());
+    if s.can_just_tell_me() {
+        actions = actions.child(
+            QuietButton::new("Just tell me")
+                .shortcut("cmd+shift+t")
+                .disabled(disabled)
+                .on_press(|st: &mut UiAppState| st.dispatch_command(Command::JustTellMe))
+                .build(k)
+                .key("btn-just-tell-me"),
+        );
+    }
+    actions = actions.child(
+        PrimaryButton::new("Submit")
+            .shortcut("cmd+enter")
+            .disabled(disabled)
+            .on_press(|st: &mut UiAppState| st.submit_active_surface())
+            .build(k)
+            .key("btn-submit-flaw"),
     );
+    card = card.child(actions);
 
-    SurfaceLayout::legacy(
-        s,
-        col()
-            .key("flaw-spotter-surface")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .padding(24.0)
-            .align(Align::Center)
-            .child(content),
-    )
+    SurfaceLayout {
+        title,
+        status,
+        status_right: None,
+        body,
+        card: Some(card),
+        wide: false,
+    }
 }
