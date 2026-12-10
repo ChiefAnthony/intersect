@@ -2039,6 +2039,11 @@ mod tests {
     }
     // ---- Provider and model settings -------------------------------------------------------
 
+    use crate::settings::Job;
+    use intersect_protocol::{
+        PartialRoleEfforts, PartialRoleModels, RoleEffortsWire, RoleModelsWire,
+    };
+
     fn settings_state() -> (UiAppState, Arc<RecordingTransport>) {
         let (mut state, recorder) = launcher_state();
         state.apply_transport_event(TransportEvent::SettingsLoaded(fixture_settings()));
@@ -2046,19 +2051,96 @@ mod tests {
         (state, recorder)
     }
 
-    fn with_provider(result: &SettingsResult, provider: &str, model: &str) -> SettingsResult {
-        let mut next = result.clone();
+    /// The daemon's state with these models (tutor, planner, writer, note-taker) and efforts.
+    fn daemon_settings(provider: &str, models: [&str; 4], efforts: [&str; 4]) -> SettingsResult {
+        let mut next = fixture_settings();
         next.default_provider = provider.to_owned();
-        next.models.tutor = model.to_owned();
+        next.models = RoleModelsWire {
+            tutor: models[0].to_owned(),
+            architect: models[1].to_owned(),
+            author: models[2].to_owned(),
+            extractor: models[3].to_owned(),
+            ingestion: models[3].to_owned(),
+        };
+        next.efforts = RoleEffortsWire {
+            tutor: efforts[0].to_owned(),
+            architect: efforts[1].to_owned(),
+            author: efforts[2].to_owned(),
+            extractor: efforts[3].to_owned(),
+        };
         next
     }
 
+    fn models_patch(patch: impl FnOnce(&mut PartialRoleModels)) -> Option<PartialRoleModels> {
+        let mut models = PartialRoleModels::default();
+        patch(&mut models);
+        Some(models)
+    }
+
+    fn efforts_patch(patch: impl FnOnce(&mut PartialRoleEfforts)) -> Option<PartialRoleEfforts> {
+        let mut efforts = PartialRoleEfforts::default();
+        patch(&mut efforts);
+        Some(efforts)
+    }
+
+    fn sent(recorder: &RecordingTransport) -> Vec<UpdateSettingsParams> {
+        recorder
+            .take_requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                RecordedRequest::UpdateSettings(params) => Some(params),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn drafted(state: &UiAppState) -> [String; 4] {
+        Job::ALL.map(|job| state.settings.draft_model(job).to_owned())
+    }
+
+    fn drafted_efforts(state: &UiAppState) -> [String; 4] {
+        Job::ALL.map(|job| state.settings.draft_effort(job).to_owned())
+    }
+
+    fn strings(values: [&str; 4]) -> [String; 4] {
+        values.map(str::to_owned)
+    }
+
     #[test]
-    fn settings_line_shows_the_provider_and_tutor_model() {
-        let (state, _) = settings_state();
+    fn the_settings_line_names_the_tutor_and_says_when_helpers_differ() {
+        let (mut state, _) = settings_state();
         assert_eq!(
             state.settings.summary().as_deref(),
-            Some("claude-code · sonnet")
+            Some("claude-code · opus + helpers"),
+            "the fixture runs a strong tutor over cheaper helpers"
+        );
+        state.apply_transport_event(TransportEvent::SettingsLoaded(daemon_settings(
+            "claude-code",
+            ["opus"; 4],
+            [""; 4],
+        )));
+        assert_eq!(
+            state.settings.summary().as_deref(),
+            Some("claude-code · opus")
+        );
+        state.apply_transport_event(TransportEvent::SettingsLoaded(daemon_settings(
+            "opencode-cli",
+            [""; 4],
+            [""; 4],
+        )));
+        assert_eq!(
+            state.settings.summary().as_deref(),
+            Some("opencode-cli · provider default")
+        );
+        state.apply_transport_event(TransportEvent::SettingsLoaded(daemon_settings(
+            "claude-code",
+            ["opus", "opus", "opus", ""],
+            [""; 4],
+        )));
+        assert_eq!(
+            state.settings.summary().as_deref(),
+            Some("claude-code · opus + helpers"),
+            "one helper on the default is still a different helper"
         );
         let (bare, _) = launcher_state();
         assert_eq!(
@@ -2069,12 +2151,19 @@ mod tests {
     }
 
     #[test]
-    fn opening_the_settings_panel_drafts_the_current_state() {
+    fn opening_the_settings_panel_drafts_every_job_from_the_daemon() {
         let (mut state, recorder) = settings_state();
         state.open_settings();
         assert!(state.settings.open);
         assert_eq!(state.settings.provider.as_deref(), Some("claude-code"));
-        assert_eq!(state.settings.model.text, "sonnet");
+        assert_eq!(
+            drafted(&state),
+            strings(["opus", "opus", "sonnet", "haiku"])
+        );
+        assert_eq!(
+            drafted_efforts(&state),
+            strings(["high", "high", "medium", "low"])
+        );
         assert!(!state.settings.can_apply(), "nothing changed yet");
         assert!(
             recorder.take_requests().is_empty(),
@@ -2091,24 +2180,226 @@ mod tests {
         assert_eq!(recorder.take_requests(), vec![RecordedRequest::GetSettings]);
         state.apply_transport_event(TransportEvent::SettingsLoaded(fixture_settings()));
         assert_eq!(state.settings.provider.as_deref(), Some("claude-code"));
-        assert_eq!(state.settings.model.text, "sonnet");
+        assert_eq!(state.settings.draft_model(Job::Tutor), "opus");
     }
 
     #[test]
-    fn picking_a_provider_moves_a_preset_model_and_keeps_typed_text() {
+    fn changing_only_the_note_taker_leaves_the_other_jobs_out_of_the_request() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        state.pick_settings_model(Job::NoteTaker, "sonnet");
+        assert!(state.settings.can_apply());
+        state.apply_settings();
+        assert_eq!(
+            sent(&recorder),
+            vec![UpdateSettingsParams {
+                default_provider: None,
+                model: None,
+                models: models_patch(|m| m.extractor = Some("sonnet".to_owned())),
+                efforts: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn apply_never_sends_the_one_model_for_every_role() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        for job in Job::ALL {
+            state.pick_settings_model(job, "fable");
+        }
+        state.pick_settings_provider("opencode-cli");
+        state.apply_settings();
+        for params in sent(&recorder) {
+            assert_eq!(params.model, None, "{params:?}");
+        }
+    }
+
+    #[test]
+    fn an_effort_change_travels_as_efforts_and_leaves_models_out() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        state.pick_settings_effort(Job::Writer, "high");
+        state.pick_settings_effort(Job::NoteTaker, "");
+        state.apply_settings();
+        assert_eq!(
+            sent(&recorder),
+            vec![UpdateSettingsParams {
+                efforts: efforts_patch(|e| {
+                    e.author = Some("high".to_owned());
+                    e.extractor = Some(String::new());
+                }),
+                ..UpdateSettingsParams::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn emptying_a_model_field_asks_for_the_provider_default() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        state.settings.type_model(Job::Planner, "  ");
+        state.apply_settings();
+        assert_eq!(
+            sent(&recorder),
+            vec![UpdateSettingsParams {
+                models: models_patch(|m| m.architect = Some(String::new())),
+                ..UpdateSettingsParams::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn use_recommended_fills_every_job_from_the_daemons_split() {
+        let (mut state, recorder) = settings_state();
+        state.apply_transport_event(TransportEvent::SettingsLoaded(daemon_settings(
+            "claude-code",
+            ["sonnet"; 4],
+            [""; 4],
+        )));
+        state.open_settings();
+        assert!(state.settings.can_use_recommended());
+        state.use_recommended_settings();
+        assert_eq!(
+            drafted(&state),
+            strings(["opus", "opus", "sonnet", "haiku"])
+        );
+        assert_eq!(
+            drafted_efforts(&state),
+            strings(["high", "high", "medium", "low"])
+        );
+        state.apply_settings();
+        assert_eq!(
+            sent(&recorder),
+            vec![UpdateSettingsParams {
+                models: models_patch(|m| {
+                    m.tutor = Some("opus".to_owned());
+                    m.architect = Some("opus".to_owned());
+                    m.extractor = Some("haiku".to_owned());
+                }),
+                efforts: efforts_patch(|e| {
+                    e.tutor = Some("high".to_owned());
+                    e.architect = Some("high".to_owned());
+                    e.author = Some("medium".to_owned());
+                    e.extractor = Some("low".to_owned());
+                }),
+                ..UpdateSettingsParams::default()
+            }],
+            "only the jobs whose model changed are named; every effort changed"
+        );
+    }
+
+    #[test]
+    fn use_recommended_is_hidden_when_the_provider_recommends_nothing() {
         let (mut state, _) = settings_state();
+        let mut settings = fixture_settings();
+        for provider in &mut settings.providers {
+            if provider.id == "claude-code" {
+                provider.recommended_models = None;
+                provider.recommended_efforts = None;
+            }
+        }
+        state.apply_transport_event(TransportEvent::SettingsLoaded(settings));
+        state.open_settings();
+        assert!(!state.settings.can_use_recommended());
+        let before = drafted(&state);
+        state.use_recommended_settings();
+        assert_eq!(drafted(&state), before, "nothing to apply");
+    }
+
+    #[test]
+    fn picking_a_provider_fills_each_job_from_its_recommendation() {
+        let (mut state, recorder) = settings_state();
         state.open_settings();
         state.pick_settings_provider("opencode-cli");
         assert_eq!(state.settings.provider.as_deref(), Some("opencode-cli"));
+        let one = "opencode/deepseek-v4.1-flash-free";
+        assert_eq!(drafted(&state), strings([one; 4]));
+        assert!(
+            state.settings.effort_levels().is_empty(),
+            "opencode-cli takes no effort, so the effort choice is hidden"
+        );
+        assert_eq!(drafted_efforts(&state), strings([""; 4]));
+        assert!(state.settings.can_apply());
+        state.apply_settings();
+        let requests = sent(&recorder);
+        assert_eq!(requests.len(), 1);
         assert_eq!(
-            state.settings.model.text,
+            requests[0].default_provider.as_deref(),
+            Some("opencode-cli")
+        );
+        assert_eq!(
+            requests[0].models,
+            models_patch(|m| {
+                m.tutor = Some(one.to_owned());
+                m.architect = Some(one.to_owned());
+                m.author = Some(one.to_owned());
+                m.extractor = Some(one.to_owned());
+            })
+        );
+        assert_eq!(
+            requests[0].efforts,
+            efforts_patch(|e| {
+                e.tutor = Some(String::new());
+                e.architect = Some(String::new());
+                e.author = Some(String::new());
+                e.extractor = Some(String::new());
+            }),
+            "the old provider's efforts are cleared, not carried over"
+        );
+    }
+
+    #[test]
+    fn a_provider_with_no_known_models_empties_the_rows() {
+        let (mut state, _) = settings_state();
+        let mut settings = fixture_settings();
+        for provider in &mut settings.providers {
+            if provider.id == "codex" {
+                provider.available = true;
+                provider.unavailable_reason = None;
+            }
+        }
+        state.apply_transport_event(TransportEvent::SettingsLoaded(settings));
+        state.open_settings();
+        state.pick_settings_provider("codex");
+        assert_eq!(drafted(&state), strings([""; 4]), "provider default");
+        assert_eq!(state.settings.effort_levels(), ["low", "medium", "high"]);
+        assert_eq!(
+            drafted_efforts(&state),
+            strings(["high", "high", "medium", "low"]),
+            "codex takes the efforts"
+        );
+    }
+
+    #[test]
+    fn a_provider_switch_keeps_typed_text_and_drops_unsupported_efforts() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.pick_settings_effort(Job::Tutor, "max");
+        state.settings.type_model(Job::NoteTaker, "my-own-model");
+        state.pick_settings_provider("opencode-cli");
+        assert_eq!(state.settings.draft_model(Job::NoteTaker), "my-own-model");
+        assert_eq!(
+            state.settings.draft_model(Job::Tutor),
             "opencode/deepseek-v4.1-flash-free"
         );
-        assert!(state.settings.can_apply());
+        assert_eq!(state.settings.draft_effort(Job::Tutor), "");
 
-        state.settings.model = TextEdit::new("my-own-model");
+        // Back on the provider the daemon is using, untouched rows return to what it reported.
         state.pick_settings_provider("claude-code");
-        assert_eq!(state.settings.model.text, "my-own-model");
+        assert_eq!(state.settings.draft_model(Job::NoteTaker), "my-own-model");
+        assert_eq!(state.settings.draft_model(Job::Tutor), "opus");
+        assert_eq!(state.settings.draft_effort(Job::Tutor), "high");
+    }
+
+    #[test]
+    fn switching_back_to_the_provider_in_use_leaves_nothing_to_apply() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.pick_settings_provider("opencode-cli");
+        assert!(state.settings.can_apply());
+        state.pick_settings_provider("claude-code");
+        assert!(!state.settings.can_apply());
     }
 
     #[test]
@@ -2122,44 +2413,50 @@ mod tests {
     }
 
     #[test]
-    fn picking_a_suggested_model_fills_the_field() {
+    fn each_job_offers_the_provider_suggestions_and_the_effort_levels() {
         let (mut state, _) = settings_state();
         state.open_settings();
         assert_eq!(
             state.settings.suggestions(),
             ["sonnet", "opus", "haiku", "fable"]
         );
-        state.pick_settings_model("opus");
-        assert_eq!(state.settings.model.text, "opus");
+        assert_eq!(
+            state.settings.effort_levels(),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        state.pick_settings_model(Job::Writer, "fable");
+        assert_eq!(state.settings.draft_model(Job::Writer), "fable");
+        assert_eq!(state.settings.draft_model(Job::Tutor), "opus");
+        state.pick_settings_effort(Job::Tutor, "xhigh");
+        assert_eq!(state.settings.draft_effort(Job::Tutor), "xhigh");
+        state.pick_settings_effort(Job::Tutor, "turbo");
+        assert_eq!(
+            state.settings.draft_effort(Job::Tutor),
+            "xhigh",
+            "a level the provider does not list is ignored"
+        );
         assert!(state.settings.can_apply());
     }
 
     #[test]
-    fn apply_sends_only_what_changed_and_shows_the_returned_state() {
+    fn apply_sends_the_switch_and_shows_the_returned_state() {
         let (mut state, recorder) = settings_state();
         state.open_settings();
         state.pick_settings_provider("opencode-cli");
         state.apply_settings();
-        assert_eq!(
-            recorder.take_requests(),
-            vec![RecordedRequest::UpdateSettings(UpdateSettingsParams {
-                default_provider: Some("opencode-cli".to_owned()),
-                model: Some("opencode/deepseek-v4.1-flash-free".to_owned()),
-                models: None,
-            })]
-        );
+        assert_eq!(sent(&recorder).len(), 1);
         assert!(state.settings.applying);
         assert!(
             !state.settings.can_apply(),
             "no double apply while in flight"
         );
 
-        let returned = with_provider(
-            &fixture_settings(),
+        let one = "opencode/deepseek-v4.1-flash-free";
+        state.apply_transport_event(TransportEvent::SettingsUpdated(daemon_settings(
             "opencode-cli",
-            "opencode/deepseek-v4.1-flash-free",
-        );
-        state.apply_transport_event(TransportEvent::SettingsUpdated(returned));
+            [one; 4],
+            [""; 4],
+        )));
         assert!(!state.settings.applying);
         assert!(state.settings.applied);
         assert_eq!(state.settings.error, None);
@@ -2175,26 +2472,10 @@ mod tests {
     }
 
     #[test]
-    fn a_model_only_change_leaves_the_provider_out_of_the_request() {
-        let (mut state, recorder) = settings_state();
-        state.open_settings();
-        state.pick_settings_model("opus");
-        state.apply_settings();
-        assert_eq!(
-            recorder.take_requests(),
-            vec![RecordedRequest::UpdateSettings(UpdateSettingsParams {
-                default_provider: None,
-                model: Some("opus".to_owned()),
-                models: None,
-            })]
-        );
-    }
-
-    #[test]
     fn apply_error_shows_inline_and_keeps_the_draft() {
         let (mut state, _) = settings_state();
         state.open_settings();
-        state.pick_settings_model("opus");
+        state.pick_settings_model(Job::Tutor, "fable");
         state.apply_settings();
         state.apply_transport_event(TransportEvent::SettingsUpdateFailed(ResponseError::Typed(
             RpcError::InvalidParams {
@@ -2208,16 +2489,17 @@ mod tests {
             Some("unknown provider `x`")
         );
         assert_eq!(
-            state.settings.model.text, "opus",
+            state.settings.draft_model(Job::Tutor),
+            "fable",
             "the draft survives the error"
         );
         assert!(state.settings.can_apply(), "the learner can retry");
         assert_eq!(
             state.settings.summary().as_deref(),
-            Some("claude-code · sonnet"),
+            Some("claude-code · opus + helpers"),
             "the shown state is still what the daemon reported"
         );
-        state.pick_settings_model("haiku");
+        state.pick_settings_model(Job::Tutor, "haiku");
         assert_eq!(state.settings.error, None, "editing clears the old error");
     }
 
@@ -2232,7 +2514,7 @@ mod tests {
     fn apply_waits_for_the_daemon_connection() {
         let (mut state, recorder) = settings_state();
         state.open_settings();
-        state.pick_settings_model("opus");
+        state.pick_settings_model(Job::Tutor, "fable");
         state.connection = ConnectionStatus::Disconnected {
             reason: "gone".to_owned(),
         };
@@ -2277,7 +2559,7 @@ mod tests {
             Some(ShortcutAction::ApplySettings)
         );
 
-        state.pick_settings_model("opus");
+        state.pick_settings_model(Job::Tutor, "fable");
         assert!(handle_key_event(&mut state, &cmd_enter, &mut tx));
         assert_eq!(recorder.take_requests().len(), 1);
 
@@ -2286,37 +2568,53 @@ mod tests {
     }
 
     #[test]
-    fn the_fixture_serves_canned_settings_and_applies_an_update() {
+    fn the_fixture_serves_canned_settings_and_applies_updates_like_the_daemon() {
         let state = UiAppState::new(Arc::new(FixtureTransport::new("launcher")));
         assert_eq!(state.settings.current, Some(fixture_settings()));
+        assert_eq!(fixture_settings().providers.len(), 8);
 
         let transport = FixtureTransport::new("launcher");
-        transport
-            .update_settings(UpdateSettingsParams {
-                default_provider: Some("opencode-cli".to_owned()),
-                model: Some("m".to_owned()),
-                models: None,
-            })
-            .expect("fixture update");
-        let mut updated = None;
-        while let Some(event) = transport.try_recv() {
-            if let TransportEvent::SettingsUpdated(result) = event {
-                updated = Some(result);
+        let update = |params: UpdateSettingsParams| {
+            transport.update_settings(params).expect("fixture update");
+            let mut last = None;
+            while let Some(event) = transport.try_recv() {
+                match event {
+                    TransportEvent::SettingsUpdated(result) => last = Some(Ok(result)),
+                    TransportEvent::SettingsUpdateFailed(error) => last = Some(Err(error)),
+                    _ => {}
+                }
             }
-        }
-        let updated = updated.expect("settings update event");
-        assert_eq!(updated.default_provider, "opencode-cli");
-        assert_eq!(updated.models.tutor, "m");
+            last.expect("a settings answer")
+        };
 
-        transport
-            .update_settings(UpdateSettingsParams {
-                default_provider: Some("codex".to_owned()),
-                ..UpdateSettingsParams::default()
-            })
-            .expect("fixture update");
-        let failed = std::iter::from_fn(|| transport.try_recv())
-            .any(|event| matches!(event, TransportEvent::SettingsUpdateFailed(_)));
-        assert!(failed, "an unavailable provider is rejected");
+        let updated = update(UpdateSettingsParams {
+            models: models_patch(|m| m.extractor = Some("sonnet".to_owned())),
+            efforts: efforts_patch(|e| e.tutor = Some("max".to_owned())),
+            ..UpdateSettingsParams::default()
+        })
+        .expect("a valid update");
+        assert_eq!(updated.models.extractor, "sonnet");
+        assert_eq!(updated.models.tutor, "opus", "only the named job changed");
+        assert_eq!(updated.efforts.tutor, "max");
+
+        let switched = update(UpdateSettingsParams {
+            default_provider: Some("opencode-cli".to_owned()),
+            ..UpdateSettingsParams::default()
+        })
+        .expect("a switch");
+        assert_eq!(switched.models.tutor, "opencode/deepseek-v4.1-flash-free");
+        assert_eq!(switched.efforts, RoleEffortsWire::default());
+
+        let refused = update(UpdateSettingsParams {
+            efforts: efforts_patch(|e| e.tutor = Some("high".to_owned())),
+            ..UpdateSettingsParams::default()
+        });
+        assert!(refused.is_err(), "opencode-cli takes no effort");
+        let refused = update(UpdateSettingsParams {
+            default_provider: Some("codex".to_owned()),
+            ..UpdateSettingsParams::default()
+        });
+        assert!(refused.is_err(), "an unavailable provider is rejected");
     }
 
     #[test]
