@@ -9,8 +9,8 @@ use crate::skill::{
     EvidenceRecord, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig,
 };
 use crate::surface::{
-    ActiveWorkspaceView, DebriefSummary, FlawSpotterArtifact, SandboxExerciseArtifact,
-    SandboxRunResult, SemanticSurface, UserSubmission,
+    ActiveWorkspaceView, DebriefSummary, ExcerptInterrogationArtifact, FlawSpotterArtifact,
+    SandboxExerciseArtifact, SandboxRunResult, SemanticSurface, UserSubmission,
 };
 
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
@@ -69,6 +69,8 @@ pub enum DomainEvent {
         ambiguous_intent: bool,
         #[serde(default, skip_serializing_if = "SchedulerConfig::is_default")]
         scheduler: SchedulerConfig,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_ids: Vec<SourceId>,
         view: ActiveWorkspaceView,
     },
     IntentResolved {
@@ -207,6 +209,10 @@ pub enum DomainEvent {
         artifact: FlawSpotterArtifact,
         view: ActiveWorkspaceView,
     },
+    ExcerptInterrogationPresented {
+        artifact: ExcerptInterrogationArtifact,
+        view: ActiveWorkspaceView,
+    },
     BlockDebriefed {
         debrief: DebriefSummary,
         view: ActiveWorkspaceView,
@@ -267,6 +273,8 @@ pub enum Command {
         ambiguous_intent: bool,
         #[serde(default, skip_serializing_if = "SchedulerConfig::is_default")]
         scheduler: SchedulerConfig,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_ids: Vec<SourceId>,
     },
     ConfirmIntent {
         mastery_track: bool,
@@ -327,6 +335,9 @@ pub enum RuntimeEvent {
     SandboxExerciseAuthored {
         artifact: SandboxExerciseArtifact,
     },
+    ExcerptInterrogationAuthored {
+        artifact: ExcerptInterrogationArtifact,
+    },
     SandboxCheckCompleted {
         result: SandboxRunResult,
         submit_final: bool,
@@ -371,6 +382,8 @@ pub enum Effect {
         topic_id: TopicId,
         topic_prompt: String,
         target_level: MasteryLevel,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_ids: Vec<SourceId>,
     },
     InvokeTutorAgent {
         topic_id: TopicId,
@@ -413,6 +426,11 @@ pub enum Effect {
     },
     AuthorSandboxExercise {
         subskill_id: SubskillId,
+        difficulty: DifficultyBias,
+    },
+    AuthorExcerptInterrogation {
+        subskill_id: SubskillId,
+        source_ids: Vec<SourceId>,
         difficulty: DifficultyBias,
     },
     RunSandboxCheck {

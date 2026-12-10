@@ -70,6 +70,7 @@ fn started(scheduler: SchedulerConfig) -> DomainEvent {
         initial_prompt: "Raft".into(),
         ambiguous_intent: false,
         scheduler,
+        source_ids: Vec::new(),
         view: view(SessionStage::FrontierClimb, TurnMode::Normal, None),
     }
 }

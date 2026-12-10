@@ -792,6 +792,7 @@ fn finish_frontier_turn(
     } else if settled
         && next_mode == TurnMode::Normal
         && !start_surprise_review(cx, &next_subskill)
+        && !schedule_excerpt_interrogation(cx, &next_subskill)
         && !schedule_flaw_spotter(cx, &next_subskill)
     {
         schedule_sandbox_exercise(cx, &next_subskill);
@@ -833,9 +834,40 @@ fn schedule_flaw_spotter(cx: &mut TurnCx<'_>, focus: &SubskillId) -> bool {
         .subskills
         .get(focus)
         .map_or(MasteryLevel::UNSEEN, |s| s.mastery_level);
-    if pacer::flaw_spotter_due(level, cx.eb.state.pacer.turns_since_flaw_spotter) {
+    let pacer_state = &cx.eb.state.pacer;
+    if pacer::flaw_spotter_due(
+        level,
+        pacer_state.turns_since_flaw_spotter,
+        pacer_state.turns_since_sandbox,
+        pacer_state.turns_since_excerpt,
+    ) {
         cx.effects.push(Effect::AuthorArtifact {
             subskill_id: focus.clone(),
+            difficulty: cx.state.difficulty,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+fn schedule_excerpt_interrogation(cx: &mut TurnCx<'_>, focus: &SubskillId) -> bool {
+    let level = cx
+        .work
+        .subskills
+        .get(focus)
+        .map_or(MasteryLevel::UNSEEN, |s| s.mastery_level);
+    let pacer_state = &cx.eb.state.pacer;
+    if pacer::excerpt_interrogation_due(
+        !cx.state.source_ids.is_empty(),
+        level,
+        pacer_state.turns_since_excerpt,
+        pacer_state.turns_since_flaw_spotter,
+        pacer_state.turns_since_sandbox,
+    ) {
+        cx.effects.push(Effect::AuthorExcerptInterrogation {
+            subskill_id: focus.clone(),
+            source_ids: cx.state.source_ids.clone(),
             difficulty: cx.state.difficulty,
         });
         true
@@ -850,10 +882,12 @@ fn schedule_sandbox_exercise(cx: &mut TurnCx<'_>, focus: &SubskillId) {
         .subskills
         .get(focus)
         .map_or(MasteryLevel::UNSEEN, |s| s.mastery_level);
+    let pacer_state = &cx.eb.state.pacer;
     if pacer::sandbox_exercise_due(
         level,
-        cx.eb.state.pacer.turns_since_sandbox,
-        cx.eb.state.pacer.turns_since_flaw_spotter,
+        pacer_state.turns_since_sandbox,
+        pacer_state.turns_since_flaw_spotter,
+        pacer_state.turns_since_excerpt,
     ) {
         cx.effects.push(Effect::AuthorSandboxExercise {
             subskill_id: focus.clone(),

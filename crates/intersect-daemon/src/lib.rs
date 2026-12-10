@@ -4,6 +4,7 @@
 pub mod beliefs;
 pub mod core;
 pub mod driver;
+pub mod ingestion;
 pub mod lock;
 pub mod mcp;
 pub mod review;
@@ -16,6 +17,7 @@ pub mod watcher;
 pub use beliefs::BeliefWorker;
 pub use core::{IntoSharedProvider, ViewObserver};
 pub use driver::Driver;
+pub use ingestion::{IngestionError, SourceIngestionWorker};
 pub use lock::{VaultDaemonLock, VaultLockError, daemon_lock_is_held};
 pub use mcp::{DaemonHandleMcpBackend, McpBackend, serve_mcp_io, serve_mcp_stdio};
 pub use review::ReviewRuntime;

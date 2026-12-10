@@ -5,11 +5,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use intersect_agents::{LiveSocraticTutor, LlmProvider, TutorPromptParams};
+use intersect_agents::{EmbedderRegistry, LiveSocraticTutor, LlmProvider, TutorPromptParams};
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect, FlawSpotterArtifact,
-    MasteryLevel, SandboxRunResult, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase,
-    TurnExchange, TurnMode, UserSubmission, VaultMutation,
+    ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect,
+    ExcerptInterrogationArtifact, FlawSpotterArtifact, HASH_EMBEDDING_DIMS, MasteryLevel,
+    SandboxRunResult, SemanticSurface, SessionStage, SourceChunk, SourceId, SubskillId, TopicId,
+    TrackPhase, TurnExchange, TurnMode, UserSubmission, VaultMutation, hash_embed,
 };
 use intersect_exec::{EvaluatorRegistry, ExecutionLimits};
 use intersect_memory::{SqliteIndex, VaultConfig, VaultStore};
@@ -47,6 +48,20 @@ impl<T: LlmProvider + 'static> IntoSharedProvider for Box<T> {
 impl<T: LlmProvider + 'static> IntoSharedProvider for Arc<T> {
     fn into_shared(self) -> Arc<dyn LlmProvider> {
         self
+    }
+}
+
+/// The embedder half of a retrieval query, owned so it can be awaited without borrowing `Core`.
+pub(crate) struct RetrievalPlan {
+    embedder: Option<Arc<dyn intersect_agents::Embedder>>,
+}
+
+impl RetrievalPlan {
+    /// Embeds the query. `None` lets the caller fall back to hash or FTS retrieval.
+    pub(crate) async fn query_vector(mut self, query: &str) -> Option<Vec<f32>> {
+        let embedder = self.embedder.take()?;
+        let mut vectors = embedder.embed_batch(&[query]).await.ok()?;
+        vectors.pop()
     }
 }
 
@@ -109,6 +124,8 @@ pub(crate) struct Core {
     pub provider: Arc<dyn LlmProvider>,
     pub beliefs: Arc<BeliefWorker>,
     pub evaluators: Arc<EvaluatorRegistry>,
+    /// Whether the daemon runs the deterministic mock provider, which enables offline hashing.
+    pub mock: bool,
     /// The question the learner is currently answering, when the runtime saw the tutor ask it.
     last_question: Option<String>,
 }
@@ -129,7 +146,9 @@ impl Core {
             Arc::clone(&provider),
             config.models.extractor.clone(),
         ));
-        Ok(Self::from_shared(vault, index, provider, config, beliefs))
+        Ok(Self::from_shared(
+            vault, index, provider, config, beliefs, false,
+        ))
     }
 
     /// Builds a context around services already owned by a daemon.
@@ -139,6 +158,7 @@ impl Core {
         provider: Arc<dyn LlmProvider>,
         config: VaultConfig,
         beliefs: Arc<BeliefWorker>,
+        mock: bool,
     ) -> Self {
         Self {
             vault,
@@ -147,6 +167,7 @@ impl Core {
             provider,
             beliefs,
             evaluators: Arc::new(EvaluatorRegistry::default_local()),
+            mock,
             last_question: None,
         }
     }
@@ -164,6 +185,7 @@ impl Core {
         config.models.tutor = model.to_owned();
         config.models.architect = model.to_owned();
         config.models.extractor = model.to_owned();
+        config.models.ingestion = model.to_owned();
         config.models.author = model.to_owned();
     }
 
@@ -225,8 +247,88 @@ impl Core {
             SemanticSurface::SandboxExerciseSurface {
                 exercise_prompt, ..
             } => exercise_prompt.clone(),
+            SemanticSurface::ExcerptInterrogationSurface { question, .. } => question.clone(),
             _ => String::new(),
         }
+    }
+
+    /// The embedder and index metadata needed to turn a retrieval query into a vector.
+    /// Kept separate from [`Self::retrieve_source_chunks`] so no `&Core` lives across an await:
+    /// `SqliteIndex` is `Send` but not `Sync`.
+    pub(crate) fn retrieval_plan(&self) -> RetrievalPlan {
+        match EmbedderRegistry::resolve(&self.config, self.mock, None) {
+            Ok(embedder) => RetrievalPlan {
+                embedder: Some(embedder),
+            },
+            Err(_) => RetrievalPlan { embedder: None },
+        }
+    }
+
+    /// Retrieves grounding chunks across `source_ids`, preferring vector search and falling
+    /// back to FTS and then per-source listing. Guarantees one chunk per attached source when
+    /// that source has any chunk at all.
+    pub(crate) fn retrieve_source_chunks(
+        &self,
+        query: &str,
+        query_vector: Option<Vec<f32>>,
+        source_ids: &[SourceId],
+        limit: usize,
+    ) -> Vec<SourceChunk> {
+        if source_ids.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let index_model = self.index.embedding_model().ok().flatten();
+        let index_dims = self
+            .index
+            .embedding_dims()
+            .ok()
+            .flatten()
+            .unwrap_or(HASH_EMBEDDING_DIMS);
+        let query_vector = query_vector.unwrap_or_else(|| {
+            if index_model.as_deref() == Some("hash-v1") {
+                hash_embed(query, index_dims)
+            } else {
+                Vec::new()
+            }
+        });
+
+        let mut hits: Vec<SourceChunk> = Vec::new();
+        if !query_vector.is_empty()
+            && let Ok(found) = self
+                .index
+                .search_source_chunks_vec(&query_vector, source_ids, limit)
+        {
+            hits = found.into_iter().map(|(chunk, _)| chunk).collect();
+        }
+        if hits.is_empty()
+            && let Ok(found) = self
+                .index
+                .search_source_chunks_fts(query, source_ids, limit)
+        {
+            hits = found;
+        }
+
+        let mut seen: Vec<(SourceId, u32)> = Vec::new();
+        hits.retain(|chunk| {
+            let key = (chunk.source_id.clone(), chunk.chunk_index);
+            if seen.contains(&key) {
+                false
+            } else {
+                seen.push(key);
+                true
+            }
+        });
+        for source_id in source_ids {
+            if !seen.iter().any(|(id, _)| id == source_id)
+                && let Ok(mut chunks) = self.index.list_source_chunks(source_id, 1)
+                && let Some(chunk) = chunks.pop()
+            {
+                seen.push((chunk.source_id.clone(), chunk.chunk_index));
+                hits.push(chunk);
+            }
+        }
+        hits.truncate(limit);
+        hits
     }
 
     /// The question the pending submission answers. Prefers what the tutor last asked, which
@@ -279,6 +381,7 @@ impl Core {
         submission: Option<&'a UserSubmission>,
         flaw_key: Option<&'a FlawSpotterArtifact>,
         sandbox_result: Option<&'a SandboxRunResult>,
+        excerpt_context: Option<&'a ExcerptInterrogationArtifact>,
         active_view: &'a ActiveWorkspaceView,
         mut step: F,
     ) -> impl std::future::Future<Output = Result<(O, String), RuntimeError>> + Send + 'a
@@ -331,7 +434,7 @@ impl Core {
                         synthesis_targets: &inv.synthesis_targets,
                         flaw_key,
                         sandbox_result,
-                        excerpt_context: None,
+                        excerpt_context,
                     },
                 )
                 .await;

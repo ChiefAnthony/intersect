@@ -16,6 +16,8 @@ use crate::state::{PacerState, SessionState};
 pub const FLAW_SPOTTER_MIN_TURNS: u8 = 4;
 /// Assessed FrontierClimb turns required between two SandboxExercise turns.
 pub const SANDBOX_EXERCISE_MIN_TURNS: u8 = 6;
+/// Assessed FrontierClimb turns required between two ExcerptInterrogation turns.
+pub const EXCERPT_INTERROGATION_MIN_TURNS: u8 = 3;
 /// Minimum normal turns after a FlawSpotter before scheduling a SandboxExercise, preventing
 /// back-to-back authored surfaces.
 pub const AUTHORED_SURFACE_COOLDOWN: u8 = 2;
@@ -250,21 +252,48 @@ pub fn surprise_candidate(
         .next()
 }
 
-/// A FlawSpotter is scheduled once the focus reached Guided and enough turns have passed.
-pub fn flaw_spotter_due(focus_level: MasteryLevel, turns_since_flaw_spotter: u8) -> bool {
-    focus_level >= MasteryLevel::GUIDED && turns_since_flaw_spotter >= FLAW_SPOTTER_MIN_TURNS
+/// A FlawSpotter is scheduled once the focus reached Guided, enough turns have passed, and no
+/// other authored surface ran inside the cooldown.
+pub fn flaw_spotter_due(
+    focus_level: MasteryLevel,
+    turns_since_flaw_spotter: u8,
+    turns_since_sandbox: u8,
+    turns_since_excerpt: u8,
+) -> bool {
+    focus_level >= MasteryLevel::GUIDED
+        && turns_since_flaw_spotter >= FLAW_SPOTTER_MIN_TURNS
+        && turns_since_sandbox >= AUTHORED_SURFACE_COOLDOWN
+        && turns_since_excerpt >= AUTHORED_SURFACE_COOLDOWN
 }
 
-/// A SandboxExercise is scheduled once the focus reached Guided, enough turns have passed,
-/// and the learner has had normal Socratic turns since the last FlawSpotter.
+/// A SandboxExercise is scheduled once the focus reached Guided, enough turns have passed, and
+/// no other authored surface ran inside the cooldown.
 pub fn sandbox_exercise_due(
     focus_level: MasteryLevel,
     turns_since_sandbox: u8,
     turns_since_flaw_spotter: u8,
+    turns_since_excerpt: u8,
 ) -> bool {
     focus_level >= MasteryLevel::GUIDED
         && turns_since_sandbox >= SANDBOX_EXERCISE_MIN_TURNS
         && turns_since_flaw_spotter >= AUTHORED_SURFACE_COOLDOWN
+        && turns_since_excerpt >= AUTHORED_SURFACE_COOLDOWN
+}
+
+/// An ExcerptInterrogation is scheduled only for sourced sessions, once the focus reached
+/// Guided, enough turns have passed, and no other authored surface ran inside the cooldown.
+pub fn excerpt_interrogation_due(
+    has_sources: bool,
+    focus_level: MasteryLevel,
+    turns_since_excerpt: u8,
+    turns_since_flaw_spotter: u8,
+    turns_since_sandbox: u8,
+) -> bool {
+    has_sources
+        && focus_level >= MasteryLevel::GUIDED
+        && turns_since_excerpt >= EXCERPT_INTERROGATION_MIN_TURNS
+        && turns_since_flaw_spotter >= AUTHORED_SURFACE_COOLDOWN
+        && turns_since_sandbox >= AUTHORED_SURFACE_COOLDOWN
 }
 
 /// Whether any selected line range touches any flaw range (inclusive on both ends).
