@@ -3,6 +3,7 @@ use rune_kit::Kit;
 
 use crate::app::UiAppState;
 use crate::components::markdown_view::markdown_view;
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 fn action_card(
@@ -66,7 +67,7 @@ pub fn view_intent_guard(
     k: &Kit,
     _cx: &mut Cx<UiAppState>,
     prompt_markdown: &str,
-) -> El {
+) -> SurfaceLayout {
     let disabled = s.input_disabled();
 
     let mut content = col()
@@ -138,13 +139,16 @@ pub fn view_intent_guard(
             .color(theme::text_muted()),
     );
 
-    col()
-        .key("intent-guard-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("intent-guard-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
 }

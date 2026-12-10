@@ -4,7 +4,8 @@ use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
 
 use crate::app::UiAppState;
-use crate::components::header::{phase_label, stage_label};
+use crate::components::shell::SurfaceLayout;
+use crate::components::shell::{phase_label, stage_label};
 use crate::theme;
 use crate::transport::ConnectionStatus;
 
@@ -394,8 +395,14 @@ fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
         )
 }
 
+/// The Study Desk's own list for the sidebar's middle while no session is open. `None` until
+/// the Study Desk screen fills it in.
+pub fn sidebar_section(_state: &UiAppState, _k: &Kit) -> Option<El> {
+    None
+}
+
 /// The keyboard-first study desk shown whenever no session is bound.
-pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut Cx<UiAppState>) -> El {
+pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut Cx<UiAppState>) -> SurfaceLayout {
     let ready = s.transport_ready() && !s.launcher.binding && !s.session_busy;
 
     let mut content = col()
@@ -539,13 +546,17 @@ pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut Cx<UiAppState>) -> El {
             .child(right),
     );
 
-    col()
-        .key("launcher-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("launcher-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
+    .wide()
 }

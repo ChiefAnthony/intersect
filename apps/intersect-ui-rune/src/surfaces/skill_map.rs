@@ -3,6 +3,7 @@ use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use crate::app::{SurfaceDraft, UiAppState};
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 fn badge(label: impl Into<String>, border: rune::Color, ink: rune::Color, k: &Kit) -> El {
@@ -228,7 +229,7 @@ pub fn view_skill_map(
     edges: &[SkillMapEdge],
     proposed_focus: Option<&SubskillId>,
     placement_review: bool,
-) -> El {
+) -> SurfaceLayout {
     let disabled = s.input_disabled();
     let selected_subskill = match &s.draft {
         SurfaceDraft::SkillMap { selected_subskill } => selected_subskill.as_ref(),
@@ -339,13 +340,17 @@ pub fn view_skill_map(
 
     content = content.child(actions);
 
-    col()
-        .key("skill-map-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("skill-map-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
+    .wide()
 }

@@ -1,9 +1,10 @@
-use rune::{Align, Cx, El, ScrollSpec, col, oklch, row, spacer, text};
+use rune::{Align, Cx, ScrollSpec, col, oklch, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
 
 use crate::app::{SurfaceDraft, UiAppState, coalesce_line_spans};
 use crate::components::confidence::confidence_slider;
 use crate::components::markdown_view::markdown_view;
+use crate::components::shell::SurfaceLayout;
 use crate::theme;
 
 pub fn strip_line_number_prefix(line: &str, line_no: u32) -> &str {
@@ -22,7 +23,7 @@ pub fn view_flaw_spotter(
     numbered_artifact: &str,
     language_or_domain: &str,
     prompt_question: &str,
-) -> El {
+) -> SurfaceLayout {
     let disabled = s.input_disabled();
     let SurfaceDraft::FlawSpotter {
         selected_lines,
@@ -31,11 +32,14 @@ pub fn view_flaw_spotter(
         ..
     } = &s.draft
     else {
-        return col()
-            .key("flaw-spotter-loading")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0);
+        return SurfaceLayout::legacy(
+            s,
+            col()
+                .key("flaw-spotter-loading")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        );
     };
 
     let spans = coalesce_line_spans(selected_lines);
@@ -256,13 +260,16 @@ pub fn view_flaw_spotter(
             ),
     );
 
-    col()
-        .key("flaw-spotter-surface")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(24.0)
-        .align(Align::Center)
-        .child(content)
+    SurfaceLayout::legacy(
+        s,
+        col()
+            .key("flaw-spotter-surface")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .padding(24.0)
+            .align(Align::Center)
+            .child(content),
+    )
 }

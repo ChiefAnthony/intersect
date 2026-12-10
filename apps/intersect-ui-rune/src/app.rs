@@ -7,7 +7,7 @@ use intersect_domain::{
     SemanticSurface, SessionId, SessionStage, SubskillId, TrackPhase, UserSubmission,
 };
 use intersect_protocol::{RequestId, RpcError, SessionSummary, StartTrackParams, TopicSummary};
-use rune::{AppSpec, Cx, El, TextEdit, Tx, col};
+use rune::{AppSpec, Cx, El, TextEdit, Tx};
 
 use crate::components;
 use crate::shortcuts::{self, PrimaryCommand};
@@ -192,6 +192,10 @@ pub struct UiAppState {
     pub last_error: Option<String>,
     pub validation_error: Option<String>,
     pub show_shortcut_help: bool,
+    /// UI-only: the sidebar is shown (Cmd+backslash and its toggle button collapse it).
+    pub sidebar_open: bool,
+    /// UI-only: the sidebar's Difficulty controls switch; adds - and + to the status line.
+    pub difficulty_controls: bool,
     /// Renders the design-system gallery instead of a surface (the `ds_gallery` scene).
     pub ds_gallery: bool,
     pub transport: Arc<dyn WorkspaceTransport>,
@@ -216,6 +220,8 @@ impl UiAppState {
             last_error: None,
             validation_error: None,
             show_shortcut_help: false,
+            sidebar_open: true,
+            difficulty_controls: false,
             ds_gallery: false,
             transport,
             last_clock: None,
@@ -245,6 +251,8 @@ impl UiAppState {
         self.validation_error = None;
         self.unsent_answer = None;
         self.show_shortcut_help = false;
+        self.sidebar_open = true;
+        self.difficulty_controls = false;
         self.ds_gallery = false;
         self.draft = SurfaceDraft::None;
         self.last_view_seq = None;
@@ -330,6 +338,10 @@ impl UiAppState {
             self.connection,
             ConnectionStatus::Connected | ConnectionStatus::Fixture
         )
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
     }
 
     pub fn dismiss_unsent_answer(&mut self) {
@@ -1183,54 +1195,9 @@ pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
     if state.ds_gallery {
         return components::ds::gallery(&k);
     }
-    let header = components::header::workspace_header(state, &k, cx.titlebar_inset());
-    let body = surfaces::view_surface(state, &k, cx);
-    let status = components::status_bar::status_bar(state, &k);
-
-    let mut shell = col()
-        .key("workspace-shell")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(theme::desk_bg())
-        .child(header)
-        .child(rune::el().w_full().h(1.0).fill(theme::border_subtle()));
-
-    if state.active_view.is_some() && !state.transport_ready() {
-        shell = shell.child(components::connection_strip(&state.connection, &k));
-    }
-    if state.session_busy
-        && let Some(view) = &state.active_view
-        && let Some(label) = components::evaluating_label(view.header.phase)
-    {
-        shell = shell.child(components::evaluating_strip(label, &k));
-    }
-    if let Some(mismatch) = state.protocol_mismatch {
-        shell = shell.child(components::protocol_mismatch_banner(&k, mismatch));
-    }
-    if let Some(note) = &state.unsent_answer {
-        shell = shell.child(components::unsent_answer_note(note, &k));
-    }
-
-    shell = shell
-        .child(
-            col()
-                .key("surface-viewport")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(body),
-        )
-        .child(rune::el().w_full().h(1.0).fill(theme::border_subtle()))
-        .child(status);
-
-    if state.is_paused() {
-        shell = shell.child(components::pause_overlay(&k));
-    }
-    if state.show_shortcut_help {
-        shell = shell.child(components::shortcut_help_overlay(state, &k));
-    }
-    shell
+    let titlebar_inset = cx.titlebar_inset();
+    let surface = surfaces::view_surface(state, &k, cx);
+    components::shell::workspace(state, surface, &k, titlebar_inset)
 }
 
 pub fn app_spec() -> AppSpec<UiAppState> {
@@ -1268,6 +1235,10 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             }),
             ("launcher_nothing_due", |s| {
                 s.set_scene("launcher_nothing_due")
+            }),
+            ("prompt_reason_collapsed", |s| {
+                s.set_scene("prompt_reason");
+                s.sidebar_open = false;
             }),
             ("ds_gallery", |s| {
                 s.set_scene("launcher_empty");
