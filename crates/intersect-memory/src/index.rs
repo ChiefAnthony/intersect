@@ -173,6 +173,7 @@ fn chunk_from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<SourceChunk>
             .get::<_, Option<i64>>(offset + 6)?
             .map(|value| value as u32),
         heading: row.get(offset + 7)?,
+        section_index: None,
         content: row.get(offset + 8)?,
         content_hash: row.get(offset + 9)?,
     })

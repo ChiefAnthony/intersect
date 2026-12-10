@@ -130,6 +130,7 @@ fn blank_subskill(name: &str, topic: &TopicId, level: u8) -> Subskill {
         evidence_at_current_level: vec![],
         last_applied_events: BTreeMap::new(),
         notes_markdown: String::new(),
+        source_anchors: Vec::new(),
     }
 }
 
@@ -147,6 +148,7 @@ fn build_dag(topic: &str, level: u8, rows: &[(&str, &[(&str, f32)])]) -> SkillDa
             parent_topic: None,
             overview_markdown: String::new(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         },
     );
     for (name, prereqs) in rows {
@@ -1041,6 +1043,8 @@ fn raft_curriculum() -> MappedCurriculum {
         prerequisites: prereq.map(sid).into_iter().collect(),
         prerequisite_weights: prereq.map(|p| (sid(p), w)).into_iter().collect(),
         initial_notes: String::new(),
+        source_anchors: Vec::new(),
+        resolved_anchors: Vec::new(),
     };
     MappedCurriculum {
         topic_id: TopicId::new("raft-consensus").unwrap(),
@@ -1053,6 +1057,8 @@ fn raft_curriculum() -> MappedCurriculum {
         ],
         overview_markdown: "Raft consensus overview".into(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 

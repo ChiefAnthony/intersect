@@ -79,6 +79,7 @@ fn markdown_frontmatter_wikilinks_and_user_body_round_trip() {
         }],
         last_applied_events: BTreeMap::new(),
         notes_markdown: "# My Obsidian Notes\n\nCustom user insight about split votes.\n".into(),
+        source_anchors: Vec::new(),
     };
 
     vault.save_subskill(&sub).unwrap();
@@ -120,6 +121,7 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
         }],
         last_applied_events: BTreeMap::new(),
         notes_markdown: "# Personal notes\nDo not wipe me!\n".into(),
+        source_anchors: Vec::new(),
     };
     vault.save_subskill(&existing).unwrap();
 
@@ -133,6 +135,8 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
                 prerequisites: vec![],
                 prerequisite_weights: BTreeMap::new(),
                 initial_notes: "Overwrite attempt".into(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
             ProposedSubskill {
                 id: SubskillId::new("snapshotting").unwrap(),
@@ -143,10 +147,14 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
                     PrerequisiteWeight::new(0.8).unwrap(),
                 )]),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
         ],
         overview_markdown: String::new(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     };
 
     vault
@@ -188,9 +196,13 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
                 PrerequisiteWeight::new(0.6).unwrap(),
             )]),
             initial_notes: String::new(),
+            source_anchors: Vec::new(),
+            resolved_anchors: Vec::new(),
         }],
         overview_markdown: "Attempt to overwrite topic overview".into(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     };
     vault
         .merge_mapped_dag(&topic_b_again, MasteryLevel::INDEPENDENT)
@@ -230,6 +242,7 @@ fn crash_between_event_fsync_and_markdown_write_is_healed_on_vault_open() {
         evidence_at_current_level: Vec::new(),
         last_applied_events: BTreeMap::new(),
         notes_markdown: "keep body\n".into(),
+        source_anchors: Vec::new(),
     };
     vault.save_subskill(&sub).unwrap();
 
@@ -311,6 +324,7 @@ fn two_sessions_sharing_subskill_detect_conflict_without_undoing_newer_promotion
             EventSeq::new(5),
         )]),
         notes_markdown: String::new(),
+        source_anchors: Vec::new(),
     };
     vault.save_subskill(&sub).unwrap();
 
@@ -478,6 +492,8 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
                 prerequisites: vec![],
                 prerequisite_weights: BTreeMap::new(),
                 initial_notes: "Quorum intersection ensures safety.\n".into(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
             ProposedSubskill {
                 id: SubskillId::new("leader-election").unwrap(),
@@ -488,10 +504,14 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
                     PrerequisiteWeight::new(0.7).unwrap(),
                 )]),
                 initial_notes: "Randomized election timeouts break split votes.\n".into(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
         ],
         overview_markdown: "Raft consensus notes.\n".into(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     };
     vault
         .merge_mapped_dag(&curr, MasteryLevel::INDEPENDENT)
@@ -580,6 +600,7 @@ fn conflicting_event_is_consumed_so_stale_promotion_never_resurrects() {
         evidence_at_current_level: Vec::new(),
         last_applied_events: BTreeMap::new(),
         notes_markdown: String::new(),
+        source_anchors: Vec::new(),
     };
     vault.save_subskill(&sub).unwrap();
 
@@ -640,6 +661,7 @@ fn index_reflects_mastery_healed_by_reconcile_at_open() {
         evidence_at_current_level: Vec::new(),
         last_applied_events: BTreeMap::new(),
         notes_markdown: String::new(),
+        source_anchors: Vec::new(),
     };
     vault.save_subskill(&sub).unwrap();
     let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
@@ -763,6 +785,7 @@ fn concurrent_sessions_on_one_shared_subskill_lose_no_updates() {
             evidence_at_current_level: Vec::new(),
             last_applied_events: BTreeMap::new(),
             notes_markdown: String::new(),
+            source_anchors: Vec::new(),
         })
         .unwrap();
 

@@ -44,8 +44,56 @@ pub struct SourceChunk {
     pub page: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_index: Option<u32>,
     pub content: String,
     pub content_hash: String,
+}
+
+/// One structural section of a source, such as a PDF chapter or Markdown heading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSection {
+    pub source_id: SourceId,
+    pub section_index: u32,
+    pub title: String,
+    pub level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_end: Option<u32>,
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+}
+
+/// Authoritative, revision-pinned chunk reference persisted on subskills.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SourceChunkRef {
+    pub source_id: SourceId,
+    pub chunk_index: u32,
+    pub citation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+}
+
+/// Unvalidated anchor emitted by CurriculumArchitect before Rust stamps citation and content_hash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProposedSourceAnchor {
+    pub source_id: SourceId,
+    pub chunk_index: u32,
+}
+
+/// Revision-pinned source scope carried across wire, events, topics, sessions, and retrieval.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SourceScope {
+    pub source_id: SourceId,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_content_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_indices: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_end: Option<u32>,
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {

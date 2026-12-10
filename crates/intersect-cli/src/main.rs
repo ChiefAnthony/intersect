@@ -1130,6 +1130,9 @@ async fn run() -> Result<(), BoxError> {
                     target_level: Some(target_level),
                     ambiguous,
                     source_ids,
+                    topic_id: None,
+                    source_scopes: Vec::new(),
+                    parent_topic: None,
                 })
                 .await?;
             drive_session(client, config.json).await?;
@@ -1155,6 +1158,9 @@ async fn run() -> Result<(), BoxError> {
                             target_level: None,
                             ambiguous: false,
                             source_ids: Vec::new(),
+                            topic_id: None,
+                            source_scopes: Vec::new(),
+                            parent_topic: None,
                         })
                         .await?;
                 }

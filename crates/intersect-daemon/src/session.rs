@@ -549,6 +549,9 @@ impl DaemonInner {
                 title: topic.title.clone(),
                 target_level: topic.target_level,
                 subskill_count: topic.subskills.len(),
+                parent_topic: None,
+                sources: Vec::new(),
+                is_book_container: false,
             })
             .collect();
         Ok(ListTopicsResult { topics })

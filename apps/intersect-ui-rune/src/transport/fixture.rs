@@ -1038,12 +1038,18 @@ pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
                     title: "Raft Consensus".to_owned(),
                     target_level: MasteryLevel::INDEPENDENT,
                     subskill_count: 4,
+                    parent_topic: None,
+                    sources: Vec::new(),
+                    is_book_container: false,
                 },
                 TopicSummary {
                     topic_id: topic("rust-ownership"),
                     title: "Rust Ownership".to_owned(),
                     target_level: MasteryLevel::GUIDED,
                     subskill_count: 6,
+                    parent_topic: None,
+                    sources: Vec::new(),
+                    is_book_container: false,
                 },
             ],
             sources: vec![

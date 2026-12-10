@@ -726,6 +726,7 @@ impl VaultStore {
             evidence_at_current_level: fm.evidence_at_current_level,
             last_applied_events: fm.last_applied_events,
             notes_markdown: body.to_owned(),
+            source_anchors: Vec::new(),
         })
     }
 
@@ -786,6 +787,7 @@ impl VaultStore {
             parent_topic: fm.parent_topic,
             sources,
             overview_markdown: body.to_owned(),
+            source_scopes: Vec::new(),
         })
     }
 
@@ -936,6 +938,7 @@ impl VaultStore {
                 } else {
                     curriculum.overview_markdown.clone()
                 },
+                source_scopes: Vec::new(),
             }
         };
         self.save_topic(&topic)?;
@@ -977,6 +980,7 @@ impl VaultStore {
                     evidence_at_current_level: Vec::new(),
                     last_applied_events: BTreeMap::new(),
                     notes_markdown: notes,
+                    source_anchors: Vec::new(),
                 };
                 self.save_subskill(&sub)?;
             }

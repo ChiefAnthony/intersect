@@ -40,6 +40,8 @@ fn sample_curriculum() -> MappedCurriculum {
                 prerequisites: vec![],
                 prerequisite_weights: BTreeMap::new(),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
             ProposedSubskill {
                 id: SubskillId::new("leader-election").unwrap(),
@@ -50,6 +52,8 @@ fn sample_curriculum() -> MappedCurriculum {
                     w,
                 )]),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
             ProposedSubskill {
                 id: SubskillId::new("log-replication").unwrap(),
@@ -60,6 +64,8 @@ fn sample_curriculum() -> MappedCurriculum {
                     w,
                 )]),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
             ProposedSubskill {
                 id: SubskillId::new("safety-commit-rule").unwrap(),
@@ -70,10 +76,14 @@ fn sample_curriculum() -> MappedCurriculum {
                     w,
                 )]),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
         ],
         overview_markdown: "Raft consensus overview".into(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -89,6 +99,7 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
             parent_topic: None,
             overview_markdown: curr.overview_markdown.clone(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         },
     );
     for p in &curr.subskills {
@@ -106,6 +117,7 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
                 evidence_at_current_level: Vec::new(),
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: p.initial_notes.clone(),
+                source_anchors: Vec::new(),
             },
         );
     }

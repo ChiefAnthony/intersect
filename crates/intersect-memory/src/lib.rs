@@ -7,7 +7,8 @@ pub mod watcher;
 
 pub use chunker::{ChunkedSource, SourceError, chunk_source_path, format_chunk_excerpt};
 pub use config::{
-    EmbeddingConfig, HarnessKind, ProviderConfig, RoleModels, VaultConfig, WireProtocol,
+    EmbeddingConfig, HarnessKind, PdfExtractorMode, ProviderConfig, RoleModels, SourceConfig,
+    VaultConfig, WireProtocol,
 };
 pub use index::{FtsHit, SqliteIndex};
 pub use vault::{

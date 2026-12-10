@@ -474,6 +474,9 @@ impl UiAppState {
             target_level: self.launcher.target_level,
             ambiguous: self.launcher.ambiguous,
             source_ids: self.launcher.selected_sources.clone(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         };
         self.clear_row_activation();
         let result = self.transport.start_track(params);
@@ -490,6 +493,9 @@ impl UiAppState {
             target_level: self.launcher.target_level,
             ambiguous: false,
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         };
         self.clear_row_activation();
         let result = self.transport.start_track(params);

@@ -35,6 +35,8 @@ fn sample_curriculum() -> MappedCurriculum {
         prerequisites: prereq.map(sub).into_iter().collect(),
         prerequisite_weights: prereq.map(|p| (sub(p), w)).into_iter().collect(),
         initial_notes: String::new(),
+        source_anchors: Vec::new(),
+        resolved_anchors: Vec::new(),
     };
     MappedCurriculum {
         topic_id: TopicId::new("raft-consensus").unwrap(),
@@ -59,6 +61,8 @@ fn sample_curriculum() -> MappedCurriculum {
         ],
         overview_markdown: "Raft consensus overview".into(),
         sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -74,6 +78,7 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
             parent_topic: None,
             overview_markdown: curr.overview_markdown.clone(),
             sources: Vec::new(),
+            source_scopes: Vec::new(),
         },
     );
     for p in &curr.subskills {
@@ -91,6 +96,7 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
                 evidence_at_current_level: Vec::new(),
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: p.initial_notes.clone(),
+                source_anchors: Vec::new(),
             },
         );
     }

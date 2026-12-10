@@ -16,6 +16,7 @@ pub use ids::{
 pub use protocol::{
     Command, DifficultyDirection, DomainEvent, EVENT_SCHEMA_VERSION, Effect, EventEnvelope,
     FinalExamItem, FinalExamPlan, MappedCurriculum, ProposedSubskill, RuntimeEvent, VaultMutation,
+    validate_and_stamp_grounded_curriculum,
 };
 pub use session::{
     AssessmentVerdict, DifficultyBias, SessionStage, TrackPhase, TurnExchange, TurnMode,
@@ -25,7 +26,10 @@ pub use skill::{
     CheckKind, ConfidencePct, EvidenceRecord, FSRS5_DEFAULT_WEIGHTS, FsrsRating, FsrsState,
     MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig, SkillDag, Subskill, Topic,
 };
-pub use source::{HASH_EMBEDDING_DIMS, SourceChunk, SourceKind, SourceRecord, hash_embed};
+pub use source::{
+    HASH_EMBEDDING_DIMS, ProposedSourceAnchor, SourceChunk, SourceChunkRef, SourceKind,
+    SourceRecord, SourceScope, SourceSection, hash_embed,
+};
 pub use surface::{
     ActiveWorkspaceView, CodeSpan, DebriefSummary, ExcerptInterrogationArtifact,
     FlawSpotterArtifact, SandboxExerciseArtifact, SandboxLanguage, SandboxRunResult,

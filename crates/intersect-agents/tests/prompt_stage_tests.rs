@@ -328,6 +328,7 @@ fn source_chunk(index: u32, citation: &str, path: &str, content: &str) -> Source
         heading: None,
         content: content.into(),
         content_hash: format!("hash-{index}"),
+        section_index: None,
     }
 }
 

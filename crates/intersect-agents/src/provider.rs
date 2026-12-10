@@ -741,6 +741,8 @@ impl MockLlmProvider {
                         initial_notes: format!(
                             "Core mental models for {topic_title}.{grounding}\n"
                         ),
+                        source_anchors: Vec::new(),
+                        resolved_anchors: Vec::new(),
                     },
                     ProposedSubskill {
                         id: s2.clone(),
@@ -750,6 +752,8 @@ impl MockLlmProvider {
                         initial_notes: format!(
                             "Primary state transitions in {topic_title}.{grounding}\n"
                         ),
+                        source_anchors: Vec::new(),
+                        resolved_anchors: Vec::new(),
                     },
                     ProposedSubskill {
                         id: s3.clone(),
@@ -759,6 +763,8 @@ impl MockLlmProvider {
                         initial_notes: format!(
                             "Edge cases and invariants in {topic_title}.{grounding}\n"
                         ),
+                        source_anchors: Vec::new(),
+                        resolved_anchors: Vec::new(),
                     },
                     ProposedSubskill {
                         id: s4,
@@ -768,10 +774,14 @@ impl MockLlmProvider {
                         initial_notes: format!(
                             "End-to-end reasoning across {topic_title}.{grounding}\n"
                         ),
+                        source_anchors: Vec::new(),
+                        resolved_anchors: Vec::new(),
                     },
                 ],
                 overview_markdown: overview,
                 sources: Vec::new(),
+                source_scopes: Vec::new(),
+                parent_topic: None,
             };
             return serde_json::to_string(&curr).unwrap();
         }

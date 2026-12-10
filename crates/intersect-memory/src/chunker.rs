@@ -132,6 +132,7 @@ fn chunk(
         end_line,
         page,
         heading,
+        section_index: None,
         content,
         content_hash,
     };
