@@ -229,6 +229,9 @@ pub enum BookCommand {
         /// Chapter selector (1-based number or title substring); repeatable
         #[arg(long)]
         chapter: Vec<String>,
+        /// Study language for this book's topics (`en` or `sv`); overrides detection
+        #[arg(long)]
+        language: Option<String>,
     },
 }
 

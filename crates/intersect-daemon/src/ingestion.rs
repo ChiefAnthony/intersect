@@ -11,18 +11,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
-use intersect_agents::{AgentError, EmbedderRegistry};
+use intersect_agents::AgentError;
 use intersect_domain::{SourceRecord, StudyLanguage};
 use intersect_memory::{
     ChunkedSource, SourceError, SqliteIndex, VaultConfig, VaultStore, chunk_source_path_with_mode,
     source_id_for,
 };
-use intersect_protocol::{IngestSourceParams, IngestSourceResult, SourceSummary};
+use intersect_protocol::{
+    BackfillEmbeddingsResult, IngestSourceParams, IngestSourceResult, RebuildVaultResult,
+    SourceSummary,
+};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::beliefs::DRAIN_TIMEOUT;
+use crate::maintenance::{self, MaintenanceError};
 
 #[derive(Debug, Error)]
 pub enum IngestionError {
@@ -44,6 +48,17 @@ pub enum IngestionError {
     Worker(String),
 }
 
+impl From<MaintenanceError> for IngestionError {
+    fn from(err: MaintenanceError) -> Self {
+        match err {
+            MaintenanceError::Vault(err) => Self::Vault(err),
+            MaintenanceError::Index(err) => Self::Index(err),
+            MaintenanceError::Agent(err) => Self::Agent(err),
+            MaintenanceError::Embedding(message) => Self::Worker(message),
+        }
+    }
+}
+
 enum Msg {
     Ingest {
         params: IngestSourceParams,
@@ -51,6 +66,13 @@ enum Msg {
     },
     List {
         reply: oneshot::Sender<Result<Vec<SourceSummary>, IngestionError>>,
+    },
+    Rebuild {
+        reply: oneshot::Sender<Result<RebuildVaultResult, IngestionError>>,
+    },
+    Backfill {
+        embedder: Option<String>,
+        reply: oneshot::Sender<Result<BackfillEmbeddingsResult, IngestionError>>,
     },
     /// Acknowledged once every job queued before it has finished.
     Flush(oneshot::Sender<()>),
@@ -78,6 +100,22 @@ impl SourceIngestionWorker {
                     }
                     Msg::List { reply } => {
                         let result = list_sources(&vault);
+                        let _ = reply.send(result);
+                    }
+                    Msg::Rebuild { reply } => {
+                        let result =
+                            maintenance::rebuild_index(&vault, &mut index).map_err(Into::into);
+                        let _ = reply.send(result);
+                    }
+                    Msg::Backfill { embedder, reply } => {
+                        let result = maintenance::backfill_embeddings(
+                            &vault,
+                            &mut index,
+                            mock,
+                            embedder.as_deref(),
+                        )
+                        .await
+                        .map_err(Into::into);
                         let _ = reply.send(result);
                     }
                     Msg::Flush(ack) => {
@@ -127,6 +165,36 @@ impl SourceIngestionWorker {
             .map_err(|_| IngestionError::Closed)?;
         done.await
             .map_err(|_| IngestionError::Worker("ingestion worker dropped reply".into()))?
+    }
+
+    /// Rebuilds the index from the vault's files on the worker's own connection, queued behind
+    /// any ingest already running.
+    pub async fn rebuild(&self) -> Result<RebuildVaultResult, IngestionError> {
+        let (reply, done) = oneshot::channel();
+        self.send(Msg::Rebuild { reply })?;
+        done.await
+            .map_err(|_| IngestionError::Worker("ingestion worker dropped reply".into()))?
+    }
+
+    /// Embeds every chunk that has no vector, queued behind any ingest already running.
+    pub async fn backfill(
+        &self,
+        embedder: Option<String>,
+    ) -> Result<BackfillEmbeddingsResult, IngestionError> {
+        let (reply, done) = oneshot::channel();
+        self.send(Msg::Backfill { embedder, reply })?;
+        done.await
+            .map_err(|_| IngestionError::Worker("ingestion worker dropped reply".into()))?
+    }
+
+    fn send(&self, msg: Msg) -> Result<(), IngestionError> {
+        let tx = self
+            .tx
+            .lock()
+            .ok()
+            .and_then(|tx| tx.clone())
+            .ok_or(IngestionError::Closed)?;
+        tx.send(msg).map_err(|_| IngestionError::Closed)
     }
 
     /// Resolves once every ingest queued before this call has finished.
@@ -191,7 +259,7 @@ async fn ingest(
     };
     let chunked =
         chunk_source_path_with_mode(&source_id, &canonical, config.sources.pdf_extractor)?;
-    let embedder = EmbedderRegistry::resolve(config, mock, params.embedder.as_deref())?;
+    let embedder = maintenance::resolve_embedder(config, mock, params.embedder.as_deref())?;
 
     let origin_path = canonical.to_string_lossy().into_owned();
     let existing = vault.load_source(&source_id).ok();

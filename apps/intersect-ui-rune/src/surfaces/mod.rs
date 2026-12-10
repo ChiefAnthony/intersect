@@ -1,4 +1,5 @@
 pub mod debrief;
+pub mod desk_library;
 pub mod excerpt_interrogation;
 pub mod flaw_spotter;
 pub mod intent_guard;
