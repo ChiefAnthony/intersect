@@ -22,13 +22,15 @@ use intersect_memory::{
 };
 use intersect_protocol::{
     AttachSessionParams, BackfillEmbeddingsParams, BackfillEmbeddingsResult, CreateCaptureParams,
-    CreateCaptureResult, DetachSessionResult, DispatchCommandParams, DispatchCommandResult,
-    FrontierSubskillSummary, GetKnowledgeFrontierParams, GetKnowledgeFrontierResult,
-    GetSourceOutlineParams, GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams,
-    IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult,
-    ListSessionsResult, ListSourcesResult, ListTopicsResult, LogMisconceptionParams,
-    LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams,
-    PlanBookResult, RebuildVaultResult, ResumeSessionParams, RpcError, SessionAccepted,
+    CreateCaptureResult, DeleteSourceParams, DeleteTopicParams, DetachSessionResult,
+    DispatchCommandParams, DispatchCommandResult, FrontierSubskillSummary,
+    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSourceOutlineParams,
+    GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams, IngestSourceResult,
+    InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult, ListSessionsResult,
+    ListSourcesResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
+    OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult,
+    PreviewRemovalParams, RebuildVaultResult, RemovalPreview, RemovalResult, RemovalTarget,
+    ResetTopicParams, ResumeSessionParams, RpcError, SessionAccepted, SessionClosedParams,
     SessionKind, SessionStatusParams, SessionSummary, SettingsResult, SourceSummary,
     StartReviewParams, StartTrackParams, TopicFrontierSummary, TopicSummary, UpdateSettingsParams,
     ViewUpdatedParams,
@@ -44,6 +46,8 @@ use crate::lock::{VaultDaemonLock, VaultLockError};
 use crate::review::ReviewRuntime;
 use crate::runtime::{RuntimeError, SessionRuntime, StartTrackInput, derive_allow_code_exercises};
 use crate::settings::{settings_result, settings_update};
+
+mod removal;
 
 /// How many notifications a slow subscriber may fall behind before it starts losing frames.
 const BROADCAST_CAPACITY: usize = 256;
@@ -175,6 +179,7 @@ impl Daemon {
                 bindings: Mutex::new(HashMap::new()),
                 next_conn: AtomicU64::new(1),
                 socket_path: options.socket_path,
+                removal_gate: tokio::sync::Mutex::new(()),
             }),
             _vault_lock: vault_lock,
         })
@@ -265,6 +270,64 @@ impl DaemonHandle {
 
     pub fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
         self.inner.list_sessions()
+    }
+
+    /// What deleting or starting over would change, counted by the same plan that runs it.
+    pub fn preview_removal(
+        &self,
+        params: PreviewRemovalParams,
+    ) -> Result<RemovalPreview, RpcError> {
+        self.inner.preview_removal(&params.target)
+    }
+
+    pub async fn delete_topic(&self, params: DeleteTopicParams) -> Result<RemovalResult, RpcError> {
+        self.inner
+            .remove(RemovalTarget::Topic {
+                topic_id: params.topic_id,
+                delete_sources: params.delete_sources,
+            })
+            .await
+    }
+
+    pub async fn reset_topic(&self, params: ResetTopicParams) -> Result<RemovalResult, RpcError> {
+        self.inner
+            .remove(RemovalTarget::ResetTopic {
+                topic_id: params.topic_id,
+            })
+            .await
+    }
+
+    pub async fn delete_session(
+        &self,
+        params: intersect_protocol::DeleteSessionParams,
+    ) -> Result<RemovalResult, RpcError> {
+        self.inner
+            .remove(RemovalTarget::Session {
+                session_id: params.session_id,
+            })
+            .await
+    }
+
+    pub async fn delete_source(
+        &self,
+        params: DeleteSourceParams,
+    ) -> Result<RemovalResult, RpcError> {
+        self.inner
+            .remove(RemovalTarget::Source {
+                source_id: params.source_id,
+            })
+            .await
+    }
+
+    pub async fn delete_capture(
+        &self,
+        params: intersect_protocol::DeleteCaptureParams,
+    ) -> Result<RemovalResult, RpcError> {
+        self.inner
+            .remove(RemovalTarget::Capture {
+                capture_id: params.capture_id,
+            })
+            .await
     }
 
     pub fn list_captures(&self) -> Result<ListCapturesResult, RpcError> {
@@ -537,6 +600,8 @@ pub struct SessionSubscription {
 pub enum SessionEvent {
     View(Box<ViewUpdatedParams>),
     Status(SessionStatusParams),
+    /// The session was closed because its track was deleted or started over, or it was deleted.
+    Closed(SessionClosedParams),
 }
 
 /// A parent book topic: no parent, no subskills of its own, and at least one child chapter.
@@ -709,6 +774,8 @@ struct DaemonInner {
     bindings: Mutex<HashMap<u64, SessionId>>,
     next_conn: AtomicU64,
     socket_path: PathBuf,
+    /// Serializes deletes and start-overs, which close sessions and rewrite many files.
+    removal_gate: tokio::sync::Mutex<()>,
 }
 
 /// Propositions of the beliefs currently recorded as active misconceptions for `subskill`.

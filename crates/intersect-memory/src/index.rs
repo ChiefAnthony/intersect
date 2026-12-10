@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use crate::chunker::chunk_source_path_with_mode;
 use crate::config::{PdfExtractorMode, VaultConfig};
-use crate::vault::{VaultError, VaultStore};
+use crate::vault::{RemovalOutcome, VaultError, VaultStore};
 use crate::vec_ext::{embedding_to_blob, register_vec0};
 
 const INDEX_SCHEMA_VERSION: i64 = 4;
@@ -1792,6 +1792,83 @@ impl SqliteIndex {
             .into_iter()
             .filter_map(|s| SubskillId::new(s).ok())
             .collect())
+    }
+
+    pub fn topic_count(&self) -> Result<usize, IndexError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM topics", [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    pub fn subskill_count(&self) -> Result<usize, IndexError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM subskills", [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    /// Brings the index in step with an executed removal.
+    pub fn apply_removal(
+        &mut self,
+        vault: &VaultStore,
+        outcome: &RemovalOutcome,
+    ) -> Result<(), IndexError> {
+        for id in &outcome.removed_sessions {
+            self.delete_session_events(id)?;
+        }
+        for id in &outcome.removed_beliefs {
+            self.delete_belief(id)?;
+        }
+        for id in &outcome.removed_sources {
+            self.delete_source(id)?;
+        }
+        for id in &outcome.removed_subskills {
+            self.delete_subskill(id)?;
+        }
+        for id in &outcome.removed_topics {
+            self.delete_topic(id)?;
+        }
+        for id in &outcome.removed_captures {
+            self.delete_capture(id)?;
+        }
+        for id in &outcome.edited_subskills {
+            if vault.subskill_path(id).exists() {
+                self.upsert_subskill(&vault.load_subskill(id)?)?;
+            }
+        }
+        for id in &outcome.edited_topics {
+            if vault.topic_path(id).exists() {
+                self.upsert_topic(&vault.load_topic(id)?)?;
+            }
+        }
+        for id in &outcome.edited_sources {
+            if vault.source_path(id).exists() {
+                self.upsert_source_record(&vault.load_source(id)?)?;
+            }
+        }
+        for id in &outcome.edited_captures {
+            if vault.capture_path(id).exists() {
+                self.upsert_capture(&vault.load_capture(id)?)?;
+            }
+        }
+        if !outcome.edited_beliefs.is_empty() {
+            for belief in vault.load_beliefs()? {
+                if outcome.edited_beliefs.contains(&belief.id) {
+                    self.upsert_belief(&belief)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets the indexed events of one session.
+    pub fn delete_session_events(&mut self, session_id: &SessionId) -> Result<(), IndexError> {
+        self.conn.execute(
+            "DELETE FROM session_events WHERE session_id = ?1",
+            params![session_id.as_str()],
+        )?;
+        Ok(())
     }
 
     pub fn capture_count(&self) -> Result<usize, IndexError> {

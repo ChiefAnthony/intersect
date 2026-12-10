@@ -77,7 +77,7 @@ impl VaultStore {
         self.sources_dir().join(format!("{}.md", id.as_str()))
     }
 
-    fn write_source_unlocked(&self, record: &SourceRecord) -> Result<(), VaultError> {
+    pub(super) fn write_source_unlocked(&self, record: &SourceRecord) -> Result<(), VaultError> {
         let path = self.source_path(&record.id);
         let doc = source_document(record, &path)?;
         atomic_write(&path, doc.as_bytes())

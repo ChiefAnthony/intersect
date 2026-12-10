@@ -9,8 +9,8 @@ use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, DebriefSummary, SemanticSurface, SourceSection,
 };
 use intersect_protocol::{
-    GetSourceOutlineResult, ListSourcesResult, PlanBookResult, ProviderKind, SettingsResult,
-    TopicSummary,
+    GetSourceOutlineResult, ListSourcesResult, PlanBookResult, ProviderKind, RemovalOperation,
+    RemovalPreview, RemovalResult, SettingsResult, TopicSummary,
 };
 
 pub fn render_header(view: &ActiveWorkspaceView) -> String {
@@ -426,4 +426,114 @@ fn highlight_anchor(excerpt: &str, anchor: &str) -> String {
         ),
         None => excerpt.to_owned(),
     }
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What a delete or start-over would change, in plain words.
+pub fn render_removal_preview(preview: &RemovalPreview) -> String {
+    let what = if preview.is_book { "book" } else { "track" };
+    let mut parts = Vec::new();
+    if preview.chapters > 0 {
+        parts.push(count(preview.chapters, "chapter", "chapters"));
+    }
+    if preview.skills > 0 {
+        parts.push(count(preview.skills, "skill", "skills"));
+    }
+    if preview.sessions > 0 {
+        parts.push(count(preview.sessions, "session", "sessions"));
+    }
+    if preview.beliefs > 0 {
+        parts.push(count(
+            preview.beliefs,
+            "recorded belief",
+            "recorded beliefs",
+        ));
+    }
+    if preview.sources > 0 {
+        parts.push(count(preview.sources, "source", "sources"));
+    }
+    let list = if parts.is_empty() {
+        "nothing else".to_owned()
+    } else {
+        parts.join(", ")
+    };
+    let mut out = String::new();
+    match preview.operation {
+        RemovalOperation::DeleteTopic => {
+            out.push_str(&format!(
+                "\nDelete {what} \"{}\" ({})\n  Removes: {list}.\n",
+                preview.title, preview.target
+            ));
+        }
+        RemovalOperation::ResetTopic => {
+            out.push_str(&format!(
+                "\nStart {what} \"{}\" ({}) over\n  Clears {list}, and sets the skills back to new. \
+                 Its skill map and sources stay.\n",
+                preview.title, preview.target
+            ));
+        }
+        RemovalOperation::DeleteSession => {
+            out.push_str(&format!(
+                "\nDelete session {} ({})\n  Progress it already earned stays.\n",
+                preview.target, preview.title
+            ));
+        }
+        RemovalOperation::DeleteSource => {
+            out.push_str(&format!(
+                "\nDelete source \"{}\" ({})\n",
+                preview.title, preview.target
+            ));
+            if !preview.blocked_by.is_empty() {
+                out.push_str("  Still used by:\n");
+                for topic in &preview.blocked_by {
+                    out.push_str(&format!("    - {} ({})\n", topic.title, topic.topic_id));
+                }
+                out.push_str("  Delete or start those over first.\n");
+            }
+        }
+        RemovalOperation::DeleteCapture => {
+            out.push_str(&format!(
+                "\nDelete captured concept \"{}\" ({})\n",
+                preview.title, preview.target
+            ));
+        }
+    }
+    if preview.shared_skills_kept > 0 {
+        out.push_str(&format!(
+            "  {} shared with other tracks and keep their progress.\n",
+            count(preview.shared_skills_kept, "skill is", "skills are")
+        ));
+    }
+    if preview.operation == RemovalOperation::DeleteTopic
+        && preview.removable_sources > 0
+        && preview.sources == 0
+    {
+        out.push_str(&format!(
+            "  {} only this {what} uses. Add --sources to remove {}.\n",
+            count(preview.removable_sources, "source is", "sources are"),
+            if preview.removable_sources == 1 {
+                "it"
+            } else {
+                "them"
+            }
+        ));
+    }
+    out.push_str(
+        "  Your original files are not touched. Removed files go to the vault's .trash folder.\n",
+    );
+    out
+}
+
+pub fn render_removal_result(result: &RemovalResult) -> String {
+    let verb = match result.preview.operation {
+        RemovalOperation::ResetTopic => "Started over",
+        _ => "Deleted",
+    };
+    format!(
+        "{verb} \"{}\". Copy files back from {} to undo it.\n",
+        result.preview.title, result.trash_path
+    )
 }
