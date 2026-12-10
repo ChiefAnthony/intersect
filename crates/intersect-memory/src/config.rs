@@ -43,6 +43,22 @@ pub struct RoleModels {
     pub author: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingConfig {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub dimensions: usize,
+}
+
+impl EmbeddingConfig {
+    fn is_unset(&self) -> bool {
+        self.provider.is_empty() && self.model.is_empty() && self.dimensions == 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VaultConfig {
     pub default_target_level: MasteryLevel,
@@ -51,6 +67,8 @@ pub struct VaultConfig {
     pub default_provider: String,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub models: RoleModels,
+    #[serde(default, skip_serializing_if = "EmbeddingConfig::is_unset")]
+    pub embeddings: EmbeddingConfig,
 }
 
 impl Default for VaultConfig {
@@ -147,6 +165,58 @@ impl Default for VaultConfig {
             default_provider: "opencode-cli".into(),
             providers,
             models: RoleModels::default(),
+            embeddings: EmbeddingConfig::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE_CONFIG: &str = r#"
+default_target_level = 4
+desired_retention = 0.9
+reveal_threshold = 2
+default_provider = "opencode-cli"
+
+[providers]
+
+[models]
+tutor = ""
+architect = ""
+extractor = ""
+ingestion = ""
+author = ""
+"#;
+
+    #[test]
+    fn config_without_embeddings_section_uses_unset_defaults() {
+        let config: VaultConfig = toml::from_str(BASE_CONFIG).unwrap();
+        assert_eq!(config.embeddings, EmbeddingConfig::default());
+        assert!(config.embeddings.provider.is_empty());
+        assert!(config.embeddings.model.is_empty());
+        assert_eq!(config.embeddings.dimensions, 0);
+        assert!(
+            !toml::to_string_pretty(&config)
+                .unwrap()
+                .contains("[embeddings]")
+        );
+    }
+
+    #[test]
+    fn embeddings_section_round_trips() {
+        let raw = format!(
+            "{BASE_CONFIG}\n[embeddings]\nprovider = \"hash\"\nmodel = \"bge-m3\"\ndimensions = 256\n"
+        );
+        let config: VaultConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(config.embeddings.provider, "hash");
+        assert_eq!(config.embeddings.model, "bge-m3");
+        assert_eq!(config.embeddings.dimensions, 256);
+        assert!(
+            toml::to_string_pretty(&config)
+                .unwrap()
+                .contains("[embeddings]")
+        );
     }
 }

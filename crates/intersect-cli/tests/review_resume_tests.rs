@@ -46,6 +46,7 @@ fn seed_vault(path: &Path, reviewed_at: chrono::DateTime<Utc>) {
             subskills: ids.clone(),
             parent_topic: None,
             overview_markdown: "# Raft Consensus\n".into(),
+            sources: Vec::new(),
         })
         .unwrap();
 

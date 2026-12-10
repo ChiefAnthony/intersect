@@ -763,6 +763,7 @@ impl VaultStore {
             target_level: fm.target_level,
             subskills,
             parent_topic: fm.parent_topic,
+            sources: Vec::new(),
             overview_markdown: body.to_owned(),
         })
     }
@@ -898,6 +899,7 @@ impl VaultStore {
                 target_level,
                 subskills: curriculum.subskills.iter().map(|s| s.id.clone()).collect(),
                 parent_topic: None,
+                sources: Vec::new(),
                 overview_markdown: if curriculum.overview_markdown.is_empty() {
                     format!("# {}\n", curriculum.title)
                 } else {

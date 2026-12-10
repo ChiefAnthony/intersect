@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::ids::{DomainError, EventSeq, SessionId, SubskillId, TopicId, TurnNumber};
+use crate::ids::{DomainError, EventSeq, SessionId, SourceId, SubskillId, TopicId, TurnNumber};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 #[serde(transparent)]
@@ -256,6 +256,8 @@ pub struct Topic {
     pub parent_topic: Option<TopicId>,
     #[serde(default)]
     pub overview_markdown: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

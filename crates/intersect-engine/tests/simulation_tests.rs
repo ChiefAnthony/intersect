@@ -146,6 +146,7 @@ fn build_dag(topic: &str, level: u8, rows: &[(&str, &[(&str, f32)])]) -> SkillDa
             subskills: rows.iter().map(|(n, _)| sid(n)).collect(),
             parent_topic: None,
             overview_markdown: String::new(),
+            sources: Vec::new(),
         },
     );
     for (name, prereqs) in rows {
@@ -1051,6 +1052,7 @@ fn raft_curriculum() -> MappedCurriculum {
             node(SAFETY, "Safety Commit Rule", Some(REPLICATION)),
         ],
         overview_markdown: "Raft consensus overview".into(),
+        sources: Vec::new(),
     }
 }
 

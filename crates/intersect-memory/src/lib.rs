@@ -3,7 +3,9 @@ pub mod index;
 pub mod vault;
 pub mod watcher;
 
-pub use config::{HarnessKind, ProviderConfig, RoleModels, VaultConfig, WireProtocol};
+pub use config::{
+    EmbeddingConfig, HarnessKind, ProviderConfig, RoleModels, VaultConfig, WireProtocol,
+};
 pub use index::{FtsHit, SqliteIndex};
 pub use vault::{
     ConflictKind, ReconcileConflict, ReconcileReport, SessionLock, VaultError, VaultStore,

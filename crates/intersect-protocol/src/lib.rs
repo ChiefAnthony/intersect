@@ -45,6 +45,8 @@ pub mod methods {
     pub const LOG_MISCONCEPTION: &str = "log_misconception";
     pub const CREATE_CAPTURE: &str = "create_capture";
     pub const OPEN_SURFACE: &str = "open_surface";
+    pub const INGEST_SOURCE: &str = "ingest_source";
+    pub const LIST_SOURCES: &str = "list_sources";
 
     /// Id-less notification carrying a full `ActiveWorkspaceView` snapshot.
     pub const VIEW_UPDATED: &str = "view_updated";

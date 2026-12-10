@@ -4,6 +4,7 @@ pub mod ids;
 pub mod protocol;
 pub mod session;
 pub mod skill;
+pub mod source;
 pub mod surface;
 
 pub use belief::{BeliefRecord, BeliefStatus};
@@ -24,8 +25,11 @@ pub use skill::{
     CheckKind, ConfidencePct, EvidenceRecord, FSRS5_DEFAULT_WEIGHTS, FsrsRating, FsrsState,
     MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig, SkillDag, Subskill, Topic,
 };
+pub use source::{HASH_EMBEDDING_DIMS, SourceChunk, SourceKind, SourceRecord, hash_embed};
 pub use surface::{
-    ActiveWorkspaceView, CodeSpan, DebriefSummary, FlawSpotterArtifact, SandboxExerciseArtifact,
-    SandboxLanguage, SandboxRunResult, SemanticSurface, SkillMapEdge, SkillMapNode, TestSpec,
-    UserSubmission, WorkspaceHeader, validate_flaw_artifact, validate_sandbox_artifact,
+    ActiveWorkspaceView, CodeSpan, DebriefSummary, ExcerptInterrogationArtifact,
+    FlawSpotterArtifact, SandboxExerciseArtifact, SandboxLanguage, SandboxRunResult,
+    SemanticSurface, SkillMapEdge, SkillMapNode, TestSpec, UserSubmission, WorkspaceHeader,
+    validate_excerpt_against_chunk, validate_excerpt_artifact_structure, validate_flaw_artifact,
+    validate_sandbox_artifact,
 };

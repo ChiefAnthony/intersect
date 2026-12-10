@@ -7,8 +7,8 @@
 use chrono::{DateTime, Utc};
 use intersect_domain::{
     ActiveWorkspaceView, BeliefRecord, CaptureId, CaptureItem, Command, FlawSpotterArtifact,
-    MasteryLevel, SandboxExerciseArtifact, SemanticSurface, SessionId, SessionStage, SourceRef,
-    SubskillId, TopicId, TrackPhase,
+    MasteryLevel, SandboxExerciseArtifact, SemanticSurface, SessionId, SessionStage, SourceId,
+    SourceKind, SourceRef, SubskillId, TopicId, TrackPhase,
 };
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +126,16 @@ pub struct StartTrackParams {
     /// Trigger the Intent Guard disambiguation before mapping, matching `start --ambiguous`.
     #[serde(default)]
     pub ambiguous: bool,
+}
+
+/// `start_track` params with attached sources. Flattening keeps the wire JSON identical to
+/// [`StartTrackParams`] when no sources are attached, so v1 clients deserialize unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartTrackWithSourcesParams {
+    #[serde(flatten)]
+    pub base: StartTrackParams,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_ids: Vec<SourceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +318,44 @@ pub struct OpenSurfaceResult {
     pub session_id: SessionId,
     pub view_seq: u64,
     pub view: ActiveWorkspaceView,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Additive M6 source ingestion methods
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSummary {
+    pub source_id: SourceId,
+    pub title: String,
+    pub kind: SourceKind,
+    pub origin_path: String,
+    pub chunk_count: usize,
+    pub ingested_at: DateTime<Utc>,
+    pub topics: Vec<TopicId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestSourceParams {
+    pub path: String,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub embedder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestSourceResult {
+    pub source: SourceSummary,
+    pub chunk_count: usize,
+    pub reused_existing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSourcesResult {
+    pub sources: Vec<SourceSummary>,
 }
 
 // ---------------------------------------------------------------------------------------------

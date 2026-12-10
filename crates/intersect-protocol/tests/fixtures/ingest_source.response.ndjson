@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":20,"result":{"source":{"source_id":"src-raft","title":"Raft paper notes","kind":"markdown","origin_path":"/notes/raft.md","chunk_count":12,"ingested_at":"2026-12-08T12:00:00Z","topics":["raft-consensus"]},"chunk_count":12,"reused_existing":true}}
