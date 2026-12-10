@@ -991,3 +991,143 @@ fn live_book_outline_plan_and_chapter_launch_through_study_desk() {
 
     daemon.stop();
 }
+
+fn vault_files_containing(root: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if std::fs::read_to_string(&path).is_ok_and(|text| text.contains(needle)) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+#[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
+fn live_desk_adds_a_source_plans_it_in_swedish_captures_and_maintains_the_vault() {
+    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+        panic!(
+            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
+
+    let tmp = TempDir::new().expect("temp vault");
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    let socket = tmp.path().join("daemon.sock");
+    let book_path = tmp.path().join("natverk.md");
+    std::fs::write(
+        &book_path,
+        "# Kapitel 1: Grunder\n\nKonsensus handlar om att enas.\n\n\
+         # Kapitel 2: Ledare\n\nEn ledare replikerar loggen till en kvorum.\n",
+    )
+    .expect("book markdown");
+
+    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+    let mut ui = Harness::connect(&socket);
+    ui.wait_for("the daemon connection", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+
+    // Add a source from the desk. The vault configures no embedder, so the UI's `auto` falls
+    // back to the daemon's hash embedder.
+    ui.state.add_sources(vec![book_path.clone()]);
+    ui.wait_for("the ingested book and its plan step", |s| {
+        !s.library.ingest.busy() && s.library.plan.is_some()
+    });
+    assert!(
+        matches!(
+            ui.state.library.ingest.outcomes.as_slice(),
+            [intersect_ui_rune::library::IngestOutcome::Added(added)] if added.chunk_count > 0
+        ),
+        "{:?}",
+        ui.state.library.ingest.outcomes
+    );
+    ui.wait_for("the new source in the list", |s| {
+        s.launcher
+            .sources
+            .iter()
+            .any(|source| source.title == "natverk")
+    });
+
+    // Plan it in Swedish.
+    ui.state
+        .set_plan_language(intersect_ui_rune::library::StudyLanguageChoice::Swedish);
+    ui.state.submit_plan();
+    ui.wait_for("the planned chapters", |s| {
+        s.library
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.result.is_some() || plan.error.is_some())
+    });
+    let plan = ui.state.library.plan.clone().expect("plan step");
+    assert!(plan.error.is_none(), "{:?}", plan.error);
+    let planned = plan.result.expect("planned book");
+    assert_eq!(planned.chapter_topics.len(), 2);
+    ui.wait_for("the planned book in the topic list", |s| {
+        s.launcher
+            .topics
+            .iter()
+            .any(|topic| topic.topic_id == planned.parent_topic.topic_id)
+    });
+    let swedish = vault_files_containing(&vault, "study_language: sv");
+    assert!(
+        swedish.len() >= planned.chapter_topics.len(),
+        "every planned topic carries study_language: sv, found in {swedish:?}"
+    );
+    assert!(
+        vault_files_containing(&vault, "study_language: en").is_empty(),
+        "no topic was detected as English"
+    );
+
+    // Quick capture.
+    ui.state.library.capture = TextEdit::new("kvorum");
+    ui.state.submit_capture();
+    ui.wait_for("the captured concept in the list", |s| {
+        s.launcher
+            .captures
+            .iter()
+            .any(|capture| capture.concept == "kvorum")
+    });
+    assert!(ui.state.library.capture.text.is_empty());
+
+    // Vault upkeep from the settings panel.
+    ui.state.open_settings();
+    ui.state.rebuild_index();
+    ui.wait_for("the rebuilt index", |s| {
+        s.settings.maintenance.running.is_none()
+            && (s.settings.maintenance.message.is_some() || s.settings.maintenance.error.is_some())
+    });
+    assert!(
+        ui.state.settings.maintenance.error.is_none(),
+        "{:?}",
+        ui.state.settings.maintenance.error
+    );
+    ui.state.backfill_embeddings();
+    ui.wait_for("the backfilled embeddings", |s| {
+        s.settings.maintenance.running.is_none()
+            && s.settings
+                .maintenance
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("chunks"))
+    });
+    assert!(
+        ui.state.settings.maintenance.error.is_none(),
+        "{:?}",
+        ui.state.settings.maintenance.error
+    );
+
+    daemon.stop();
+}

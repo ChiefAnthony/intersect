@@ -10,10 +10,12 @@ use intersect_domain::{
     WorkspaceHeader,
 };
 use intersect_protocol::{
-    GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListSourcesResult,
-    ListTopicsResult, ProviderInfo, ProviderKind, RequestId, RoleModelsWire, RpcError,
-    SessionAccepted, SessionKind, SessionSummary, SettingsResult, SourceSummary, StartTrackParams,
-    TopicSummary, UpdateSettingsParams,
+    BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult, GetSourceOutlineResult,
+    IngestSourceParams, IngestSourceResult, ListCapturesResult, ListSessionsResult,
+    ListSourcesResult, ListTopicsResult, PlanBookParams, PlanBookResult, ProviderInfo,
+    ProviderKind, RebuildVaultResult, RequestId, RoleModelsWire, RpcError, SessionAccepted,
+    SessionKind, SessionSummary, SettingsResult, SourceSummary, StartTrackParams, TopicSummary,
+    UpdateSettingsParams,
 };
 
 use super::{ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport};
@@ -47,9 +49,20 @@ struct FixtureInner {
     session_id: SessionId,
     launcher: LauncherFixture,
     settings: SettingsResult,
+    /// Source-chunk vectors the canned index holds; a rebuild drops them, a backfill restores
+    /// them, like the real daemon.
+    vectors: usize,
 }
 
 impl FixtureInner {
+    fn total_chunks(&self) -> usize {
+        self.launcher
+            .sources
+            .iter()
+            .map(|source| source.chunk_count)
+            .sum()
+    }
+
     fn emit(&mut self, view: ActiveWorkspaceView, is_header_only: bool) -> TransportEvent {
         self.view_seq = self.view_seq.wrapping_add(1);
         TransportEvent::ViewUpdated {
@@ -80,7 +93,9 @@ impl FixtureTransport {
             session_id: SessionId::new("sess-00000001").expect("valid fixture session id"),
             launcher: launcher.clone().unwrap_or_default(),
             settings: fixture_settings(),
+            vectors: 0,
         };
+        inner.vectors = inner.total_chunks();
         if let Some(launcher) = launcher {
             inner
                 .queue
@@ -119,8 +134,27 @@ impl FixtureTransport {
             inner.saved_study_view = None;
             inner.queue.clear();
             inner.launcher = launcher_fixture(name).unwrap_or_default();
+            inner.vectors = inner.total_chunks();
         }
         view
+    }
+
+    /// Run `f` on the canned state, queue the event it returns and wake the UI.
+    fn answer(
+        &self,
+        f: impl FnOnce(&mut FixtureInner) -> TransportEvent,
+    ) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let event = f(&mut inner);
+            inner.queue.push_back(event);
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, FixtureInner>, TransportError> {
@@ -328,6 +362,59 @@ impl WorkspaceTransport for FixtureTransport {
             wake();
         }
         Ok(id)
+    }
+
+    fn ingest_source(&self, params: IngestSourceParams) -> Result<RequestId, TransportError> {
+        self.answer(|inner| fixture_ingest(inner, params))
+    }
+
+    fn plan_book(&self, params: PlanBookParams) -> Result<RequestId, TransportError> {
+        self.answer(|inner| fixture_plan_book(inner, params))
+    }
+
+    fn create_capture(&self, params: CreateCaptureParams) -> Result<RequestId, TransportError> {
+        self.answer(|inner| {
+            let capture = CaptureItem {
+                id: CaptureId::new(format!("cap-{:08}", inner.launcher.captures.len() + 1))
+                    .expect("valid capture id"),
+                concept: params.concept.trim().to_owned(),
+                source: params.source,
+                captured_at: fixture_at(),
+                status: CaptureStatus::Pending,
+            };
+            inner.launcher.captures.push(capture.clone());
+            TransportEvent::CaptureCreated(CreateCaptureResult { capture })
+        })
+    }
+
+    fn rebuild_vault(&self) -> Result<RequestId, TransportError> {
+        self.answer(|inner| {
+            inner.vectors = 0;
+            TransportEvent::VaultRebuilt(RebuildVaultResult {
+                topics: inner.launcher.topics.len(),
+                subskills: inner
+                    .launcher
+                    .topics
+                    .iter()
+                    .map(|topic| topic.subskill_count)
+                    .sum(),
+                dag_edges: 9,
+                sources: inner.launcher.sources.len(),
+                vectors: 0,
+            })
+        })
+    }
+
+    fn backfill_embeddings(&self) -> Result<RequestId, TransportError> {
+        self.answer(|inner| {
+            let total = inner.total_chunks();
+            let backfilled = total.saturating_sub(inner.vectors);
+            inner.vectors = total;
+            TransportEvent::EmbeddingsBackfilled(BackfillEmbeddingsResult {
+                backfilled,
+                vectors: total,
+            })
+        })
     }
 
     fn start_track(&self, _params: StartTrackParams) -> Result<RequestId, TransportError> {
@@ -1235,10 +1322,11 @@ pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
     };
 
     match name {
-        "launcher" => Some(populated()),
+        "launcher" | "launcher_add_source" | "launcher_settings_maintenance" => Some(populated()),
         "launcher_empty" => Some(LauncherFixture::default()),
         "launcher_connecting" => Some(LauncherFixture::default()),
         "launcher_many_chapters" => Some(launcher_many_chapters()),
+        "launcher_long_list" => Some(launcher_long_list()),
         "launcher_nothing_due" => {
             let mut fixture = populated();
             fixture.notice = Some("Nothing is due for review.".to_owned());
@@ -1286,6 +1374,36 @@ fn book_source_summary(topics: Vec<TopicId>) -> SourceSummary {
         ingested_at: fixture_at(),
         topics,
     }
+}
+
+/// A topic list longer than the window, with the chapter chooser open: the worst case for the
+/// floating card covering the end of the list.
+fn launcher_long_list() -> LauncherFixture {
+    let mut fixture = launcher_many_chapters();
+    for (index, title) in [
+        "Linearizability",
+        "Consistent hashing",
+        "Paxos made simple",
+        "Vector clocks",
+        "Gossip protocols",
+        "CRDTs",
+        "Two-phase commit",
+        "Write-ahead logging",
+    ]
+    .iter()
+    .enumerate()
+    {
+        fixture.topics.push(TopicSummary {
+            topic_id: TopicId::new(format!("extra-topic-{index}")).expect("valid topic id"),
+            title: (*title).to_owned(),
+            target_level: MasteryLevel::GUIDED,
+            subskill_count: 0,
+            parent_topic: None,
+            sources: Vec::new(),
+            is_book_container: false,
+        });
+    }
+    fixture
 }
 
 fn launcher_many_chapters() -> LauncherFixture {
@@ -1402,7 +1520,188 @@ fn fixture_outline(
             section(source_id, 1, "Retrieval and grounded tutoring", 0, 0),
             section(source_id, 2, "Vault storage and recovery", 0, 0),
         ],
+        _ if matches!(source.kind, SourceKind::Pdf | SourceKind::Markdown) => {
+            ["Introduction", "Foundations", "Applications", "Summary"]
+                .iter()
+                .enumerate()
+                .map(|(index, title)| {
+                    let first_page = index as u32 * 10 + 1;
+                    section(source_id, index as u32, title, first_page, first_page + 9)
+                })
+                .collect()
+        }
         _ => return None,
     };
     Some(GetSourceOutlineResult { source, sections })
+}
+
+fn slugify(raw: &str) -> String {
+    let mut slug = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    slug.trim_end_matches('-').to_owned()
+}
+
+/// The canned `ingest_source`: the kind follows the path's extension (no extension is a
+/// folder), the chunk count is fixed per kind, and a folder reports two skipped entries so
+/// the skipped list is visible offline. An archive or an executable is refused.
+fn fixture_ingest(inner: &mut FixtureInner, params: IngestSourceParams) -> TransportEvent {
+    let path = std::path::Path::new(&params.path);
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let (kind, chunk_count, skipped) = match extension.as_str() {
+        "pdf" => (SourceKind::Pdf, 120, Vec::new()),
+        "md" | "markdown" => (SourceKind::Markdown, 18, Vec::new()),
+        "" => (
+            SourceKind::Codebase,
+            64,
+            vec![
+                "assets/logo.png: unsupported file type".to_owned(),
+                "notes/draft.docx: unsupported file type".to_owned(),
+            ],
+        ),
+        "txt" | "rs" | "py" | "ts" | "js" | "toml" => (SourceKind::File, 6, Vec::new()),
+        other => {
+            return TransportEvent::SourceIngestFailed(ResponseError::Typed(
+                RpcError::InvalidParams {
+                    message: format!("unsupported source type `.{other}`"),
+                },
+            ));
+        }
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("source");
+    let title = params
+        .title
+        .clone()
+        .unwrap_or_else(|| stem.replace(['-', '_'], " "));
+    let id = params
+        .source_id
+        .clone()
+        .or_else(|| SourceId::new(slugify(stem)).ok())
+        .unwrap_or_else(|| SourceId::new("source").expect("valid source id"));
+    let existing = inner
+        .launcher
+        .sources
+        .iter()
+        .find(|source| source.source_id == id)
+        .cloned();
+    let reused_existing = existing.is_some();
+    let source = existing.unwrap_or_else(|| {
+        let source = SourceSummary {
+            source_id: id,
+            title,
+            kind,
+            origin_path: params.path.clone(),
+            chunk_count,
+            ingested_at: fixture_at(),
+            topics: Vec::new(),
+        };
+        inner.launcher.sources.push(source.clone());
+        inner.vectors += chunk_count;
+        source
+    });
+    TransportEvent::SourceIngested(IngestSourceResult {
+        chunk_count: source.chunk_count,
+        source,
+        reused_existing,
+        skipped,
+    })
+}
+
+/// The canned `plan_book`: one chapter per outline section (or per requested section), a
+/// book container, and the topic list updated so a refresh shows them.
+fn fixture_plan_book(inner: &mut FixtureInner, params: PlanBookParams) -> TransportEvent {
+    let failed = |error: RpcError| TransportEvent::BookPlanFailed(ResponseError::Typed(error));
+    if let Some(code) = &params.study_language
+        && !matches!(code.as_str(), "en" | "sv")
+    {
+        return failed(RpcError::InvalidParams {
+            message: format!("unknown study language `{code}`; use `en` or `sv`"),
+        });
+    }
+    let Some(outline) = fixture_outline(&inner.launcher.sources, &params.source_id) else {
+        return failed(RpcError::NotFound {
+            what: format!("source {}", params.source_id),
+        });
+    };
+    let sections: Vec<&SourceSection> = outline
+        .sections
+        .iter()
+        .filter(|section| {
+            params.section_indices.is_empty()
+                || params.section_indices.contains(&section.section_index)
+        })
+        .collect();
+    if sections.is_empty() {
+        return failed(RpcError::InvalidParams {
+            message: "source has no extracted outline sections".to_owned(),
+        });
+    }
+    let title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| outline.source.title.clone());
+    let level = params.target_level.unwrap_or(MasteryLevel::GUIDED);
+    let book_id = TopicId::new(slugify(&title)).unwrap_or_else(|_| topic("book"));
+    let parent = TopicSummary {
+        topic_id: book_id.clone(),
+        title: title.clone(),
+        target_level: level,
+        subskill_count: 0,
+        parent_topic: None,
+        sources: vec![params.source_id.clone()],
+        is_book_container: true,
+    };
+    let chapters: Vec<TopicSummary> = sections
+        .iter()
+        .enumerate()
+        .map(|(index, section)| TopicSummary {
+            topic_id: TopicId::new(format!(
+                "{}-ch{:02}-{}",
+                book_id.as_str(),
+                index + 1,
+                slugify(&section.title)
+            ))
+            .unwrap_or_else(|_| topic("chapter")),
+            title: section.title.clone(),
+            target_level: level,
+            subskill_count: 0,
+            parent_topic: Some(book_id.clone()),
+            sources: vec![params.source_id.clone()],
+            is_book_container: false,
+        })
+        .collect();
+    let topics = &mut inner.launcher.topics;
+    topics.retain(|existing| {
+        existing.topic_id != book_id && existing.parent_topic.as_ref() != Some(&book_id)
+    });
+    topics.push(parent.clone());
+    topics.extend(chapters.iter().cloned());
+    if let Some(source) = inner
+        .launcher
+        .sources
+        .iter_mut()
+        .find(|source| source.source_id == params.source_id)
+        && !source.topics.contains(&book_id)
+    {
+        source.topics.push(book_id);
+    }
+    TransportEvent::BookPlanned(PlanBookResult {
+        parent_topic: parent,
+        chapter_topics: chapters,
+    })
 }

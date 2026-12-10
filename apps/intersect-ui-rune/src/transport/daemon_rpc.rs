@@ -6,17 +6,23 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use intersect_domain::{Command, SessionId, SourceId};
 use intersect_protocol::{
-    AttachSessionParams, DetachSessionParams, DetachSessionResult, DispatchCommandParams,
-    GetSettingsParams, GetSourceOutlineParams, GetSourceOutlineResult, HelloParams, HelloResult,
-    InspectWorkspaceParams, InspectWorkspaceResult, JSONRPC_VERSION, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, ListParams, PROTOCOL_VERSION, RequestId, ResumeSessionParams,
-    RpcError, SessionAccepted, SessionStatusParams, SettingsResult, StartReviewParams,
-    StartTrackParams, UpdateSettingsParams, ViewUpdatedParams, methods,
+    AUTO_EMBEDDER, AttachSessionParams, BackfillEmbeddingsParams, BackfillEmbeddingsResult,
+    CreateCaptureParams, CreateCaptureResult, DetachSessionParams, DetachSessionResult,
+    DispatchCommandParams, GetSettingsParams, GetSourceOutlineParams, GetSourceOutlineResult,
+    HelloParams, HelloResult, IngestSourceParams, IngestSourceResult, InspectWorkspaceParams,
+    InspectWorkspaceResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    ListParams, PROTOCOL_VERSION, PlanBookParams, PlanBookResult, RebuildVaultParams,
+    RebuildVaultResult, RequestId, ResumeSessionParams, RpcError, SessionAccepted,
+    SessionStatusParams, SettingsResult, StartReviewParams, StartTrackParams, UpdateSettingsParams,
+    ViewUpdatedParams, methods,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use super::{ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport};
+use super::{
+    ConnectionStatus, MaintenanceAction, ResponseError, TransportError, TransportEvent,
+    WorkspaceTransport,
+};
 use crate::launcher::{
     DaemonCommand, ProcessDaemonSystem, SpawnWait, backoff_delay, ensure_daemon,
 };
@@ -58,6 +64,11 @@ enum PendingKind {
     GetSourceOutline(SourceId),
     GetSettings,
     UpdateSettings,
+    IngestSource,
+    PlanBook,
+    CreateCapture,
+    RebuildVault,
+    BackfillEmbeddings,
     Detach,
     ReconnectAttach,
     ReconnectResume,
@@ -280,6 +291,36 @@ impl WorkspaceTransport for DaemonRpcTransport {
             methods::UPDATE_SETTINGS,
             params,
             PendingKind::UpdateSettings,
+        )
+    }
+
+    fn ingest_source(&self, params: IngestSourceParams) -> Result<RequestId, TransportError> {
+        self.send_request(methods::INGEST_SOURCE, params, PendingKind::IngestSource)
+    }
+
+    fn plan_book(&self, params: PlanBookParams) -> Result<RequestId, TransportError> {
+        self.send_request(methods::PLAN_BOOK, params, PendingKind::PlanBook)
+    }
+
+    fn create_capture(&self, params: CreateCaptureParams) -> Result<RequestId, TransportError> {
+        self.send_request(methods::CREATE_CAPTURE, params, PendingKind::CreateCapture)
+    }
+
+    fn rebuild_vault(&self) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::REBUILD_VAULT,
+            RebuildVaultParams {},
+            PendingKind::RebuildVault,
+        )
+    }
+
+    fn backfill_embeddings(&self) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::BACKFILL_EMBEDDINGS,
+            BackfillEmbeddingsParams {
+                embedder: Some(AUTO_EMBEDDER.to_owned()),
+            },
+            PendingKind::BackfillEmbeddings,
         )
     }
 
@@ -576,6 +617,23 @@ fn response_event(
             PendingKind::UpdateSettings => {
                 (Some(TransportEvent::SettingsUpdateFailed(error)), None)
             }
+            PendingKind::IngestSource => (Some(TransportEvent::SourceIngestFailed(error)), None),
+            PendingKind::PlanBook => (Some(TransportEvent::BookPlanFailed(error)), None),
+            PendingKind::CreateCapture => (Some(TransportEvent::CaptureFailed(error)), None),
+            PendingKind::RebuildVault => (
+                Some(TransportEvent::MaintenanceFailed {
+                    action: MaintenanceAction::RebuildIndex,
+                    error,
+                }),
+                None,
+            ),
+            PendingKind::BackfillEmbeddings => (
+                Some(TransportEvent::MaintenanceFailed {
+                    action: MaintenanceAction::BackfillEmbeddings,
+                    error,
+                }),
+                None,
+            ),
             _ => (Some(TransportEvent::RequestFailed(error)), None),
         };
     }
@@ -667,6 +725,26 @@ fn response_event(
         ),
         PendingKind::UpdateSettings => (
             map_result::<SettingsResult>(result, TransportEvent::SettingsUpdated),
+            None,
+        ),
+        PendingKind::IngestSource => (
+            map_result::<IngestSourceResult>(result, TransportEvent::SourceIngested),
+            None,
+        ),
+        PendingKind::PlanBook => (
+            map_result::<PlanBookResult>(result, TransportEvent::BookPlanned),
+            None,
+        ),
+        PendingKind::CreateCapture => (
+            map_result::<CreateCaptureResult>(result, TransportEvent::CaptureCreated),
+            None,
+        ),
+        PendingKind::RebuildVault => (
+            map_result::<RebuildVaultResult>(result, TransportEvent::VaultRebuilt),
+            None,
+        ),
+        PendingKind::BackfillEmbeddings => (
+            map_result::<BackfillEmbeddingsResult>(result, TransportEvent::EmbeddingsBackfilled),
             None,
         ),
         PendingKind::Detach => match serde_json::from_value::<DetachSessionResult>(result) {

@@ -255,6 +255,68 @@ fn provider_row(state: &UiAppState, provider: &intersect_protocol::ProviderInfo,
         .on_press(move |s: &mut UiAppState| s.pick_settings_provider(&id))
 }
 
+/// "Rebuild index" and "Backfill embeddings": the vault upkeep `intersect vault rebuild` does.
+fn maintenance_section(state: &UiAppState, k: &Kit) -> El {
+    let maintenance = &state.settings.maintenance;
+    let idle = state.maintenance_idle();
+    let running = maintenance.running;
+    let mut block = col()
+        .key("settings-maintenance")
+        .w_full()
+        .gap(layout::SPACE_2)
+        .child(
+            text("Vault upkeep")
+                .font(theme::label_style(k))
+                .color(theme::ink_muted()),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(layout::SPACE_2)
+                .center_y()
+                .child(
+                    QuietButton::new(
+                        if running == Some(crate::transport::MaintenanceAction::RebuildIndex) {
+                            "Rebuilding…"
+                        } else {
+                            "Rebuild index"
+                        },
+                    )
+                    .disabled(!idle)
+                    .on_press(|s: &mut UiAppState| s.rebuild_index())
+                    .build(k)
+                    .key("btn-rebuild-index"),
+                )
+                .child(
+                    QuietButton::new(
+                        if running == Some(crate::transport::MaintenanceAction::BackfillEmbeddings)
+                        {
+                            "Backfilling…"
+                        } else {
+                            "Backfill embeddings"
+                        },
+                    )
+                    .disabled(!idle)
+                    .on_press(|s: &mut UiAppState| s.backfill_embeddings())
+                    .build(k)
+                    .key("btn-backfill-embeddings"),
+                ),
+        );
+    if let Some(error) = &maintenance.error {
+        block = block.child(ds::notice(Severity::Danger, error, "", k).key("maintenance-error"));
+    } else if let Some(message) = &maintenance.message {
+        block = block.child(
+            text(message.clone())
+                .w_full()
+                .wrap()
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_secondary())
+                .key("maintenance-message"),
+        );
+    }
+    block
+}
+
 /// The provider and model panel, opened from the Study Desk's status line or by `Cmd+,`.
 /// Everything shown is the daemon's last answer plus the unapplied draft.
 pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
@@ -333,6 +395,8 @@ pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
         }
         content = content.child(model);
     }
+
+    content = content.child(maintenance_section(state, k));
 
     if let Some(error) = &settings.error {
         content = content.child(ds::notice(Severity::Danger, error, "", k).key("settings-error"));

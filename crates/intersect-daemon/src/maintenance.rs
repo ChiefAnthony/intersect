@@ -9,8 +9,7 @@ use intersect_memory::{SqliteIndex, VaultConfig, VaultError, VaultStore};
 use intersect_protocol::{BackfillEmbeddingsResult, RebuildVaultResult};
 use thiserror::Error;
 
-/// The `embedder` value that means "whatever the vault configures, else offline hashing".
-pub const AUTO_EMBEDDER: &str = "auto";
+pub use intersect_protocol::AUTO_EMBEDDER;
 
 #[derive(Debug, Error)]
 pub enum MaintenanceError {

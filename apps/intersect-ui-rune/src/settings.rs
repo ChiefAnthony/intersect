@@ -2,11 +2,22 @@
 //! exist, which are usable, what a model name means); this module keeps the panel's draft and
 //! hands the daemon's answer back to the view.
 
-use intersect_protocol::{ProviderInfo, RpcError, SettingsResult, UpdateSettingsParams};
+use intersect_protocol::{
+    BackfillEmbeddingsResult, ProviderInfo, RebuildVaultResult, RpcError, SettingsResult,
+    UpdateSettingsParams,
+};
 use rune::TextEdit;
 
 use crate::app::UiAppState;
-use crate::transport::ResponseError;
+use crate::transport::{MaintenanceAction, ResponseError};
+
+/// The vault maintenance buttons: which action is running and what the daemon last said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaintenanceState {
+    pub running: Option<MaintenanceAction>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SettingsState {
@@ -21,6 +32,7 @@ pub struct SettingsState {
     pub error: Option<String>,
     /// The last apply succeeded and the draft still matches what the daemon returned.
     pub applied: bool,
+    pub maintenance: MaintenanceState,
 }
 
 impl SettingsState {
@@ -99,12 +111,18 @@ impl SettingsState {
 }
 
 /// The daemon's reason in the learner's words.
-fn error_text(error: &ResponseError) -> String {
+pub(crate) fn error_text(error: &ResponseError) -> String {
     match error {
         ResponseError::Message(message) => message.clone(),
-        ResponseError::Typed(RpcError::InvalidParams { message }) => message.clone(),
+        ResponseError::Typed(
+            RpcError::InvalidParams { message } | RpcError::Engine { message },
+        ) => message.clone(),
         ResponseError::Typed(other) => other.to_string(),
     }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 impl UiAppState {
@@ -133,7 +151,89 @@ impl UiAppState {
         self.settings.open = false;
         self.settings.error = None;
         self.settings.applied = false;
+        self.settings.maintenance.message = None;
+        self.settings.maintenance.error = None;
         self.settings.sync_draft();
+    }
+
+    pub fn maintenance_idle(&self) -> bool {
+        self.settings.maintenance.running.is_none() && self.transport_ready()
+    }
+
+    /// Ask the daemon to rebuild its index from the vault's files.
+    pub fn rebuild_index(&mut self) {
+        if !self.maintenance_idle() {
+            return;
+        }
+        let result = self.transport.rebuild_vault();
+        self.begin_maintenance(MaintenanceAction::RebuildIndex, result);
+    }
+
+    /// Ask the daemon to embed every source chunk that has no vector.
+    pub fn backfill_embeddings(&mut self) {
+        if !self.maintenance_idle() {
+            return;
+        }
+        let result = self.transport.backfill_embeddings();
+        self.begin_maintenance(MaintenanceAction::BackfillEmbeddings, result);
+    }
+
+    fn begin_maintenance(
+        &mut self,
+        action: MaintenanceAction,
+        result: Result<intersect_protocol::RequestId, crate::transport::TransportError>,
+    ) {
+        let maintenance = &mut self.settings.maintenance;
+        maintenance.message = None;
+        match result {
+            Ok(_) => {
+                maintenance.running = Some(action);
+                maintenance.error = None;
+            }
+            Err(error) => maintenance.error = Some(error.to_string()),
+        }
+    }
+
+    pub(crate) fn vault_rebuilt(&mut self, result: RebuildVaultResult) {
+        let mut message = format!(
+            "Index rebuilt: {}, {}, {}.",
+            plural(result.topics, "topic", "topics"),
+            plural(result.subskills, "skill", "skills"),
+            plural(result.sources, "source", "sources"),
+        );
+        if result.vectors == 0 && result.sources > 0 {
+            message.push_str(" Backfill embeddings to search your sources again.");
+        }
+        let maintenance = &mut self.settings.maintenance;
+        maintenance.running = None;
+        maintenance.error = None;
+        maintenance.message = Some(message);
+    }
+
+    pub(crate) fn embeddings_backfilled(&mut self, result: BackfillEmbeddingsResult) {
+        let message = if result.backfilled == 0 {
+            format!(
+                "Embeddings are up to date ({}).",
+                plural(result.vectors, "chunk", "chunks")
+            )
+        } else {
+            format!(
+                "Backfilled {} ({} in total).",
+                plural(result.backfilled, "chunk", "chunks"),
+                result.vectors
+            )
+        };
+        let maintenance = &mut self.settings.maintenance;
+        maintenance.running = None;
+        maintenance.error = None;
+        maintenance.message = Some(message);
+    }
+
+    pub(crate) fn maintenance_failed(&mut self, error: &ResponseError) {
+        let maintenance = &mut self.settings.maintenance;
+        maintenance.running = None;
+        maintenance.message = None;
+        maintenance.error = Some(error_text(error));
     }
 
     /// Pick an available provider. A model field that still holds a preset moves to the new
