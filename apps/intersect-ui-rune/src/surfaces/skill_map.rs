@@ -3,7 +3,7 @@ use rune::{Color, Cx, El, col, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::app::{SurfaceDraft, UiAppState};
-use crate::components::ds::{self, PrimaryButton, QuietButton, Severity};
+use crate::components::ds::{self, Chip, PrimaryButton, QuietButton, Severity};
 use crate::components::shell::SurfaceLayout;
 use crate::theme::{self, layout};
 
@@ -172,18 +172,29 @@ fn node_list(
     list
 }
 
-/// Prerequisites as a quiet list under a sentence-case label, by skill name.
-fn prerequisites(nodes: &[SkillMapNode], edges: &[SkillMapEdge], k: &Kit) -> El {
+/// Prerequisites behind a "Show prerequisites" chip; when open, a quiet list by skill name.
+fn prerequisites(s: &UiAppState, nodes: &[SkillMapNode], edges: &[SkillMapEdge], k: &Kit) -> El {
+    let open = s.prerequisites_open;
+    let chip = row().child(
+        Chip::new(if open {
+            "Hide prerequisites"
+        } else {
+            "Show prerequisites"
+        })
+        .expanded(open)
+        .on_press(|s: &mut UiAppState| s.toggle_prerequisites())
+        .build(k)
+        .key("btn-prerequisites-toggle"),
+    );
     let mut list = col()
         .key("skill-map-edges")
         .w_full()
         .px(layout::SPACE_3)
         .gap(layout::SPACE_2)
-        .child(
-            text("Prerequisites")
-                .font(theme::label_style(k))
-                .color(theme::ink_muted()),
-        );
+        .child(chip);
+    if !open {
+        return list;
+    }
     for edge in edges {
         list = list.child(
             text(format!(
@@ -247,7 +258,7 @@ pub fn view_skill_map(
         .child(node_list(s, k, nodes, proposed_focus, disabled));
 
     if !edges.is_empty() {
-        body = body.child(prerequisites(nodes, edges, k));
+        body = body.child(prerequisites(s, nodes, edges, k));
     }
 
     // One primary action; "Back to session" is quiet.
