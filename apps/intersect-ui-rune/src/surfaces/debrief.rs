@@ -1,11 +1,125 @@
-use intersect_domain::{Command, DebriefSummary};
-use rune::{Align, Cx, ScrollSpec, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use intersect_domain::{Command, DebriefSummary, MasteryLevel};
+use rune::{Cx, El, col, row, spacer, text};
+use rune_kit::Kit;
 
 use crate::app::{DebriefMode, UiAppState, debrief_mode};
+use crate::components::ds::{self, PrimaryButton, QuietButton, Severity};
 use crate::components::markdown_view::markdown_view;
 use crate::components::shell::SurfaceLayout;
-use crate::theme;
+use crate::surfaces::skill_map::slug_name;
+use crate::theme::{self, layout};
+
+const TITLE: &str = "Session debrief";
+
+/// One skill's result line: its name and, when the line reads "Before -> After", the level it
+/// reached; otherwise the outcome in words ("Passed", "Target reached").
+struct SkillResult {
+    name: String,
+    change: String,
+    reached: Option<MasteryLevel>,
+}
+
+/// A mastery level named anywhere in `text`, by its label ("Developing", "CanTeach",
+/// "Level 4 (Independent)").
+fn level_in(text: &str) -> Option<MasteryLevel> {
+    let lower = text.to_lowercase();
+    [
+        ("can teach", MasteryLevel::CAN_TEACH),
+        ("canteach", MasteryLevel::CAN_TEACH),
+        ("independent", MasteryLevel::INDEPENDENT),
+        ("developing", MasteryLevel::DEVELOPING),
+        ("guided", MasteryLevel::GUIDED),
+        ("novice", MasteryLevel::NOVICE),
+        ("unseen", MasteryLevel::UNSEEN),
+    ]
+    .into_iter()
+    .find(|(name, _)| lower.contains(name))
+    .map(|(_, level)| level)
+}
+
+/// Sentence case for an outcome word the engine writes in lower case ("passed").
+fn sentence(text: &str) -> String {
+    let mut chars = text.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// A frontier-gain line, `id: Developing -> Independent` (or `id: passed`), as a result row.
+fn parse_gain(gain: &str) -> SkillResult {
+    let Some((id, rest)) = gain.split_once(": ") else {
+        return SkillResult {
+            name: gain.trim().to_owned(),
+            change: String::new(),
+            reached: None,
+        };
+    };
+    let name = slug_name(id.trim());
+    if let Some((from, to)) = rest.split_once("->")
+        && let (Some(from), Some(to)) = (level_in(from), level_in(to))
+    {
+        return SkillResult {
+            name,
+            change: format!("{} → {}", ds::level_name(from), ds::level_name(to)),
+            reached: Some(to),
+        };
+    }
+    SkillResult {
+        name,
+        change: sentence(rest),
+        reached: None,
+    }
+}
+
+fn result_row(result: &SkillResult, k: &Kit) -> El {
+    let mut line = row()
+        .w_full()
+        .px(layout::SPACE_3)
+        .py(layout::SPACE_2)
+        .gap(layout::SPACE_3)
+        .center_y()
+        .child(
+            text(&result.name)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .font(theme::ui_style(k))
+                .color(theme::ink_strong()),
+        );
+    if !result.change.is_empty() {
+        line = line.child(
+            text(&result.change)
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_secondary()),
+        );
+    }
+    if let Some(level) = result.reached {
+        line = line.child(ds::mastery_bar(level));
+    }
+    line
+}
+
+/// The summary Markdown without a leading heading that only repeats the screen's title.
+fn without_title_heading(markdown: &str) -> &str {
+    let trimmed = markdown.trim_start();
+    let Some(first) = trimmed.lines().next() else {
+        return markdown;
+    };
+    let heading = first.trim_start_matches('#').trim();
+    if first.starts_with('#') && heading.eq_ignore_ascii_case(TITLE) {
+        trimmed[first.len()..].trim_start()
+    } else {
+        markdown
+    }
+}
+
+fn section_label(label: &str, k: &Kit) -> El {
+    text(label)
+        .px(layout::SPACE_3)
+        .font(theme::label_style(k))
+        .color(theme::ink_muted())
+}
 
 pub fn view_debrief(
     s: &UiAppState,
@@ -25,184 +139,89 @@ pub fn view_debrief(
             DebriefMode::ReviewCompleted
         });
 
-    let mut content = col()
+    let status = match mode {
+        DebriefMode::TrackCompleted => "Track complete",
+        DebriefMode::ReviewCompleted => "Review complete",
+        DebriefMode::BlockDebrief => "Block complete",
+    };
+
+    let mut body = col()
         .key("debrief-content")
         .w_full()
-        .max_w(theme::layout::MAX_SURFACE_WIDTH)
-        .self_center()
-        .gap(theme::layout::SECTION_GAP);
+        .gap(layout::SPACE_6)
+        .child(col().key("debrief-summary").w_full().child(markdown_view(
+            without_title_heading(&debrief.summary_markdown),
+            k,
+        )));
 
-    // Header + optional track completed badge
-    let mut header_row = row().w_full().gap(12.0).center_y().child(
-        text("Session Debrief")
-            .key("debrief-title")
-            .font(theme::title_style(k))
-            .color(theme::text_primary()),
-    );
-
-    match mode {
-        DebriefMode::TrackCompleted => {
-            header_row = header_row.child(
-                row()
-                    .key("debrief-track-completed")
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(6.0)
-                    .fill(theme::elevated_bg())
-                    .border(1.0, theme::success_color())
-                    .child(
-                        text("TRACK COMPLETED")
-                            .font(theme::caption_style(k))
-                            .color(theme::success_color()),
-                    ),
-            );
-        }
-        DebriefMode::ReviewCompleted => {
-            header_row = header_row.child(
-                row()
-                    .key("debrief-review-completed")
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(6.0)
-                    .fill(theme::elevated_bg())
-                    .border(1.0, theme::success_color())
-                    .child(
-                        text("REVIEW COMPLETED")
-                            .font(theme::caption_style(k))
-                            .color(theme::success_color()),
-                    ),
-            );
-        }
-        DebriefMode::BlockDebrief => {}
-    }
-    content = content.child(header_row);
-
-    // Summary markdown card
-    content = content.child(
-        col()
-            .key("debrief-summary-card")
-            .w_full()
-            .padding(theme::layout::CARD_PADDING)
-            .gap(10.0)
-            .radius(theme::layout::CARD_RADIUS)
-            .fill(theme::panel_bg())
-            .border(1.0, theme::border_subtle())
-            .child(markdown_view(&debrief.summary_markdown, k)),
-    );
-
-    // Frontier gains
+    // Results per skill: the level reached as a bar, the change in words.
     if !debrief.frontier_gains.is_empty() {
-        let mut gains_card = col()
+        let mut results = col()
             .key("debrief-frontier-gains")
             .w_full()
-            .padding(theme::layout::CARD_PADDING)
-            .gap(8.0)
-            .radius(theme::layout::CARD_RADIUS)
-            .fill(theme::panel_bg())
-            .border(1.0, theme::success_color())
-            .child(
-                text("FRONTIER GAINS")
-                    .font(theme::caption_style(k))
-                    .color(theme::success_color()),
-            );
+            .gap(layout::SPACE_1)
+            .child(section_label("Skills this block", k));
         for gain in &debrief.frontier_gains {
-            gains_card = gains_card.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        text("+")
-                            .font(theme::mono_style(k))
-                            .color(theme::success_color()),
-                    )
-                    .child(
-                        text(gain)
-                            .grow(1.0)
-                            .font(theme::body_style(k))
-                            .color(theme::text_primary()),
-                    ),
-            );
+            results = results.child(result_row(&parse_gain(gain), k));
         }
-        content = content.child(gains_card);
+        body = body.child(results);
     }
 
-    // Implicit FIRe refreshes chips
+    // Skills refreshed through related practice: plain secondary text.
     if !debrief.implicit_fire_refreshes.is_empty() {
-        let mut chips = row().w_full().gap(8.0);
-        for id in &debrief.implicit_fire_refreshes {
-            chips = chips.child(
-                row()
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(6.0)
-                    .fill(theme::elevated_bg())
-                    .border(1.0, theme::accent_color())
-                    .child(
-                        text(id.as_str())
-                            .font(theme::mono_style(k))
-                            .color(theme::accent_color()),
-                    ),
-            );
-        }
-        content = content.child(
+        let names = debrief
+            .implicit_fire_refreshes
+            .iter()
+            .map(|id| slug_name(id.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body = body.child(
             col()
                 .key("debrief-fire-refreshes")
                 .w_full()
-                .padding(14.0)
-                .gap(8.0)
-                .radius(theme::layout::CARD_RADIUS)
-                .fill(theme::code_bg())
-                .border(1.0, theme::border_subtle())
+                .gap(layout::SPACE_1)
+                .child(section_label("Also refreshed", k))
                 .child(
-                    text("IMPLICIT FIRe REFRESHES")
-                        .font(theme::caption_style(k))
-                        .color(theme::text_secondary()),
-                )
-                .child(chips),
+                    text(names)
+                        .w_full()
+                        .wrap()
+                        .px(layout::SPACE_3)
+                        .font(theme::ui_small_style(k))
+                        .color(theme::ink_secondary()),
+                ),
         );
     }
 
-    // Newly recorded misconceptions callout
+    // Newly recorded misconceptions: warning-dot lines.
     if !debrief.newly_recorded_misconceptions.is_empty() {
-        let mut mis_card = col()
+        let mut lines = col()
             .key("debrief-misconceptions")
             .w_full()
-            .padding(theme::layout::CARD_PADDING)
-            .gap(8.0)
-            .radius(theme::layout::CARD_RADIUS)
-            .fill(theme::elevated_bg())
-            .border(1.0, theme::warning_color())
-            .child(
-                text("RECORDED MISCONCEPTIONS")
-                    .font(theme::caption_style(k))
-                    .color(theme::warning_color()),
-            );
+            .px(layout::SPACE_3)
+            .gap(layout::SPACE_2);
         for mis in &debrief.newly_recorded_misconceptions {
-            mis_card = mis_card.child(
-                text(format!("• {mis}"))
-                    .w_full()
-                    .font(theme::body_style(k))
-                    .color(theme::text_primary()),
-            );
+            lines = lines.child(ds::notice(
+                Severity::Warning,
+                "Misconception noted.",
+                mis,
+                k,
+            ));
         }
-        content = content.child(mis_card);
+        body = body.child(lines);
     }
 
-    // Action row
+    // One primary action; ending the block is quiet.
     match mode {
         DebriefMode::TrackCompleted => {
-            content = content.child(
+            body = body.child(
                 row()
                     .key("debrief-actions")
                     .w_full()
-                    .gap(8.0)
+                    .gap(layout::SPACE_2)
                     .child(spacer())
                     .child(
-                        Button::new("Back to Study Desk")
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Large)
+                        PrimaryButton::new("Back to Study Desk")
                             .shortcut("cmd+enter")
-                            .show_shortcut()
                             .disabled(disabled)
                             .on_press(|st: &mut UiAppState| st.return_to_launcher())
                             .build(k)
@@ -211,27 +230,23 @@ pub fn view_debrief(
             );
         }
         DebriefMode::BlockDebrief => {
-            content = content.child(
+            body = body.child(
                 row()
                     .key("debrief-actions")
                     .w_full()
-                    .gap(8.0)
+                    .gap(layout::SPACE_2)
+                    .center_y()
                     .child(spacer())
                     .child(
-                        Button::new("End Block")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Large)
+                        QuietButton::new("End block")
                             .disabled(disabled)
                             .on_press(|st: &mut UiAppState| st.dispatch_command(Command::EndBlock))
                             .build(k)
                             .key("btn-debrief-end-block"),
                     )
                     .child(
-                        Button::new("Start Next Block")
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Large)
+                        PrimaryButton::new("Start next block")
                             .shortcut("cmd+enter")
-                            .show_shortcut()
                             .disabled(disabled)
                             .on_press(|st: &mut UiAppState| {
                                 st.dispatch_command(Command::StartNextBlock)
@@ -244,16 +259,12 @@ pub fn view_debrief(
         DebriefMode::ReviewCompleted => {}
     }
 
-    SurfaceLayout::legacy(
-        s,
-        col()
-            .key("debrief-surface")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .padding(24.0)
-            .align(Align::Center)
-            .child(content),
-    )
+    SurfaceLayout {
+        title: Some(TITLE.to_owned()),
+        status: vec![status.to_owned()],
+        status_right: None,
+        body,
+        card: None,
+        wide: false,
+    }
 }
