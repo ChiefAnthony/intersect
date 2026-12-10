@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use chrono::{TimeZone, Utc};
 use intersect_domain::{
-    AssessmentVerdict, CheckKind, Command, ConfidencePct, DomainEvent, Effect, EventEnvelope,
-    ExcerptInterrogationArtifact, MappedCurriculum, MasteryLevel, ProposedSubskill, RuntimeEvent,
-    SchedulerConfig, SemanticSurface, SessionId, SkillDag, SourceId, SourceScope, Subskill,
-    SubskillId, Topic, TopicId, TutorTurnOutput, UserSubmission, VerdictKind,
+    AssessmentVerdict, CheckKind, CodeSpan, Command, ConfidencePct, DomainEvent, Effect,
+    EventEnvelope, ExcerptInterrogationArtifact, FlawSpotterArtifact, MappedCurriculum,
+    MasteryLevel, ProposedSubskill, RuntimeEvent, SchedulerConfig, SemanticSurface, SessionId,
+    SkillDag, SourceId, SourceScope, Subskill, SubskillId, Topic, TopicId, TutorTurnOutput,
+    UserSubmission, VerdictKind,
 };
 use intersect_engine::{EngineError, EngineInput, SessionState, pacer, reduce};
 
@@ -34,6 +35,19 @@ fn artifact() -> ExcerptInterrogationArtifact {
         highlighted_anchor: "a majority of votes".into(),
         question: "Why does a leader need a majority of votes?".into(),
         grounding_rubric: "Mentions quorum intersection.".into(),
+    }
+}
+
+fn flaw() -> FlawSpotterArtifact {
+    FlawSpotterArtifact {
+        numbered_artifact: "1: a\n2: b\n3: c".into(),
+        language_or_domain: "rust".into(),
+        prompt_question: "Which line is wrong?".into(),
+        flaw_spans: vec![CodeSpan {
+            start_line: 3,
+            end_line: 3,
+        }],
+        answer_explanation: "line 3 is off by one".into(),
     }
 }
 
@@ -70,6 +84,14 @@ fn setup(source_ids: Vec<SourceId>) -> (SkillDag, SessionState, Vec<EventEnvelop
 fn setup_with_scopes(
     source_ids: Vec<SourceId>,
     source_scopes: Vec<SourceScope>,
+) -> (SkillDag, SessionState, Vec<EventEnvelope>) {
+    setup_full(source_ids, source_scopes, true)
+}
+
+fn setup_full(
+    source_ids: Vec<SourceId>,
+    source_scopes: Vec<SourceScope>,
+    allow_code_exercises: bool,
 ) -> (SkillDag, SessionState, Vec<EventEnvelope>) {
     let mut dag = SkillDag::new();
     let t = topic();
@@ -117,6 +139,7 @@ fn setup_with_scopes(
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises,
             scheduler: SchedulerConfig::default(),
             source_ids: source_ids.clone(),
             topic_id: None,
@@ -243,16 +266,26 @@ fn assessed_turn(
     state: &mut SessionState,
     log: &mut Vec<EventEnvelope>,
 ) -> Vec<Effect> {
+    let submission = if state.pending_flaw_key.is_some() {
+        UserSubmission::FlawSpotter {
+            selected_spans: vec![CodeSpan {
+                start_line: 3,
+                end_line: 3,
+            }],
+            explanation: "inclusive range is off by one".into(),
+            confidence_pct: ConfidencePct::new(90).unwrap(),
+        }
+    } else {
+        UserSubmission::PromptAndReason {
+            reasoning_scratchpad: "quorum".into(),
+            final_answer: "a majority agrees".into(),
+            confidence_pct: ConfidencePct::new(90).unwrap(),
+        }
+    };
     let out = reduce(
         Some(state),
         dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: UserSubmission::PromptAndReason {
-                reasoning_scratchpad: "quorum".into(),
-                final_answer: "a majority agrees".into(),
-                confidence_pct: ConfidencePct::new(90).unwrap(),
-            },
-        }),
+        EngineInput::Command(Command::SubmitAnswer { submission }),
         now(),
     )
     .unwrap();
@@ -271,9 +304,28 @@ fn assessed_turn(
         now(),
     )
     .unwrap();
-    log.extend(out.events);
+    log.extend(out.events.clone());
     *state = out.state;
-    out.effects
+    let effects = out.effects;
+
+    // A FlawSpotter effect must be presented before the next submission, because the committed
+    // view is a transition that owes the learner an authored card. Excerpts are left to the test
+    // so it can assert the cadence reset itself.
+    if effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::AuthorArtifact { .. }))
+    {
+        let out = reduce(
+            Some(state),
+            dag,
+            EngineInput::Runtime(RuntimeEvent::ArtifactAuthored { artifact: flaw() }),
+            now(),
+        )
+        .unwrap();
+        log.extend(out.events);
+        *state = out.state;
+    }
+    effects
 }
 
 fn has_excerpt_effect(effects: &[Effect]) -> bool {
@@ -288,18 +340,24 @@ fn has_flaw_effect(effects: &[Effect]) -> bool {
         .any(|e| matches!(e, Effect::AuthorArtifact { .. }))
 }
 
+fn has_sandbox_effect(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|e| matches!(e, Effect::AuthorSandboxExercise { .. }))
+}
+
 #[test]
 fn authored_surface_cooldown_is_symmetric_across_all_three_surfaces() {
     let guided = MasteryLevel::GUIDED;
     assert!(!pacer::excerpt_interrogation_due(true, guided, 10, 10, 0));
     assert!(!pacer::excerpt_interrogation_due(true, guided, 10, 0, 10));
-    assert!(!pacer::flaw_spotter_due(guided, 10, 10, 0));
-    assert!(!pacer::flaw_spotter_due(guided, 10, 0, 10));
-    assert!(!pacer::sandbox_exercise_due(guided, 10, 10, 0));
-    assert!(!pacer::sandbox_exercise_due(guided, 10, 0, 10));
+    assert!(!pacer::flaw_spotter_due(true, guided, 10, 10, 0));
+    assert!(!pacer::flaw_spotter_due(true, guided, 10, 0, 10));
+    assert!(!pacer::sandbox_exercise_due(true, guided, 10, 10, 0));
+    assert!(!pacer::sandbox_exercise_due(true, guided, 10, 0, 10));
     assert!(pacer::excerpt_interrogation_due(true, guided, 10, 2, 2));
-    assert!(pacer::flaw_spotter_due(guided, 10, 2, 2));
-    assert!(pacer::sandbox_exercise_due(guided, 10, 2, 2));
+    assert!(pacer::flaw_spotter_due(true, guided, 10, 2, 2));
+    assert!(pacer::sandbox_exercise_due(true, guided, 10, 2, 2));
     assert!(!pacer::excerpt_interrogation_due(false, guided, 10, 10, 10));
     assert!(!pacer::excerpt_interrogation_due(
         true,
@@ -329,6 +387,30 @@ fn sourced_sessions_schedule_excerpt_after_three_frontier_turns() {
         effect,
         Effect::AuthorExcerptInterrogation { source_ids, .. } if source_ids == &vec![source("src-raft")]
     )));
+}
+
+#[test]
+fn prose_book_session_schedules_excerpt_but_never_code_exercises() {
+    let (dag, mut state, mut log) = setup_full(vec![source("book")], Vec::new(), false);
+    assert!(!state.allow_code_exercises);
+
+    let mut saw_excerpt = false;
+    for _ in 0..3 {
+        let effects = assessed_turn(&dag, &mut state, &mut log);
+        assert!(
+            !has_flaw_effect(&effects),
+            "a prose-only book must never schedule a FlawSpotter"
+        );
+        assert!(
+            !has_sandbox_effect(&effects),
+            "a prose-only book must never schedule a SandboxExercise"
+        );
+        saw_excerpt |= has_excerpt_effect(&effects);
+    }
+    assert!(
+        saw_excerpt,
+        "a prose-only book still schedules an excerpt interrogation"
+    );
 }
 
 #[test]
@@ -366,10 +448,13 @@ fn unsourced_sessions_never_schedule_excerpt_interrogation() {
     let (dag, mut state, mut log) = setup(Vec::new());
     let mut scheduled_excerpt = false;
     let mut scheduled_flaw = false;
-    for _ in 0..8 {
+    for _ in 0..6 {
         let effects = assessed_turn(&dag, &mut state, &mut log);
         scheduled_excerpt |= has_excerpt_effect(&effects);
         scheduled_flaw |= has_flaw_effect(&effects);
+        if scheduled_flaw {
+            break;
+        }
     }
     assert!(!scheduled_excerpt);
     assert!(

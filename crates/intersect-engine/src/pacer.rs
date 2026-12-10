@@ -253,28 +253,32 @@ pub fn surprise_candidate(
 }
 
 /// A FlawSpotter is scheduled once the focus reached Guided, enough turns have passed, and no
-/// other authored surface ran inside the cooldown.
+/// other authored surface ran inside the cooldown. Code exercises are prose-book gated.
 pub fn flaw_spotter_due(
+    allow_code_exercises: bool,
     focus_level: MasteryLevel,
     turns_since_flaw_spotter: u8,
     turns_since_sandbox: u8,
     turns_since_excerpt: u8,
 ) -> bool {
-    focus_level >= MasteryLevel::GUIDED
+    allow_code_exercises
+        && focus_level >= MasteryLevel::GUIDED
         && turns_since_flaw_spotter >= FLAW_SPOTTER_MIN_TURNS
         && turns_since_sandbox >= AUTHORED_SURFACE_COOLDOWN
         && turns_since_excerpt >= AUTHORED_SURFACE_COOLDOWN
 }
 
 /// A SandboxExercise is scheduled once the focus reached Guided, enough turns have passed, and
-/// no other authored surface ran inside the cooldown.
+/// no other authored surface ran inside the cooldown. Code exercises are prose-book gated.
 pub fn sandbox_exercise_due(
+    allow_code_exercises: bool,
     focus_level: MasteryLevel,
     turns_since_sandbox: u8,
     turns_since_flaw_spotter: u8,
     turns_since_excerpt: u8,
 ) -> bool {
-    focus_level >= MasteryLevel::GUIDED
+    allow_code_exercises
+        && focus_level >= MasteryLevel::GUIDED
         && turns_since_sandbox >= SANDBOX_EXERCISE_MIN_TURNS
         && turns_since_flaw_spotter >= AUTHORED_SURFACE_COOLDOWN
         && turns_since_excerpt >= AUTHORED_SURFACE_COOLDOWN

@@ -188,6 +188,7 @@ fn session_started_without_scheduler_deserializes_to_default() {
         reveal_threshold: 2,
         initial_prompt: "Raft".into(),
         ambiguous_intent: false,
+        allow_code_exercises: true,
         scheduler: SchedulerConfig {
             desired_retention: 0.8,
             ..SchedulerConfig::default()
@@ -204,6 +205,48 @@ fn session_started_without_scheduler_deserializes_to_default() {
         panic!("wrong variant");
     };
     assert_eq!(scheduler, SchedulerConfig::default());
+}
+
+#[test]
+fn session_started_allow_code_exercises_defaults_true_and_omits_when_true() {
+    let event = |allow_code_exercises| DomainEvent::SessionStarted {
+        session_id: SessionId::new("s1").unwrap(),
+        topic_id: TopicId::new("raft-consensus").unwrap(),
+        topic_title: "Raft".into(),
+        target_level: MasteryLevel::INDEPENDENT,
+        reveal_threshold: 2,
+        initial_prompt: "Raft".into(),
+        ambiguous_intent: false,
+        allow_code_exercises,
+        scheduler: SchedulerConfig::default(),
+        source_ids: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
+        view: view(),
+    };
+
+    let enabled = serde_json::to_value(event(true)).unwrap();
+    assert!(
+        enabled.get("allow_code_exercises").is_none(),
+        "true must stay off the wire so M1-M7 logs are byte-identical"
+    );
+    let gated = serde_json::to_value(event(false)).unwrap();
+    assert_eq!(gated["allow_code_exercises"], serde_json::json!(false));
+
+    // A legacy event without the field replays as code-enabled.
+    let mut legacy = enabled;
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_code_exercises");
+    let DomainEvent::SessionStarted {
+        allow_code_exercises,
+        ..
+    } = serde_json::from_value(legacy).unwrap()
+    else {
+        panic!("wrong variant");
+    };
+    assert!(allow_code_exercises);
 }
 
 #[test]

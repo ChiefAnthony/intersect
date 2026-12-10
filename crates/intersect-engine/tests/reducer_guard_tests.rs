@@ -167,6 +167,7 @@ fn bootstrap_placement_confirmed() -> (SessionState, SkillDag) {
             target_level: target,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises: true,
             scheduler: Default::default(),
             source_ids: Vec::new(),
             topic_id: None,

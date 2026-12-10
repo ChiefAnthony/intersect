@@ -5,7 +5,7 @@
 use intersect_domain::{MasteryLevel, SessionStage, SourceKind};
 use intersect_protocol::{SessionKind, SessionSummary, TopicSummary};
 use rune::{El, ScrollSpec, col, el, row, spacer, text};
-use rune_kit::{Kit, Switch, TextInput};
+use rune_kit::{Kit, TextInput};
 
 use crate::app::{LauncherRow, UiAppState};
 use crate::components::ds::{
@@ -440,19 +440,6 @@ fn new_track_card(s: &UiAppState, k: &Kit, ready: bool, primary_here: bool) -> E
             .w_full()
             .gap(layout::SPACE_3)
             .center_y()
-            .child(
-                Switch::new(s.launcher.ambiguous)
-                    .label("Ambiguous intent")
-                    .on_toggle(|state: &mut UiAppState| state.toggle_launcher_ambiguous())
-                    .build(k)
-                    .key("launcher-ambiguous"),
-            )
-            .child(
-                text("Ask one disambiguation question before mapping.")
-                    .font(theme::ui_small_style(k))
-                    .color(theme::ink_muted())
-                    .truncate(),
-            )
             .child(spacer())
             .child(start),
     )

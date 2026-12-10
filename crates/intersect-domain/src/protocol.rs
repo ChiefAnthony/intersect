@@ -16,6 +16,14 @@ use crate::surface::{
 
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProposedSubskill {
     pub id: SubskillId,
@@ -76,6 +84,8 @@ pub enum DomainEvent {
         reveal_threshold: u8,
         initial_prompt: String,
         ambiguous_intent: bool,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        allow_code_exercises: bool,
         #[serde(default, skip_serializing_if = "SchedulerConfig::is_default")]
         scheduler: SchedulerConfig,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -284,6 +294,8 @@ pub enum Command {
         target_level: MasteryLevel,
         reveal_threshold: u8,
         ambiguous_intent: bool,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        allow_code_exercises: bool,
         #[serde(default, skip_serializing_if = "SchedulerConfig::is_default")]
         scheduler: SchedulerConfig,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
