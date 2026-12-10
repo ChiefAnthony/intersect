@@ -210,6 +210,7 @@ async fn ingest(
             source: summary_of(record),
             chunk_count: record.chunk_count,
             reused_existing: true,
+            skipped: chunked.skipped.clone(),
         });
     }
 
@@ -293,6 +294,7 @@ async fn ingest(
         chunk_count: record.chunk_count,
         source: summary_of(&record),
         reused_existing: false,
+        skipped: chunked.skipped,
     })
 }
 

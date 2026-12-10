@@ -359,6 +359,9 @@ pub struct IngestSourceResult {
     pub source: SourceSummary,
     pub chunk_count: usize,
     pub reused_existing: bool,
+    /// Folder entries that were not ingested, each as `"<relative path>: <reason>"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
