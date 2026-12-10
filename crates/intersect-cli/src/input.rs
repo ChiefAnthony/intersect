@@ -1,9 +1,10 @@
 //! Parsing of learner input typed at the interactive prompts, and the CLI argument surface.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use intersect_domain::CodeSpan;
+use intersect_domain::{CodeSpan, SourceSection};
 
 #[derive(Debug, Parser)]
 #[command(name = "intersect", about = "Local-first Socratic deep-study engine")]
@@ -44,8 +45,11 @@ pub struct Cli {
 pub enum Commands {
     /// Start a new mastery track on a topic
     Start {
-        /// Topic to study. Omit it when starting from a capture.
-        #[arg(required_unless_present = "capture", conflicts_with = "capture")]
+        /// Topic to study. Omit it when starting from a capture or --topic-id.
+        #[arg(
+            required_unless_present_any = ["capture", "topic_id"],
+            conflicts_with = "capture"
+        )]
         topic: Option<String>,
         /// Target mastery level (4 = Independent, 5 = CanTeach)
         #[arg(long, default_value_t = 4)]
@@ -62,6 +66,15 @@ pub enum Commands {
         /// Embedder for newly ingested sources (`hash` or a configured provider)
         #[arg(long)]
         embedder: Option<String>,
+        /// Existing topic id to launch instead of deriving one from the prompt
+        #[arg(long = "topic-id")]
+        topic_id: Option<String>,
+        /// Restrict a single --source to this chapter (1-based number or title)
+        #[arg(long)]
+        chapter: Vec<String>,
+        /// Restrict a single --source to this page range (1-based, `15-22` or `7`)
+        #[arg(long)]
+        pages: Option<String>,
     },
     /// Start or resume a deep-study session for a topic
     Study { topic: Option<String> },
@@ -94,6 +107,19 @@ pub enum Commands {
         #[arg(long)]
         embedder: Option<String>,
     },
+    /// List ingested sources or print one source's chapter outline
+    Sources {
+        /// Omit to list sources, or choose `list` / `outline`
+        #[command(subcommand)]
+        action: Option<SourcesCommand>,
+    },
+    /// Plan a book as a parent container with per-chapter child topics
+    Book {
+        #[command(subcommand)]
+        action: BookCommand,
+    },
+    /// List topics, grouping planned chapters under their book containers
+    Topics,
     /// Vault maintenance commands
     Vault {
         #[command(subcommand)]
@@ -135,6 +161,35 @@ pub enum UiAction {
         session: Option<String>,
         #[arg(long)]
         expected_seq: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SourcesCommand {
+    /// List ingested sources
+    List,
+    /// Print a source's chapter and section outline
+    Outline {
+        /// Source id
+        source_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BookCommand {
+    /// Scaffold a book container and its chapter topics
+    Plan {
+        /// Source id
+        source_id: String,
+        /// Title for the parent book topic (defaults to the source title)
+        #[arg(long)]
+        title: Option<String>,
+        /// Target mastery level for the planned chapters (1..=5)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=5))]
+        target_level: Option<u8>,
+        /// Chapter selector (1-based number or title substring); repeatable
+        #[arg(long)]
+        chapter: Vec<String>,
     },
 }
 
@@ -188,6 +243,125 @@ fn parse_line(raw: &str) -> Result<u32, String> {
         return Err("lines are numbered from 1".into());
     }
     Ok(n)
+}
+
+/// Parses `"12-25"` or a single page `"12"` into an inclusive 1-based page range.
+pub fn parse_page_range(spec: &str) -> Result<(u32, u32), String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("page range cannot be empty; use `12` or `12-25`".into());
+    }
+    let (start, end) = match spec.split_once('-') {
+        Some((start, end)) => (parse_page(start)?, parse_page(end)?),
+        None => {
+            let page = parse_page(spec)?;
+            (page, page)
+        }
+    };
+    if start > end {
+        return Err(format!(
+            "page range `{spec}` runs backwards; the start must not exceed the end"
+        ));
+    }
+    Ok((start, end))
+}
+
+fn parse_page(raw: &str) -> Result<u32, String> {
+    let raw = raw.trim();
+    let page: u32 = raw
+        .parse()
+        .map_err(|_| format!("`{raw}` is not a page number"))?;
+    if page == 0 {
+        return Err("pages are numbered from 1".into());
+    }
+    Ok(page)
+}
+
+/// Resolves chapter selectors to the `section_index` values stored in a `SourceScope`.
+///
+/// A selector is either a 1-based position in the outline (the number printed by
+/// `intersect sources outline`, so `sections[n - 1]` is matched) or a case-insensitive
+/// title selector. Exact title matches win; otherwise a unique substring match is used.
+/// Ambiguous and unknown selectors return an error that lists the choices.
+pub fn resolve_chapter_selectors(
+    selectors: &[String],
+    sections: &[SourceSection],
+) -> Result<Vec<u32>, String> {
+    if selectors.is_empty() {
+        return Err("select at least one chapter".into());
+    }
+    if sections.is_empty() {
+        return Err(
+            "this source has no chapter outline; omit --chapter to scope by page only".into(),
+        );
+    }
+
+    let mut resolved = BTreeSet::new();
+    for selector in selectors {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            return Err("chapter selectors cannot be empty".into());
+        }
+
+        if let Ok(position) = selector.parse::<usize>() {
+            if position == 0 || position > sections.len() {
+                return Err(format!(
+                    "chapter `{selector}` is out of range; choose 1..={}",
+                    sections.len()
+                ));
+            }
+            resolved.insert(sections[position - 1].section_index);
+            continue;
+        }
+
+        let needle = selector.to_lowercase();
+        let exact: Vec<(usize, &SourceSection)> = sections
+            .iter()
+            .enumerate()
+            .filter(|(_, section)| section.title.to_lowercase() == needle)
+            .collect();
+        let matches = if exact.is_empty() {
+            sections
+                .iter()
+                .enumerate()
+                .filter(|(_, section)| section.title.to_lowercase().contains(&needle))
+                .collect::<Vec<_>>()
+        } else {
+            exact
+        };
+
+        match matches.as_slice() {
+            [] => {
+                return Err(format!(
+                    "no chapter matches `{selector}`. Available chapters:\n{}",
+                    section_choices(sections)
+                ));
+            }
+            [(_, section)] => {
+                resolved.insert(section.section_index);
+            }
+            ambiguous => {
+                let choices = ambiguous
+                    .iter()
+                    .map(|(position, section)| format!("  {}. {}", position + 1, section.title))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(format!(
+                    "chapter `{selector}` is ambiguous; it matches:\n{choices}\nUse the chapter number or a fuller title."
+                ));
+            }
+        }
+    }
+    Ok(resolved.into_iter().collect())
+}
+
+fn section_choices(sections: &[SourceSection]) -> String {
+    sections
+        .iter()
+        .enumerate()
+        .map(|(position, section)| format!("  {:>2}. {}", position + 1, section.title))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The choices at a block debrief.
