@@ -209,6 +209,9 @@ pub struct UiAppState {
     pub scratchpad_open: bool,
     /// UI-only: the "Show hint" chip is expanded. Reset like `scratchpad_open`.
     pub hint_open: bool,
+    /// UI-only: the Skill Map's "Show prerequisites" chip is expanded. Kept across views so
+    /// the choice sticks; reset by `set_scene`.
+    pub prerequisites_open: bool,
     /// Renders the design-system gallery instead of a surface (the `ds_gallery` scene).
     pub ds_gallery: bool,
     /// The last Skill Map seen; the sidebar uses it while its topic is the active one.
@@ -239,6 +242,7 @@ impl UiAppState {
             difficulty_controls: false,
             scratchpad_open: false,
             hint_open: false,
+            prerequisites_open: false,
             ds_gallery: false,
             skill_snapshot: None,
             transport,
@@ -273,6 +277,7 @@ impl UiAppState {
         self.difficulty_controls = false;
         self.scratchpad_open = false;
         self.hint_open = false;
+        self.prerequisites_open = false;
         self.ds_gallery = false;
         self.skill_snapshot = None;
         self.draft = SurfaceDraft::None;
@@ -371,6 +376,10 @@ impl UiAppState {
 
     pub fn toggle_hint(&mut self) {
         self.hint_open = !self.hint_open;
+    }
+
+    pub fn toggle_prerequisites(&mut self) {
+        self.prerequisites_open = !self.prerequisites_open;
     }
 
     pub fn dismiss_unsent_answer(&mut self) {
@@ -1249,6 +1258,10 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("teach_back", |s| s.set_scene("teach_back")),
             ("skill_map", |s| s.set_scene("skill_map")),
             ("skill_map_large", |s| s.set_scene("skill_map_large")),
+            ("skill_map_prerequisites", |s| {
+                s.set_scene("skill_map");
+                s.prerequisites_open = true;
+            }),
             ("placement_review", |s| s.set_scene("placement_review")),
             ("debrief", |s| s.set_scene("debrief")),
             ("sandbox_exercise", |s| s.set_scene("sandbox_exercise")),
