@@ -6,6 +6,26 @@ use intersect_domain::{
     TrackPhase, TurnExchange, TurnMode, UserSubmission,
 };
 
+/// Whether a prompt may fall back on pretrained knowledge or must stay inside verified source
+/// passages. An empty `ClosedSource` slice is never a stand-in for `Unsourced`; callers fail fast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundingPolicy<'a> {
+    Unsourced,
+    ClosedSource { passages: &'a [SourceChunk] },
+}
+
+/// Shared anti-hallucination contract for every closed-source turn. It lives in the dynamic tail
+/// so the static prompt prefix stays byte-identical and cacheable.
+pub const CLOSED_SOURCE_RULE: &str = "\
+CLOSED_SOURCE_RULE: Ground every explanation, example, question, and grading decision strictly in \
+GROUNDING_PASSAGES. Cite the passages you rely on by their citation. Never invent facts, examples, \
+or answers that are not supported by the attached source material. If the learner asks for a detail \
+that the attached source material does not cover, say explicitly that it is not covered in the \
+source material instead of guessing.";
+
+const TUTOR_GROUNDING_MAX_CHARS: usize = 6_000;
+const FINAL_EXAM_GROUNDING_MAX_CHARS: usize = 12_000;
+
 const SOCRATIC_RULES_PREFIX: &str = "\
 You are Intersect's Live Socratic Tutor. Follow these hard rules:
 1. Ask strictly one focused question per turn (at most one `?` mark). Never ask multi-part lists.
@@ -63,6 +83,8 @@ pub struct TutorPromptParams<'a> {
     /// The authoritative excerpt under interrogation. Only rendered while grading an
     /// `ExcerptInterrogation` submission, so the static prefix stays cacheable.
     pub excerpt_context: Option<&'a ExcerptInterrogationArtifact>,
+    /// Whether this turn may use pretrained knowledge or must stay inside verified passages.
+    pub grounding: GroundingPolicy<'a>,
 }
 
 /// Per-turn rules for the stage and the special turn modes. They live in the dynamic tail
@@ -108,6 +130,50 @@ fn format_spans(spans: &[CodeSpan]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Appends the closed-source rule and a bounded `GROUNDING_PASSAGES:` block. Only the dynamic
+/// tail receives this text; the static prefix never varies with grounding.
+fn append_grounding_tail(dynamic: &mut String, passages: &[SourceChunk], max_chars: usize) {
+    dynamic.push('\n');
+    dynamic.push_str(CLOSED_SOURCE_RULE);
+    dynamic.push('\n');
+    dynamic.push_str("GROUNDING_PASSAGES:\n");
+    let mut used = 0usize;
+    for chunk in passages {
+        let header = format!(
+            "[chunk_index={}] source_id={} citation={}\n",
+            chunk.chunk_index, chunk.source_id, chunk.citation
+        );
+        let header_len = header.chars().count();
+        let remaining = max_chars.saturating_sub(used);
+        if remaining <= header_len + 2 {
+            break;
+        }
+        let content: String = chunk
+            .content
+            .trim()
+            .chars()
+            .take(remaining - header_len - 2)
+            .collect();
+        if content.is_empty() {
+            continue;
+        }
+        used += header_len + content.chars().count() + 2;
+        dynamic.push_str(&header);
+        dynamic.push_str(&content);
+        dynamic.push_str("\n\n");
+    }
+}
+
+fn append_closed_source_tail(
+    dynamic: &mut String,
+    grounding: GroundingPolicy<'_>,
+    max_chars: usize,
+) {
+    if let GroundingPolicy::ClosedSource { passages } = grounding {
+        append_grounding_tail(dynamic, passages, max_chars);
+    }
 }
 
 pub fn assemble_tutor_prompt(
@@ -245,6 +311,8 @@ pub fn assemble_tutor_prompt(
         ));
     }
 
+    append_closed_source_tail(&mut dynamic, params.grounding, TUTOR_GROUNDING_MAX_CHARS);
+
     (static_prefix, dynamic)
 }
 
@@ -263,8 +331,14 @@ pub fn assemble_architect_prompt(
     )
 }
 
-const MAX_SOURCE_EXCERPTS: usize = 12;
-const MAX_SOURCE_EXCERPT_CHARS: usize = 8_000;
+const MAX_SOURCE_EXCERPTS: usize = 16;
+const MAX_SOURCE_EXCERPT_CHARS: usize = 12_000;
+
+const ARCHITECT_ANCHOR_RULE: &str = "\
+Every proposed subskill MUST include \"source_anchors\": [{ \"source_id\": \"<source_id>\", \
+\"chunk_index\": <N> }] referencing ONLY the candidate chunks listed above. Copy source_id and \
+chunk_index exactly from the [chunk_index=N] source_id=... headers; never invent anchors or cite \
+chunks that are not listed.";
 
 /// Appends a bounded excerpt listing plus grounding instructions to the dynamic tail. The
 /// static prefix never changes with the presence or absence of sources.
@@ -309,27 +383,32 @@ Every prerequisite must reference an id in the same list with no cycles, and wei
         let mut used = 0usize;
         for chunk in source_excerpts.iter().take(MAX_SOURCE_EXCERPTS) {
             let header = format!(
-                "[chunk_index={}] citation={}\n",
-                chunk.chunk_index, chunk.citation
+                "[chunk_index={}] source_id={} citation={}\n",
+                chunk.chunk_index, chunk.source_id, chunk.citation
             );
+            let header_len = header.chars().count();
             let remaining = MAX_SOURCE_EXCERPT_CHARS.saturating_sub(used);
-            if remaining <= header.chars().count() {
+            if remaining <= header_len + 2 {
                 break;
             }
             let content: String = chunk
                 .content
                 .trim()
                 .chars()
-                .take(remaining - header.chars().count())
+                .take(remaining - header_len - 2)
                 .collect();
             if content.is_empty() {
                 continue;
             }
-            used += header.chars().count() + content.chars().count() + 2;
+            used += header_len + content.chars().count() + 2;
             dynamic.push_str(&header);
             dynamic.push_str(&content);
             dynamic.push_str("\n\n");
         }
+        dynamic.push_str(CLOSED_SOURCE_RULE);
+        dynamic.push('\n');
+        dynamic.push_str(ARCHITECT_ANCHOR_RULE);
+        dynamic.push('\n');
         dynamic.push_str(
             "Ground the 4-10 subskills directly in these excerpts. Reference real sections or \
              files from the excerpts in each initial_notes.\n",
@@ -399,6 +478,14 @@ pub fn assemble_final_exam_prompt(
     topic_id: &TopicId,
     subskills: &[SubskillId],
 ) -> (String, String) {
+    assemble_final_exam_prompt_with_grounding(topic_id, subskills, GroundingPolicy::Unsourced)
+}
+
+pub fn assemble_final_exam_prompt_with_grounding(
+    topic_id: &TopicId,
+    subskills: &[SubskillId],
+    grounding: GroundingPolicy<'_>,
+) -> (String, String) {
     let static_prefix = "\
 You are Intersect's Curriculum Architect authoring an integrative Final Assessment. \
 Include at least one unseen transfer/recall item per subskill plus at least one \
@@ -419,10 +506,11 @@ Return ONLY raw JSON matching this exact schema:
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(",");
-    let dynamic = format!(
+    let mut dynamic = format!(
         "ROLE=final_exam\nTOPIC_ID={}\nSUBSKILLS={}\n",
         topic_id, joined
     );
+    append_closed_source_tail(&mut dynamic, grounding, FINAL_EXAM_GROUNDING_MAX_CHARS);
     (static_prefix, dynamic)
 }
 
@@ -523,6 +611,37 @@ pub fn assemble_author_prompt_with_feedback(
     difficulty: DifficultyBias,
     validation_feedback: Option<&str>,
 ) -> (String, String) {
+    assemble_author_prompt_with_grounding_and_feedback(
+        dag,
+        subskill_id,
+        difficulty,
+        GroundingPolicy::Unsourced,
+        validation_feedback,
+    )
+}
+
+pub fn assemble_author_prompt_with_grounding(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    grounding: GroundingPolicy<'_>,
+) -> (String, String) {
+    assemble_author_prompt_with_grounding_and_feedback(
+        dag,
+        subskill_id,
+        difficulty,
+        grounding,
+        None,
+    )
+}
+
+pub fn assemble_author_prompt_with_grounding_and_feedback(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    grounding: GroundingPolicy<'_>,
+    validation_feedback: Option<&str>,
+) -> (String, String) {
     let mut dynamic = format!("ROLE=author\nSUBSKILL={subskill_id}\n");
     if let Some(sub) = dag.subskills.get(subskill_id) {
         dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
@@ -533,6 +652,7 @@ pub fn assemble_author_prompt_with_feedback(
     if let Some(feedback) = validation_feedback {
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
+    append_closed_source_tail(&mut dynamic, grounding, TUTOR_GROUNDING_MAX_CHARS);
     (AUTHOR_PREFIX.to_owned(), dynamic)
 }
 
@@ -564,6 +684,37 @@ pub fn assemble_sandbox_author_prompt_with_feedback(
     difficulty: DifficultyBias,
     validation_feedback: Option<&str>,
 ) -> (String, String) {
+    assemble_sandbox_author_prompt_with_grounding_and_feedback(
+        dag,
+        subskill_id,
+        difficulty,
+        GroundingPolicy::Unsourced,
+        validation_feedback,
+    )
+}
+
+pub fn assemble_sandbox_author_prompt_with_grounding(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    grounding: GroundingPolicy<'_>,
+) -> (String, String) {
+    assemble_sandbox_author_prompt_with_grounding_and_feedback(
+        dag,
+        subskill_id,
+        difficulty,
+        grounding,
+        None,
+    )
+}
+
+pub fn assemble_sandbox_author_prompt_with_grounding_and_feedback(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+    difficulty: DifficultyBias,
+    grounding: GroundingPolicy<'_>,
+    validation_feedback: Option<&str>,
+) -> (String, String) {
     let mut dynamic = format!("ROLE=sandbox_author\nSUBSKILL={subskill_id}\n");
     if let Some(sub) = dag.subskills.get(subskill_id) {
         dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
@@ -574,6 +725,7 @@ pub fn assemble_sandbox_author_prompt_with_feedback(
     if let Some(feedback) = validation_feedback {
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
+    append_closed_source_tail(&mut dynamic, grounding, TUTOR_GROUNDING_MAX_CHARS);
     (SANDBOX_AUTHOR_PREFIX.to_owned(), dynamic)
 }
 

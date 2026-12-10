@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use intersect_domain::{
     AssessmentVerdict, CheckKind, FinalExamItem, FinalExamPlan, MappedCurriculum,
-    PrerequisiteWeight, ProposedSubskill, SemanticSurface, SourceId, SubskillId, TopicId,
-    TutorTurnOutput, VerdictKind,
+    PrerequisiteWeight, ProposedSourceAnchor, ProposedSubskill, SemanticSurface, SourceId,
+    SubskillId, TopicId, TutorTurnOutput, VerdictKind,
 };
 use intersect_memory::{HarnessKind, ProviderConfig, VaultConfig, WireProtocol};
 use reqwest::Client;
@@ -664,6 +664,59 @@ impl MockLlmProvider {
             .map(|(_, citation)| citation.trim())
     }
 
+    /// The `(source_id, chunk_index)` pairs listed in an architect `SOURCE_EXCERPTS:` block.
+    fn source_candidates(prompt: &str) -> Vec<ProposedSourceAnchor> {
+        let mut candidates = Vec::new();
+        let mut in_block = false;
+        for line in prompt.lines() {
+            let trimmed = line.trim();
+            if trimmed == "SOURCE_EXCERPTS:" {
+                in_block = true;
+                continue;
+            }
+            if !in_block {
+                continue;
+            }
+            if trimmed.starts_with("CLOSED_SOURCE_RULE:") || trimmed.starts_with("Ground the 4-10")
+            {
+                break;
+            }
+            let Some(rest) = trimmed.strip_prefix("[chunk_index=") else {
+                continue;
+            };
+            let Some((index, tail)) = rest.split_once(']') else {
+                continue;
+            };
+            let Ok(chunk_index) = index.parse::<u32>() else {
+                continue;
+            };
+            let Some(tail) = tail.trim_start().strip_prefix("source_id=") else {
+                continue;
+            };
+            let Some((source_id, _)) = tail.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let Ok(source_id) = SourceId::new(source_id) else {
+                continue;
+            };
+            candidates.push(ProposedSourceAnchor {
+                source_id,
+                chunk_index,
+            });
+        }
+        candidates
+    }
+
+    fn anchor_for(
+        candidates: &[ProposedSourceAnchor],
+        position: usize,
+    ) -> Vec<ProposedSourceAnchor> {
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        vec![candidates[position % candidates.len()].clone()]
+    }
+
     /// Deterministic responses for the extractor and author roles (first-line `ROLE=` marker).
     fn role_response(req: &CompletionRequest) -> Option<String> {
         let prompt = &req.dynamic_prompt;
@@ -714,6 +767,7 @@ impl MockLlmProvider {
             let topic_title =
                 Self::extract_marker(&req.dynamic_prompt, "TOPIC_TITLE=").unwrap_or("Study Topic");
             let source_citation = Self::first_source_citation(&req.dynamic_prompt);
+            let candidates = Self::source_candidates(&req.dynamic_prompt);
             let grounding = source_citation
                 .map(|citation| format!(" Grounded in {citation}."))
                 .unwrap_or_default();
@@ -741,7 +795,7 @@ impl MockLlmProvider {
                         initial_notes: format!(
                             "Core mental models for {topic_title}.{grounding}\n"
                         ),
-                        source_anchors: Vec::new(),
+                        source_anchors: Self::anchor_for(&candidates, 0),
                         resolved_anchors: Vec::new(),
                     },
                     ProposedSubskill {
@@ -752,7 +806,7 @@ impl MockLlmProvider {
                         initial_notes: format!(
                             "Primary state transitions in {topic_title}.{grounding}\n"
                         ),
-                        source_anchors: Vec::new(),
+                        source_anchors: Self::anchor_for(&candidates, 1),
                         resolved_anchors: Vec::new(),
                     },
                     ProposedSubskill {
@@ -763,7 +817,7 @@ impl MockLlmProvider {
                         initial_notes: format!(
                             "Edge cases and invariants in {topic_title}.{grounding}\n"
                         ),
-                        source_anchors: Vec::new(),
+                        source_anchors: Self::anchor_for(&candidates, 2),
                         resolved_anchors: Vec::new(),
                     },
                     ProposedSubskill {
@@ -774,7 +828,7 @@ impl MockLlmProvider {
                         initial_notes: format!(
                             "End-to-end reasoning across {topic_title}.{grounding}\n"
                         ),
-                        source_anchors: Vec::new(),
+                        source_anchors: Self::anchor_for(&candidates, 3),
                         resolved_anchors: Vec::new(),
                     },
                 ],

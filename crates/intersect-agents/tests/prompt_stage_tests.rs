@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 
 use intersect_agents::{
-    TutorPromptParams, assemble_architect_prompt, assemble_architect_prompt_with_sources,
-    assemble_excerpt_author_prompt_with_feedback, assemble_tutor_prompt,
+    GroundingPolicy, TutorPromptParams, assemble_architect_prompt,
+    assemble_architect_prompt_with_sources, assemble_excerpt_author_prompt_with_feedback,
+    assemble_tutor_prompt,
 };
 use intersect_domain::{
     CodeSpan, ConfidencePct, DifficultyBias, ExcerptInterrogationArtifact, FlawSpotterArtifact,
@@ -96,6 +97,7 @@ fn prompt(spec: Spec<'_>) -> (String, String) {
             flaw_key: spec.key,
             sandbox_result: None,
             excerpt_context: spec.excerpt,
+            grounding: GroundingPolicy::Unsourced,
         },
     )
 }
@@ -260,6 +262,7 @@ fn sandbox_result_stays_in_dynamic_tail_and_preserves_static_prefix() {
             flaw_key: None,
             sandbox_result: Some(&sandbox_res),
             excerpt_context: None,
+            grounding: GroundingPolicy::Unsourced,
         },
     );
     assert_eq!(st, base);
@@ -353,9 +356,14 @@ fn architect_prompt_appends_bounded_source_excerpts_without_touching_the_prefix(
     assert_eq!(static_plain, static_grounded);
     assert!(!dynamic_plain.contains("SOURCE_EXCERPTS"));
     assert!(dynamic_grounded.contains("SOURCE_EXCERPTS:"));
-    assert!(dynamic_grounded.contains("[chunk_index=0] citation=notes.md:1-3 (# Elections)"));
+    assert!(
+        dynamic_grounded
+            .contains("[chunk_index=0] source_id=raft-notes citation=notes.md:1-3 (# Elections)")
+    );
     assert!(dynamic_grounded.contains("Raft leader election uses randomized timeouts."));
     assert!(dynamic_grounded.contains("Reference real sections or files"));
+    assert!(dynamic_grounded.contains("CLOSED_SOURCE_RULE:"));
+    assert!(dynamic_grounded.contains("\"source_anchors\""));
 
     let many: Vec<SourceChunk> = (0..20)
         .map(|index| {
@@ -374,9 +382,9 @@ fn architect_prompt_appends_bounded_source_excerpts_without_touching_the_prefix(
         &many,
         None,
     );
-    assert!(bounded.matches("[chunk_index=").count() <= 12);
+    assert!(bounded.matches("[chunk_index=").count() <= 16);
     assert!(
-        bounded.len() < 9_000,
+        bounded.len() < 13_500,
         "excerpt block was not bounded: {}",
         bounded.len()
     );
