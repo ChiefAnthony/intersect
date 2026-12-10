@@ -641,6 +641,20 @@ impl SessionState {
                     self.awaiting_tutor_turn = false;
                 }
             }
+            DomainEvent::ExternalSurfaceOpened {
+                sandbox_artifact,
+                flaw_artifact,
+                view,
+                ..
+            } => {
+                self.pending_sandbox_exercise = sandbox_artifact.clone();
+                self.pending_sandbox_result = None;
+                self.awaiting_sandbox_check = false;
+                self.pending_flaw_key = flaw_artifact.clone();
+                self.pending_submission = None;
+                self.awaiting_tutor_turn = false;
+                self.active_view = view.clone();
+            }
             DomainEvent::BlockDebriefed { view, .. } => {
                 self.stage = SessionStage::Debrief;
                 self.awaiting_tutor_turn = false;

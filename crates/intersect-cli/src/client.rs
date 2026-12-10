@@ -8,14 +8,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use intersect_daemon::{Daemon, DaemonOptions, spawn_duplex_connection};
+use intersect_daemon::{Daemon, DaemonOptions, McpBackend, spawn_duplex_connection};
 use intersect_domain::{ActiveWorkspaceView, CaptureItem, CaptureStatus, Command, SessionId};
 use intersect_protocol::{
-    AttachSessionParams, DetachSessionParams, DetachSessionResult, DispatchCommandEnvelope,
-    DispatchCommandParams, DispatchCommandResult, HelloParams, HelloResult, InspectWorkspaceParams,
-    InspectWorkspaceResult, JsonRpcRequest, ListCapturesResult, ListParams, ListSessionsResult,
-    ListTopicsResult, PROTOCOL_VERSION, ResumeSessionParams, SessionAccepted, SessionStatusParams,
-    StartReviewParams, StartTrackParams, ViewUpdatedParams, methods,
+    AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionParams,
+    DetachSessionResult, DispatchCommandEnvelope, DispatchCommandParams, DispatchCommandResult,
+    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams, HelloResult,
+    InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcRequest, ListCapturesResult, ListParams,
+    ListSessionsResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
+    OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError,
+    SessionAccepted, SessionStatusParams, StartReviewParams, StartTrackParams, ViewUpdatedParams,
+    methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -317,6 +320,34 @@ impl DaemonClient {
         self.request(methods::INSPECT_WORKSPACE, params).await
     }
 
+    pub async fn get_knowledge_frontier(
+        &mut self,
+        params: GetKnowledgeFrontierParams,
+    ) -> Result<GetKnowledgeFrontierResult, ClientError> {
+        self.request(methods::GET_KNOWLEDGE_FRONTIER, params).await
+    }
+
+    pub async fn log_misconception(
+        &mut self,
+        params: LogMisconceptionParams,
+    ) -> Result<LogMisconceptionResult, ClientError> {
+        self.request(methods::LOG_MISCONCEPTION, params).await
+    }
+
+    pub async fn create_capture(
+        &mut self,
+        params: CreateCaptureParams,
+    ) -> Result<CreateCaptureResult, ClientError> {
+        self.request(methods::CREATE_CAPTURE, params).await
+    }
+
+    pub async fn open_surface(
+        &mut self,
+        params: OpenSurfaceParams,
+    ) -> Result<OpenSurfaceResult, ClientError> {
+        self.request(methods::OPEN_SURFACE, params).await
+    }
+
     pub async fn detach(&mut self) -> Result<DetachSessionResult, ClientError> {
         let result = self
             .request(methods::DETACH_SESSION, DetachSessionParams {})
@@ -491,6 +522,65 @@ impl DaemonClient {
             }
             _ => {}
         }
+    }
+}
+
+fn client_err_to_rpc(err: ClientError) -> RpcError {
+    if let ClientError::Rpc {
+        data: Some(data), ..
+    } = &err
+        && let Ok(typed) = serde_json::from_value::<RpcError>(data.clone())
+    {
+        return typed;
+    }
+    RpcError::Internal {
+        message: err.to_string(),
+    }
+}
+
+impl McpBackend for DaemonClient {
+    fn get_knowledge_frontier<'a>(
+        &'a mut self,
+        params: GetKnowledgeFrontierParams,
+    ) -> intersect_daemon::mcp::BoxFuture<'a, Result<GetKnowledgeFrontierResult, RpcError>> {
+        Box::pin(async move {
+            DaemonClient::get_knowledge_frontier(self, params)
+                .await
+                .map_err(client_err_to_rpc)
+        })
+    }
+
+    fn log_misconception<'a>(
+        &'a mut self,
+        params: LogMisconceptionParams,
+    ) -> intersect_daemon::mcp::BoxFuture<'a, Result<LogMisconceptionResult, RpcError>> {
+        Box::pin(async move {
+            DaemonClient::log_misconception(self, params)
+                .await
+                .map_err(client_err_to_rpc)
+        })
+    }
+
+    fn create_capture<'a>(
+        &'a mut self,
+        params: CreateCaptureParams,
+    ) -> intersect_daemon::mcp::BoxFuture<'a, Result<CreateCaptureResult, RpcError>> {
+        Box::pin(async move {
+            DaemonClient::create_capture(self, params)
+                .await
+                .map_err(client_err_to_rpc)
+        })
+    }
+
+    fn open_surface<'a>(
+        &'a mut self,
+        params: OpenSurfaceParams,
+    ) -> intersect_daemon::mcp::BoxFuture<'a, Result<OpenSurfaceResult, RpcError>> {
+        Box::pin(async move {
+            DaemonClient::open_surface(self, params)
+                .await
+                .map_err(client_err_to_rpc)
+        })
     }
 }
 

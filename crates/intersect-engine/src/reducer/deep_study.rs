@@ -850,7 +850,11 @@ fn schedule_sandbox_exercise(cx: &mut TurnCx<'_>, focus: &SubskillId) {
         .subskills
         .get(focus)
         .map_or(MasteryLevel::UNSEEN, |s| s.mastery_level);
-    if pacer::sandbox_exercise_due(level, cx.eb.state.pacer.turns_since_sandbox) {
+    if pacer::sandbox_exercise_due(
+        level,
+        cx.eb.state.pacer.turns_since_sandbox,
+        cx.eb.state.pacer.turns_since_flaw_spotter,
+    ) {
         cx.effects.push(Effect::AuthorSandboxExercise {
             subskill_id: focus.clone(),
             difficulty: cx.state.difficulty,
