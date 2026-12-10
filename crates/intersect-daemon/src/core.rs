@@ -331,6 +331,7 @@ impl Core {
                         synthesis_targets: &inv.synthesis_targets,
                         flaw_key,
                         sandbox_result,
+                        excerpt_context: None,
                     },
                 )
                 .await;
