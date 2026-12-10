@@ -1342,6 +1342,9 @@ async fn run() -> Result<(), BoxError> {
                 resolve_study_topic(&topics.topics, topic.as_deref(), topic_id.as_deref())?;
             let existing = match &resolved {
                 Some(topic) => find_session_for_topic(&mut client, &topic.id).await?,
+                None if topic.is_none() && topic_id.is_none() => {
+                    find_session(&mut client, None, true).await?
+                }
                 None => None,
             };
             match (existing, resolved) {
@@ -1368,9 +1371,12 @@ async fn run() -> Result<(), BoxError> {
                         .await?;
                 }
                 (None, None) => {
+                    let topic_prompt = topic
+                        .filter(|raw| !raw.trim().is_empty())
+                        .unwrap_or_else(|| "General Study".into());
                     client
                         .start_track(StartTrackParams {
-                            topic: Some("General Study".into()),
+                            topic: Some(topic_prompt),
                             capture_id: None,
                             target_level: None,
                             ambiguous: false,
