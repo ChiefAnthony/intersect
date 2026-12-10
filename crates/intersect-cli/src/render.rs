@@ -3,7 +3,12 @@
 //! Rendering reads only the view, never session state. The header already carries the masked
 //! `visible_focus` and `turn_mode`, so a stealth surprise review cannot leak through here.
 
-use intersect_domain::{ActiveWorkspaceView, CaptureItem, DebriefSummary, SemanticSurface};
+use std::collections::BTreeSet;
+
+use intersect_domain::{
+    ActiveWorkspaceView, CaptureItem, DebriefSummary, SemanticSurface, SourceSection,
+};
+use intersect_protocol::{GetSourceOutlineResult, ListSourcesResult, PlanBookResult, TopicSummary};
 
 pub fn render_header(view: &ActiveWorkspaceView) -> String {
     let h = &view.header;
@@ -136,21 +141,234 @@ pub fn render_surface(view: &ActiveWorkspaceView, pending_captures: &[CaptureIte
             }
             out
         }
+        SemanticSurface::ExcerptInterrogationSurface {
+            source_id,
+            citation,
+            excerpt_markdown,
+            highlighted_anchor,
+            question,
+        } => format!(
+            "\n[Excerpt Interrogation]\nSource: {source_id} — {citation}\n\n{}\n\nAnchor: {highlighted_anchor}\n\n[Prompt]\n{question}\n",
+            highlight_anchor(excerpt_markdown, highlighted_anchor)
+        ),
+        SemanticSurface::TeachBackSurface {
+            target_concept,
+            evaluation_criteria,
+        } => {
+            let mut out = format!("\n[Teach Back] {target_concept}\n");
+            if !evaluation_criteria.is_empty() {
+                out.push_str("\nExplain it so a peer could apply it, covering:\n");
+                for criterion in evaluation_criteria {
+                    out.push_str(&format!("  * {criterion}\n"));
+                }
+            }
+            out
+        }
         SemanticSurface::SessionDebriefSurface {
             debrief,
             track_completed,
         } => render_debrief(debrief, *track_completed, pending_captures),
-        other => format!(
-            "\n{}\n",
-            serde_json::to_string_pretty(other).unwrap_or_default()
-        ),
     }
 }
 
 pub fn render_view(view: &ActiveWorkspaceView, pending_captures: &[CaptureItem]) -> String {
     format!(
-        "{}{}",
+        "{}{}{}",
         render_header(view),
+        render_feedback(view),
         render_surface(view, pending_captures)
     )
+}
+
+/// The verdict and gap line, printed before the surface it belongs to.
+fn render_feedback(view: &ActiveWorkspaceView) -> String {
+    view.last_feedback
+        .as_ref()
+        .map_or_else(String::new, |feedback| {
+            format!(
+                "\n[Feedback: {:?}] {}\n",
+                feedback.verdict, feedback.summary
+            )
+        })
+}
+
+pub fn render_sources(result: &ListSourcesResult) -> String {
+    if result.sources.is_empty() {
+        return "No sources ingested yet. Add one with `intersect ingest <path>`.\n".into();
+    }
+    let mut out = String::from("\nSources\n");
+    for source in &result.sources {
+        out.push_str(&format!(
+            "  {:<28} {} ({:?}, {} chunks)\n",
+            source.source_id.as_str(),
+            source.title,
+            source.kind,
+            source.chunk_count
+        ));
+    }
+    out
+}
+
+pub fn render_source_outline(outline: &GetSourceOutlineResult) -> String {
+    let source = &outline.source;
+    let mut out = format!(
+        "\n{} ({})\n  {:?}, {} chunks\n",
+        source.title, source.source_id, source.kind, source.chunk_count
+    );
+    if outline.sections.is_empty() {
+        out.push_str("\n  No chapter outline was extracted for this source.\n");
+        return out;
+    }
+    out.push('\n');
+    let base_level = outline
+        .sections
+        .iter()
+        .map(|section| section.level)
+        .min()
+        .unwrap_or(0);
+    for (position, section) in outline.sections.iter().enumerate() {
+        let indent = "  ".repeat(usize::from(section.level.saturating_sub(base_level)));
+        out.push_str(&format!(
+            "  {indent}{:>2}. {}{}  ({} chunks)\n",
+            position + 1,
+            section.title,
+            section_page_suffix(section),
+            section_chunk_count(section)
+        ));
+    }
+    out
+}
+
+pub fn render_plan_book(result: &PlanBookResult) -> String {
+    let parent = &result.parent_topic;
+    let mut out = format!(
+        "\nPlanned book: {} ({})\n  target: {} (L{})\n",
+        parent.title,
+        parent.topic_id,
+        parent.target_level.label(),
+        parent.target_level.as_u8()
+    );
+    if result.chapter_topics.is_empty() {
+        out.push_str("  No chapters were planned.\n");
+        return out;
+    }
+    out.push('\n');
+    for (position, chapter) in result.chapter_topics.iter().enumerate() {
+        out.push_str(&format!(
+            "  {:>2}. {}  (topic: {})\n",
+            position + 1,
+            chapter.title,
+            chapter.topic_id
+        ));
+    }
+    out.push_str("\nStart a chapter with: intersect start --topic-id <topic-id>\n");
+    out
+}
+
+/// Lists book containers first, with their planned child chapters grouped beneath them.
+pub fn render_topics(topics: &[TopicSummary]) -> String {
+    if topics.is_empty() {
+        return "No topics yet. Start one with `intersect start \"<topic>\"`.\n".into();
+    }
+    let mut out = String::from("\nTopics\n");
+    let mut rendered = BTreeSet::new();
+    for container in topics.iter().filter(|topic| topic.is_book_container) {
+        rendered.insert(container.topic_id.clone());
+        let children: Vec<&TopicSummary> = topics
+            .iter()
+            .filter(|topic| topic.parent_topic.as_ref() == Some(&container.topic_id))
+            .collect();
+        out.push_str(&format!(
+            "\n  {} ({})  [book, {} chapters]\n",
+            container.title,
+            container.topic_id,
+            children.len()
+        ));
+        for child in &children {
+            rendered.insert(child.topic_id.clone());
+            out.push_str(&format!(
+                "    {:<12} {} ({})\n",
+                topic_status(child),
+                child.title,
+                child.topic_id
+            ));
+        }
+        if children.is_empty() {
+            out.push_str("    no chapters planned yet\n");
+        }
+    }
+    for topic in topics
+        .iter()
+        .filter(|topic| !rendered.contains(&topic.topic_id))
+    {
+        out.push_str(&format!(
+            "  {:<12} {} ({})\n",
+            topic_status(topic),
+            topic.title,
+            topic.topic_id
+        ));
+    }
+    out
+}
+
+fn topic_status(topic: &TopicSummary) -> String {
+    if topic.is_book_container {
+        "Book".into()
+    } else if topic.subskill_count == 0 {
+        "Not started".into()
+    } else {
+        format!("{} skills", topic.subskill_count)
+    }
+}
+
+fn section_page_suffix(section: &SourceSection) -> String {
+    match (section.page_start, section.page_end) {
+        (Some(start), Some(end)) if start == end => format!(", p. {start}"),
+        (Some(start), Some(end)) => format!(", p. {start}–{end}"),
+        (Some(start), None) => format!(", p. {start}"),
+        (None, Some(end)) => format!(", p. –{end}"),
+        (None, None) => String::new(),
+    }
+}
+
+fn section_chunk_count(section: &SourceSection) -> u32 {
+    if section.chunk_end >= section.chunk_start {
+        section.chunk_end - section.chunk_start + 1
+    } else {
+        0
+    }
+}
+
+/// Where `anchor` sits in `source`, treating any run of whitespace in the source as a match for
+/// one space in the anchor. Mirrors the Rust-side validation used when authoring the artifact.
+fn anchor_range(source: &str, anchor: &str) -> Option<std::ops::Range<usize>> {
+    let mut words = anchor.split_whitespace();
+    let first = words.next()?;
+    let rest: Vec<&str> = words.collect();
+    source.match_indices(first).find_map(|(start, _)| {
+        let mut end = start + first.len();
+        for word in &rest {
+            let tail = &source[end..];
+            let gap = tail.len() - tail.trim_start().len();
+            if gap == 0 || !tail[gap..].starts_with(word) {
+                return None;
+            }
+            end += gap + word.len();
+        }
+        Some(start..end)
+    })
+}
+
+/// Emphasizes the anchor inside the excerpt when it can be located; the caller always prints the
+/// plain `Anchor:` line too, so terminals that strip Markdown still show it.
+fn highlight_anchor(excerpt: &str, anchor: &str) -> String {
+    match anchor_range(excerpt, anchor) {
+        Some(range) => format!(
+            "{}**{}**{}",
+            &excerpt[..range.start],
+            &excerpt[range.clone()],
+            &excerpt[range.end..]
+        ),
+        None => excerpt.to_owned(),
+    }
 }

@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{SourceId, SubskillId, TopicId};
-use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode};
+use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode, VerdictKind};
 use crate::skill::{ConfidencePct, MasteryLevel};
+use crate::source::SourceChunk;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceHeader {
@@ -15,10 +16,20 @@ pub struct WorkspaceHeader {
     pub paused: bool,
 }
 
+/// The verdict and gap line shown after an assessed answer. Omitted from views that carry no
+/// assessment, so M1-M7 logs and protocol fixtures stay byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnFeedback {
+    pub verdict: VerdictKind,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveWorkspaceView {
     pub header: WorkspaceHeader,
     pub surface: SemanticSurface,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_feedback: Option<TurnFeedback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +183,93 @@ pub fn validate_sandbox_artifact(artifact: &SandboxExerciseArtifact) -> Result<(
         return Err("reference_solution is empty".into());
     }
     Ok(())
+}
+
+/// Engine-held excerpt interrogation item including the hidden grading rubric.
+/// `grounding_rubric` stays in session events and state, never in `ActiveWorkspaceView`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcerptInterrogationArtifact {
+    pub source_id: SourceId,
+    pub chunk_index: u32,
+    pub citation: String,
+    pub excerpt_markdown: String,
+    pub highlighted_anchor: String,
+    pub question: String,
+    pub grounding_rubric: String,
+}
+
+/// Where `anchor` sits in the Markdown `source`, as written. Runs of whitespace in the anchor
+/// match any run in the source, so a line wrapped in the excerpt still matches.
+fn find_anchor(source: &str, anchor: &str) -> Option<std::ops::Range<usize>> {
+    let mut words = anchor.split_whitespace();
+    let first = words.next()?;
+    let rest: Vec<&str> = words.collect();
+    source.match_indices(first).find_map(|(start, _)| {
+        let mut end = start + first.len();
+        for word in &rest {
+            let tail = &source[end..];
+            let gap = tail.len() - tail.trim_start().len();
+            if gap == 0 || !tail[gap..].starts_with(word) {
+                return None;
+            }
+            end += gap + word.len();
+        }
+        Some(start..end)
+    })
+}
+
+/// Pure structural check of an [`ExcerptInterrogationArtifact`].
+pub fn validate_excerpt_artifact_structure(
+    artifact: &ExcerptInterrogationArtifact,
+) -> Result<(), String> {
+    if artifact.citation.trim().is_empty() {
+        return Err("citation is empty".into());
+    }
+    if artifact.excerpt_markdown.trim().is_empty() {
+        return Err("excerpt_markdown is empty".into());
+    }
+    if artifact.highlighted_anchor.trim().is_empty() {
+        return Err("highlighted_anchor is empty".into());
+    }
+    if artifact.question.trim().is_empty() {
+        return Err("question is empty".into());
+    }
+    if artifact.grounding_rubric.trim().is_empty() {
+        return Err("grounding_rubric is empty".into());
+    }
+    if find_anchor(&artifact.excerpt_markdown, &artifact.highlighted_anchor).is_none() {
+        return Err(format!(
+            "highlighted_anchor `{}` does not occur in excerpt_markdown",
+            artifact.highlighted_anchor
+        ));
+    }
+    Ok(())
+}
+
+/// Check an artifact against the authoritative [`SourceChunk`] it claims to interrogate.
+pub fn validate_excerpt_against_chunk(
+    artifact: &ExcerptInterrogationArtifact,
+    chunk: &SourceChunk,
+) -> Result<(), String> {
+    if artifact.source_id != chunk.source_id {
+        return Err(format!(
+            "artifact source_id `{}` does not match chunk source_id `{}`",
+            artifact.source_id, chunk.source_id
+        ));
+    }
+    if artifact.chunk_index != chunk.chunk_index {
+        return Err(format!(
+            "artifact chunk_index {} does not match chunk chunk_index {}",
+            artifact.chunk_index, chunk.chunk_index
+        ));
+    }
+    if artifact.citation != chunk.citation {
+        return Err(format!(
+            "artifact citation `{}` does not match chunk citation `{}`",
+            artifact.citation, chunk.citation
+        ));
+    }
+    validate_excerpt_artifact_structure(artifact)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

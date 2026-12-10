@@ -24,6 +24,11 @@ enum CommitSurface {
     Notice(String),
     /// Return to a view the learner already saw (silent surprise return).
     Resume(SemanticSurface),
+    /// A teach-back prompt with its evaluation criteria.
+    TeachBack {
+        target_concept: String,
+        evaluation_criteria: Vec<String>,
+    },
 }
 
 struct CommitPlan {
@@ -143,6 +148,13 @@ impl TurnCx<'_> {
             SessionStage::ColdRecall | SessionStage::CompressedSynthesis
         );
         let awaiting_opener = matches!(plan.surface, CommitSurface::Transition(_));
+        let last_feedback = if self.state.pending_submission.is_none()
+            || matches!(plan.surface, CommitSurface::Resume(_))
+        {
+            None
+        } else {
+            feedback_for(&output)
+        };
         let surface = match plan.surface {
             CommitSurface::Tutor => match &output.surface {
                 SemanticSurface::PromptAndReasonSurface { timer_seconds, .. } => {
@@ -171,8 +183,19 @@ impl TurnCx<'_> {
                 hint_locked: true,
             },
             CommitSurface::Resume(surface) => surface,
+            CommitSurface::TeachBack {
+                target_concept,
+                evaluation_criteria,
+            } => SemanticSurface::TeachBackSurface {
+                target_concept,
+                evaluation_criteria,
+            },
         };
-        let view = ActiveWorkspaceView { header, surface };
+        let view = ActiveWorkspaceView {
+            header,
+            surface,
+            last_feedback,
+        };
         self.eb.push(DomainEvent::TutorTurnCommitted {
             turn,
             subskill_id: Some(plan.subskill),
@@ -193,6 +216,31 @@ impl TurnCx<'_> {
     fn ask_tutor(&mut self) {
         self.effects.push(tutor_effect(&self.eb.state, None, 0));
     }
+}
+
+/// The verdict line shown after an assessed answer: the tutor's gap explanation when it wrote
+/// one, otherwise a short line for the verdict kind.
+fn feedback_for(output: &TutorTurnOutput) -> Option<TurnFeedback> {
+    let assessment = output.verdict.as_ref()?;
+    let summary = assessment
+        .explanation_of_gap
+        .as_deref()
+        .map(str::trim)
+        .filter(|gap| !gap.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            match assessment.verdict {
+                VerdictKind::Correct => "Solid.",
+                VerdictKind::Partial => "Partially right — tighten the mechanism.",
+                VerdictKind::Vague => "Too vague — be specific.",
+                VerdictKind::Incorrect => "Not quite — recheck the invariant.",
+            }
+            .to_owned()
+        });
+    Some(TurnFeedback {
+        verdict: assessment.verdict,
+        summary,
+    })
 }
 
 /// Scaffold bookkeeping shared by every turn: a scaffold in the output uses up the one allowed
@@ -275,6 +323,22 @@ pub(super) fn handle_deep_study_turn(
     }
 }
 
+fn teach_back_surface(work: &SkillDag, subskill: &SubskillId, question: &str) -> CommitSurface {
+    let target_concept = work
+        .subskills
+        .get(subskill)
+        .map(|item| item.title.clone())
+        .unwrap_or_else(|| subskill.to_string());
+    CommitSurface::TeachBack {
+        target_concept,
+        evaluation_criteria: vec![
+            question.to_owned(),
+            "State the core invariant clearly enough for a peer to apply without notes.".into(),
+            "Explain a concrete failure case or edge case.".into(),
+        ],
+    }
+}
+
 /// A tutor turn with no submission to assess: an opening question, or a follow-up.
 fn plain_commit(
     cx: &mut TurnCx<'_>,
@@ -283,6 +347,11 @@ fn plain_commit(
 ) -> Result<(), EngineError> {
     let state = cx.state;
     let (scaffolds, hint_turn, next_mode) = scaffold_state(state, &output);
+    let surface = if state.turn_mode == TurnMode::TeachBack {
+        teach_back_surface(&cx.work, &current, &output.question)
+    } else {
+        CommitSurface::Tutor
+    };
     cx.commit(
         state.turn,
         output,
@@ -294,7 +363,7 @@ fn plain_commit(
             failed_attempts: state.failed_attempts,
             scaffolds_used: scaffolds,
             hint_turn,
-            surface: CommitSurface::Tutor,
+            surface,
         },
     );
     Ok(())
@@ -744,14 +813,70 @@ fn finish_frontier_turn(
         _ => focus.clone(),
     };
 
+    let mode_requires_opener = matches!(&res.transition, TurnTransition::Continue)
+        && !end_climb
+        && res.next_mode != state.turn_mode
+        && matches!(
+            res.next_mode,
+            TurnMode::DevilsAdvocate
+                | TurnMode::EdgeCaseProbe
+                | TurnMode::TeachBack
+                | TurnMode::MicroScaffold
+        );
+    let mode_opener = match res.next_mode {
+        TurnMode::DevilsAdvocate => "Challenging your reasoning...",
+        TurnMode::EdgeCaseProbe => "Checking an edge case...",
+        TurnMode::TeachBack => "Time to teach it back...",
+        TurnMode::MicroScaffold => "Starting with a foothold...",
+        _ => "Preparing the next question...",
+    };
+
+    // Decide the authored surface before committing, against the pacer counters as they will be
+    // after this turn's commit. That lets the committed view show a transition instead of a
+    // throwaway tutor question the authored card will immediately replace.
+    let (surprise_target, authored_pending) = if !end_climb
+        && transition_text.is_none()
+        && !mode_requires_opener
+        && settled
+        && next_mode == TurnMode::Normal
+    {
+        let (since_surprise, since_flaw, since_sandbox, since_excerpt) =
+            projected_pacer_since(state);
+        match pending_surprise_target(cx, &next_subskill, since_surprise) {
+            Some(target) => (Some(target), None),
+            None => (
+                None,
+                authored_surface_pending(
+                    cx,
+                    &next_subskill,
+                    since_flaw,
+                    since_sandbox,
+                    since_excerpt,
+                ),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+
     let surface = if end_climb {
         CommitSurface::Transition("Frontier climb done. Time to connect the pieces.".into())
     } else if let Some(text) = transition_text.clone() {
         CommitSurface::Transition(text)
+    } else if mode_requires_opener {
+        // The grading call answered under the old mode. Its question is stale, so the tutor owes
+        // a fresh opener in the mode the engine just switched into.
+        CommitSurface::Transition(mode_opener.into())
+    } else if authored_pending.is_some() {
+        // An authored card is about to replace this turn. Show only a transition so no throwaway
+        // tutor question is ever displayed; the authored surface arrives next.
+        CommitSurface::Transition("Preparing an exercise...".into())
+    } else if next_mode == TurnMode::TeachBack {
+        teach_back_surface(&cx.work, &next_subskill, &output.question)
     } else {
         CommitSurface::Tutor
     };
-    let owes_opener = end_climb || transition_text.is_some();
+    let owes_opener = end_climb || transition_text.is_some() || mode_requires_opener;
 
     cx.commit(
         state.turn,
@@ -789,76 +914,146 @@ fn finish_frontier_turn(
         begin_synthesis(cx, Some(worked));
     } else if owes_opener {
         cx.ask_tutor();
-    } else if settled
-        && next_mode == TurnMode::Normal
-        && !start_surprise_review(cx, &next_subskill)
-        && !schedule_flaw_spotter(cx, &next_subskill)
-    {
-        schedule_sandbox_exercise(cx, &next_subskill);
+    } else if settled && next_mode == TurnMode::Normal {
+        if let Some(target) = surprise_target {
+            // Stealth: the view stays put; only the tutor is told the real target and mode.
+            let return_mode = cx.eb.state.turn_mode;
+            cx.eb.push(DomainEvent::SurpriseReviewStarted {
+                target,
+                return_mode,
+            });
+            cx.ask_tutor();
+        } else if let Some(surface) = authored_pending {
+            emit_authored_surface(cx, surface, &next_subskill);
+        }
     }
     Ok(())
 }
 
-/// Starts a stealth surprise review when the interval has elapsed and a candidate exists.
-/// The view stays put; only the tutor is told the real target and mode.
-fn start_surprise_review(cx: &mut TurnCx<'_>, focus: &SubskillId) -> bool {
+/// Which code/prose-bearing authored surface the pacer will schedule next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthoredSurface {
+    ExcerptInterrogation,
+    FlawSpotter,
+    SandboxExercise,
+}
+
+/// The pacer's turn counters as they will read after this assessed FrontierClimb commit. The
+/// commit's own `TutorTurnCommitted` handle increments them, so every predicate below sees the
+/// post-commit values exactly as the reducer's later schedule checks will.
+fn projected_pacer_since(state: &SessionState) -> (u8, u8, u8, u8) {
+    let p = &state.pacer;
+    let ticks = p.block > 0
+        && state.phase == TrackPhase::DeepStudySession
+        && state.stage == SessionStage::FrontierClimb
+        && state.surprise.is_none();
+    if ticks {
+        (
+            p.turns_since_surprise.saturating_add(1),
+            p.turns_since_flaw_spotter.saturating_add(1),
+            p.turns_since_sandbox.saturating_add(1),
+            p.turns_since_excerpt.saturating_add(1),
+        )
+    } else {
+        (
+            p.turns_since_surprise,
+            p.turns_since_flaw_spotter,
+            p.turns_since_sandbox,
+            p.turns_since_excerpt,
+        )
+    }
+}
+
+/// The surprise target the schedule will pick after this turn, if any. Mirrors the old
+/// `start_surprise_review` check against the projected turn counter without mutating.
+fn pending_surprise_target(
+    cx: &TurnCx<'_>,
+    focus: &SubskillId,
+    turns_since_surprise: u8,
+) -> Option<SubskillId> {
     let cfg = &cx.state.scheduler;
     let topic = &cx.state.topic_id;
-    let pacer_state = &cx.eb.state.pacer;
     let interval = pacer::surprise_interval(pacer::due_count(&cx.work, topic, cx.now, cfg), cfg);
-    if cx.eb.state.surprise.is_some() || pacer_state.turns_since_surprise < interval {
-        return false;
+    if cx.eb.state.surprise.is_some() || turns_since_surprise < interval {
+        return None;
     }
-    let Some(target) = pacer::surprise_candidate(
+    pacer::surprise_candidate(
         &cx.work,
         topic,
-        &pacer_state.frontier_targets,
+        &cx.state.pacer.frontier_targets,
         Some(focus),
         cx.now,
-    ) else {
-        return false;
-    };
-    let return_mode = cx.eb.state.turn_mode;
-    cx.eb.push(DomainEvent::SurpriseReviewStarted {
-        target,
-        return_mode,
-    });
-    cx.ask_tutor();
-    true
+    )
 }
 
-fn schedule_flaw_spotter(cx: &mut TurnCx<'_>, focus: &SubskillId) -> bool {
+/// Mirrors the excerpt → flaw → sandbox schedule order without mutating.
+fn authored_surface_pending(
+    cx: &TurnCx<'_>,
+    focus: &SubskillId,
+    turns_since_flaw_spotter: u8,
+    turns_since_sandbox: u8,
+    turns_since_excerpt: u8,
+) -> Option<AuthoredSurface> {
     let level = cx
         .work
         .subskills
         .get(focus)
         .map_or(MasteryLevel::UNSEEN, |s| s.mastery_level);
-    if pacer::flaw_spotter_due(level, cx.eb.state.pacer.turns_since_flaw_spotter) {
-        cx.effects.push(Effect::AuthorArtifact {
-            subskill_id: focus.clone(),
-            difficulty: cx.state.difficulty,
-        });
-        true
+    let allow_code = cx.state.allow_code_exercises;
+    if pacer::excerpt_interrogation_due(
+        !cx.state.source_ids.is_empty(),
+        level,
+        turns_since_excerpt,
+        turns_since_flaw_spotter,
+        turns_since_sandbox,
+    ) {
+        Some(AuthoredSurface::ExcerptInterrogation)
+    } else if pacer::flaw_spotter_due(
+        allow_code,
+        level,
+        turns_since_flaw_spotter,
+        turns_since_sandbox,
+        turns_since_excerpt,
+    ) {
+        Some(AuthoredSurface::FlawSpotter)
+    } else if pacer::sandbox_exercise_due(
+        allow_code,
+        level,
+        turns_since_sandbox,
+        turns_since_flaw_spotter,
+        turns_since_excerpt,
+    ) {
+        Some(AuthoredSurface::SandboxExercise)
     } else {
-        false
+        None
     }
 }
 
-fn schedule_sandbox_exercise(cx: &mut TurnCx<'_>, focus: &SubskillId) {
-    let level = cx
-        .work
-        .subskills
-        .get(focus)
-        .map_or(MasteryLevel::UNSEEN, |s| s.mastery_level);
-    if pacer::sandbox_exercise_due(
-        level,
-        cx.eb.state.pacer.turns_since_sandbox,
-        cx.eb.state.pacer.turns_since_flaw_spotter,
-    ) {
-        cx.effects.push(Effect::AuthorSandboxExercise {
-            subskill_id: focus.clone(),
-            difficulty: cx.state.difficulty,
-        });
+/// Emits the one authored effect the pre-commit decision chose. `authored_surface_pending`
+/// already checked every due condition against the post-commit pacer projection, so this never
+/// re-checks and cannot desync from the committed "Preparing an exercise..." transition.
+fn emit_authored_surface(cx: &mut TurnCx<'_>, surface: AuthoredSurface, focus: &SubskillId) {
+    match surface {
+        AuthoredSurface::ExcerptInterrogation => {
+            cx.effects.push(Effect::AuthorExcerptInterrogation {
+                subskill_id: focus.clone(),
+                source_ids: cx.state.source_ids.clone(),
+                source_scopes: cx.state.source_scopes.clone(),
+                difficulty: cx.state.difficulty,
+            });
+        }
+        AuthoredSurface::FlawSpotter => {
+            cx.effects.push(Effect::AuthorArtifact {
+                subskill_id: focus.clone(),
+                difficulty: cx.state.difficulty,
+            });
+        }
+        AuthoredSurface::SandboxExercise => {
+            cx.effects.push(Effect::AuthorSandboxExercise {
+                subskill_id: focus.clone(),
+                difficulty: cx.state.difficulty,
+            });
+        }
     }
 }
 
@@ -1203,6 +1398,7 @@ fn end_block(cx: &mut TurnCx<'_>) {
             debrief: debrief.clone(),
             track_completed: false,
         },
+        last_feedback: None,
     };
     cx.eb.push(DomainEvent::BlockDebriefed {
         debrief,

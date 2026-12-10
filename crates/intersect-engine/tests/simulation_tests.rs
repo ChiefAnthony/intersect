@@ -130,6 +130,7 @@ fn blank_subskill(name: &str, topic: &TopicId, level: u8) -> Subskill {
         evidence_at_current_level: vec![],
         last_applied_events: BTreeMap::new(),
         notes_markdown: String::new(),
+        source_anchors: Vec::new(),
     }
 }
 
@@ -146,6 +147,10 @@ fn build_dag(topic: &str, level: u8, rows: &[(&str, &[(&str, f32)])]) -> SkillDa
             subskills: rows.iter().map(|(n, _)| sid(n)).collect(),
             parent_topic: None,
             overview_markdown: String::new(),
+            sources: Vec::new(),
+            source_scopes: Vec::new(),
+            placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for (name, prereqs) in rows {
@@ -1040,6 +1045,8 @@ fn raft_curriculum() -> MappedCurriculum {
         prerequisites: prereq.map(sid).into_iter().collect(),
         prerequisite_weights: prereq.map(|p| (sid(p), w)).into_iter().collect(),
         initial_notes: String::new(),
+        source_anchors: Vec::new(),
+        resolved_anchors: Vec::new(),
     };
     MappedCurriculum {
         topic_id: TopicId::new("raft-consensus").unwrap(),
@@ -1051,6 +1058,9 @@ fn raft_curriculum() -> MappedCurriculum {
             node(SAFETY, "Safety Commit Rule", Some(REPLICATION)),
         ],
         overview_markdown: "Raft consensus overview".into(),
+        sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -1148,7 +1158,12 @@ impl DeepSim {
                 target_level: MasteryLevel::INDEPENDENT,
                 reveal_threshold: 2,
                 ambiguous_intent: false,
+                allow_code_exercises: true,
                 scheduler,
+                source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             }),
             t0(),
         )
@@ -1321,6 +1336,17 @@ impl DeepSim {
             self.run(EngineInput::Runtime(RuntimeEvent::ArtifactAuthored {
                 artifact: artifact(),
             }));
+            return true;
+        }
+        if self.last.effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::AuthorSandboxExercise { .. } | Effect::AuthorExcerptInterrogation { .. }
+            )
+        }) {
+            // This simulation only materializes FlawSpotter cards; ask the tutor so the
+            // committed "Preparing an exercise..." transition is cleanly replaced.
+            self.opener();
             return true;
         }
         let asked = self.tutor_asked();

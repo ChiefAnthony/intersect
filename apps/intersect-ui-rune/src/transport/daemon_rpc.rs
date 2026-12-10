@@ -4,13 +4,14 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use intersect_domain::{Command, SessionId};
+use intersect_domain::{Command, SessionId, SourceId};
 use intersect_protocol::{
     AttachSessionParams, DetachSessionParams, DetachSessionResult, DispatchCommandParams,
-    HelloParams, HelloResult, InspectWorkspaceParams, InspectWorkspaceResult, JSONRPC_VERSION,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListParams, PROTOCOL_VERSION, RequestId,
-    ResumeSessionParams, RpcError, SessionAccepted, SessionStatusParams, StartReviewParams,
-    StartTrackParams, ViewUpdatedParams, methods,
+    GetSourceOutlineParams, GetSourceOutlineResult, HelloParams, HelloResult,
+    InspectWorkspaceParams, InspectWorkspaceResult, JSONRPC_VERSION, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, ListParams, PROTOCOL_VERSION, RequestId, ResumeSessionParams,
+    RpcError, SessionAccepted, SessionStatusParams, StartReviewParams, StartTrackParams,
+    ViewUpdatedParams, methods,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -43,7 +44,7 @@ struct IoState {
     reconnect_attempts: Mutex<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingKind {
     Dispatch,
     Attach,
@@ -53,6 +54,8 @@ enum PendingKind {
     ListSessions,
     ListCaptures,
     ListTopics,
+    ListSources,
+    GetSourceOutline(SourceId),
     Detach,
     ReconnectAttach,
     ReconnectResume,
@@ -242,6 +245,24 @@ impl WorkspaceTransport for DaemonRpcTransport {
 
     fn list_topics(&self) -> Result<RequestId, TransportError> {
         self.send_request(methods::LIST_TOPICS, ListParams {}, PendingKind::ListTopics)
+    }
+
+    fn list_sources(&self) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::LIST_SOURCES,
+            ListParams {},
+            PendingKind::ListSources,
+        )
+    }
+
+    fn get_source_outline(&self, source_id: SourceId) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::GET_SOURCE_OUTLINE,
+            GetSourceOutlineParams {
+                source_id: source_id.clone(),
+            },
+            PendingKind::GetSourceOutline(source_id),
+        )
     }
 
     fn start_track(&self, params: StartTrackParams) -> Result<RequestId, TransportError> {
@@ -527,6 +548,11 @@ fn response_event(
                 }
                 (Some(reconnect_error("re-attach", &error)), None)
             }
+            PendingKind::GetSourceOutline(source_id) => (
+                // An older daemon or a source without sections simply has no chooser.
+                Some(TransportEvent::SourceOutlineUnavailable(source_id)),
+                None,
+            ),
             _ => (Some(TransportEvent::RequestFailed(error)), None),
         };
     }
@@ -607,6 +633,11 @@ fn response_event(
         PendingKind::ListSessions => (map_result(result, TransportEvent::SessionsListed), None),
         PendingKind::ListCaptures => (map_result(result, TransportEvent::CapturesListed), None),
         PendingKind::ListTopics => (map_result(result, TransportEvent::TopicsListed), None),
+        PendingKind::ListSources => (map_result(result, TransportEvent::SourcesListed), None),
+        PendingKind::GetSourceOutline(_) => (
+            map_result::<GetSourceOutlineResult>(result, TransportEvent::SourceOutlineLoaded),
+            None,
+        ),
         PendingKind::Detach => match serde_json::from_value::<DetachSessionResult>(result) {
             Ok(detached) => {
                 if let Ok(mut slot) = io.last_session.lock() {

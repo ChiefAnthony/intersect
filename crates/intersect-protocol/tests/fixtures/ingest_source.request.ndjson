@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":20,"method":"ingest_source","params":{"path":"/notes/raft.md","source_id":"src-raft","title":"Raft paper notes","embedder":"hash"}}

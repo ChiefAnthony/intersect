@@ -4,16 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use intersect_agents::{AgentError, CurriculumArchitect, ExerciseAuthor};
+use intersect_agents::{AgentError, CurriculumArchitect, ExerciseAuthor, GroundingPolicy};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DifficultyBias,
     DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MasteryLevel, RuntimeEvent,
-    SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SkillDag, SubskillId,
-    TopicId, TrackPhase, UserSubmission, validate_flaw_artifact, validate_sandbox_artifact,
+    SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SkillDag, SourceId,
+    SourceKind, SourceScope, StudyLanguage, SubskillId, TopicId, TrackPhase, UserSubmission,
+    validate_excerpt_artifact_structure, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use intersect_engine::{
     EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, SessionState, reduce,
-    tutor_effect,
+    tutor_effect, validate_single_question_with_language,
 };
 use intersect_memory::{VaultError, VaultStore};
 use thiserror::Error;
@@ -23,6 +24,29 @@ use crate::core::{Core, IntoSharedProvider, TutorInvocation, ViewObserver};
 
 /// Hard stop for one effect cascade, so a reducer bug cannot spin forever.
 const MAX_EFFECT_STEPS: usize = 32;
+
+/// Language of the topic that owns `subskill_id`. Falls back to English when the DAG does not
+/// link the subskill to a topic yet.
+fn study_language_for_subskill(dag: &SkillDag, subskill_id: &SubskillId) -> StudyLanguage {
+    dag.subskills
+        .get(subskill_id)
+        .and_then(|sub| sub.topics.first())
+        .and_then(|topic_id| dag.topics.get(topic_id))
+        .map(|topic| topic.study_language)
+        .unwrap_or_default()
+}
+
+/// Everything the daemon must hand the engine to start a study track.
+pub(crate) struct StartTrackInput {
+    pub topic_prompt: String,
+    pub topic_id: Option<TopicId>,
+    pub target_level: Option<MasteryLevel>,
+    pub ambiguous_intent: bool,
+    pub allow_code_exercises: bool,
+    pub source_ids: Vec<SourceId>,
+    pub source_scopes: Vec<SourceScope>,
+    pub parent_topic: Option<TopicId>,
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -36,10 +60,29 @@ pub enum RuntimeError {
     Index(#[from] intersect_memory::index::IndexError),
     #[error(transparent)]
     Agent(#[from] AgentError),
+    #[error("closed-source grounding unavailable: {0}")]
+    GroundingUnavailable(String),
     #[error("no active sessions found in vault")]
     NoSessionsFound,
     #[error("effect loop exceeded maximum steps")]
     EffectLoopLimit,
+}
+
+/// Code exercises are allowed unless every attached source is a prose book. An unsourced
+/// session keeps them: the engine invents its own code scenarios.
+pub(crate) fn derive_allow_code_exercises(
+    vault: &VaultStore,
+    source_ids: &[SourceId],
+) -> Result<bool, RuntimeError> {
+    for id in source_ids {
+        if !matches!(
+            vault.load_source(id)?.kind,
+            SourceKind::Pdf | SourceKind::Markdown
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(source_ids.is_empty())
 }
 
 pub struct SessionRuntime {
@@ -63,8 +106,30 @@ impl SessionRuntime {
             Core::override_models(&mut config, &model);
         }
         let core = Core::open(vault, provider.into_shared(), config)?;
-        let (mut rt, effects) =
-            Self::start_track_pending(core, topic_prompt, target_level, ambiguous_intent)?;
+        let allow_code_exercises = TopicId::from_title(&topic_prompt)
+            .ok()
+            .and_then(|id| {
+                core.vault
+                    .load_dag()
+                    .ok()
+                    .and_then(|dag| dag.topics.get(&id).cloned())
+            })
+            .filter(|topic| !topic.sources.is_empty())
+            .and_then(|topic| derive_allow_code_exercises(&core.vault, &topic.sources).ok())
+            .unwrap_or(true);
+        let (mut rt, effects) = Self::start_track_pending(
+            core,
+            StartTrackInput {
+                topic_prompt,
+                topic_id: None,
+                target_level,
+                ambiguous_intent,
+                allow_code_exercises,
+                source_ids: Vec::new(),
+                source_scopes: Vec::new(),
+                parent_topic: None,
+            },
+        )?;
         rt.drain_effects(effects).await?;
         Ok(rt)
     }
@@ -73,10 +138,18 @@ impl SessionRuntime {
     /// returned effects, so a daemon actor can return early and drain them in its task.
     pub(crate) fn start_track_pending(
         core: Core,
-        topic_prompt: String,
-        target_level: Option<MasteryLevel>,
-        ambiguous_intent: bool,
+        input: StartTrackInput,
     ) -> Result<(Self, Vec<Effect>), RuntimeError> {
+        let StartTrackInput {
+            topic_prompt,
+            topic_id,
+            target_level,
+            ambiguous_intent,
+            allow_code_exercises,
+            source_ids,
+            source_scopes,
+            parent_topic,
+        } = input;
         let session_id = SessionId::new(format!(
             "sess-{}",
             &Uuid::new_v4().simple().to_string()[..8]
@@ -98,7 +171,12 @@ impl SessionRuntime {
                 target_level: target,
                 reveal_threshold: core.config.reveal_threshold,
                 ambiguous_intent,
+                allow_code_exercises,
                 scheduler,
+                source_ids,
+                topic_id,
+                source_scopes,
+                parent_topic,
             }),
             Utc::now(),
         )?;
@@ -307,6 +385,9 @@ impl SessionRuntime {
                 topic_id: self.state.topic_id.clone(),
                 topic_prompt: self.state.topic_title.clone(),
                 target_level: self.state.target_level,
+                source_ids: self.state.source_ids.clone(),
+                source_scopes: self.state.source_scopes.clone(),
+                parent_topic: self.state.parent_topic.clone(),
             }],
             TrackPhase::Diagnostic | TrackPhase::FinalAssessment if owes_tutor => {
                 vec![tutor_effect(&self.state, None, 0)]
@@ -368,7 +449,6 @@ impl SessionRuntime {
             Utc::now(),
         )?;
         self.commit_step(out.state, &out.events, &out.effects)?;
-        self.core.note_view_question(&self.state.active_view);
         Ok(out.effects)
     }
 
@@ -426,7 +506,7 @@ impl SessionRuntime {
                 Effect::ExtractBeliefs { .. } => {
                     // Normally intercepted at commit time. This arm covers an extraction that
                     // reaches the queue some other way.
-                    let question = self.core.answered_question(&self.state.active_view);
+                    let question = self.state.active_question.clone().unwrap_or_default();
                     let rest = self.core.dispatch_extractions(vec![effect], &question);
                     queue.extend(rest);
                 }
@@ -434,55 +514,194 @@ impl SessionRuntime {
                     topic_id,
                     topic_prompt,
                     target_level,
+                    source_ids,
+                    source_scopes,
+                    parent_topic,
                 } => {
+                    let dag = self.core.vault.load_dag()?;
+                    let scopes = self.core.effective_source_scopes(
+                        &dag,
+                        Some(&topic_id),
+                        &source_ids,
+                        &source_scopes,
+                    )?;
+                    let mut linked_sources = source_ids.clone();
+                    for scope in &scopes {
+                        if !linked_sources.contains(&scope.source_id) {
+                            linked_sources.push(scope.source_id.clone());
+                        }
+                    }
+                    let study_language = self
+                        .core
+                        .config
+                        .study_language
+                        .or_else(|| dag.topics.get(&topic_id).map(|topic| topic.study_language))
+                        .or_else(|| {
+                            linked_sources.iter().find_map(|source_id| {
+                                self.core
+                                    .vault
+                                    .load_source(source_id)
+                                    .ok()
+                                    .map(|source| source.detected_language)
+                            })
+                        })
+                        .unwrap_or_default();
                     let architect = CurriculumArchitect::new(
                         self.core.provider.as_ref(),
                         &self.core.config.models.architect,
-                    );
-                    let dag = self.core.vault.load_dag()?;
+                    )
+                    .with_study_language(study_language);
                     let state = &self.state;
-                    let (dag, topic_id, topic_prompt, architect) =
-                        (&dag, &topic_id, &topic_prompt, &architect);
-                    let out = retry_bounded(|feedback| async move {
-                        let curriculum = architect
-                            .map_curriculum(
-                                topic_id,
-                                topic_prompt,
-                                target_level,
-                                feedback.as_deref(),
-                            )
-                            .await?;
-                        Ok(reduce(
-                            Some(state),
-                            dag,
-                            EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
-                            Utc::now(),
-                        )?)
-                    })
-                    .await?;
+                    let architect = &architect;
+                    let dag = &dag;
+                    let topic_id_ref = &topic_id;
+                    let topic_prompt_ref = &topic_prompt;
+                    let out = if scopes.is_empty() {
+                        retry_bounded(|feedback| async move {
+                            let curriculum = architect
+                                .map_curriculum(
+                                    topic_id_ref,
+                                    topic_prompt_ref,
+                                    target_level,
+                                    feedback.as_deref(),
+                                )
+                                .await?;
+                            Ok(reduce(
+                                Some(state),
+                                dag,
+                                EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
+                                Utc::now(),
+                            )?)
+                        })
+                        .await?
+                    } else {
+                        let query_vector = self
+                            .core
+                            .retrieval_plan()
+                            .embed_for_grounding(dag, &[], &topic_prompt)
+                            .await
+                            .query;
+                        let chunks = self.core.retrieve_topic_curriculum_chunks(
+                            &scopes,
+                            &topic_prompt,
+                            query_vector.as_deref(),
+                            16,
+                        )?;
+                        let scopes = &scopes;
+                        let chunks = &chunks;
+                        let linked_sources = &linked_sources;
+                        let parent_topic = &parent_topic;
+                        retry_bounded(|feedback| async move {
+                            let mut curriculum = architect
+                                .map_curriculum_with_sources(
+                                    topic_id_ref,
+                                    topic_prompt_ref,
+                                    target_level,
+                                    chunks,
+                                    feedback.as_deref(),
+                                )
+                                .await?;
+                            curriculum.sources = linked_sources.clone();
+                            curriculum.source_scopes = scopes.clone();
+                            curriculum.parent_topic = parent_topic.clone();
+                            Ok(reduce(
+                                Some(state),
+                                dag,
+                                EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
+                                Utc::now(),
+                            )?)
+                        })
+                        .await?
+                    };
                     let rest = self.commit_output(out, "")?;
+                    if let Ok(mut topic) = self.core.vault.load_topic(&topic_id) {
+                        topic.study_language = study_language;
+                        self.core.vault.save_topic(&topic)?;
+                        self.core.index.upsert_topic(&topic)?;
+                    }
+                    for source_id in &linked_sources {
+                        self.core.vault.link_source_topic(source_id, &topic_id)?;
+                        let record = self.core.vault.load_source(source_id)?;
+                        self.core.index.upsert_source_record(&record)?;
+                    }
                     queue.extend(rest);
                 }
                 Effect::GenerateFinalExam {
                     topic_id,
                     subskills,
                 } => {
+                    let dag = self.core.vault.load_dag()?;
+                    let scopes = self.core.effective_source_scopes(
+                        &dag,
+                        Some(&topic_id),
+                        &self.state.source_ids,
+                        &self.state.source_scopes,
+                    )?;
+                    let query = format!("{} {}", self.state.topic_title, topic_id);
+                    let study_language = self
+                        .core
+                        .config
+                        .study_language
+                        .or_else(|| dag.topics.get(&topic_id).map(|topic| topic.study_language))
+                        .or_else(|| {
+                            self.state.source_ids.iter().find_map(|source_id| {
+                                self.core
+                                    .vault
+                                    .load_source(source_id)
+                                    .ok()
+                                    .map(|source| source.detected_language)
+                            })
+                        })
+                        .unwrap_or_default();
                     let architect = CurriculumArchitect::new(
                         self.core.provider.as_ref(),
                         &self.core.config.models.architect,
-                    );
-                    let dag = self.core.vault.load_dag()?;
+                    )
+                    .with_study_language(study_language);
                     let state = &self.state;
-                    let out = retry_bounded(|_feedback| async {
-                        let plan = architect.generate_final_exam(&topic_id, &subskills).await?;
-                        Ok(reduce(
-                            Some(state),
-                            &dag,
-                            EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
-                            Utc::now(),
-                        )?)
-                    })
-                    .await?;
+                    let architect = &architect;
+                    let dag = &dag;
+                    let out = if scopes.is_empty() {
+                        let topic_id = &topic_id;
+                        let subskills = &subskills;
+                        retry_bounded(|_feedback| async move {
+                            let plan = architect.generate_final_exam(topic_id, subskills).await?;
+                            Ok(reduce(
+                                Some(state),
+                                dag,
+                                EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
+                                Utc::now(),
+                            )?)
+                        })
+                        .await?
+                    } else {
+                        let budget = (subskills.len() * 2).max(12);
+                        let vectors = self
+                            .core
+                            .retrieval_plan()
+                            .embed_for_grounding(dag, &subskills, &query)
+                            .await;
+                        let passages = self.core.resolve_closed_source_passages(
+                            dag, &subskills, &scopes, &query, &vectors, budget,
+                        )?;
+                        let grounding = GroundingPolicy::ClosedSource {
+                            passages: &passages,
+                        };
+                        let topic_id = &topic_id;
+                        let subskills = &subskills;
+                        retry_bounded(|_feedback| async move {
+                            let plan = architect
+                                .generate_final_exam_with_grounding(topic_id, subskills, grounding)
+                                .await?;
+                            Ok(reduce(
+                                Some(state),
+                                dag,
+                                EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
+                                Utc::now(),
+                            )?)
+                        })
+                        .await?
+                    };
                     let rest = self.commit_output(out, "")?;
                     queue.extend(rest);
                 }
@@ -490,23 +709,45 @@ impl SessionRuntime {
                     subskill_id,
                     difficulty,
                 } => {
-                    // Best effort: when authoring keeps failing the learner keeps the tutor
-                    // question the turn already committed.
+                    // The committed view says "Preparing an exercise...". If authoring fails, a
+                    // fresh tutor opener replaces it so the session never stalls on a transition.
                     if let Some(rest) = self.author_artifact(&subskill_id, difficulty).await? {
                         queue.extend(rest);
+                    } else {
+                        queue.push_back(tutor_effect(&self.state, None, 0));
                     }
                 }
                 Effect::AuthorSandboxExercise {
                     subskill_id,
                     difficulty,
                 } => {
-                    // Best effort: if authoring or reference-solution verification fails, keep the
-                    // tutor question already on screen.
                     if let Some(rest) = self
                         .author_sandbox_exercise(&subskill_id, difficulty)
                         .await?
                     {
                         queue.extend(rest);
+                    } else {
+                        queue.push_back(tutor_effect(&self.state, None, 0));
+                    }
+                }
+                Effect::AuthorExcerptInterrogation {
+                    subskill_id,
+                    source_ids,
+                    source_scopes,
+                    difficulty,
+                } => {
+                    if let Some(rest) = self
+                        .author_excerpt_interrogation(
+                            &subskill_id,
+                            &source_ids,
+                            &source_scopes,
+                            difficulty,
+                        )
+                        .await?
+                    {
+                        queue.extend(rest);
+                    } else {
+                        queue.push_back(tutor_effect(&self.state, None, 0));
                     }
                 }
                 Effect::RunSandboxCheck {
@@ -535,7 +776,52 @@ impl SessionRuntime {
     /// Runs one tutor turn and commits it. A reply that is not parseable JSON is retried
     /// exactly like one that fails structural validation; both go through `TutorValidationFailed`.
     async fn invoke_tutor(&mut self, inv: TutorInvocation) -> Result<Vec<Effect>, RuntimeError> {
+        let dag = self.core.vault.load_dag()?;
         let state = &self.state;
+        let scopes = self.core.effective_source_scopes(
+            &dag,
+            Some(&state.topic_id),
+            &state.source_ids,
+            &state.source_scopes,
+        )?;
+        let targets = Self::tutor_targets(&inv, state);
+        // Retrieval must describe the turn's target. Only a grading turn may use the question the
+        // learner is answering; an opener or focus change must never inherit the old question.
+        let target_query = || {
+            targets
+                .iter()
+                .filter_map(|target| dag.subskills.get(target))
+                .map(|subskill| format!("{} {}", subskill.title, subskill.notes_markdown))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let query = if state.pending_submission.is_some() {
+            let answering = state.active_question.clone().unwrap_or_default();
+            if answering.trim().is_empty() {
+                target_query()
+            } else {
+                answering
+            }
+        } else {
+            target_query()
+        };
+        let passages = if scopes.is_empty() {
+            None
+        } else {
+            let budget = targets.len().max(5);
+            let vectors = self
+                .core
+                .retrieval_plan()
+                .embed_for_grounding(&dag, &targets, &query)
+                .await;
+            Some(self.core.resolve_closed_source_passages(
+                &dag, &targets, &scopes, &query, &vectors, budget,
+            )?)
+        };
+        let grounding = match &passages {
+            Some(passages) => GroundingPolicy::ClosedSource { passages },
+            None => GroundingPolicy::Unsourced,
+        };
         let (out, answered_question) = self
             .core
             .run_tutor_step(
@@ -544,13 +830,45 @@ impl SessionRuntime {
                 state.pending_submission.as_ref(),
                 state.pending_flaw_key.as_ref(),
                 state.pending_sandbox_result.as_ref(),
-                &state.active_view,
+                state.pending_excerpt.as_ref(),
+                state.active_question.as_deref(),
+                grounding,
                 |dag, input| reduce(Some(state), dag, input, Utc::now()),
             )
             .await?;
         let rest = self.commit_output(out, &answered_question)?;
-        self.core.note_view_question(&self.state.active_view);
         Ok(rest)
+    }
+
+    /// The full target set for one tutor turn: the lead skill, any next diagnostic target, every
+    /// synthesis target, and the active final-exam item's targets, deduplicated in first-seen order.
+    fn tutor_targets(inv: &TutorInvocation, state: &SessionState) -> Vec<SubskillId> {
+        let mut targets: Vec<SubskillId> = Vec::new();
+        if let Some(subskill_id) = &inv.subskill_id
+            && !targets.contains(subskill_id)
+        {
+            targets.push(subskill_id.clone());
+        }
+        if let Some(next_subskill) = &inv.next_subskill
+            && !targets.contains(next_subskill)
+        {
+            targets.push(next_subskill.clone());
+        }
+        for target in &inv.synthesis_targets {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
+        if inv.phase == TrackPhase::FinalAssessment
+            && let Some(item) = state.final_exam_items.get(state.final_exam_index)
+        {
+            for target in &item.target_subskills {
+                if !targets.contains(target) {
+                    targets.push(target.clone());
+                }
+            }
+        }
+        targets
     }
 
     /// Authors and presents a FlawSpotter artifact. Returns the effects of the commit, or
@@ -561,16 +879,50 @@ impl SessionRuntime {
         difficulty: DifficultyBias,
     ) -> Result<Option<Vec<Effect>>, RuntimeError> {
         let dag = self.core.vault.load_dag()?;
+        let scopes = self.core.effective_source_scopes(
+            &dag,
+            Some(&self.state.topic_id),
+            &self.state.source_ids,
+            &self.state.source_scopes,
+        )?;
+        let passages = if scopes.is_empty() {
+            None
+        } else {
+            let query = dag
+                .subskills
+                .get(subskill_id)
+                .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
+                .unwrap_or_else(|| subskill_id.to_string());
+            let vectors = self
+                .core
+                .retrieval_plan()
+                .embed_for_grounding(&dag, std::slice::from_ref(subskill_id), &query)
+                .await;
+            Some(self.core.resolve_closed_source_passages(
+                &dag,
+                std::slice::from_ref(subskill_id),
+                &scopes,
+                &query,
+                &vectors,
+                5,
+            )?)
+        };
+        let grounding = match &passages {
+            Some(passages) => GroundingPolicy::ClosedSource { passages },
+            None => GroundingPolicy::Unsourced,
+        };
         let author =
-            ExerciseAuthor::new(self.core.provider.as_ref(), &self.core.config.models.author);
+            ExerciseAuthor::new(self.core.provider.as_ref(), &self.core.config.models.author)
+                .with_study_language(study_language_for_subskill(&dag, subskill_id));
         let mut last_error: Option<String> = None;
         let mut authored: Option<FlawSpotterArtifact> = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
             match author
-                .author_flaw_spotter_with_feedback(
+                .author_flaw_spotter_with_grounding_and_feedback(
                     &dag,
                     subskill_id,
                     difficulty,
+                    grounding,
                     last_error.as_deref(),
                 )
                 .await
@@ -594,7 +946,6 @@ impl SessionRuntime {
             eprintln!("intersect: FlawSpotter authoring for {subskill_id} failed: {reason}");
             return Ok(None);
         };
-        let prompt = artifact.prompt_question.clone();
         match reduce(
             Some(&self.state),
             &dag,
@@ -603,7 +954,6 @@ impl SessionRuntime {
         ) {
             Ok(out) => {
                 let rest = self.commit_output(out, "")?;
-                self.core.note_question(&prompt);
                 Ok(Some(rest))
             }
             Err(err) => {
@@ -621,6 +971,38 @@ impl SessionRuntime {
         difficulty: DifficultyBias,
     ) -> Result<Option<Vec<Effect>>, RuntimeError> {
         let dag = self.core.vault.load_dag()?;
+        let scopes = self.core.effective_source_scopes(
+            &dag,
+            Some(&self.state.topic_id),
+            &self.state.source_ids,
+            &self.state.source_scopes,
+        )?;
+        let passages = if scopes.is_empty() {
+            None
+        } else {
+            let query = dag
+                .subskills
+                .get(subskill_id)
+                .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
+                .unwrap_or_else(|| subskill_id.to_string());
+            let vectors = self
+                .core
+                .retrieval_plan()
+                .embed_for_grounding(&dag, std::slice::from_ref(subskill_id), &query)
+                .await;
+            Some(self.core.resolve_closed_source_passages(
+                &dag,
+                std::slice::from_ref(subskill_id),
+                &scopes,
+                &query,
+                &vectors,
+                5,
+            )?)
+        };
+        let grounding = match &passages {
+            Some(passages) => GroundingPolicy::ClosedSource { passages },
+            None => GroundingPolicy::Unsourced,
+        };
         let evaluators = Arc::clone(&self.core.evaluators);
         let limits = self.core.execution_limits();
         let provider = Arc::clone(&self.core.provider);
@@ -629,12 +1011,14 @@ impl SessionRuntime {
         let mut last_error: Option<String> = None;
         let mut authored: Option<SandboxExerciseArtifact> = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
-            let author = ExerciseAuthor::new(provider.as_ref(), &model);
+            let author = ExerciseAuthor::new(provider.as_ref(), &model)
+                .with_study_language(study_language_for_subskill(&dag, subskill_id));
             match author
-                .author_sandbox_exercise_with_feedback(
+                .author_sandbox_exercise_with_grounding_and_feedback(
                     &dag,
                     subskill_id,
                     difficulty,
+                    grounding,
                     last_error.as_deref(),
                 )
                 .await
@@ -676,7 +1060,6 @@ impl SessionRuntime {
             eprintln!("intersect: SandboxExercise authoring for {subskill_id} failed: {reason}");
             return Ok(None);
         };
-        let prompt = artifact.exercise_prompt.clone();
         match reduce(
             Some(&self.state),
             &dag,
@@ -685,11 +1068,113 @@ impl SessionRuntime {
         ) {
             Ok(out) => {
                 let rest = self.commit_output(out, "")?;
-                self.core.note_question(&prompt);
                 Ok(Some(rest))
             }
             Err(err) => {
                 eprintln!("intersect: SandboxExercise artifact for {subskill_id} rejected: {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Authors, validates, and presents an `ExcerptInterrogationArtifact` stamped from a
+    /// retrieved source chunk. Best-effort: returns `None` when retrieval or authoring fails.
+    async fn author_excerpt_interrogation(
+        &mut self,
+        subskill_id: &SubskillId,
+        source_ids: &[SourceId],
+        source_scopes: &[SourceScope],
+        difficulty: DifficultyBias,
+    ) -> Result<Option<Vec<Effect>>, RuntimeError> {
+        let dag = self.core.vault.load_dag()?;
+        let mut explicit_ids = source_ids.to_vec();
+        for source_id in &self.state.source_ids {
+            if !explicit_ids.contains(source_id) {
+                explicit_ids.push(source_id.clone());
+            }
+        }
+        let mut explicit_scopes = source_scopes.to_vec();
+        for scope in &self.state.source_scopes {
+            if !explicit_scopes.contains(scope) {
+                explicit_scopes.push(scope.clone());
+            }
+        }
+        let scopes = self.core.effective_source_scopes(
+            &dag,
+            Some(&self.state.topic_id),
+            &explicit_ids,
+            &explicit_scopes,
+        )?;
+        if scopes.is_empty() {
+            eprintln!(
+                "intersect: no source scopes available for ExcerptInterrogation on {subskill_id}"
+            );
+            return Ok(None);
+        }
+        let candidates = self.core.retrieve_scoped_curriculum_chunks(&scopes, 6)?;
+
+        let provider = Arc::clone(&self.core.provider);
+        let model = self.core.config.models.author.clone();
+        let topic_id = self.state.topic_id.clone();
+        let mut last_error: Option<String> = None;
+        let mut authored = None;
+        for _ in 0..=MAX_VALIDATION_RETRIES {
+            let author = ExerciseAuthor::new(provider.as_ref(), &model)
+                .with_study_language(study_language_for_subskill(&dag, subskill_id));
+            match author
+                .author_excerpt_interrogation_with_feedback(
+                    &topic_id,
+                    subskill_id,
+                    difficulty,
+                    &candidates,
+                    last_error.as_deref(),
+                )
+                .await
+            {
+                Ok(artifact) => {
+                    if let Err(reason) = validate_excerpt_artifact_structure(&artifact) {
+                        last_error = Some(reason);
+                        continue;
+                    }
+                    if let Err(reason) = validate_single_question_with_language(
+                        &artifact.question,
+                        study_language_for_subskill(&dag, subskill_id),
+                    ) {
+                        last_error = Some(reason.to_string());
+                        continue;
+                    }
+                    authored = Some(artifact);
+                    break;
+                }
+                Err(AgentError::Parse(reason)) => last_error = Some(reason),
+                Err(err) => {
+                    last_error = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+
+        let Some(artifact) = authored else {
+            let reason = last_error.unwrap_or_default();
+            eprintln!(
+                "intersect: ExcerptInterrogation authoring for {subskill_id} failed: {reason}"
+            );
+            return Ok(None);
+        };
+        match reduce(
+            Some(&self.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored { artifact }),
+            Utc::now(),
+        ) {
+            Ok(out) => {
+                let rest = self.commit_output(out, "")?;
+                Ok(Some(rest))
+            }
+            Err(err) => {
+                eprintln!(
+                    "intersect: ExcerptInterrogation artifact for {subskill_id} rejected: {err}"
+                );
                 Ok(None)
             }
         }

@@ -35,6 +35,7 @@ fn view(stage: SessionStage, mode: TurnMode, focus: Option<&str>) -> ActiveWorks
             timer_seconds: None,
             hint_locked: true,
         },
+        last_feedback: None,
     }
 }
 
@@ -69,8 +70,13 @@ fn started(scheduler: SchedulerConfig) -> DomainEvent {
         reveal_threshold: 2,
         initial_prompt: "Raft".into(),
         ambiguous_intent: false,
+        allow_code_exercises: true,
         scheduler,
+        source_ids: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
         view: view(SessionStage::FrontierClimb, TurnMode::Normal, None),
+        topic_subskills: Vec::new(),
     }
 }
 

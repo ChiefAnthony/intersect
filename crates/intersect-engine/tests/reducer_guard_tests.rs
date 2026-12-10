@@ -35,6 +35,8 @@ fn sample_curriculum() -> MappedCurriculum {
         prerequisites: prereq.map(sub).into_iter().collect(),
         prerequisite_weights: prereq.map(|p| (sub(p), w)).into_iter().collect(),
         initial_notes: String::new(),
+        source_anchors: Vec::new(),
+        resolved_anchors: Vec::new(),
     };
     MappedCurriculum {
         topic_id: TopicId::new("raft-consensus").unwrap(),
@@ -58,6 +60,9 @@ fn sample_curriculum() -> MappedCurriculum {
             ),
         ],
         overview_markdown: "Raft consensus overview".into(),
+        sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -72,6 +77,10 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
             subskills: curr.subskills.iter().map(|s| s.id.clone()).collect(),
             parent_topic: None,
             overview_markdown: curr.overview_markdown.clone(),
+            sources: Vec::new(),
+            source_scopes: Vec::new(),
+            placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for p in &curr.subskills {
@@ -89,6 +98,7 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
                 evidence_at_current_level: Vec::new(),
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: p.initial_notes.clone(),
+                source_anchors: Vec::new(),
             },
         );
     }
@@ -159,7 +169,12 @@ fn bootstrap_placement_confirmed() -> (SessionState, SkillDag) {
             target_level: target,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises: true,
             scheduler: Default::default(),
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )
@@ -289,10 +304,11 @@ fn exam_plan_rejects_multi_question_prompts() {
 }
 
 #[test]
-fn exam_view_shows_validated_tutor_question_not_stored_prompt() {
+fn exam_view_shows_the_next_item_prompt_verbatim_not_the_tutor_question() {
     let (state, dag) = bootstrap_deep_study();
     let exam = generate_exam(&state, &dag, valid_items(&state)).unwrap();
     let exam = submit(&exam, &dag);
+    let expected = format!("Verify {}.", state.topic_subskills[1]);
     let out = reduce(
         Some(&exam),
         &dag,
@@ -318,7 +334,12 @@ fn exam_view_shows_validated_tutor_question_not_stored_prompt() {
             _ => None,
         })
         .expect("exam turn should update the surface");
-    assert_eq!(shown, "Tutor-validated next exam question?");
+    assert_eq!(shown, expected, "the engine owns the exam prompt");
+    assert_ne!(shown, "Tutor-validated next exam question?");
+    assert_eq!(
+        out.state.active_question.as_deref(),
+        Some(expected.as_str())
+    );
 }
 
 // ---------- Bug 2: SubmitAnswer while a tutor turn is owed ----------

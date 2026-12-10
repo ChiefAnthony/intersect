@@ -27,7 +27,7 @@ use crate::mastery::demote_subskill;
 use crate::reducer::{EngineError, EngineInput, MAX_VALIDATION_RETRIES};
 use crate::scheduling::{FsrsUpdate, nominate_weak_prereq, rating_for, schedule_outcome};
 use crate::validation::{
-    ValidationError, validate_suspected_prereq, validate_turn_fields_in_stage,
+    ValidationError, validate_suspected_prereq, validate_turn_fields_in_stage_with_language,
 };
 
 pub const QUICK_REVIEW_CAP: usize = 5;
@@ -66,6 +66,8 @@ pub struct ReviewSessionState {
     pub completed: bool,
     pub last_seq: EventSeq,
     pub active_view: ActiveWorkspaceView,
+    /// The question the learner is answering, derived purely from committed events.
+    pub active_question: Option<String>,
     /// Ancestors refreshed by FIRe, in first-seen order, for the debrief.
     pub implicit_refreshes: Vec<SubskillId>,
     /// Misconceptions named by assessed verdicts, in first-seen order.
@@ -136,6 +138,7 @@ impl ReviewSessionState {
             completed: false,
             last_seq: first.seq,
             active_view: view.clone(),
+            active_question: None,
             implicit_refreshes: Vec::new(),
             fsrs_touched: BTreeSet::new(),
             skipped: Vec::new(),
@@ -217,6 +220,11 @@ impl ReviewSessionState {
                 // A graded turn owes the opening question for the next target.
                 self.awaiting_tutor_turn = assessed;
                 self.active_view = view.clone();
+                self.active_question = if assessed {
+                    None
+                } else {
+                    Some(output.question.clone())
+                };
             }
             DomainEvent::FsrsUpdated {
                 subskill_id,
@@ -266,6 +274,7 @@ impl ReviewSessionState {
                 self.prereq_check = None;
                 self.turn_mode = TurnMode::Normal;
                 self.active_view = view.clone();
+                self.active_question = None;
             }
             _ => {
                 return Err(EngineError::Replay(
@@ -433,6 +442,7 @@ fn prompt_view(
             timer_seconds,
             hint_locked: true,
         },
+        last_feedback: None,
     }
 }
 
@@ -451,6 +461,7 @@ fn debrief_view(debrief: DebriefSummary, paused: bool) -> ActiveWorkspaceView {
             debrief,
             track_completed: false,
         },
+        last_feedback: None,
     }
 }
 
@@ -507,6 +518,7 @@ fn tutor_effect(
         attempt,
         stage: SessionStage::ColdRecall,
         synthesis_targets: Vec::new(),
+        next_subskill: None,
     })
 }
 
@@ -703,7 +715,7 @@ fn handle_tutor_turn(
         .cloned()
         .ok_or_else(|| EngineError::Replay("review has no active subskill".into()))?;
 
-    validate_turn_fields_in_stage(
+    validate_turn_fields_in_stage_with_language(
         &mut output,
         TrackPhase::Review,
         SessionStage::ColdRecall,
@@ -712,6 +724,10 @@ fn handle_tutor_turn(
         REVIEW_REVEAL_THRESHOLD,
         0,
         state.pending_submission.is_some(),
+        topic_of(dag, &active)
+            .and_then(|topic_id| dag.topics.get(&topic_id))
+            .map(|topic| topic.study_language)
+            .unwrap_or_default(),
     )?;
 
     let Some(submission) = state.pending_submission.clone() else {

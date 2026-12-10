@@ -16,7 +16,8 @@ use intersect_agents::{
 };
 use intersect_cli::{IntoSharedProvider, ReviewRuntime, SessionRuntime};
 use intersect_domain::{
-    ActiveWorkspaceView, BeliefStatus, Command, DomainEvent, MasteryLevel, SessionStage, TrackPhase,
+    ActiveWorkspaceView, BeliefStatus, Command, DomainEvent, MasteryLevel, SemanticSurface,
+    SessionStage, TrackPhase,
 };
 use intersect_engine::MAX_VALIDATION_RETRIES;
 use intersect_memory::{VaultStore, belief_id_for};
@@ -341,6 +342,25 @@ fn flaw_presented(rt: &SessionRuntime) -> usize {
         .count()
 }
 
+/// The markdown prompt a `PromptAndReasonSurface` view shows, if any.
+fn prompt_text(view: &ActiveWorkspaceView) -> Option<&str> {
+    match &view.surface {
+        SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown, ..
+        } => Some(prompt_markdown.as_str()),
+        _ => None,
+    }
+}
+
+fn is_authored_surface(view: &ActiveWorkspaceView) -> bool {
+    matches!(
+        view.surface,
+        SemanticSurface::FlawSpotterSurface { .. }
+            | SemanticSurface::SandboxExerciseSurface { .. }
+            | SemanticSurface::ExcerptInterrogationSurface { .. }
+    )
+}
+
 async fn study_one_block(probe: &Arc<Probe>, tmp: &TempDir) -> (SessionRuntime, Vec<String>) {
     let mut rt = start(tmp, probe).await;
     let sigs = run_block(&mut rt).await;
@@ -348,7 +368,7 @@ async fn study_one_block(probe: &Arc<Probe>, tmp: &TempDir) -> (SessionRuntime, 
 }
 
 #[tokio::test]
-async fn author_failures_retry_a_bounded_number_of_times_and_keep_the_tutor_view() {
+async fn author_failures_retry_a_bounded_number_of_times_and_fall_back_to_a_fresh_question() {
     let tmp = TempDir::new().unwrap();
     let probe = Probe::new().with_author(Behavior::Garbage);
     let (rt, sigs) = study_one_block(&probe, &tmp).await;
@@ -365,6 +385,95 @@ async fn author_failures_retry_a_bounded_number_of_times_and_keep_the_tutor_view
         is_block_debrief(rt.active_view()),
         "the block still finishes"
     );
+
+    // Each authored attempt committed only the "Preparing an exercise..." transition, and the
+    // runtime then fell back to a fresh tutor opener instead of leaving the learner stuck.
+    let events = rt.vault().load_session_events(rt.session_id()).unwrap();
+    let transitions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, envelope)| match &envelope.event {
+            DomainEvent::TutorTurnCommitted { view, .. }
+                if prompt_text(view) == Some("Preparing an exercise...") =>
+            {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !transitions.is_empty(),
+        "an authored attempt should commit a transition, not a throwaway tutor question"
+    );
+    for index in transitions {
+        let fallback = events[index + 1..].iter().find_map(|envelope| {
+            if let DomainEvent::TutorTurnCommitted { view, .. } = &envelope.event {
+                Some(view)
+            } else {
+                None
+            }
+        });
+        let view = fallback.expect("a failed authoring attempt must ask the tutor again");
+        let prompt = prompt_text(view).expect("the fallback opener is a question surface");
+        assert_ne!(
+            prompt, "Preparing an exercise...",
+            "the learner must not stay stuck on the transition"
+        );
+        assert!(
+            !prompt.trim().is_empty(),
+            "the fallback opener needs a question"
+        );
+    }
+}
+
+#[tokio::test]
+async fn authored_turns_show_only_a_transition_before_the_card() {
+    let tmp = TempDir::new().unwrap();
+    let probe = Probe::new();
+    let mut rt = start(&tmp, &probe).await;
+
+    // Drive to the first authored card. `next_command` answers prompts and diagnostics.
+    let mut presented = None;
+    for _ in 0..40 {
+        let view = rt.active_view().clone();
+        if is_authored_surface(&view) {
+            presented = Some(view);
+            break;
+        }
+        rt.dispatch(next_command(&view)).await.unwrap();
+    }
+    assert!(
+        presented.is_some(),
+        "the mock block should present an authored card"
+    );
+
+    // The event immediately before the presented card is the transition carrying last_feedback.
+    let events = rt.vault().load_session_events(rt.session_id()).unwrap();
+    let presented_index = events
+        .iter()
+        .position(|envelope| {
+            matches!(
+                envelope.event,
+                DomainEvent::FlawSpotterPresented { .. }
+                    | DomainEvent::SandboxExercisePresented { .. }
+                    | DomainEvent::ExcerptInterrogationPresented { .. }
+            )
+        })
+        .expect("authored presentation event");
+    match &events[presented_index - 1].event {
+        DomainEvent::TutorTurnCommitted {
+            view,
+            awaiting_opener,
+            ..
+        } => {
+            assert!(
+                *awaiting_opener,
+                "the transition commits with an opener owed, so no tutor question is shown"
+            );
+            assert_eq!(prompt_text(view), Some("Preparing an exercise..."));
+        }
+        other => panic!("expected the authored turn's commit before the card, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -399,6 +508,75 @@ async fn structurally_invalid_artifacts_are_retried_then_a_valid_one_is_presente
             .any(|p| p.contains("VALIDATION_FEEDBACK=")),
         "expected retry prompt to carry VALIDATION_FEEDBACK: {author_prompts:#?}"
     );
+}
+
+#[tokio::test]
+async fn resume_from_a_preparing_transition_asks_a_fresh_question() {
+    let tmp = TempDir::new().unwrap();
+    let probe = Probe::new();
+    let mut rt = start(&tmp, &probe).await;
+    let mut found = false;
+    for _ in 0..40 {
+        let view = rt.active_view().clone();
+        if is_authored_surface(&view) {
+            found = true;
+            break;
+        }
+        rt.dispatch(next_command(&view)).await.unwrap();
+    }
+    assert!(found, "the block should reach an authored card");
+
+    let sid = rt.session_id().clone();
+    let events = rt.vault().load_session_events(&sid).unwrap();
+    let presented = events
+        .iter()
+        .position(|envelope| {
+            matches!(
+                envelope.event,
+                DomainEvent::FlawSpotterPresented { .. }
+                    | DomainEvent::SandboxExercisePresented { .. }
+                    | DomainEvent::ExcerptInterrogationPresented { .. }
+            )
+        })
+        .expect("presentation event");
+    let prefix = &events[..presented];
+    assert!(matches!(
+        &prefix.last().unwrap().event,
+        DomainEvent::TutorTurnCommitted { view, .. }
+            if prompt_text(view) == Some("Preparing an exercise...")
+    ));
+
+    rt.shutdown().await;
+    drop(rt);
+
+    // Simulate a crash after the transition commit but before the card was presented.
+    let mut body = String::new();
+    for envelope in prefix {
+        body.push_str(&serde_json::to_string(envelope).unwrap());
+        body.push('\n');
+    }
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    std::fs::write(vault.session_events_path(&sid), body).unwrap();
+
+    // Recovery sees `awaiting_tutor_turn`, so it asks a fresh question instead of stalling.
+    let mut resumed = SessionRuntime::resume_session(
+        VaultStore::open(tmp.path()).unwrap(),
+        provider(&probe),
+        sid,
+    )
+    .await
+    .unwrap();
+    let view = resumed.active_view();
+    assert!(
+        matches!(view.surface, SemanticSurface::PromptAndReasonSurface { .. }),
+        "recovery should land on a question surface, got {:?}",
+        view.surface
+    );
+    let prompt = prompt_text(view).expect("question prompt");
+    assert!(!prompt.trim().is_empty());
+    assert_ne!(prompt, "Preparing an exercise...");
+    assert!(!resumed.state().awaiting_tutor_turn);
+    resumed.shutdown().await;
 }
 
 // ---- stage-aware tutor prompts ---------------------------------------------------------------

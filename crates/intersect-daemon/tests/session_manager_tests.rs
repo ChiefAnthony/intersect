@@ -1,7 +1,7 @@
 //! In-process session manager tests: vault lock, shared services, early return, Busy,
 //! optimistic locking, and the single `header_only` rule. No transport is involved.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use intersect_agents::provider::BoxFuture;
@@ -12,14 +12,15 @@ use intersect_daemon::{
     Connection, Daemon, DaemonError, DaemonHandle, DaemonOptions, SessionEvent, VaultLockError,
 };
 use intersect_domain::{
-    CaptureId, CaptureItem, CaptureStatus, Command, ConfidencePct, DifficultyDirection, SessionId,
-    TopicId, TrackPhase, UserSubmission,
+    CaptureId, CaptureItem, CaptureStatus, Command, ConfidencePct, DifficultyDirection, FsrsState,
+    MasteryLevel, SemanticSurface, SessionId, SessionStage, Subskill, SubskillId, Topic, TopicId,
+    TrackPhase, UserSubmission,
 };
 use intersect_memory::VaultStore;
 use intersect_protocol::{
     AttachSessionParams, DispatchCommandEnvelope, DispatchCommandParams, HelloParams,
-    InspectWorkspaceParams, PROTOCOL_VERSION, RpcError, StartReviewParams, StartTrackParams,
-    ViewUpdatedParams,
+    InspectWorkspaceParams, LogMisconceptionParams, PROTOCOL_VERSION, ResumeSessionParams,
+    RpcError, StartReviewParams, StartTrackParams, ViewUpdatedParams,
 };
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, broadcast};
@@ -79,6 +80,10 @@ fn track_params(topic: &str) -> StartTrackParams {
         capture_id: None,
         target_level: None,
         ambiguous: false,
+        source_ids: Vec::new(),
+        topic_id: None,
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -126,7 +131,7 @@ async fn dispatch_and_collect(
     let mut views = Vec::new();
     loop {
         match subscription.receiver.recv().await {
-            Ok(SessionEvent::View(view)) => views.push(view),
+            Ok(SessionEvent::View(view)) => views.push(*view),
             Ok(SessionEvent::Status(status)) if !status.busy => return views,
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -278,6 +283,10 @@ async fn start_track_with_a_capture_marks_it_mapped() {
             capture_id: Some(capture_id.clone()),
             target_level: None,
             ambiguous: false,
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         })
         .unwrap();
     wait_for_idle(&handle, &accepted.session_id).await;
@@ -461,6 +470,135 @@ async fn attach_and_detach_bind_without_pausing_the_session() {
     assert!(daemon.shutdown().await);
 }
 
+fn first_skill_map_node(view: &ViewUpdatedParams) -> (intersect_domain::SubskillId, String) {
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &view.view.surface else {
+        panic!("expected a skill map, got {:?}", view.view.surface);
+    };
+    let node = nodes.first().expect("a mapped curriculum has nodes");
+    (node.id.clone(), format!("misconception about {}", node.id))
+}
+
+fn skill_map_view(views: &[ViewUpdatedParams]) -> &ViewUpdatedParams {
+    views
+        .iter()
+        .rev()
+        .find(|view| matches!(view.view.surface, SemanticSurface::SkillMapSurface { .. }))
+        .expect("show progress emits a skill map")
+}
+
+#[tokio::test]
+async fn skill_map_broadcasts_and_inspect_carry_vault_misconceptions() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start(&tmp, fast()).await;
+    let handle = daemon.handle();
+    let owner = handle.connect();
+    let accepted = owner.start_track(track_params("Raft Consensus")).unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+
+    let views =
+        dispatch_and_collect(&owner, &handle, &accepted.session_id, Command::ShowProgress).await;
+    let (subskill_id, proposition) = first_skill_map_node(skill_map_view(&views));
+
+    handle
+        .log_misconception(LogMisconceptionParams {
+            subskill_id: subskill_id.clone(),
+            proposition: proposition.clone(),
+            reasoning_pattern: "Confused the two roles".into(),
+        })
+        .await
+        .unwrap();
+
+    let views =
+        dispatch_and_collect(&owner, &handle, &accepted.session_id, Command::ShowProgress).await;
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &skill_map_view(&views).view.surface
+    else {
+        unreachable!();
+    };
+    let node = nodes.iter().find(|node| node.id == subskill_id).unwrap();
+    assert!(
+        node.active_misconceptions.contains(&proposition),
+        "the live broadcast carries the new belief"
+    );
+
+    let inspected = handle.inspect(&accepted.session_id).unwrap();
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &inspected.view.surface else {
+        panic!("inspect should return the active skill map");
+    };
+    let node = nodes.iter().find(|node| node.id == subskill_id).unwrap();
+    assert!(
+        node.active_misconceptions.contains(&proposition),
+        "inspect_workspace carries the new belief"
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn resumed_and_attached_skill_map_views_carry_vault_misconceptions() {
+    let tmp = TempDir::new().unwrap();
+    let (session_id, subskill_id, proposition) = {
+        let daemon = start(&tmp, fast()).await;
+        let handle = daemon.handle();
+        let owner = handle.connect();
+        let accepted = owner.start_track(track_params("Raft Consensus")).unwrap();
+        wait_for_idle(&handle, &accepted.session_id).await;
+        let views =
+            dispatch_and_collect(&owner, &handle, &accepted.session_id, Command::ShowProgress)
+                .await;
+        let (subskill_id, proposition) = first_skill_map_node(skill_map_view(&views));
+        handle
+            .log_misconception(LogMisconceptionParams {
+                subskill_id: subskill_id.clone(),
+                proposition: proposition.clone(),
+                reasoning_pattern: "Confused the two roles".into(),
+            })
+            .await
+            .unwrap();
+        assert!(daemon.shutdown().await);
+        (accepted.session_id, subskill_id, proposition)
+    };
+
+    let daemon = start(&tmp, fast()).await;
+    let handle = daemon.handle();
+    let resumer = handle.connect();
+    let resumed = resumer
+        .resume_session(ResumeSessionParams {
+            session_id: Some(session_id.clone()),
+        })
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(resumed.session_id, session_id);
+    wait_for_idle(&handle, &session_id).await;
+
+    let inspected = handle.inspect(&session_id).unwrap();
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &inspected.view.surface else {
+        panic!("resume should restore the skill map that was open");
+    };
+    let node = nodes.iter().find(|node| node.id == subskill_id).unwrap();
+    assert!(
+        node.active_misconceptions.contains(&proposition),
+        "a resumed session's first view carries fresh vault beliefs"
+    );
+
+    let viewer = handle.connect();
+    let (_, subscription) = viewer
+        .attach_session(AttachSessionParams {
+            session_id: session_id.clone(),
+        })
+        .unwrap();
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &subscription.view.view.surface else {
+        panic!("attach should send the resumed skill map");
+    };
+    let node = nodes.iter().find(|node| node.id == subskill_id).unwrap();
+    assert!(
+        node.active_misconceptions.contains(&proposition),
+        "attach_session sends fresh vault beliefs"
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
 #[tokio::test]
 async fn a_surface_change_is_not_header_only() {
     let tmp = TempDir::new().unwrap();
@@ -483,6 +621,160 @@ async fn a_surface_change_is_not_header_only() {
         "a changed surface is a full update"
     );
     assert_ne!(before.view.surface, after.view.surface);
+
+    assert!(daemon.shutdown().await);
+}
+
+fn placed_topic(id: &TopicId, title: &str) -> (Topic, Vec<Subskill>) {
+    let topic = Topic {
+        id: id.clone(),
+        title: title.into(),
+        target_level: MasteryLevel::INDEPENDENT,
+        subskills: vec![
+            SubskillId::new("reliability").unwrap(),
+            SubskillId::new("scalability").unwrap(),
+        ],
+        parent_topic: None,
+        overview_markdown: String::new(),
+        sources: Vec::new(),
+        source_scopes: Vec::new(),
+        placement_completed: true,
+        study_language: Default::default(),
+    };
+    let subs = ["reliability", "scalability"]
+        .into_iter()
+        .map(|slug| Subskill {
+            id: SubskillId::new(slug).unwrap(),
+            title: slug.into(),
+            topics: vec![id.clone()],
+            mastery_level: MasteryLevel::UNSEEN,
+            target_level: MasteryLevel::INDEPENDENT,
+            prerequisites: Vec::new(),
+            prerequisite_weights: Default::default(),
+            fsrs: FsrsState::default(),
+            evidence_at_current_level: Vec::new(),
+            last_applied_events: Default::default(),
+            notes_markdown: String::new(),
+            source_anchors: Vec::new(),
+        })
+        .collect();
+    (topic, subs)
+}
+
+#[tokio::test]
+async fn a_placed_topic_starts_in_deep_study_without_the_architect() {
+    let tmp = TempDir::new().unwrap();
+    let id = TopicId::new("designing-data-intensive-applications").unwrap();
+    let (topic, subs) = placed_topic(&id, "Designing Data-Intensive Applications");
+    {
+        let vault = VaultStore::open(tmp.path()).unwrap();
+        vault.save_topic(&topic).unwrap();
+        for sub in &subs {
+            vault.save_subskill(sub).unwrap();
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let daemon = start(
+        &tmp,
+        Arc::new(MockLlmProvider::with_recorder(Arc::clone(&recorded))),
+    )
+    .await;
+    let handle = daemon.handle();
+    let connection = handle.connect();
+    let accepted = connection
+        .start_track(StartTrackParams {
+            topic: Some("Designing Data-Intensive Applications".into()),
+            capture_id: None,
+            target_level: None,
+            ambiguous: false,
+            source_ids: Vec::new(),
+            topic_id: Some(id.clone()),
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+
+    let inspected = handle.inspect(&accepted.session_id).unwrap();
+    assert_eq!(inspected.phase, TrackPhase::DeepStudySession);
+    assert_eq!(inspected.view.header.stage, SessionStage::FrontierClimb);
+    assert!(
+        !recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.dynamic_prompt.contains("ROLE=architect")),
+        "a placed topic must not call CurriculumArchitect"
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn resume_session_is_idempotent_for_an_open_session() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start(&tmp, fast()).await;
+    let handle = daemon.handle();
+    let connection = handle.connect();
+    let accepted = connection
+        .start_track(track_params("Raft Consensus"))
+        .unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+
+    let first = connection
+        .resume_session(ResumeSessionParams {
+            session_id: Some(accepted.session_id.clone()),
+        })
+        .await
+        .unwrap();
+    let second = connection
+        .resume_session(ResumeSessionParams {
+            session_id: Some(accepted.session_id.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.0.session_id, accepted.session_id);
+    assert_eq!(second.0.session_id, accepted.session_id);
+    assert!(!first.1.view.header_only);
+    assert!(!second.1.view.header_only);
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn resume_session_unpauses_an_open_session() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start(&tmp, fast()).await;
+    let handle = daemon.handle();
+    let connection = handle.connect();
+    let accepted = connection
+        .start_track(track_params("Raft Consensus"))
+        .unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+
+    connection
+        .attach_session(AttachSessionParams {
+            session_id: accepted.session_id.clone(),
+        })
+        .unwrap();
+    connection
+        .dispatch_command(DispatchCommandParams::Bare(Command::PauseSession))
+        .await
+        .unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+    assert!(handle.inspect(&accepted.session_id).unwrap().paused);
+
+    let (_, subscription) = connection
+        .resume_session(ResumeSessionParams {
+            session_id: Some(accepted.session_id.clone()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !subscription.view.view.header.paused,
+        "resume_session must deliver the active session it advertises"
+    );
 
     assert!(daemon.shutdown().await);
 }

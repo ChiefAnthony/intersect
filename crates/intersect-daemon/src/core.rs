@@ -5,11 +5,15 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use intersect_agents::{LiveSocraticTutor, LlmProvider, TutorPromptParams};
+use intersect_agents::{
+    EmbedderRegistry, GroundingPolicy, LiveSocraticTutor, LlmProvider, TutorPromptParams,
+};
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect, FlawSpotterArtifact,
-    MasteryLevel, SandboxRunResult, SemanticSurface, SessionStage, SubskillId, TopicId, TrackPhase,
-    TurnExchange, TurnMode, UserSubmission, VaultMutation,
+    ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect,
+    ExcerptInterrogationArtifact, FlawSpotterArtifact, HASH_EMBEDDING_DIMS, MasteryLevel,
+    SandboxRunResult, SessionStage, SkillDag, SourceChunk, SourceChunkRef, SourceId, SourceScope,
+    SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, UserSubmission, VaultMutation,
+    hash_embed,
 };
 use intersect_exec::{EvaluatorRegistry, ExecutionLimits};
 use intersect_memory::{SqliteIndex, VaultConfig, VaultStore};
@@ -50,6 +54,71 @@ impl<T: LlmProvider + 'static> IntoSharedProvider for Arc<T> {
     }
 }
 
+/// Pre-embedded vectors for one closed-source retrieval pass: the primary turn query plus
+/// per-target vectors for any subskill whose retrieval text differs from the primary query.
+#[derive(Default)]
+pub(crate) struct RetrievalVectors {
+    pub query: Option<Vec<f32>>,
+    pub targets: std::collections::BTreeMap<SubskillId, Vec<f32>>,
+}
+
+/// The embedder half of a retrieval query, owned so it can be awaited without borrowing `Core`.
+pub(crate) struct RetrievalPlan {
+    embedder: Option<Arc<dyn intersect_agents::Embedder>>,
+}
+
+impl RetrievalPlan {
+    /// Embeds the primary query and every distinct target subskill query in one batch call so
+    /// focus changes and multi-target turns never search a target with a stale question vector.
+    pub(crate) async fn embed_for_grounding(
+        mut self,
+        dag: &SkillDag,
+        targets: &[SubskillId],
+        query: &str,
+    ) -> RetrievalVectors {
+        let Some(embedder) = self.embedder.take() else {
+            return RetrievalVectors::default();
+        };
+        let mut texts: Vec<String> = Vec::with_capacity(1 + targets.len());
+        let has_query = !query.trim().is_empty();
+        if has_query {
+            texts.push(query.to_owned());
+        }
+        let mut target_slots: Vec<(SubskillId, usize)> = Vec::new();
+        for target in targets {
+            let text = dag
+                .subskills
+                .get(target)
+                .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
+                .unwrap_or_else(|| target.as_str().to_owned());
+            if has_query && text == query {
+                target_slots.push((target.clone(), 0));
+            } else if !text.trim().is_empty() {
+                let idx = texts.len();
+                texts.push(text);
+                target_slots.push((target.clone(), idx));
+            }
+        }
+        if texts.is_empty() {
+            return RetrievalVectors::default();
+        }
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let Ok(vectors) = embedder.embed_batch(&refs).await else {
+            return RetrievalVectors::default();
+        };
+        let mut out = RetrievalVectors::default();
+        if has_query && let Some(vec) = vectors.first() {
+            out.query = Some(vec.clone());
+        }
+        for (target, idx) in target_slots {
+            if let Some(vec) = vectors.get(idx) {
+                out.targets.insert(target, vec.clone());
+            }
+        }
+        out
+    }
+}
+
 /// The fields of `Effect::InvokeTutorAgent`, unpacked.
 #[derive(Debug, Clone)]
 pub(crate) struct TutorInvocation {
@@ -59,6 +128,7 @@ pub(crate) struct TutorInvocation {
     pub turn_mode: TurnMode,
     pub stage: SessionStage,
     pub synthesis_targets: Vec<SubskillId>,
+    pub next_subskill: Option<SubskillId>,
     pub difficulty: DifficultyBias,
     pub failed_attempts: u8,
     pub reveal_threshold: u8,
@@ -77,6 +147,7 @@ impl TutorInvocation {
                 turn_mode,
                 stage,
                 synthesis_targets,
+                next_subskill,
                 difficulty,
                 failed_attempts,
                 reveal_threshold,
@@ -90,6 +161,7 @@ impl TutorInvocation {
                 turn_mode,
                 stage,
                 synthesis_targets,
+                next_subskill,
                 difficulty,
                 failed_attempts,
                 reveal_threshold,
@@ -109,8 +181,8 @@ pub(crate) struct Core {
     pub provider: Arc<dyn LlmProvider>,
     pub beliefs: Arc<BeliefWorker>,
     pub evaluators: Arc<EvaluatorRegistry>,
-    /// The question the learner is currently answering, when the runtime saw the tutor ask it.
-    last_question: Option<String>,
+    /// Whether the daemon runs the deterministic mock provider, which enables offline hashing.
+    pub mock: bool,
 }
 
 impl Core {
@@ -129,7 +201,9 @@ impl Core {
             Arc::clone(&provider),
             config.models.extractor.clone(),
         ));
-        Ok(Self::from_shared(vault, index, provider, config, beliefs))
+        Ok(Self::from_shared(
+            vault, index, provider, config, beliefs, false,
+        ))
     }
 
     /// Builds a context around services already owned by a daemon.
@@ -139,6 +213,7 @@ impl Core {
         provider: Arc<dyn LlmProvider>,
         config: VaultConfig,
         beliefs: Arc<BeliefWorker>,
+        mock: bool,
     ) -> Self {
         Self {
             vault,
@@ -147,7 +222,7 @@ impl Core {
             provider,
             beliefs,
             evaluators: Arc::new(EvaluatorRegistry::default_local()),
-            last_question: None,
+            mock,
         }
     }
 
@@ -164,6 +239,7 @@ impl Core {
         config.models.tutor = model.to_owned();
         config.models.architect = model.to_owned();
         config.models.extractor = model.to_owned();
+        config.models.ingestion = model.to_owned();
         config.models.author = model.to_owned();
     }
 
@@ -208,46 +284,332 @@ impl Core {
                         self.index.upsert_session_debrief(session_id, &content)?;
                     }
                 }
+                VaultMutation::MarkTopicPlaced { topic_id } => {
+                    let topic = self.vault.load_topic(topic_id)?;
+                    self.index.upsert_topic(&topic)?;
+                }
             }
         }
         Ok(())
     }
 
-    /// The question text behind the view the learner is looking at.
-    fn view_question(view: &ActiveWorkspaceView) -> String {
-        match &view.surface {
-            SemanticSurface::PromptAndReasonSurface {
-                prompt_markdown, ..
-            } => prompt_markdown.clone(),
-            SemanticSurface::FlawSpotterSurface {
-                prompt_question, ..
-            } => prompt_question.clone(),
-            SemanticSurface::SandboxExerciseSurface {
-                exercise_prompt, ..
-            } => exercise_prompt.clone(),
-            _ => String::new(),
+    /// Resolves the revision-pinned scopes a session should learn inside.
+    ///
+    /// Explicit scopes and the topic's scopes come first. Every attached source without a scope
+    /// gets a whole-source scope stamped from the index. Any unscoped source or empty revision
+    /// hash is filled from the index, and the whole set is verified before use.
+    pub(crate) fn effective_source_scopes(
+        &self,
+        dag: &SkillDag,
+        topic_id: Option<&TopicId>,
+        explicit_ids: &[SourceId],
+        explicit_scopes: &[SourceScope],
+    ) -> Result<Vec<SourceScope>, RuntimeError> {
+        let mut scopes: Vec<SourceScope> = Vec::new();
+        for scope in explicit_scopes {
+            if !scopes.contains(scope) {
+                scopes.push(scope.clone());
+            }
+        }
+
+        let mut source_ids: Vec<SourceId> = explicit_ids.to_vec();
+        if let Some(topic_id) = topic_id
+            && let Some(topic) = dag.topics.get(topic_id)
+        {
+            for scope in &topic.source_scopes {
+                if !scopes.contains(scope) {
+                    scopes.push(scope.clone());
+                }
+            }
+            source_ids.extend(topic.sources.iter().cloned());
+        }
+
+        for source_id in source_ids {
+            if !scopes.iter().any(|scope| scope.source_id == source_id) {
+                scopes.push(SourceScope {
+                    source_content_hash: self.source_revision(&source_id)?,
+                    source_id,
+                    section_indices: Vec::new(),
+                    page_start: None,
+                    page_end: None,
+                });
+            }
+        }
+
+        for scope in &mut scopes {
+            if scope.source_content_hash.is_empty() {
+                scope.source_content_hash = self.source_revision(&scope.source_id)?;
+            }
+        }
+
+        self.index.verify_source_scopes(&scopes).map_err(|error| {
+            RuntimeError::GroundingUnavailable(format!(
+                "source scopes are no longer usable: {error}"
+            ))
+        })?;
+        Ok(scopes)
+    }
+
+    fn source_revision(&self, source_id: &SourceId) -> Result<String, RuntimeError> {
+        match self.index.source_content_hash(source_id) {
+            Ok(Some(hash)) if !hash.is_empty() => Ok(hash),
+            Ok(_) => Err(RuntimeError::GroundingUnavailable(format!(
+                "source `{source_id}` has no indexed chunks; re-ingest it before grounding a session"
+            ))),
+            Err(error) => Err(RuntimeError::GroundingUnavailable(format!(
+                "cannot read the indexed revision of source `{source_id}`: {error}"
+            ))),
         }
     }
 
-    /// The question the pending submission answers. Prefers what the tutor last asked, which
-    /// differs from the banner during a stealth surprise review.
-    pub(crate) fn answered_question(&self, view: &ActiveWorkspaceView) -> String {
-        self.last_question
-            .clone()
-            .unwrap_or_else(|| Self::view_question(view))
+    /// The embedder that turns a retrieval query into a vector. Kept separate from the resolver
+    /// so no `&Core` lives across the embedder await: `SqliteIndex` is `Send` but not `Sync`.
+    pub(crate) fn retrieval_plan(&self) -> RetrievalPlan {
+        match EmbedderRegistry::resolve(&self.config, self.mock, None) {
+            Ok(embedder) => RetrievalPlan {
+                embedder: Some(embedder),
+            },
+            Err(_) => RetrievalPlan { embedder: None },
+        }
     }
 
-    pub(crate) fn note_question(&mut self, question: &str) {
-        self.last_question = Some(question.to_owned());
+    /// Resolves at least one verified passage for every target subskill, strictly inside
+    /// `scopes`, then fills the remaining budget from scoped search on `query`.
+    pub(crate) fn resolve_closed_source_passages(
+        &self,
+        dag: &SkillDag,
+        targets: &[SubskillId],
+        scopes: &[SourceScope],
+        query: &str,
+        vectors: &RetrievalVectors,
+        budget: usize,
+    ) -> Result<Vec<SourceChunk>, RuntimeError> {
+        if scopes.is_empty() {
+            return Err(RuntimeError::GroundingUnavailable(
+                "closed-source grounding requires at least one source scope".into(),
+            ));
+        }
+        self.index.verify_source_scopes(scopes).map_err(|error| {
+            RuntimeError::GroundingUnavailable(format!(
+                "source scopes are no longer usable: {error}"
+            ))
+        })?;
+
+        let allowed = self
+            .index
+            .list_scoped_chunks(scopes, usize::MAX)
+            .map_err(|error| {
+                RuntimeError::GroundingUnavailable(format!(
+                    "cannot read scoped source chunks: {error}"
+                ))
+            })?;
+        let allowed_keys: Vec<(SourceId, u32)> = allowed
+            .iter()
+            .map(|chunk| (chunk.source_id.clone(), chunk.chunk_index))
+            .collect();
+
+        let max_passages = budget.max(targets.len());
+        let mut reserved: Vec<SourceChunk> = Vec::new();
+        let mut extras: Vec<SourceChunk> = Vec::new();
+        let mut seen: Vec<(SourceId, u32)> = Vec::new();
+
+        for target in targets {
+            let mut candidates: Vec<SourceChunk> = Vec::new();
+            if let Some(subskill) = dag.subskills.get(target) {
+                let matching_anchors: Vec<SourceChunkRef> = subskill
+                    .source_anchors
+                    .iter()
+                    .filter(|anchor| {
+                        allowed_keys.contains(&(anchor.source_id.clone(), anchor.chunk_index))
+                    })
+                    .cloned()
+                    .collect();
+                if !matching_anchors.is_empty() {
+                    candidates = self.index.load_verified_chunks(&matching_anchors).map_err(
+                        |error| {
+                            RuntimeError::GroundingUnavailable(format!(
+                                "a verified anchor for subskill `{target}` is unavailable: {error}"
+                            ))
+                        },
+                    )?;
+                }
+                if candidates.is_empty() {
+                    let target_query = format!("{} {}", subskill.title, subskill.notes_markdown);
+                    let vec_ref = vectors.targets.get(target).map(Vec::as_slice);
+                    candidates = self.scoped_retrieval(scopes, &target_query, vec_ref, 8)?;
+                }
+            } else {
+                let vec_ref = vectors.targets.get(target).map(Vec::as_slice);
+                candidates = self.scoped_retrieval(scopes, target.as_str(), vec_ref, 8)?;
+            }
+
+            if candidates.is_empty() {
+                return Err(RuntimeError::GroundingUnavailable(format!(
+                    "no verified source passage covers target subskill `{target}` in the active scopes"
+                )));
+            }
+
+            let mut target_reserved = false;
+            for chunk in candidates {
+                let key = (chunk.source_id.clone(), chunk.chunk_index);
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                if target_reserved {
+                    extras.push(chunk);
+                } else {
+                    reserved.push(chunk);
+                    target_reserved = true;
+                }
+            }
+        }
+
+        let mut passages = reserved;
+        for chunk in extras {
+            if passages.len() >= max_passages {
+                break;
+            }
+            passages.push(chunk);
+        }
+
+        if passages.len() < max_passages {
+            let remaining = max_passages - passages.len();
+            let query = if query.trim().is_empty() {
+                targets
+                    .iter()
+                    .map(|target| target.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                query.to_owned()
+            };
+            for chunk in
+                self.scoped_retrieval(scopes, &query, vectors.query.as_deref(), remaining)?
+            {
+                let key = (chunk.source_id.clone(), chunk.chunk_index);
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    passages.push(chunk);
+                }
+            }
+        }
+
+        passages.truncate(max_passages);
+        if passages.is_empty() {
+            return Err(RuntimeError::GroundingUnavailable(
+                "no verified source passages are available inside the active scopes".into(),
+            ));
+        }
+        Ok(passages)
     }
 
-    pub(crate) fn note_view_question(&mut self, view: &ActiveWorkspaceView) {
-        let question = Self::view_question(view);
-        if !question.is_empty() {
-            self.last_question = Some(question);
+    /// Retrieves curriculum excerpts evenly across the active scopes.
+    pub(crate) fn retrieve_scoped_curriculum_chunks(
+        &self,
+        scopes: &[SourceScope],
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, RuntimeError> {
+        if scopes.is_empty() {
+            return Err(RuntimeError::GroundingUnavailable(
+                "closed-source curriculum mapping requires at least one source scope".into(),
+            ));
+        }
+        let chunks = self
+            .index
+            .list_scoped_chunks(scopes, limit)
+            .map_err(|error| {
+                RuntimeError::GroundingUnavailable(format!(
+                    "cannot read scoped curriculum chunks: {error}"
+                ))
+            })?;
+        if chunks.is_empty() {
+            return Err(RuntimeError::GroundingUnavailable(
+                "the active source scopes contain no indexed chunks; re-ingest the source".into(),
+            ));
+        }
+        Ok(chunks)
+    }
+
+    /// Retrieves curriculum excerpts for a topic. When every scope is a whole source, rank
+    /// chunks by relevance to the topic so a notes folder yields the notes that match. Section-
+    /// and page-scoped sessions keep even sampling, where the scope itself is the topic.
+    pub(crate) fn retrieve_topic_curriculum_chunks(
+        &self,
+        scopes: &[SourceScope],
+        query: &str,
+        query_vector: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, RuntimeError> {
+        let whole_source = !scopes.is_empty()
+            && scopes.iter().all(|scope| {
+                scope.section_indices.is_empty()
+                    && scope.page_start.is_none()
+                    && scope.page_end.is_none()
+            });
+        let chunks = if whole_source {
+            self.scoped_retrieval(scopes, query, query_vector, limit)?
         } else {
-            self.last_question = None;
+            self.retrieve_scoped_curriculum_chunks(scopes, limit)?
+        };
+        if chunks.is_empty() {
+            return Err(RuntimeError::GroundingUnavailable(
+                "the active source scopes contain no indexed chunks; re-ingest the source".into(),
+            ));
         }
+        Ok(chunks)
+    }
+
+    /// Scoped vector -> FTS -> deterministic list fallback. Never escapes the scopes.
+    fn scoped_retrieval(
+        &self,
+        scopes: &[SourceScope],
+        query: &str,
+        query_vector: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, RuntimeError> {
+        if limit == 0 || scopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let model = self.index.embedding_model().ok().flatten();
+        let dims = self
+            .index
+            .embedding_dims()
+            .ok()
+            .flatten()
+            .unwrap_or(HASH_EMBEDDING_DIMS);
+        let use_hash = model.as_deref() == Some("hash-v1") || (model.is_none() && self.mock);
+        let query_vector = match query_vector {
+            Some(vector) if !vector.is_empty() => Some(vector.to_vec()),
+            Some(_) => None,
+            None if use_hash => Some(hash_embed(query, dims)),
+            None => None,
+        };
+
+        let mut hits = match &query_vector {
+            Some(vector) => self
+                .index
+                .search_source_chunks_vec_scoped(scopes, vector, limit)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if hits.is_empty() {
+            hits = self
+                .index
+                .search_source_chunks_fts_scoped(scopes, query, limit)
+                .unwrap_or_default();
+        }
+        if hits.is_empty() {
+            hits = self
+                .index
+                .list_scoped_chunks(scopes, limit)
+                .map_err(|error| {
+                    RuntimeError::GroundingUnavailable(format!(
+                        "cannot read scoped source chunks: {error}"
+                    ))
+                })?;
+        }
+        Ok(hits)
     }
 
     /// Persists appended events to the session log, SQLite index, and vault mutations.
@@ -279,7 +641,9 @@ impl Core {
         submission: Option<&'a UserSubmission>,
         flaw_key: Option<&'a FlawSpotterArtifact>,
         sandbox_result: Option<&'a SandboxRunResult>,
-        active_view: &'a ActiveWorkspaceView,
+        excerpt_context: Option<&'a ExcerptInterrogationArtifact>,
+        active_question: Option<&'a str>,
+        grounding: GroundingPolicy<'a>,
         mut step: F,
     ) -> impl std::future::Future<Output = Result<(O, String), RuntimeError>> + Send + 'a
     where
@@ -294,7 +658,7 @@ impl Core {
         let provider = Arc::clone(&self.provider);
         let model = self.config.models.tutor.clone();
         let vault = self.vault.clone();
-        let answered_question = self.answered_question(active_view);
+        let answered_question = active_question.unwrap_or_default().to_owned();
 
         async move {
             let dag = vault.load_dag()?;
@@ -311,7 +675,13 @@ impl Core {
                     })
                 )
             });
+            let study_language = dag
+                .topics
+                .get(&inv.topic_id)
+                .map(|topic| topic.study_language)
+                .unwrap_or_default();
             let generated = LiveSocraticTutor::new(provider.as_ref(), &model)
+                .with_study_language(study_language)
                 .next_turn(
                     &dag,
                     &beliefs,
@@ -331,6 +701,10 @@ impl Core {
                         synthesis_targets: &inv.synthesis_targets,
                         flaw_key,
                         sandbox_result,
+                        excerpt_context,
+                        current_question: active_question,
+                        next_subskill: inv.next_subskill.as_ref(),
+                        grounding,
                     },
                 )
                 .await;
@@ -411,5 +785,113 @@ impl Core {
 
     pub(crate) async fn shutdown_default(&mut self) -> bool {
         self.shutdown(DRAIN_TIMEOUT).await
+    }
+}
+
+#[cfg(test)]
+mod grounding_tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use intersect_agents::MockLlmProvider;
+    use intersect_domain::{
+        FsrsState, MasteryLevel, SkillDag, SourceChunkRef, SourceId, SourceKind, SourceRecord,
+        SourceScope, Subskill, SubskillId,
+    };
+    use intersect_memory::{VaultConfig, VaultStore, chunk_source_path};
+
+    use super::Core;
+
+    #[tokio::test]
+    async fn multi_target_resolution_reserves_one_passage_per_subskill() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = VaultStore::open(dir.path()).unwrap();
+        let mut config = VaultConfig::default();
+        config.embeddings.provider = "hash".into();
+        config.embeddings.model = "hash".into();
+        config.embeddings.dimensions = intersect_domain::HASH_EMBEDDING_DIMS;
+        vault.save_config(&config).unwrap();
+
+        let path = dir.path().join("book.md");
+        fs::write(
+            &path,
+            "# Alpha\n\nAlpha body about quorums.\n\n# Beta\n\nBeta body about replication.\n\n# Gamma\n\nGamma body about safety.\n",
+        )
+        .unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+        let source_id = SourceId::new("multi-source").unwrap();
+        let chunked = chunk_source_path(&source_id, &canonical).unwrap();
+        vault
+            .save_source(&SourceRecord {
+                id: source_id.clone(),
+                title: chunked.title.clone(),
+                kind: SourceKind::Markdown,
+                origin_path: canonical.to_string_lossy().into_owned(),
+                content_hash: chunked.content_hash.clone(),
+                ingested_at: Utc::now(),
+                chunk_count: chunked.chunks.len(),
+                topics: Vec::new(),
+                summary_markdown: chunked.outline_markdown.clone(),
+                detected_language: Default::default(),
+            })
+            .unwrap();
+
+        let core = Core::open(vault, Arc::new(MockLlmProvider::new()), config).unwrap();
+        let scopes = vec![SourceScope {
+            source_id: source_id.clone(),
+            source_content_hash: chunked.content_hash.clone(),
+            section_indices: Vec::new(),
+            page_start: None,
+            page_end: None,
+        }];
+
+        let mut dag = SkillDag::new();
+        let mut targets = Vec::new();
+        for (index, chunk) in chunked.chunks.iter().enumerate() {
+            let id = SubskillId::new(format!("target-{index}")).unwrap();
+            dag.subskills.insert(
+                id.clone(),
+                Subskill {
+                    id: id.clone(),
+                    title: chunk
+                        .heading
+                        .clone()
+                        .unwrap_or_else(|| format!("Target {index}")),
+                    topics: Vec::new(),
+                    mastery_level: MasteryLevel::UNSEEN,
+                    target_level: MasteryLevel::INDEPENDENT,
+                    prerequisites: Vec::new(),
+                    prerequisite_weights: BTreeMap::new(),
+                    fsrs: FsrsState::default(),
+                    evidence_at_current_level: Vec::new(),
+                    last_applied_events: BTreeMap::new(),
+                    notes_markdown: String::new(),
+                    source_anchors: vec![SourceChunkRef {
+                        source_id: source_id.clone(),
+                        chunk_index: chunk.chunk_index,
+                        citation: chunk.citation.clone(),
+                        content_hash: chunk.content_hash.clone(),
+                    }],
+                },
+            );
+            targets.push(id);
+        }
+
+        let passages = core
+            .resolve_closed_source_passages(
+                &dag,
+                &targets,
+                &scopes,
+                "synthesis query",
+                &super::RetrievalVectors::default(),
+                3,
+            )
+            .unwrap();
+        assert_eq!(passages.len(), 3);
+        let mut indices: Vec<u32> = passages.iter().map(|chunk| chunk.chunk_index).collect();
+        indices.sort_unstable();
+        assert_eq!(indices, vec![0, 1, 2]);
     }
 }

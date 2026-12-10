@@ -10,8 +10,8 @@ use fs4::fs_std::FileExt;
 use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, DebriefSummary, DomainError,
     DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, EvidenceRecord, FsrsState,
-    MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, Subskill, SubskillId,
-    Topic, TopicId, VaultMutation,
+    MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, SourceChunkRef,
+    SourceId, SourceScope, StudyLanguage, Subskill, SubskillId, Topic, TopicId, VaultMutation,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -57,6 +57,8 @@ pub enum VaultError {
     SubskillNotFound(SubskillId),
     #[error("belief `{0}` not found in vault")]
     BeliefNotFound(BeliefId),
+    #[error("source `{0}` not found in vault")]
+    SourceNotFound(SourceId),
 }
 
 /// A topic/subskill note that could not be parsed and was left out of the loaded DAG.
@@ -168,6 +170,8 @@ struct SubskillFrontmatter {
     evidence_at_current_level: Vec<EvidenceRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     last_applied_events: BTreeMap<SessionId, EventSeq>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_anchors: Vec<SourceChunkRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +183,14 @@ struct TopicFrontmatter {
     subskills: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_topic: Option<TopicId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_scopes: Vec<SourceScope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    placement_completed: bool,
+    #[serde(default, skip_serializing_if = "StudyLanguage::is_english")]
+    study_language: StudyLanguage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +203,7 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Hand-rolled FNV-1a (64-bit): stable across Rust releases, unlike `DefaultHasher`.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME)
     })
@@ -228,16 +240,42 @@ pub fn new_capture_id(concept: &str, now: DateTime<Utc>) -> CaptureId {
 }
 
 fn parse_wikilink_slug(raw: &str) -> Result<SubskillId, DomainError> {
+    SubskillId::new(wikilink_inner(raw))
+}
+
+/// Strips optional `[[…]]` wikilink syntax and surrounding whitespace.
+pub(crate) fn wikilink_inner(raw: &str) -> &str {
     let trimmed = raw.trim();
-    let inner = trimmed
+    trimmed
         .strip_prefix("[[")
         .and_then(|s| s.strip_suffix("]]"))
-        .unwrap_or(trimmed);
-    SubskillId::new(inner.trim())
+        .unwrap_or(trimmed)
+        .trim()
 }
 
 fn format_wikilink(id: &SubskillId) -> String {
-    format!("[[{}]]", id.as_str())
+    format_id_wikilink(id.as_str())
+}
+
+fn union_source_anchors(target: &mut Vec<SourceChunkRef>, incoming: &[SourceChunkRef]) {
+    for anchor in incoming {
+        if let Some(existing) = target.iter_mut().find(|existing| {
+            existing.source_id == anchor.source_id && existing.chunk_index == anchor.chunk_index
+        }) {
+            // The same chunk re-anchored at a newer revision replaces the stale hash in place.
+            *existing = anchor.clone();
+        } else {
+            target.push(anchor.clone());
+        }
+    }
+}
+
+fn parse_source_wikilink(raw: &str) -> Result<SourceId, DomainError> {
+    SourceId::new(wikilink_inner(raw))
+}
+
+pub(crate) fn format_id_wikilink(id: &str) -> String {
+    format!("[[{id}]]")
 }
 
 fn split_frontmatter<'a>(content: &'a str, path: &Path) -> Result<(&'a str, &'a str), VaultError> {
@@ -709,6 +747,7 @@ impl VaultStore {
             evidence_at_current_level: fm.evidence_at_current_level,
             last_applied_events: fm.last_applied_events,
             notes_markdown: body.to_owned(),
+            source_anchors: fm.source_anchors,
         })
     }
 
@@ -725,6 +764,7 @@ impl VaultStore {
             fsrs: subskill.fsrs.clone(),
             evidence_at_current_level: subskill.evidence_at_current_level.clone(),
             last_applied_events: subskill.last_applied_events.clone(),
+            source_anchors: subskill.source_anchors.clone(),
         };
         let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
             path: self.subskill_path(&subskill.id),
@@ -757,13 +797,21 @@ impl VaultStore {
         for raw in &fm.subskills {
             subskills.push(parse_wikilink_slug(raw)?);
         }
+        let mut sources = Vec::with_capacity(fm.sources.len());
+        for raw in &fm.sources {
+            sources.push(parse_source_wikilink(raw)?);
+        }
         Ok(Topic {
             id: fm.id,
             title: fm.title,
             target_level: fm.target_level,
             subskills,
             parent_topic: fm.parent_topic,
+            sources,
             overview_markdown: body.to_owned(),
+            source_scopes: fm.source_scopes,
+            placement_completed: fm.placement_completed,
+            study_language: fm.study_language,
         })
     }
 
@@ -774,6 +822,14 @@ impl VaultStore {
             target_level: topic.target_level,
             subskills: topic.subskills.iter().map(format_wikilink).collect(),
             parent_topic: topic.parent_topic.clone(),
+            sources: topic
+                .sources
+                .iter()
+                .map(|source| format_id_wikilink(source.as_str()))
+                .collect(),
+            source_scopes: topic.source_scopes.clone(),
+            placement_completed: topic.placement_completed,
+            study_language: topic.study_language,
         };
         let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
             path: self.topic_path(&topic.id),
@@ -890,6 +946,25 @@ impl VaultStore {
                     existing_topic.subskills.push(s.id.clone());
                 }
             }
+            for source in &curriculum.sources {
+                if !existing_topic.sources.contains(source) {
+                    existing_topic.sources.push(source.clone());
+                }
+            }
+            for scope in &curriculum.source_scopes {
+                // A re-mapped scope at a newer revision replaces every stale revision for that
+                // source, while scopes that already share the current revision still union.
+                existing_topic.source_scopes.retain(|existing| {
+                    existing.source_id != scope.source_id
+                        || existing.source_content_hash == scope.source_content_hash
+                });
+                if !existing_topic.source_scopes.contains(scope) {
+                    existing_topic.source_scopes.push(scope.clone());
+                }
+            }
+            if existing_topic.parent_topic.is_none() && curriculum.parent_topic.is_some() {
+                existing_topic.parent_topic = curriculum.parent_topic.clone();
+            }
             existing_topic
         } else {
             Topic {
@@ -897,12 +972,16 @@ impl VaultStore {
                 title: curriculum.title.clone(),
                 target_level,
                 subskills: curriculum.subskills.iter().map(|s| s.id.clone()).collect(),
-                parent_topic: None,
+                parent_topic: curriculum.parent_topic.clone(),
+                sources: curriculum.sources.clone(),
                 overview_markdown: if curriculum.overview_markdown.is_empty() {
                     format!("# {}\n", curriculum.title)
                 } else {
                     curriculum.overview_markdown.clone()
                 },
+                source_scopes: curriculum.source_scopes.clone(),
+                placement_completed: false,
+                study_language: StudyLanguage::English,
             }
         };
         self.save_topic(&topic)?;
@@ -925,6 +1004,7 @@ impl VaultStore {
                             .or_insert(*w);
                     }
                 }
+                union_source_anchors(&mut existing_sub.source_anchors, &proposed.resolved_anchors);
                 self.save_subskill(&existing_sub)?;
             } else {
                 let notes = if proposed.initial_notes.is_empty() {
@@ -932,6 +1012,8 @@ impl VaultStore {
                 } else {
                     proposed.initial_notes.clone()
                 };
+                let mut source_anchors = Vec::new();
+                union_source_anchors(&mut source_anchors, &proposed.resolved_anchors);
                 let sub = Subskill {
                     id: proposed.id.clone(),
                     title: proposed.title.clone(),
@@ -944,6 +1026,7 @@ impl VaultStore {
                     evidence_at_current_level: Vec::new(),
                     last_applied_events: BTreeMap::new(),
                     notes_markdown: notes,
+                    source_anchors,
                 };
                 self.save_subskill(&sub)?;
             }
@@ -993,7 +1076,21 @@ impl VaultStore {
                 before,
                 after,
             } => self.apply_fsrs_update_idempotent(session_id, *seq, subskill_id, before, after),
+            VaultMutation::MarkTopicPlaced { topic_id } => {
+                self.mark_topic_placed(topic_id)?;
+                Ok(None)
+            }
         }
+    }
+
+    fn mark_topic_placed(&self, topic_id: &TopicId) -> Result<(), VaultError> {
+        let _write_guard = self.acquire_vault_write_lock()?;
+        let mut topic = self.load_topic(topic_id)?;
+        if topic.placement_completed {
+            return Ok(());
+        }
+        topic.placement_completed = true;
+        self.save_topic(&topic)
     }
 
     fn update_subskill_idempotent(
@@ -1120,3 +1217,6 @@ fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {
 mod beliefs;
 mod captures;
 mod reconcile;
+mod sources;
+
+pub use sources::source_id_for;

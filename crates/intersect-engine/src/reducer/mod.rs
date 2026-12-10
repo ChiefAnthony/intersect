@@ -5,9 +5,10 @@ use intersect_domain::{
     ActiveWorkspaceView, AssessmentVerdict, CheckKind, Command, DebriefSummary,
     DifficultyDirection, DomainError, DomainEvent, EVENT_SCHEMA_VERSION, Effect, EventEnvelope,
     EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface,
-    SessionStage, SkillDag, SkillMapEdge, SkillMapNode, Subskill, SubskillId, TopicId, TrackPhase,
-    TurnMode, TurnNumber, TutorTurnOutput, UserSubmission, VaultMutation, VerdictKind,
-    WorkspaceHeader, validate_flaw_artifact, validate_sandbox_artifact,
+    SessionStage, SkillDag, SkillMapEdge, SkillMapNode, SourceId, SourceScope, Subskill,
+    SubskillId, TopicId, TrackPhase, TurnFeedback, TurnMode, TurnNumber, TutorTurnOutput,
+    UserSubmission, VaultMutation, VerdictKind, WorkspaceHeader, is_topic_placed,
+    validate_excerpt_artifact_structure, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use thiserror::Error;
 
@@ -20,8 +21,8 @@ use crate::pacer::{self, tutor_effect};
 use crate::scheduling::{nominate_weak_prereq, rating_for, schedule_outcome};
 use crate::state::{MAX_REPAIR_DEPTH, SessionState};
 use crate::validation::{
-    ValidationError, validate_single_question, validate_suspected_prereq,
-    validate_turn_fields_in_stage,
+    ValidationError, validate_single_question_with_language, validate_suspected_prereq,
+    validate_turn_fields_in_stage_with_language,
 };
 
 pub const MAX_VALIDATION_RETRIES: u8 = 2;
@@ -207,6 +208,7 @@ fn build_skill_map_view(
             proposed_focus,
             placement_review,
         },
+        last_feedback: None,
     }
 }
 
@@ -288,7 +290,18 @@ fn prompt_view(header: WorkspaceHeader, text: String, hint_locked: bool) -> Acti
             timer_seconds: None,
             hint_locked,
         },
+        last_feedback: None,
     }
+}
+
+/// Attaches every scoped source so excerpt cadence and source checks see the full target set.
+fn merge_scoped_source_ids(mut source_ids: Vec<SourceId>, scopes: &[SourceScope]) -> Vec<SourceId> {
+    for scope in scopes {
+        if !source_ids.contains(&scope.source_id) {
+            source_ids.push(scope.source_id.clone());
+        }
+    }
+    source_ids
 }
 
 pub fn reduce(
@@ -304,14 +317,31 @@ pub fn reduce(
             target_level,
             reveal_threshold,
             ambiguous_intent,
+            allow_code_exercises,
             scheduler,
+            source_ids,
+            topic_id: explicit_topic_id,
+            source_scopes,
+            parent_topic,
         }) => {
             if current.is_some() {
                 return Err(EngineError::SessionAlreadyStarted);
             }
-            let topic_id = TopicId::from_title(&topic_prompt)?;
+            let topic_id = match explicit_topic_id {
+                Some(topic_id) => topic_id,
+                None => TopicId::from_title(&topic_prompt)?,
+            };
+            let source_ids = merge_scoped_source_ids(source_ids, &source_scopes);
+            let placed_now = !ambiguous_intent
+                && dag
+                    .topics
+                    .get(&topic_id)
+                    .is_some_and(|topic| !topic.subskills.is_empty())
+                && is_topic_placed(dag, &topic_id);
             let phase = if ambiguous_intent {
                 TrackPhase::IntentGuard
+            } else if placed_now {
+                TrackPhase::DeepStudySession
             } else {
                 TrackPhase::CurriculumMapping
             };
@@ -325,6 +355,17 @@ pub fn reduce(
                     explanation_card: None,
                     timer_seconds: None,
                     hint_locked: true,
+                }
+            } else if placed_now {
+                SemanticSurface::PromptAndReasonSurface {
+                    prompt_markdown: format!(
+                        "Returning to placed topic \"{}\". Opening the next study block...",
+                        topic_prompt
+                    ),
+                    scaffold_card: None,
+                    explanation_card: None,
+                    timer_seconds: None,
+                    hint_locked: false,
                 }
             } else {
                 SemanticSurface::PromptAndReasonSurface {
@@ -349,9 +390,10 @@ pub fn reduce(
                     paused: false,
                 },
                 surface,
+                last_feedback: None,
             };
 
-            let events = vec![EventEnvelope {
+            let mut events = vec![EventEnvelope {
                 schema_version: EVENT_SCHEMA_VERSION,
                 seq: EventSeq::ZERO.next(),
                 at: now,
@@ -363,20 +405,55 @@ pub fn reduce(
                     reveal_threshold: reveal_threshold.clamp(2, 3),
                     initial_prompt: topic_prompt.clone(),
                     ambiguous_intent,
+                    allow_code_exercises,
                     scheduler,
+                    source_ids: source_ids.clone(),
+                    source_scopes: source_scopes.clone(),
+                    parent_topic: parent_topic.clone(),
+                    topic_subskills: if placed_now {
+                        dag.topic_subskills(&topic_id)
+                            .iter()
+                            .map(|subskill| subskill.id.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                     view: view.clone(),
                 },
             }];
-
-            let state = SessionState::replay(&events)?;
-            let mut effects = vec![Effect::UpdateUiSurface { view }];
-            if !ambiguous_intent {
-                effects.push(Effect::GenerateCurriculum {
-                    topic_id,
-                    topic_prompt,
-                    target_level,
-                });
+            let mut effects = Vec::new();
+            if placed_now {
+                if dag.all_topic_subskills_mastered(&topic_id) {
+                    effects.push(Effect::UpdateUiSurface { view });
+                    effects.push(Effect::GenerateFinalExam {
+                        topic_id: topic_id.clone(),
+                        subskills: dag
+                            .topic_subskills(&topic_id)
+                            .iter()
+                            .map(|subskill| subskill.id.clone())
+                            .collect(),
+                    });
+                } else {
+                    let base = SessionState::replay(&events)?;
+                    let mut eb = EventBuilder::new(&base, now);
+                    start_block(&mut eb, &mut effects, dag, None, now)?;
+                    let (_, block_events) = eb.finish()?;
+                    events.extend(block_events);
+                }
+            } else {
+                effects.push(Effect::UpdateUiSurface { view });
+                if !ambiguous_intent {
+                    effects.push(Effect::GenerateCurriculum {
+                        topic_id,
+                        topic_prompt,
+                        target_level,
+                        source_ids,
+                        source_scopes,
+                        parent_topic,
+                    });
+                }
             }
+            let state = SessionState::replay(&events)?;
             Ok(ReduceOutput {
                 state,
                 events,
@@ -398,6 +475,11 @@ fn reduce_active(
 ) -> Result<ReduceOutput, EngineError> {
     let mut eb = EventBuilder::new(state, now);
     let mut effects = Vec::new();
+    let study_language = dag
+        .topics
+        .get(&state.topic_id)
+        .map(|topic| topic.study_language)
+        .unwrap_or_default();
 
     match input {
         EngineInput::Command(Command::StartTrack { .. }) => {
@@ -441,7 +523,11 @@ fn reduce_active(
             };
             let mut header = header_from(state);
             header.phase = next_phase;
-            let view = ActiveWorkspaceView { header, surface };
+            let view = ActiveWorkspaceView {
+                header,
+                surface,
+                last_feedback: None,
+            };
             eb.push(DomainEvent::IntentResolved {
                 chosen_mastery_track: mastery_track,
                 next_phase,
@@ -453,6 +539,9 @@ fn reduce_active(
                     topic_id: state.topic_id.clone(),
                     topic_prompt: state.topic_title.clone(),
                     target_level: state.target_level,
+                    source_ids: state.source_ids.clone(),
+                    source_scopes: state.source_scopes.clone(),
+                    parent_topic: state.parent_topic.clone(),
                 });
             }
         }
@@ -564,6 +653,11 @@ fn reduce_active(
                 next_mode,
                 view,
             });
+            effects.push(Effect::PersistVaultMutation {
+                mutation: VaultMutation::MarkTopicPlaced {
+                    topic_id: state.topic_id.clone(),
+                },
+            });
             start_block(&mut eb, &mut effects, &seeded_dag, Some(&focus), now)?;
         }
 
@@ -640,6 +734,11 @@ fn reduce_active(
                 view: view.clone(),
             });
             if state.phase == TrackPhase::PlacementReview {
+                effects.push(Effect::PersistVaultMutation {
+                    mutation: VaultMutation::MarkTopicPlaced {
+                        topic_id: state.topic_id.clone(),
+                    },
+                });
                 start_block(
                     &mut eb,
                     &mut effects,
@@ -737,7 +836,7 @@ fn reduce_active(
             } else {
                 SessionStage::FrontierClimb
             };
-            validate_turn_fields_in_stage(
+            validate_turn_fields_in_stage_with_language(
                 &mut output,
                 state.phase,
                 validation_stage,
@@ -746,6 +845,7 @@ fn reduce_active(
                 state.reveal_threshold,
                 state.scaffolds_used_on_subskill,
                 state.pending_submission.is_some(),
+                study_language,
             )?;
 
             // Deep-study handlers validate the nominated prerequisite against the skill they assess.
@@ -827,7 +927,7 @@ fn reduce_active(
                         "integrative item must target at least two subskills".into(),
                     ));
                 }
-                validate_single_question(&item.prompt)
+                validate_single_question_with_language(&item.prompt, study_language)
                     .map_err(|e| EngineError::InvalidFinalExam(format!("item prompt: {e}")))?;
             }
 
@@ -853,7 +953,6 @@ fn reduce_active(
                 || state.stage != SessionStage::FrontierClimb
                 || state.surprise.is_some()
                 || state.pending_submission.is_some()
-                || state.awaiting_tutor_turn
             {
                 return Err(EngineError::InvalidPhaseForCommand {
                     command: "artifact_authored",
@@ -868,6 +967,7 @@ fn reduce_active(
                     language_or_domain: artifact.language_or_domain.clone(),
                     prompt_question: artifact.prompt_question.clone(),
                 },
+                last_feedback: None,
             };
             // The answer key travels in the event only. The view never carries it.
             eb.push(DomainEvent::FlawSpotterPresented {
@@ -882,7 +982,6 @@ fn reduce_active(
                 || state.stage != SessionStage::FrontierClimb
                 || state.surprise.is_some()
                 || state.pending_submission.is_some()
-                || state.awaiting_tutor_turn
                 || state.awaiting_sandbox_check
             {
                 return Err(EngineError::InvalidPhaseForCommand {
@@ -900,8 +999,42 @@ fn reduce_active(
                     test_specs: artifact.test_specs.clone(),
                     last_runner_output: None,
                 },
+                last_feedback: None,
             };
             eb.push(DomainEvent::SandboxExercisePresented {
+                artifact,
+                view: view.clone(),
+            });
+            effects.push(Effect::UpdateUiSurface { view });
+        }
+
+        EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored { artifact }) => {
+            if state.phase != TrackPhase::DeepStudySession
+                || state.stage != SessionStage::FrontierClimb
+                || state.surprise.is_some()
+                || state.pending_submission.is_some()
+                || state.awaiting_sandbox_check
+            {
+                return Err(EngineError::InvalidPhaseForCommand {
+                    command: "excerpt_interrogation_authored",
+                    phase: state.phase,
+                });
+            }
+            validate_excerpt_artifact_structure(&artifact).map_err(EngineError::InvalidArtifact)?;
+            validate_single_question_with_language(&artifact.question, study_language)?;
+            let view = ActiveWorkspaceView {
+                header: header_from(state),
+                surface: SemanticSurface::ExcerptInterrogationSurface {
+                    source_id: artifact.source_id.clone(),
+                    citation: artifact.citation.clone(),
+                    excerpt_markdown: artifact.excerpt_markdown.clone(),
+                    highlighted_anchor: artifact.highlighted_anchor.clone(),
+                    question: artifact.question.clone(),
+                },
+                last_feedback: None,
+            };
+            // The rubric travels in the event only. The view never carries it.
+            eb.push(DomainEvent::ExcerptInterrogationPresented {
                 artifact,
                 view: view.clone(),
             });
@@ -944,6 +1077,7 @@ fn reduce_active(
                     test_specs: artifact.test_specs.clone(),
                     last_runner_output: Some(result.summary.clone()),
                 },
+                last_feedback: None,
             };
             eb.push(DomainEvent::SandboxRunRecorded {
                 result,
@@ -990,6 +1124,7 @@ fn reduce_active(
             let view = ActiveWorkspaceView {
                 header: header_from(state),
                 surface: surface.clone(),
+                last_feedback: None,
             };
             eb.push(DomainEvent::ExternalSurfaceOpened {
                 surface,
@@ -1190,6 +1325,8 @@ fn gate_flaw_spotter_verdict(state: &SessionState, output: &mut TutorTurnOutput)
     verdict.check_kind = CheckKind::FlawDetection;
     if !pacer::flaw_spans_overlap(selected_spans, &key.flaw_spans) {
         verdict.verdict = VerdictKind::Incorrect;
+        verdict.explanation_of_gap =
+            Some("The selected lines do not overlap the planted flaw.".into());
     }
 }
 
@@ -1212,6 +1349,7 @@ fn gate_sandbox_verdict(state: &SessionState, output: &mut TutorTurnOutput) {
     verdict.check_kind = CheckKind::SandboxVerified;
     if !result.passed && verdict.verdict == VerdictKind::Correct {
         verdict.verdict = VerdictKind::Incorrect;
+        verdict.explanation_of_gap = Some("The deterministic sandbox tests did not pass.".into());
     }
 }
 

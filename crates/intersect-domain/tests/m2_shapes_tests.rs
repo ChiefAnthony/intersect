@@ -3,8 +3,8 @@ use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, CodeSpan, DebriefSummary,
     DifficultyBias, DomainEvent, Effect, EventSeq, FSRS5_DEFAULT_WEIGHTS, FlawSpotterArtifact,
     FsrsRating, FsrsState, MasteryLevel, ReviewCredit, RuntimeEvent, SchedulerConfig,
-    SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId, TopicId, TrackPhase, TurnMode,
-    TurnNumber, VaultMutation, WorkspaceHeader,
+    SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId, TopicId, TrackPhase,
+    TurnFeedback, TurnMode, TurnNumber, VaultMutation, VerdictKind, WorkspaceHeader,
 };
 
 fn sub(s: &str) -> SubskillId {
@@ -29,6 +29,7 @@ fn view() -> ActiveWorkspaceView {
             timer_seconds: None,
             hint_locked: true,
         },
+        last_feedback: None,
     }
 }
 
@@ -187,10 +188,15 @@ fn session_started_without_scheduler_deserializes_to_default() {
         reveal_threshold: 2,
         initial_prompt: "Raft".into(),
         ambiguous_intent: false,
+        allow_code_exercises: true,
         scheduler: SchedulerConfig {
             desired_retention: 0.8,
             ..SchedulerConfig::default()
         },
+        source_ids: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
+        topic_subskills: Vec::new(),
         view: view(),
     })
     .unwrap();
@@ -200,6 +206,49 @@ fn session_started_without_scheduler_deserializes_to_default() {
         panic!("wrong variant");
     };
     assert_eq!(scheduler, SchedulerConfig::default());
+}
+
+#[test]
+fn session_started_allow_code_exercises_defaults_true_and_omits_when_true() {
+    let event = |allow_code_exercises| DomainEvent::SessionStarted {
+        session_id: SessionId::new("s1").unwrap(),
+        topic_id: TopicId::new("raft-consensus").unwrap(),
+        topic_title: "Raft".into(),
+        target_level: MasteryLevel::INDEPENDENT,
+        reveal_threshold: 2,
+        initial_prompt: "Raft".into(),
+        ambiguous_intent: false,
+        allow_code_exercises,
+        scheduler: SchedulerConfig::default(),
+        source_ids: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
+        view: view(),
+        topic_subskills: Vec::new(),
+    };
+
+    let enabled = serde_json::to_value(event(true)).unwrap();
+    assert!(
+        enabled.get("allow_code_exercises").is_none(),
+        "true must stay off the wire so M1-M7 logs are byte-identical"
+    );
+    let gated = serde_json::to_value(event(false)).unwrap();
+    assert_eq!(gated["allow_code_exercises"], serde_json::json!(false));
+
+    // A legacy event without the field replays as code-enabled.
+    let mut legacy = enabled;
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("allow_code_exercises");
+    let DomainEvent::SessionStarted {
+        allow_code_exercises,
+        ..
+    } = serde_json::from_value(legacy).unwrap()
+    else {
+        panic!("wrong variant");
+    };
+    assert!(allow_code_exercises);
 }
 
 #[test]
@@ -237,6 +286,26 @@ fn rating_serializes_snake_case_with_fsrs_numeric_values() {
     );
     assert_eq!(FsrsRating::Again as u8, 1);
     assert_eq!(FsrsRating::Easy as u8, 4);
+}
+
+#[test]
+fn absent_feedback_is_omitted_and_present_feedback_round_trips() {
+    let absent = serde_json::to_value(view()).unwrap();
+    assert!(
+        absent.get("last_feedback").is_none(),
+        "an unassessed view must serialize exactly as before"
+    );
+
+    let mut assessed = view();
+    assessed.last_feedback = Some(TurnFeedback {
+        verdict: VerdictKind::Partial,
+        summary: "You named the symptom, not the cause.".into(),
+    });
+    let json = serde_json::to_string(&assessed).unwrap();
+    let back: ActiveWorkspaceView = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, assessed);
+    assert!(json.contains("\"last_feedback\""));
+    assert!(json.contains("\"partial\""));
 }
 
 #[test]
