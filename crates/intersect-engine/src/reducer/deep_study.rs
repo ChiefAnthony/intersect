@@ -321,6 +321,22 @@ pub(super) fn handle_deep_study_turn(
     }
 }
 
+fn teach_back_surface(work: &SkillDag, subskill: &SubskillId, question: &str) -> CommitSurface {
+    let target_concept = work
+        .subskills
+        .get(subskill)
+        .map(|item| item.title.clone())
+        .unwrap_or_else(|| subskill.to_string());
+    CommitSurface::TeachBack {
+        target_concept,
+        evaluation_criteria: vec![
+            question.to_owned(),
+            "State the core invariant clearly enough for a peer to apply without notes.".into(),
+            "Explain a concrete failure case or edge case.".into(),
+        ],
+    }
+}
+
 /// A tutor turn with no submission to assess: an opening question, or a follow-up.
 fn plain_commit(
     cx: &mut TurnCx<'_>,
@@ -330,20 +346,7 @@ fn plain_commit(
     let state = cx.state;
     let (scaffolds, hint_turn, next_mode) = scaffold_state(state, &output);
     let surface = if state.turn_mode == TurnMode::TeachBack {
-        let target_concept = cx
-            .work
-            .subskills
-            .get(&current)
-            .map(|subskill| subskill.title.clone())
-            .unwrap_or_else(|| current.to_string());
-        CommitSurface::TeachBack {
-            target_concept,
-            evaluation_criteria: vec![
-                output.question.clone(),
-                "State the core invariant clearly enough for a peer to apply without notes.".into(),
-                "Explain a concrete failure case or edge case.".into(),
-            ],
-        }
+        teach_back_surface(&cx.work, &current, &output.question)
     } else {
         CommitSurface::Tutor
     };
@@ -833,6 +836,8 @@ fn finish_frontier_turn(
         // The grading call answered under the old mode. Its question is stale, so the tutor owes
         // a fresh opener in the mode the engine just switched into.
         CommitSurface::Transition(mode_opener.into())
+    } else if next_mode == TurnMode::TeachBack {
+        teach_back_surface(&cx.work, &next_subskill, &output.question)
     } else {
         CommitSurface::Tutor
     };
