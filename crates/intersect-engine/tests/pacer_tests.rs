@@ -96,6 +96,7 @@ fn dag_from(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDag {
             overview_markdown: curr.overview_markdown.clone(),
             sources: Vec::new(),
             source_scopes: Vec::new(),
+            placement_completed: false,
         },
     );
     for p in &curr.subskills {

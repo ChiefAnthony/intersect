@@ -7,7 +7,7 @@ use intersect_domain::{
     EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface,
     SessionStage, SkillDag, SkillMapEdge, SkillMapNode, SourceId, SourceScope, Subskill,
     SubskillId, TopicId, TrackPhase, TurnFeedback, TurnMode, TurnNumber, TutorTurnOutput,
-    UserSubmission, VaultMutation, VerdictKind, WorkspaceHeader,
+    UserSubmission, VaultMutation, VerdictKind, WorkspaceHeader, is_topic_placed,
     validate_excerpt_artifact_structure, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use thiserror::Error;
@@ -332,8 +332,16 @@ pub fn reduce(
                 None => TopicId::from_title(&topic_prompt)?,
             };
             let source_ids = merge_scoped_source_ids(source_ids, &source_scopes);
+            let placed_now = !ambiguous_intent
+                && dag
+                    .topics
+                    .get(&topic_id)
+                    .is_some_and(|topic| !topic.subskills.is_empty())
+                && is_topic_placed(dag, &topic_id);
             let phase = if ambiguous_intent {
                 TrackPhase::IntentGuard
+            } else if placed_now {
+                TrackPhase::DeepStudySession
             } else {
                 TrackPhase::CurriculumMapping
             };
@@ -347,6 +355,17 @@ pub fn reduce(
                     explanation_card: None,
                     timer_seconds: None,
                     hint_locked: true,
+                }
+            } else if placed_now {
+                SemanticSurface::PromptAndReasonSurface {
+                    prompt_markdown: format!(
+                        "Returning to placed topic \"{}\". Opening the next study block...",
+                        topic_prompt
+                    ),
+                    scaffold_card: None,
+                    explanation_card: None,
+                    timer_seconds: None,
+                    hint_locked: false,
                 }
             } else {
                 SemanticSurface::PromptAndReasonSurface {
@@ -374,7 +393,7 @@ pub fn reduce(
                 last_feedback: None,
             };
 
-            let events = vec![EventEnvelope {
+            let mut events = vec![EventEnvelope {
                 schema_version: EVENT_SCHEMA_VERSION,
                 seq: EventSeq::ZERO.next(),
                 at: now,
@@ -391,22 +410,50 @@ pub fn reduce(
                     source_ids: source_ids.clone(),
                     source_scopes: source_scopes.clone(),
                     parent_topic: parent_topic.clone(),
+                    topic_subskills: if placed_now {
+                        dag.topic_subskills(&topic_id)
+                            .iter()
+                            .map(|subskill| subskill.id.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
                     view: view.clone(),
                 },
             }];
-
-            let state = SessionState::replay(&events)?;
-            let mut effects = vec![Effect::UpdateUiSurface { view }];
-            if !ambiguous_intent {
-                effects.push(Effect::GenerateCurriculum {
-                    topic_id,
-                    topic_prompt,
-                    target_level,
-                    source_ids,
-                    source_scopes,
-                    parent_topic,
-                });
+            let mut effects = Vec::new();
+            if placed_now {
+                if dag.all_topic_subskills_mastered(&topic_id) {
+                    effects.push(Effect::UpdateUiSurface { view });
+                    effects.push(Effect::GenerateFinalExam {
+                        topic_id: topic_id.clone(),
+                        subskills: dag
+                            .topic_subskills(&topic_id)
+                            .iter()
+                            .map(|subskill| subskill.id.clone())
+                            .collect(),
+                    });
+                } else {
+                    let base = SessionState::replay(&events)?;
+                    let mut eb = EventBuilder::new(&base, now);
+                    start_block(&mut eb, &mut effects, dag, None, now)?;
+                    let (_, block_events) = eb.finish()?;
+                    events.extend(block_events);
+                }
+            } else {
+                effects.push(Effect::UpdateUiSurface { view });
+                if !ambiguous_intent {
+                    effects.push(Effect::GenerateCurriculum {
+                        topic_id,
+                        topic_prompt,
+                        target_level,
+                        source_ids,
+                        source_scopes,
+                        parent_topic,
+                    });
+                }
             }
+            let state = SessionState::replay(&events)?;
             Ok(ReduceOutput {
                 state,
                 events,
@@ -600,6 +647,11 @@ fn reduce_active(
                 next_phase: TrackPhase::DeepStudySession,
                 next_mode,
                 view,
+            });
+            effects.push(Effect::PersistVaultMutation {
+                mutation: VaultMutation::MarkTopicPlaced {
+                    topic_id: state.topic_id.clone(),
+                },
             });
             start_block(&mut eb, &mut effects, &seeded_dag, Some(&focus), now)?;
         }

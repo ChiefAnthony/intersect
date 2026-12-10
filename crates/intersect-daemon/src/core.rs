@@ -233,6 +233,10 @@ impl Core {
                         self.index.upsert_session_debrief(session_id, &content)?;
                     }
                 }
+                VaultMutation::MarkTopicPlaced { topic_id } => {
+                    let topic = self.vault.load_topic(topic_id)?;
+                    self.index.upsert_topic(&topic)?;
+                }
             }
         }
         Ok(())

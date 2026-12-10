@@ -91,12 +91,12 @@ fn sid(raw: &str) -> SourceId {
     SourceId::new(raw).unwrap()
 }
 
-fn sub(id: &str, topic: &TopicId, title: &str) -> Subskill {
+fn sub_with(id: &str, topic: &TopicId, title: &str, mastery: MasteryLevel) -> Subskill {
     Subskill {
         id: SubskillId::new(id).unwrap(),
         title: title.into(),
         topics: vec![topic.clone()],
-        mastery_level: MasteryLevel::GUIDED,
+        mastery_level: mastery,
         target_level: MasteryLevel::INDEPENDENT,
         prerequisites: vec![],
         prerequisite_weights: BTreeMap::new(),
@@ -108,8 +108,8 @@ fn sub(id: &str, topic: &TopicId, title: &str) -> Subskill {
     }
 }
 
-/// Seeds the exact ids the mock architect produces so placement keeps Guided mastery.
-fn seed_dag(vault: &VaultStore) {
+/// Seeds the exact ids the mock architect produces.
+fn seed_dag_with(vault: &VaultStore, mastery: MasteryLevel, placed: bool) {
     let topic_id = TopicId::new("raft-consensus").unwrap();
     let ids = [
         "raft-consensus-foundations",
@@ -127,6 +127,7 @@ fn seed_dag(vault: &VaultStore) {
             overview_markdown: "# Raft Consensus\n".into(),
             sources: Vec::new(),
             source_scopes: Vec::new(),
+            placement_completed: placed,
         })
         .unwrap();
     for (index, id) in ids.iter().enumerate() {
@@ -137,9 +138,19 @@ fn seed_dag(vault: &VaultStore) {
             "Raft Consensus Integrative Synthesis",
         ];
         vault
-            .save_subskill(&sub(id, &topic_id, titles[index]))
+            .save_subskill(&sub_with(id, &topic_id, titles[index], mastery))
             .unwrap();
     }
+}
+
+/// Unseen mastery keeps the topic unplaced, so the sourced diagnostic still runs.
+fn seed_dag(vault: &VaultStore) {
+    seed_dag_with(vault, MasteryLevel::UNSEEN, false);
+}
+
+/// A placed topic opens deep study directly at Guided mastery, which the authored surfaces need.
+fn seed_placed_dag(vault: &VaultStore) {
+    seed_dag_with(vault, MasteryLevel::GUIDED, true);
 }
 
 fn repo_fixture(dir: &Path) -> std::path::PathBuf {
@@ -232,6 +243,30 @@ async fn start_sourced_track(
         .unwrap();
     wait_until(connection, "diagnostic prompt", |result| {
         result.phase == intersect_domain::TrackPhase::Diagnostic
+    })
+    .await;
+    accepted.session_id
+}
+
+/// Starts a sourced track on the placed seed and waits for deep study to open.
+async fn start_placed_sourced_track(
+    connection: &intersect_daemon::Connection,
+    source_ids: Vec<SourceId>,
+) -> SessionId {
+    let accepted = connection
+        .start_track(StartTrackParams {
+            topic: Some("Raft Consensus".into()),
+            capture_id: None,
+            target_level: Some(MasteryLevel::INDEPENDENT),
+            ambiguous: false,
+            source_ids,
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .unwrap();
+    wait_until(connection, "deep study", |result| {
+        result.phase == intersect_domain::TrackPhase::DeepStudySession
     })
     .await;
     accepted.session_id
@@ -866,7 +901,7 @@ fn session_allow_code_exercises(vault: &VaultStore, session_id: &SessionId) -> b
 async fn prose_pdf_session_sets_allow_code_false_and_never_presents_code_exercises() {
     let dir = TempDir::new().unwrap();
     let vault = VaultStore::open(dir.path()).unwrap();
-    seed_dag(&vault);
+    seed_placed_dag(&vault);
     let provider = Arc::new(MockLlmProvider::new());
     let daemon = Daemon::start(options(dir.path(), provider, true))
         .await
@@ -885,12 +920,11 @@ async fn prose_pdf_session_sets_allow_code_false_and_never_presents_code_exercis
         .source
         .source_id;
 
-    let session_id = start_sourced_track(&connection, vec![pdf_id.clone()]).await;
+    let session_id = start_placed_sourced_track(&connection, vec![pdf_id.clone()]).await;
     assert!(
         !session_allow_code_exercises(&vault, &session_id),
         "a PDF-only session must gate code exercises off"
     );
-    complete_diagnostic(&connection).await;
 
     let mut saw_excerpt = false;
     for _ in 0..12 {
@@ -944,7 +978,7 @@ async fn prose_pdf_session_sets_allow_code_false_and_never_presents_code_exercis
 async fn codebase_session_keeps_code_exercises_and_presents_a_flaw_spotter() {
     let dir = TempDir::new().unwrap();
     let vault = VaultStore::open(dir.path()).unwrap();
-    seed_dag(&vault);
+    seed_placed_dag(&vault);
     let provider = Arc::new(MockLlmProvider::new());
     let daemon = Daemon::start(options(dir.path(), provider, true))
         .await
@@ -963,12 +997,11 @@ async fn codebase_session_keeps_code_exercises_and_presents_a_flaw_spotter() {
         .source
         .source_id;
 
-    let session_id = start_sourced_track(&connection, vec![repo_id.clone()]).await;
+    let session_id = start_placed_sourced_track(&connection, vec![repo_id.clone()]).await;
     assert!(
         session_allow_code_exercises(&vault, &session_id),
         "a codebase-backed session must keep code exercises on"
     );
-    complete_diagnostic(&connection).await;
 
     let mut saw_flaw = false;
     let mut seen = Vec::new();

@@ -1,7 +1,7 @@
 //! In-process session manager tests: vault lock, shared services, early return, Busy,
 //! optimistic locking, and the single `header_only` rule. No transport is involved.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use intersect_agents::provider::BoxFuture;
@@ -12,8 +12,9 @@ use intersect_daemon::{
     Connection, Daemon, DaemonError, DaemonHandle, DaemonOptions, SessionEvent, VaultLockError,
 };
 use intersect_domain::{
-    CaptureId, CaptureItem, CaptureStatus, Command, ConfidencePct, DifficultyDirection,
-    SemanticSurface, SessionId, TopicId, TrackPhase, UserSubmission,
+    CaptureId, CaptureItem, CaptureStatus, Command, ConfidencePct, DifficultyDirection, FsrsState,
+    MasteryLevel, SemanticSurface, SessionId, SessionStage, Subskill, SubskillId, Topic, TopicId,
+    TrackPhase, UserSubmission,
 };
 use intersect_memory::VaultStore;
 use intersect_protocol::{
@@ -564,7 +565,9 @@ async fn resumed_and_attached_skill_map_views_carry_vault_misconceptions() {
         .resume_session(ResumeSessionParams {
             session_id: Some(session_id.clone()),
         })
-        .unwrap();
+        .await
+        .unwrap()
+        .0;
     assert_eq!(resumed.session_id, session_id);
     wait_for_idle(&handle, &session_id).await;
 
@@ -618,6 +621,159 @@ async fn a_surface_change_is_not_header_only() {
         "a changed surface is a full update"
     );
     assert_ne!(before.view.surface, after.view.surface);
+
+    assert!(daemon.shutdown().await);
+}
+
+fn placed_topic(id: &TopicId, title: &str) -> (Topic, Vec<Subskill>) {
+    let topic = Topic {
+        id: id.clone(),
+        title: title.into(),
+        target_level: MasteryLevel::INDEPENDENT,
+        subskills: vec![
+            SubskillId::new("reliability").unwrap(),
+            SubskillId::new("scalability").unwrap(),
+        ],
+        parent_topic: None,
+        overview_markdown: String::new(),
+        sources: Vec::new(),
+        source_scopes: Vec::new(),
+        placement_completed: true,
+    };
+    let subs = ["reliability", "scalability"]
+        .into_iter()
+        .map(|slug| Subskill {
+            id: SubskillId::new(slug).unwrap(),
+            title: slug.into(),
+            topics: vec![id.clone()],
+            mastery_level: MasteryLevel::UNSEEN,
+            target_level: MasteryLevel::INDEPENDENT,
+            prerequisites: Vec::new(),
+            prerequisite_weights: Default::default(),
+            fsrs: FsrsState::default(),
+            evidence_at_current_level: Vec::new(),
+            last_applied_events: Default::default(),
+            notes_markdown: String::new(),
+            source_anchors: Vec::new(),
+        })
+        .collect();
+    (topic, subs)
+}
+
+#[tokio::test]
+async fn a_placed_topic_starts_in_deep_study_without_the_architect() {
+    let tmp = TempDir::new().unwrap();
+    let id = TopicId::new("designing-data-intensive-applications").unwrap();
+    let (topic, subs) = placed_topic(&id, "Designing Data-Intensive Applications");
+    {
+        let vault = VaultStore::open(tmp.path()).unwrap();
+        vault.save_topic(&topic).unwrap();
+        for sub in &subs {
+            vault.save_subskill(sub).unwrap();
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let daemon = start(
+        &tmp,
+        Arc::new(MockLlmProvider::with_recorder(Arc::clone(&recorded))),
+    )
+    .await;
+    let handle = daemon.handle();
+    let connection = handle.connect();
+    let accepted = connection
+        .start_track(StartTrackParams {
+            topic: Some("Designing Data-Intensive Applications".into()),
+            capture_id: None,
+            target_level: None,
+            ambiguous: false,
+            source_ids: Vec::new(),
+            topic_id: Some(id.clone()),
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+
+    let inspected = handle.inspect(&accepted.session_id).unwrap();
+    assert_eq!(inspected.phase, TrackPhase::DeepStudySession);
+    assert_eq!(inspected.view.header.stage, SessionStage::FrontierClimb);
+    assert!(
+        !recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.dynamic_prompt.contains("ROLE=architect")),
+        "a placed topic must not call CurriculumArchitect"
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn resume_session_is_idempotent_for_an_open_session() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start(&tmp, fast()).await;
+    let handle = daemon.handle();
+    let connection = handle.connect();
+    let accepted = connection
+        .start_track(track_params("Raft Consensus"))
+        .unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+
+    let first = connection
+        .resume_session(ResumeSessionParams {
+            session_id: Some(accepted.session_id.clone()),
+        })
+        .await
+        .unwrap();
+    let second = connection
+        .resume_session(ResumeSessionParams {
+            session_id: Some(accepted.session_id.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.0.session_id, accepted.session_id);
+    assert_eq!(second.0.session_id, accepted.session_id);
+    assert!(!first.1.view.header_only);
+    assert!(!second.1.view.header_only);
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn resume_session_unpauses_an_open_session() {
+    let tmp = TempDir::new().unwrap();
+    let daemon = start(&tmp, fast()).await;
+    let handle = daemon.handle();
+    let connection = handle.connect();
+    let accepted = connection
+        .start_track(track_params("Raft Consensus"))
+        .unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+
+    connection
+        .attach_session(AttachSessionParams {
+            session_id: accepted.session_id.clone(),
+        })
+        .unwrap();
+    connection
+        .dispatch_command(DispatchCommandParams::Bare(Command::PauseSession))
+        .await
+        .unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+    assert!(handle.inspect(&accepted.session_id).unwrap().paused);
+
+    let (_, subscription) = connection
+        .resume_session(ResumeSessionParams {
+            session_id: Some(accepted.session_id.clone()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !subscription.view.view.header.paused,
+        "resume_session must deliver the active session it advertises"
+    );
 
     assert!(daemon.shutdown().await);
 }

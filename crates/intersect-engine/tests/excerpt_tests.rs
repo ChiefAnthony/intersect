@@ -107,6 +107,7 @@ fn setup_full(
             overview_markdown: String::new(),
             sources: source_ids.clone(),
             source_scopes: Vec::new(),
+            placement_completed: false,
         },
     );
     for id in &ids {
@@ -138,7 +139,9 @@ fn setup_full(
             topic_prompt: "Raft Consensus".into(),
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
-            ambiguous_intent: false,
+            // The seeded topic already carries Guided mastery, which now counts as placed.
+            // Intent Guard is the remaining path that still maps and diagnoses.
+            ambiguous_intent: true,
             allow_code_exercises,
             scheduler: SchedulerConfig::default(),
             source_ids: source_ids.clone(),
@@ -151,6 +154,18 @@ fn setup_full(
     .unwrap();
     log.extend(out.events);
     let mut state = out.state;
+
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Command(Command::ConfirmIntent {
+            mastery_track: true,
+        }),
+        now(),
+    )
+    .unwrap();
+    log.extend(out.events);
+    state = out.state;
 
     let curriculum = MappedCurriculum {
         topic_id: t.clone(),
