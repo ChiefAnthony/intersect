@@ -175,12 +175,15 @@ across days with zero API keys.
   attached source is a PDF or Markdown book, gating both sandbox and flaw-spotter scheduling. The
   dead-end ambiguous-intent switch is gone from the Rune launcher while `ConfirmIntent` stays on the
   wire.
-- [x] **CC-5 placed topics and resume.** `Topic.placement_completed` persists on placement with a
-  legacy fallback for topics whose subskills already show mastery or FSRS state. `StartTrack` starts
-  a placed topic directly in `DeepStudySession` and keeps mapping and diagnostic for unplaced
-  topics. `intersect study` accepts `--topic-id` and resolves chapter titles and ids before creating
-  a new session. `resume_session` is idempotent on an already-open session and pushes a full
-  `view_updated` snapshot, so the Rune client dropped its attach-then-inspect workaround.
+- [x] **CC-5 placed topics and resume.** `Topic.placement_completed` persists on placement (both
+  `ConfirmPlacement` and `OverrideFocus` from `PlacementReview`) with a legacy fallback for topics
+  whose subskills already show `mastery_level > UNSEEN` (ignoring mid-diagnostic FSRS stability so
+  mid-diagnostic quits stay unplaced). `StartTrack` starts a placed topic directly in
+  `DeepStudySession` and keeps mapping and diagnostic for unplaced topics. `intersect study`
+  accepts `--topic-id` and resolves chapter titles and ids before creating a new session.
+  `resume_session` is idempotent on an already-open session, triggers recovery if pending work
+  stalled, and pushes a full `view_updated` snapshot, so the Rune client dropped its
+  `attach_fallback` and `resume_after_bind` workarounds.
 - [x] **CC-6 live eval and setup guide.** `crates/intersect-cli/tests/live_llm_eval.rs` adds the
   opt-in ignored `live_book_socratic_eval`, which drives the real binary through ingest, book plan,
   a fresh diagnostic, placement, three assessed `FrontierClimb` turns, and placed-chapter re-entry.
@@ -190,10 +193,17 @@ across days with zero API keys.
   [live-study-setup.md](live-study-setup.md) documents the zero-key quickstart, the other harnesses
   and cloud providers, the book workflow, the eval, and the caching facts the code actually
   guarantees.
-- [x] Verification: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` are green. The live LLM eval is opt-in and is not part of the default gate or this worker's run.
+- [x] Verification: `./scripts/check-all.sh` passed across both workspaces (root fmt, clippy
+  `-D warnings`, full workspace tests; Rune fmt, clippy `-D warnings`, unit/stub tests, and 3 live
+  daemon end-to-end tests). Measured live run of
+  `INTERSECT_LIVE_EVAL=1 cargo test -p intersect-cli --test live_llm_eval -- --ignored --nocapture`
+  with `claude-code --model sonnet` and `--embedder hash` passed in 130.9 s (9 turns, 7.8–12.4 s
+  per turn: 5 diagnostic turns across distinct subskills with zero hint/feedback leaks, live vault
+  misconceptions on `PlacementReview`, cited Foothold and confidence-calibrated feedback on
+  `FrontierClimb`, zero code surfaces, and direct `DeepStudySession` re-entry).
 
 Not yet proven, carried forward:
-- The live Socratic eval result is produced by the operator's `claude-code --model sonnet` run. This
-  milestone records the harness and the engine assertions, not a measured live transcript.
+- Live eval has been measured on the bundled 2-chapter storage-engines Markdown book; a full-book
+  PDF run (`INTERSECT_EVAL_PDF=/path/to/ddia.pdf`) remains opt-in for the operator.
 - The semantic entailment of free-text tutor prose remains a prompt-and-test boundary, not a formal
   verifier, exactly as recorded in Milestone 7.
