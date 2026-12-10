@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
-use intersect_agents::LlmProvider;
+use intersect_agents::{AgentError, LlmProvider};
 use intersect_domain::{
     ActiveWorkspaceView, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
@@ -22,11 +22,12 @@ use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionResult,
     DispatchCommandParams, DispatchCommandResult, FrontierSubskillSummary,
     GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams, HelloResult,
-    InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult, ListSessionsResult,
-    ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams,
-    OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted,
-    SessionKind, SessionStatusParams, SessionSummary, StartReviewParams, StartTrackParams,
-    TopicFrontierSummary, TopicSummary, ViewUpdatedParams,
+    IngestSourceParams, IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult,
+    ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult,
+    LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult,
+    PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted, SessionKind,
+    SessionStatusParams, SessionSummary, StartReviewParams, StartTrackParams,
+    StartTrackWithSourcesParams, TopicFrontierSummary, TopicSummary, ViewUpdatedParams,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -34,6 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::beliefs::{BeliefWorker, DRAIN_TIMEOUT};
 use crate::core::{Core, ViewObserver};
+use crate::ingestion::{IngestionError, SourceIngestionWorker};
 use crate::lock::{VaultDaemonLock, VaultLockError};
 use crate::review::ReviewRuntime;
 use crate::runtime::{RuntimeError, SessionRuntime};
@@ -64,6 +66,8 @@ pub struct DaemonOptions {
     /// Run `VaultStore::open` reconciliation. An embedded CLI with a live daemon sets this to
     /// false so it never rewrites session logs the daemon is appending to.
     pub reconcile: bool,
+    /// Allow offline hash embedding for tests and explicit mock runs.
+    pub mock: bool,
 }
 
 impl DaemonOptions {
@@ -78,6 +82,7 @@ impl DaemonOptions {
             start_watcher: true,
             acquire_vault_lock: true,
             reconcile: true,
+            mock: false,
         }
     }
 }
@@ -120,6 +125,12 @@ impl Daemon {
             Arc::clone(&options.provider),
             config.models.extractor.clone(),
         ));
+        let ingestion = Arc::new(SourceIngestionWorker::spawn(
+            vault.clone(),
+            SqliteIndex::open_or_rebuild(&vault)?,
+            config.clone(),
+            options.mock,
+        ));
         let watcher = if options.start_watcher {
             match VaultWatcher::spawn(vault.root().to_path_buf()) {
                 Ok(handle) => Some(handle),
@@ -137,6 +148,8 @@ impl Daemon {
                 config,
                 provider: options.provider,
                 beliefs,
+                ingestion,
+                mock: options.mock,
                 watcher: Mutex::new(watcher),
                 sessions: Mutex::new(HashMap::new()),
                 bindings: Mutex::new(HashMap::new()),
@@ -306,6 +319,16 @@ impl Connection {
     }
 
     pub fn start_track(&self, params: StartTrackParams) -> Result<SessionAccepted, RpcError> {
+        self.start_track_with_sources(StartTrackWithSourcesParams {
+            base: params,
+            source_ids: Vec::new(),
+        })
+    }
+
+    pub fn start_track_with_sources(
+        &self,
+        params: StartTrackWithSourcesParams,
+    ) -> Result<SessionAccepted, RpcError> {
         let handle = self.daemon.inner.spawn_study(params)?;
         let accepted = SessionAccepted {
             session_id: handle.id.clone(),
@@ -313,6 +336,17 @@ impl Connection {
         };
         self.bind(handle.id.clone());
         Ok(accepted)
+    }
+
+    pub async fn ingest_source(
+        &self,
+        params: IngestSourceParams,
+    ) -> Result<IngestSourceResult, RpcError> {
+        self.daemon.inner.ingest_source(params).await
+    }
+
+    pub async fn list_sources(&self) -> Result<ListSourcesResult, RpcError> {
+        self.daemon.inner.list_sources().await
     }
 
     pub fn resume_session(&self, params: ResumeSessionParams) -> Result<SessionAccepted, RpcError> {
@@ -453,6 +487,8 @@ struct DaemonInner {
     config: VaultConfig,
     provider: Arc<dyn LlmProvider>,
     beliefs: Arc<BeliefWorker>,
+    ingestion: Arc<SourceIngestionWorker>,
+    mock: bool,
     watcher: Mutex<Option<WatcherHandle>>,
     sessions: Mutex<HashMap<SessionId, Arc<SessionHandle>>>,
     bindings: Mutex<HashMap<u64, SessionId>>,
@@ -834,8 +870,18 @@ impl DaemonInner {
             .unwrap_or(0)
     }
 
-    fn spawn_study(&self, params: StartTrackParams) -> Result<Arc<SessionHandle>, RpcError> {
-        let (topic_prompt, capture_id) = match (params.topic, params.capture_id) {
+    fn spawn_study(
+        &self,
+        params: StartTrackWithSourcesParams,
+    ) -> Result<Arc<SessionHandle>, RpcError> {
+        for source_id in &params.source_ids {
+            self.vault
+                .load_source(source_id)
+                .map_err(|_| RpcError::NotFound {
+                    what: format!("source {source_id}"),
+                })?;
+        }
+        let (topic_prompt, capture_id) = match (params.base.topic, params.base.capture_id) {
             (Some(topic), _) => (topic, None),
             (None, Some(capture_id)) => {
                 let capture =
@@ -856,8 +902,9 @@ impl DaemonInner {
         let (mut runtime, effects) = SessionRuntime::start_track_pending(
             core,
             topic_prompt,
-            params.target_level,
-            params.ambiguous,
+            params.base.target_level,
+            params.base.ambiguous,
+            params.source_ids,
         )
         .map_err(|err| self.map_runtime_error(err))?;
         if let Some(capture_id) = &capture_id {
@@ -977,7 +1024,28 @@ impl DaemonInner {
             Arc::clone(&self.provider),
             self.config.clone(),
             Arc::clone(&self.beliefs),
+            self.mock,
         ))
+    }
+
+    async fn ingest_source(
+        &self,
+        params: IngestSourceParams,
+    ) -> Result<IngestSourceResult, RpcError> {
+        self.ingestion
+            .ingest_source(params)
+            .await
+            .map_err(map_ingestion_error)
+    }
+
+    async fn list_sources(&self) -> Result<ListSourcesResult, RpcError> {
+        Ok(ListSourcesResult {
+            sources: self
+                .ingestion
+                .list_sources()
+                .await
+                .map_err(map_ingestion_error)?,
+        })
     }
 
     fn map_runtime_error(&self, err: RuntimeError) -> RpcError {
@@ -1002,6 +1070,31 @@ impl DaemonInner {
                 message: other.to_string(),
             },
         }
+    }
+}
+
+fn map_ingestion_error(err: IngestionError) -> RpcError {
+    match &err {
+        IngestionError::NotFound(path) => RpcError::NotFound {
+            what: format!("source path {path}"),
+        },
+        IngestionError::Io(_) => RpcError::InvalidParams {
+            message: err.to_string(),
+        },
+        IngestionError::Agent(AgentError::Config(_)) => RpcError::InvalidParams {
+            message: err.to_string(),
+        },
+        IngestionError::Source(
+            intersect_memory::SourceError::Unsupported(_)
+            | intersect_memory::SourceError::EmptySource(_)
+            | intersect_memory::SourceError::NoText(_)
+            | intersect_memory::SourceError::Pdf { .. },
+        ) => RpcError::InvalidParams {
+            message: err.to_string(),
+        },
+        _ => RpcError::Engine {
+            message: err.to_string(),
+        },
     }
 }
 

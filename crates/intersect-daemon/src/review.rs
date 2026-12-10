@@ -276,6 +276,7 @@ impl ReviewRuntime {
                 state.pending_submission.as_ref(),
                 None,
                 None,
+                None,
                 &state.active_view,
                 |dag, input| reduce_review(Some(state), dag, input, Utc::now()),
             )

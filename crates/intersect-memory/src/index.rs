@@ -130,10 +130,12 @@ pub(crate) fn embedding_settings(config: &VaultConfig) -> (String, usize) {
     };
     let model = if !config.embeddings.model.is_empty() {
         config.embeddings.model.clone()
+    } else if config.embeddings.provider == "hash" {
+        "hash-v1".to_owned()
     } else if !config.embeddings.provider.is_empty() {
         config.embeddings.provider.clone()
     } else {
-        "hash".to_owned()
+        "hash-v1".to_owned()
     };
     (model, dims)
 }
@@ -870,6 +872,55 @@ impl SqliteIndex {
             .conn
             .query_row("SELECT COUNT(*) FROM sources", [], |row| row.get(0))?;
         Ok(count as usize)
+    }
+
+    /// Updates a source's metadata and topic links without touching its chunks or vectors.
+    pub fn upsert_source_record(&mut self, record: &SourceRecord) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO sources
+                 (id, title, kind, origin_path, content_hash, ingested_at, chunk_count,
+                  summary_markdown)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.id.as_str(),
+                record.title,
+                kind_text(record.kind),
+                record.origin_path,
+                record.content_hash,
+                record.ingested_at.to_rfc3339(),
+                record.chunk_count as i64,
+                record.summary_markdown,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM source_topics WHERE source_id = ?1",
+            params![record.id.as_str()],
+        )?;
+        for topic_id in &record.topics {
+            tx.execute(
+                "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
+                params![record.id.as_str(), topic_id.as_str()],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'source' AND id = ?1",
+            params![record.id.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
+            params![record.id.as_str(), record.title, record.summary_markdown],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn embedding_model(&self) -> Result<Option<String>, IndexError> {
+        Ok(meta_value(&self.conn, "embedding_model"))
+    }
+
+    pub fn embedding_dims(&self) -> Result<Option<usize>, IndexError> {
+        Ok(meta_value(&self.conn, "embedding_dims").and_then(|value| value.parse().ok()))
     }
 
     pub fn source_vector_count(&self) -> Result<usize, IndexError> {
