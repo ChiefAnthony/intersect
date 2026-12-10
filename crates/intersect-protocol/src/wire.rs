@@ -427,3 +427,75 @@ pub struct SessionStatusParams {
 }
 
 pub type SessionStatusNotification = JsonRpcNotification<SessionStatusParams>;
+
+// ---------------------------------------------------------------------------------------------
+// get_settings / update_settings
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    CliHarness,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    /// Key in `config.providers`, for example `claude-code`.
+    pub id: String,
+    pub kind: ProviderKind,
+    /// CLI harness: the binary resolves on PATH or a known install dir. HTTP: `api_key_env`
+    /// is set and non-empty.
+    pub available: bool,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub suggested_models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleModelsWire {
+    pub tutor: String,
+    pub architect: String,
+    pub extractor: String,
+    pub ingestion: String,
+    pub author: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetSettingsParams {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsResult {
+    pub default_provider: String,
+    pub models: RoleModelsWire,
+    /// Available providers first, then by id.
+    pub providers: Vec<ProviderInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialRoleModels {
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub tutor: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub architect: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub extractor: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub ingestion: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSettingsParams {
+    /// Must name a configured provider, else `InvalidParams`.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
+    /// Sets all five roles to this model.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-role overrides, applied after `model`.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub models: Option<PartialRoleModels>,
+}

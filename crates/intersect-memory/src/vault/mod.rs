@@ -17,7 +17,23 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::config::VaultConfig;
+use crate::config::{SettingsUpdate, VaultConfig};
+
+#[derive(Debug, Error)]
+pub enum SettingsError {
+    #[error("unknown provider `{0}`")]
+    UnknownProvider(String),
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+}
+
+/// A validated settings change: the exact file text to write and the resulting config
+/// (with built-in providers merged).
+#[derive(Debug, Clone)]
+pub struct SettingsPlan {
+    rendered: String,
+    pub config: VaultConfig,
+}
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -481,13 +497,73 @@ impl VaultStore {
         Ok(())
     }
 
+    /// Loads `config.toml` with the built-in provider presets merged in for any id the file
+    /// lacks. The file is not rewritten by the merge.
     pub fn load_config(&self) -> Result<VaultConfig, VaultError> {
+        let (_, mut config) = self.read_config_file()?;
+        config.merge_builtin_providers();
+        Ok(config)
+    }
+
+    fn read_config_file(&self) -> Result<(String, VaultConfig), VaultError> {
         let path = self.config_path();
         let raw = fs::read_to_string(&path).map_err(|e| VaultError::Io {
             path: path.clone(),
             source: e,
         })?;
-        toml::from_str(&raw).map_err(|e| VaultError::Toml { path, source: e })
+        let config = toml::from_str(&raw).map_err(|e| VaultError::Toml { path, source: e })?;
+        Ok((raw, config))
+    }
+
+    /// Validates `update` against the file and computes the config that would result, without
+    /// writing. Pair with [`Self::commit_settings_plan`].
+    pub fn plan_settings_update(
+        &self,
+        update: &SettingsUpdate,
+    ) -> Result<SettingsPlan, SettingsError> {
+        let path = self.config_path();
+        let (raw, file_config) = self.read_config_file()?;
+        let mut merged = file_config.clone();
+        merged.merge_builtin_providers();
+        let mut table: toml::Table = raw.parse().map_err(|e| VaultError::Toml {
+            path: path.clone(),
+            source: e,
+        })?;
+
+        if let Some(id) = &update.default_provider {
+            let Some(preset) = merged.providers.get(id) else {
+                return Err(SettingsError::UnknownProvider(id.clone()));
+            };
+            table.insert("default_provider".into(), toml::Value::String(id.clone()));
+            if !file_config.providers.contains_key(id) {
+                // Keep the file self-describing once it names a provider it did not define.
+                let entry = toml::Value::try_from(preset).map_err(VaultError::TomlSer)?;
+                let providers = table
+                    .entry("providers")
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if let toml::Value::Table(providers) = providers {
+                    providers.insert(id.clone(), entry);
+                }
+            }
+        }
+
+        let mut models = merged.models.clone();
+        models.apply(update);
+        if models != merged.models {
+            let entry = toml::Value::try_from(&models).map_err(VaultError::TomlSer)?;
+            table.insert("models".into(), entry);
+        }
+
+        let rendered = toml::to_string_pretty(&table).map_err(VaultError::TomlSer)?;
+        let mut config: VaultConfig =
+            toml::from_str(&rendered).map_err(|e| VaultError::Toml { path, source: e })?;
+        config.merge_builtin_providers();
+        Ok(SettingsPlan { rendered, config })
+    }
+
+    /// Atomically writes a plan from [`Self::plan_settings_update`].
+    pub fn commit_settings_plan(&self, plan: &SettingsPlan) -> Result<(), VaultError> {
+        atomic_write(&self.config_path(), plan.rendered.as_bytes())
     }
 
     pub fn save_config(&self, config: &VaultConfig) -> Result<(), VaultError> {

@@ -6,16 +6,19 @@ use std::time::Duration;
 
 use chrono::Utc;
 use clap::Parser;
-use intersect_agents::{EmbedderRegistry, LlmProvider, MockLlmProvider, ProviderRegistry};
+use intersect_agents::{
+    EmbedderRegistry, LlmProvider, MockLlmProvider, ProviderRegistry, UnavailableProvider,
+};
 use intersect_cli::capture::{create_capture, parse_source};
 use intersect_cli::client::{DaemonClient, SpawnOptions};
 use intersect_cli::input::{
-    BookCommand, Cli, Commands, DebriefChoice, SandboxAction, SourcesCommand, UiAction,
-    VaultAction, parse_debrief_choice, parse_page_range, parse_sandbox_action, parse_spans,
-    resolve_chapter_selectors,
+    BookCommand, Cli, Commands, ConfigAction, DebriefChoice, ModelRole, SandboxAction,
+    SourcesCommand, UiAction, VaultAction, parse_debrief_choice, parse_page_range,
+    parse_sandbox_action, parse_spans, resolve_chapter_selectors,
 };
 use intersect_cli::render::{
-    render_plan_book, render_source_outline, render_sources, render_topics, render_view,
+    render_plan_book, render_settings, render_source_outline, render_sources, render_topics,
+    render_view,
 };
 #[cfg(unix)]
 use intersect_daemon::serve_unix;
@@ -27,8 +30,9 @@ use intersect_domain::{
 };
 use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher};
 use intersect_protocol::{
-    IngestSourceParams, InspectWorkspaceParams, PlanBookParams, ResumeSessionParams, SessionKind,
-    StartReviewParams, StartTrackParams, default_socket_path,
+    IngestSourceParams, InspectWorkspaceParams, PartialRoleModels, PlanBookParams,
+    ResumeSessionParams, SessionKind, StartReviewParams, StartTrackParams, UpdateSettingsParams,
+    default_socket_path,
 };
 use serde_json::json;
 
@@ -86,6 +90,7 @@ async fn client_for(config: &ClientConfig, vault_path: &Path) -> Result<DaemonCl
             vault_path,
             socket,
             provider,
+            config.provider.clone(),
             config.model.clone(),
             !config.json,
             config.mock,
@@ -111,6 +116,103 @@ async fn client_for(config: &ClientConfig, vault_path: &Path) -> Result<DaemonCl
             Err("the daemon's Unix socket transport is not available on this platform".into())
         }
     }
+}
+
+/// Connects the way `config` commands should: a running daemon when one answers, so an open
+/// desktop app sees the change, otherwise a short-lived in-process daemon. The per-invocation
+/// `--provider` / `--model` overrides are ignored here, and a provider that cannot be built
+/// (for example a missing API key) does not block repairing the configuration.
+async fn settings_client(
+    config: &ClientConfig,
+    vault_path: &Path,
+) -> Result<DaemonClient, BoxError> {
+    let socket = socket_for(config, vault_path);
+    #[cfg(unix)]
+    if let Some(client) = DaemonClient::connect_existing(&socket).await? {
+        return Ok(client);
+    }
+    let vault = VaultStore::open_without_reconcile(vault_path)?;
+    let provider: Arc<dyn LlmProvider> = if config.mock {
+        Arc::new(MockLlmProvider::new())
+    } else {
+        let cfg = vault.load_config()?;
+        match ProviderRegistry::build_shared_client(&cfg, None) {
+            Ok(provider) => provider,
+            Err(err) => Arc::new(UnavailableProvider::new(err.to_string())),
+        }
+    };
+    drop(vault);
+    Ok(
+        DaemonClient::connect_embedded(
+            vault_path,
+            socket,
+            provider,
+            None,
+            None,
+            false,
+            config.mock,
+        )
+        .await?,
+    )
+}
+
+async fn run_config(
+    config: &ClientConfig,
+    vault_path: &Path,
+    action: ConfigAction,
+) -> Result<(), BoxError> {
+    let mut client = settings_client(config, vault_path).await?;
+    let (result, selected) = match action {
+        ConfigAction::Show => (client.get_settings().await?, None),
+        ConfigAction::Use { provider } => {
+            // `--model` is global, so `config use <provider> --model M` arrives as config.model.
+            let params = UpdateSettingsParams {
+                default_provider: Some(provider.clone()),
+                model: config.model.clone(),
+                models: None,
+            };
+            (client.update_settings(params).await?, Some(provider))
+        }
+        ConfigAction::Model { model, role } => {
+            let mut params = UpdateSettingsParams::default();
+            match role {
+                None => params.model = Some(model),
+                Some(role) => {
+                    let mut models = PartialRoleModels::default();
+                    let slot = match role {
+                        ModelRole::Tutor => &mut models.tutor,
+                        ModelRole::Architect => &mut models.architect,
+                        ModelRole::Extractor => &mut models.extractor,
+                        ModelRole::Ingestion => &mut models.ingestion,
+                        ModelRole::Author => &mut models.author,
+                    };
+                    *slot = Some(model);
+                    params.models = Some(models);
+                }
+            }
+            (client.update_settings(params).await?, None)
+        }
+    };
+    client.shutdown().await?;
+
+    if config.json {
+        println!("{}", serde_json::to_string(&result)?);
+    } else {
+        print!("{}", render_settings(&result));
+    }
+    if let Some(provider) = selected
+        && let Some(info) = result.providers.iter().find(|info| info.id == provider)
+        && !info.available
+    {
+        eprintln!(
+            "warning: `{}` is not available: {}",
+            info.id,
+            info.unavailable_reason
+                .as_deref()
+                .unwrap_or("unknown reason")
+        );
+    }
+    Ok(())
 }
 
 fn is_debrief(view: &ActiveWorkspaceView) -> bool {
@@ -984,6 +1086,7 @@ async fn run_daemon(
     let socket_path = socket.unwrap_or_else(|| default_socket_path(&vault_path));
     let mut options = DaemonOptions::new(&vault_path, provider);
     options.socket_path = socket_path;
+    options.provider_id = config.provider.clone();
     options.model_override = config.model.clone();
     options.start_watcher = true;
     options.acquire_vault_lock = true;
@@ -1437,6 +1540,9 @@ async fn run() -> Result<(), BoxError> {
                 }
                 Err(error) => return Err(error.into()),
             }
+        }
+        Commands::Config { action } => {
+            run_config(&config, &vault_path, action).await?;
         }
         Commands::Daemon {
             socket,
