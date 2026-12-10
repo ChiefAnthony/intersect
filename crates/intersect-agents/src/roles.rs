@@ -6,14 +6,15 @@ use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, DifficultyBias, ExcerptInterrogationArtifact,
     FinalExamPlan, FlawSpotterArtifact, MappedCurriculum, MasteryLevel, SandboxExerciseArtifact,
     SkillDag, SourceChunk, SourceId, SubskillId, TopicId, TurnExchange, TutorTurnOutput,
-    validate_excerpt_against_chunk,
+    validate_and_stamp_grounded_curriculum, validate_excerpt_against_chunk,
 };
 
 use crate::prompt::{
-    TutorPromptParams, assemble_architect_prompt_with_sources,
-    assemble_author_prompt_with_feedback, assemble_excerpt_author_prompt_with_feedback,
-    assemble_extractor_prompt, assemble_final_exam_prompt,
-    assemble_sandbox_author_prompt_with_feedback, assemble_tutor_prompt,
+    GroundingPolicy, TutorPromptParams, assemble_architect_prompt_with_sources,
+    assemble_author_prompt_with_grounding_and_feedback,
+    assemble_excerpt_author_prompt_with_feedback, assemble_extractor_prompt,
+    assemble_final_exam_prompt_with_grounding,
+    assemble_sandbox_author_prompt_with_grounding_and_feedback, assemble_tutor_prompt,
 };
 use crate::provider::{AgentError, CompletionRequest, LlmProvider};
 
@@ -132,17 +133,18 @@ impl<'a> CurriculumArchitect<'a> {
         target_level: MasteryLevel,
         validation_feedback: Option<&str>,
     ) -> Result<MappedCurriculum, AgentError> {
-        self.map_curriculum_with_sources(
+        self.map_curriculum_with_grounding(
             topic_id,
             topic_prompt,
             target_level,
-            &[],
+            GroundingPolicy::Unsourced,
             validation_feedback,
         )
         .await
     }
 
     /// Maps the curriculum while grounding every subskill in the retrieved source excerpts.
+    /// An empty excerpt list fails closed instead of degrading to pretrained knowledge.
     pub async fn map_curriculum_with_sources(
         &self,
         topic_id: &TopicId,
@@ -151,6 +153,38 @@ impl<'a> CurriculumArchitect<'a> {
         source_excerpts: &[SourceChunk],
         validation_feedback: Option<&str>,
     ) -> Result<MappedCurriculum, AgentError> {
+        self.map_curriculum_with_grounding(
+            topic_id,
+            topic_prompt,
+            target_level,
+            GroundingPolicy::ClosedSource {
+                passages: source_excerpts,
+            },
+            validation_feedback,
+        )
+        .await
+    }
+
+    pub async fn map_curriculum_with_grounding(
+        &self,
+        topic_id: &TopicId,
+        topic_prompt: &str,
+        target_level: MasteryLevel,
+        grounding: GroundingPolicy<'_>,
+        validation_feedback: Option<&str>,
+    ) -> Result<MappedCurriculum, AgentError> {
+        let source_excerpts = match grounding {
+            GroundingPolicy::Unsourced => &[][..],
+            GroundingPolicy::ClosedSource { passages } => {
+                if passages.is_empty() {
+                    return Err(AgentError::Config(
+                        "closed-source curriculum mapping requires at least one verified source passage"
+                            .into(),
+                    ));
+                }
+                passages
+            }
+        };
         let (static_system_prefix, dynamic_prompt) = assemble_architect_prompt_with_sources(
             topic_id,
             topic_prompt,
@@ -168,9 +202,17 @@ impl<'a> CurriculumArchitect<'a> {
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(cleaned).map_err(|e| {
+        let curriculum: MappedCurriculum = serde_json::from_str(cleaned).map_err(|e| {
             AgentError::Parse(format!(
                 "invalid MappedCurriculum JSON: {e} (raw: {cleaned})"
+            ))
+        })?;
+        if source_excerpts.is_empty() {
+            return Ok(curriculum);
+        }
+        validate_and_stamp_grounded_curriculum(curriculum, source_excerpts).map_err(|error| {
+            AgentError::Parse(format!(
+                "grounded curriculum failed source-anchor validation: {error}"
             ))
         })
     }
@@ -180,8 +222,26 @@ impl<'a> CurriculumArchitect<'a> {
         topic_id: &TopicId,
         subskills: &[SubskillId],
     ) -> Result<FinalExamPlan, AgentError> {
+        self.generate_final_exam_with_grounding(topic_id, subskills, GroundingPolicy::Unsourced)
+            .await
+    }
+
+    pub async fn generate_final_exam_with_grounding(
+        &self,
+        topic_id: &TopicId,
+        subskills: &[SubskillId],
+        grounding: GroundingPolicy<'_>,
+    ) -> Result<FinalExamPlan, AgentError> {
+        if let GroundingPolicy::ClosedSource { passages } = grounding
+            && passages.is_empty()
+        {
+            return Err(AgentError::Config(
+                "closed-source final exam generation requires at least one verified source passage"
+                    .into(),
+            ));
+        }
         let (static_system_prefix, dynamic_prompt) =
-            assemble_final_exam_prompt(topic_id, subskills);
+            assemble_final_exam_prompt_with_grounding(topic_id, subskills, grounding);
         let resp = self
             .provider
             .complete(&CompletionRequest {
@@ -218,6 +278,13 @@ impl<'a> LiveSocraticTutor<'a> {
         exchanges: &VecDeque<TurnExchange>,
         params: &TutorPromptParams<'_>,
     ) -> Result<TutorTurnOutput, AgentError> {
+        if let GroundingPolicy::ClosedSource { passages } = params.grounding
+            && passages.is_empty()
+        {
+            return Err(AgentError::Config(
+                "closed-source tutoring requires at least one verified source passage".into(),
+            ));
+        }
         let (static_system_prefix, dynamic_prompt) =
             assemble_tutor_prompt(dag, beliefs, exchanges, params);
         let resp = self
@@ -338,8 +405,57 @@ impl<'a> ExerciseAuthor<'a> {
         difficulty: DifficultyBias,
         validation_feedback: Option<&str>,
     ) -> Result<FlawSpotterArtifact, AgentError> {
+        self.author_flaw_spotter_with_grounding_and_feedback(
+            dag,
+            subskill_id,
+            difficulty,
+            GroundingPolicy::Unsourced,
+            validation_feedback,
+        )
+        .await
+    }
+
+    pub async fn author_flaw_spotter_with_grounding(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+        grounding: GroundingPolicy<'_>,
+    ) -> Result<FlawSpotterArtifact, AgentError> {
+        self.author_flaw_spotter_with_grounding_and_feedback(
+            dag,
+            subskill_id,
+            difficulty,
+            grounding,
+            None,
+        )
+        .await
+    }
+
+    pub async fn author_flaw_spotter_with_grounding_and_feedback(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+        grounding: GroundingPolicy<'_>,
+        validation_feedback: Option<&str>,
+    ) -> Result<FlawSpotterArtifact, AgentError> {
+        if let GroundingPolicy::ClosedSource { passages } = grounding
+            && passages.is_empty()
+        {
+            return Err(AgentError::Config(
+                "closed-source FlawSpotter authoring requires at least one verified source passage"
+                    .into(),
+            ));
+        }
         let (static_system_prefix, dynamic_prompt) =
-            assemble_author_prompt_with_feedback(dag, subskill_id, difficulty, validation_feedback);
+            assemble_author_prompt_with_grounding_and_feedback(
+                dag,
+                subskill_id,
+                difficulty,
+                grounding,
+                validation_feedback,
+            );
         let resp = self
             .provider
             .complete(&CompletionRequest {
@@ -375,12 +491,57 @@ impl<'a> ExerciseAuthor<'a> {
         difficulty: DifficultyBias,
         validation_feedback: Option<&str>,
     ) -> Result<SandboxExerciseArtifact, AgentError> {
-        let (static_system_prefix, dynamic_prompt) = assemble_sandbox_author_prompt_with_feedback(
+        self.author_sandbox_exercise_with_grounding_and_feedback(
             dag,
             subskill_id,
             difficulty,
+            GroundingPolicy::Unsourced,
             validation_feedback,
-        );
+        )
+        .await
+    }
+
+    pub async fn author_sandbox_exercise_with_grounding(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+        grounding: GroundingPolicy<'_>,
+    ) -> Result<SandboxExerciseArtifact, AgentError> {
+        self.author_sandbox_exercise_with_grounding_and_feedback(
+            dag,
+            subskill_id,
+            difficulty,
+            grounding,
+            None,
+        )
+        .await
+    }
+
+    pub async fn author_sandbox_exercise_with_grounding_and_feedback(
+        &self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+        grounding: GroundingPolicy<'_>,
+        validation_feedback: Option<&str>,
+    ) -> Result<SandboxExerciseArtifact, AgentError> {
+        if let GroundingPolicy::ClosedSource { passages } = grounding
+            && passages.is_empty()
+        {
+            return Err(AgentError::Config(
+                "closed-source sandbox authoring requires at least one verified source passage"
+                    .into(),
+            ));
+        }
+        let (static_system_prefix, dynamic_prompt) =
+            assemble_sandbox_author_prompt_with_grounding_and_feedback(
+                dag,
+                subskill_id,
+                difficulty,
+                grounding,
+                validation_feedback,
+            );
         let resp = self
             .provider
             .complete(&CompletionRequest {

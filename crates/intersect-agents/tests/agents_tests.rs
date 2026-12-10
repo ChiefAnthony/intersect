@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
 use intersect_agents::{
-    AnthropicClient, CliHarnessClient, CompletionRequest, CurriculumArchitect, LiveSocraticTutor,
-    LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, TutorPromptParams,
-    strip_json_fence,
+    AnthropicClient, CliHarnessClient, CompletionRequest, CurriculumArchitect, GroundingPolicy,
+    LiveSocraticTutor, LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry,
+    TutorPromptParams, strip_json_fence,
 };
 use intersect_domain::{DifficultyBias, MasteryLevel, SkillDag, TopicId, TrackPhase, TurnMode};
 use intersect_memory::{HarnessKind, VaultConfig, WireProtocol};
@@ -159,6 +159,7 @@ async fn mock_architect_and_tutor_produce_valid_domain_payloads() {
                 flaw_key: None,
                 sandbox_result: None,
                 excerpt_context: None,
+                grounding: GroundingPolicy::Unsourced,
             },
         )
         .await

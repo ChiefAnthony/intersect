@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use intersect_agents::{EmbedderRegistry, LiveSocraticTutor, LlmProvider, TutorPromptParams};
+use intersect_agents::{
+    EmbedderRegistry, GroundingPolicy, LiveSocraticTutor, LlmProvider, TutorPromptParams,
+};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect,
     ExcerptInterrogationArtifact, FlawSpotterArtifact, HASH_EMBEDDING_DIMS, MasteryLevel,
@@ -435,6 +437,7 @@ impl Core {
                         flaw_key,
                         sandbox_result,
                         excerpt_context,
+                        grounding: GroundingPolicy::Unsourced,
                     },
                 )
                 .await;
