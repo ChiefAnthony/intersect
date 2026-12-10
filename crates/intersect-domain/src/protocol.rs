@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EventSeq, SessionId, SubskillId, TopicId, TurnNumber};
+use crate::ids::{EventSeq, SessionId, SourceId, SubskillId, TopicId, TurnNumber};
 use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode, TutorTurnOutput};
 use crate::skill::{
     EvidenceRecord, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig,
@@ -32,6 +32,8 @@ pub struct MappedCurriculum {
     pub subskills: Vec<ProposedSubskill>,
     #[serde(default)]
     pub overview_markdown: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

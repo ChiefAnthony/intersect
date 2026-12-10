@@ -64,6 +64,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             subskills: ids.to_vec(),
             parent_topic: None,
             overview_markdown: String::new(),
+            sources: Vec::new(),
         },
     );
     for id in &ids {
@@ -117,6 +118,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             })
             .collect(),
         overview_markdown: String::new(),
+        sources: Vec::new(),
     };
     let out = reduce(
         Some(&state),

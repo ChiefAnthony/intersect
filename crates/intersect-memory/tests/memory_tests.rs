@@ -146,6 +146,7 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
             },
         ],
         overview_markdown: String::new(),
+        sources: Vec::new(),
     };
 
     vault
@@ -189,6 +190,7 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
             initial_notes: String::new(),
         }],
         overview_markdown: "Attempt to overwrite topic overview".into(),
+        sources: Vec::new(),
     };
     vault
         .merge_mapped_dag(&topic_b_again, MasteryLevel::INDEPENDENT)
@@ -486,6 +488,7 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
             },
         ],
         overview_markdown: "Raft consensus notes.\n".into(),
+        sources: Vec::new(),
     };
     vault
         .merge_mapped_dag(&curr, MasteryLevel::INDEPENDENT)

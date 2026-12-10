@@ -75,6 +75,7 @@ fn chain_curriculum() -> MappedCurriculum {
             ),
         ],
         overview_markdown: "Raft consensus overview".into(),
+        sources: Vec::new(),
     }
 }
 
@@ -89,6 +90,7 @@ fn dag_from(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDag {
             subskills: curr.subskills.iter().map(|s| s.id.clone()).collect(),
             parent_topic: None,
             overview_markdown: curr.overview_markdown.clone(),
+            sources: Vec::new(),
         },
     );
     for p in &curr.subskills {

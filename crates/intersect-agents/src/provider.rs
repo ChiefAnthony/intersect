@@ -678,6 +678,7 @@ impl MockLlmProvider {
                     },
                 ],
                 overview_markdown: format!("# {topic_title}\n\nStructured mastery DAG.\n"),
+                sources: Vec::new(),
             };
             return serde_json::to_string(&curr).unwrap();
         }
