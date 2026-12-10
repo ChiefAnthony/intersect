@@ -11,7 +11,7 @@ use intersect_agents::{AgentError, LlmProvider};
 use intersect_domain::{
     ActiveWorkspaceView, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
-    SkillDag, SourceId, SourceRecord, SourceScope, Topic, TopicId, slugify,
+    SkillDag, SourceId, SourceRecord, SourceScope, SourceSection, Topic, TopicId, slugify,
 };
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
@@ -570,17 +570,43 @@ fn bounded_slug(input: &str, max_len: usize, fallback: &str) -> String {
     }
 }
 
-/// Deterministic chapter id: reuse an existing child of this book, otherwise take the first
-/// free suffix so two sections titled "Introduction" still get distinct ids.
+/// True when a pinned scope already owns this exact source section.
+fn scope_owns_section(scope: &SourceScope, source_id: &SourceId, section_index: u32) -> bool {
+    &scope.source_id == source_id && scope.section_indices.contains(&section_index)
+}
+
+/// The existing chapter under `parent` that already owns this source section, if any.
+fn chapter_owning_section(
+    dag: &SkillDag,
+    parent: &TopicId,
+    source_id: &SourceId,
+    section_index: u32,
+) -> Option<TopicId> {
+    dag.topics
+        .values()
+        .find(|topic| {
+            topic.parent_topic.as_ref() == Some(parent)
+                && topic
+                    .source_scopes
+                    .iter()
+                    .any(|scope| scope_owns_section(scope, source_id, section_index))
+        })
+        .map(|topic| topic.id.clone())
+}
+
+/// Deterministic chapter id: reuse an existing child of this book that may own this section,
+/// otherwise take the first free suffix so two sections titled "Introduction" still get
+/// distinct ids. A child scoped to a different section or source is never reused.
 fn chapter_topic_id(
     dag: &SkillDag,
     parent: &TopicId,
     book_slug: &str,
     ordinal: usize,
-    section_title: &str,
+    section: &SourceSection,
+    source_id: &SourceId,
     used: &mut BTreeSet<String>,
 ) -> Result<TopicId, RpcError> {
-    let section_slug = bounded_slug(section_title, 48, "chapter");
+    let section_slug = bounded_slug(&section.title, 48, "chapter");
     let base = format!("{book_slug}-ch{ordinal:02}-{section_slug}");
     let mut candidate = base.clone();
     let mut suffix = 2usize;
@@ -593,7 +619,13 @@ fn chapter_topic_id(
                     message: format!("invalid chapter topic id `{candidate}`: {err}"),
                 })?,
             ) {
-            Some(existing) => existing.parent_topic.as_ref() == Some(parent),
+            Some(existing) => {
+                existing.parent_topic.as_ref() == Some(parent)
+                    && (existing.source_scopes.is_empty()
+                        || existing.source_scopes.iter().any(|scope| {
+                            scope_owns_section(scope, source_id, section.section_index)
+                        }))
+            }
             None => true,
         };
         if free && reusable {
@@ -702,7 +734,7 @@ impl DaemonInner {
     }
 
     fn plan_book(&self, params: PlanBookParams) -> Result<PlanBookResult, RpcError> {
-        let mut source = self
+        let source = self
             .vault
             .load_source(&params.source_id)
             .map_err(|err| map_source_error(err, &params.source_id))?;
@@ -757,29 +789,52 @@ impl DaemonInner {
         let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
             message: err.to_string(),
         })?;
-        if let Some(existing) = dag.topics.get(&parent_id)
-            && !existing.subskills.is_empty()
-        {
-            return Err(RpcError::InvalidParams {
-                message: format!(
-                    "topic `{parent_id}` already has skills; pass a different --title for this book"
-                ),
-            });
+        if let Some(existing) = dag.topics.get(&parent_id) {
+            if !existing.subskills.is_empty() {
+                return Err(RpcError::InvalidParams {
+                    message: format!(
+                        "topic `{parent_id}` already has skills; pass a different --title for this book"
+                    ),
+                });
+            }
+            if !existing.sources.is_empty() && !existing.sources.contains(&source.id) {
+                let other = existing
+                    .sources
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(RpcError::InvalidParams {
+                    message: format!(
+                        "topic `{parent_id}` already belongs to source '{other}'; pass a different --title for this book"
+                    ),
+                });
+            }
         }
 
         let book_slug = bounded_slug(&book_title, 48, "book");
         let mut used = BTreeSet::new();
         let mut chapter_topics = Vec::with_capacity(selected.len());
-        for (offset, section) in selected.iter().enumerate() {
-            let ordinal = offset + 1;
-            let child_id = chapter_topic_id(
-                &dag,
-                &parent_id,
-                &book_slug,
-                ordinal,
-                &section.title,
-                &mut used,
-            )?;
+        for section in &selected {
+            // Chapter identity follows the full outline and the section's pinned scope, never
+            // the filtered position in a re-plan subset.
+            let full_position = sections
+                .iter()
+                .position(|candidate| candidate.section_index == section.section_index)
+                .ok_or_else(|| RpcError::Internal {
+                    message: "selected section vanished from the outline".into(),
+                })?;
+            let ordinal = full_position + 1;
+            let child_id =
+                match chapter_owning_section(&dag, &parent_id, &source.id, section.section_index) {
+                    Some(existing_id) => {
+                        used.insert(existing_id.as_str().to_owned());
+                        existing_id
+                    }
+                    None => chapter_topic_id(
+                        &dag, &parent_id, &book_slug, ordinal, section, &source.id, &mut used,
+                    )?,
+                };
             let existing = dag.topics.get(&child_id);
             let scope = SourceScope {
                 source_id: source.id.clone(),
@@ -809,17 +864,6 @@ impl DaemonInner {
                 sources: vec![source.id.clone()],
                 source_scopes: vec![scope],
             };
-            self.vault
-                .save_topic(&topic)
-                .map_err(|err| RpcError::Internal {
-                    message: err.to_string(),
-                })?;
-            index
-                .upsert_topic(&topic)
-                .map_err(|err| RpcError::Internal {
-                    message: err.to_string(),
-                })?;
-            source.topics.push(topic.id.clone());
             chapter_topics.push(topic);
         }
 
@@ -837,29 +881,23 @@ impl DaemonInner {
             sources: vec![source.id.clone()],
             source_scopes: Vec::new(),
         };
-        self.vault
-            .save_topic(&parent)
-            .map_err(|err| RpcError::Internal {
-                message: err.to_string(),
-            })?;
-        index
-            .upsert_topic(&parent)
-            .map_err(|err| RpcError::Internal {
-                message: err.to_string(),
-            })?;
 
-        source.topics.push(parent_id);
-        let mut seen = BTreeSet::new();
-        source
-            .topics
-            .retain(|topic_id| seen.insert(topic_id.clone()));
-        self.vault
-            .save_source(&source)
+        // One write lock: preserve concurrently mapped subskills and update the source atomically.
+        let (saved_parent, saved_chapters, saved_source) = self
+            .vault
+            .save_planned_book(&parent, &chapter_topics, &source.id)
             .map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
+        for topic in std::iter::once(&saved_parent).chain(saved_chapters.iter()) {
+            index
+                .upsert_topic(topic)
+                .map_err(|err| RpcError::Internal {
+                    message: err.to_string(),
+                })?;
+        }
         index
-            .upsert_source_record(&source)
+            .upsert_source_record(&saved_source)
             .map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
@@ -869,12 +907,12 @@ impl DaemonInner {
         })?;
         let parent_topic = dag
             .topics
-            .get(&parent.id)
+            .get(&saved_parent.id)
             .map(|topic| topic_summary(&dag, topic))
             .ok_or_else(|| RpcError::Internal {
                 message: "book container was not saved".into(),
             })?;
-        let chapter_topics = chapter_topics
+        let chapter_topics = saved_chapters
             .iter()
             .filter_map(|topic| dag.topics.get(&topic.id))
             .map(|topic| topic_summary(&dag, topic))
@@ -1334,6 +1372,18 @@ impl DaemonInner {
             .map_err(|err| RpcError::InvalidParams {
                 message: err.to_string(),
             })?;
+        if !effective_scopes.is_empty() {
+            let matching = index
+                .list_scoped_chunks(&effective_scopes, 1)
+                .map_err(|err| RpcError::InvalidParams {
+                    message: err.to_string(),
+                })?;
+            if matching.is_empty() {
+                return Err(RpcError::InvalidParams {
+                    message: "the selected source scope contains no indexed chunks; choose a different chapter or page range".into(),
+                });
+            }
+        }
 
         let parent_topic = params.parent_topic.clone().or_else(|| {
             existing
