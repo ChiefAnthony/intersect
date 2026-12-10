@@ -18,6 +18,7 @@ fn subskill(id: &str) -> Subskill {
         evidence_at_current_level: vec![],
         last_applied_events: BTreeMap::new(),
         notes_markdown: "notes\n".into(),
+        source_anchors: Vec::new(),
     }
 }
 

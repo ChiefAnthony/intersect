@@ -1,19 +1,28 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EventSeq, SessionId, SubskillId, TopicId, TurnNumber};
+use crate::ids::{EventSeq, SessionId, SourceId, SubskillId, TopicId, TurnNumber};
 use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode, TutorTurnOutput};
 use crate::skill::{
     EvidenceRecord, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig,
 };
+use crate::source::{ProposedSourceAnchor, SourceChunk, SourceChunkRef, SourceScope};
 use crate::surface::{
-    ActiveWorkspaceView, DebriefSummary, FlawSpotterArtifact, SandboxExerciseArtifact,
-    SandboxRunResult, SemanticSurface, UserSubmission,
+    ActiveWorkspaceView, DebriefSummary, ExcerptInterrogationArtifact, FlawSpotterArtifact,
+    SandboxExerciseArtifact, SandboxRunResult, SemanticSurface, UserSubmission,
 };
 
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProposedSubskill {
@@ -23,6 +32,10 @@ pub struct ProposedSubskill {
     pub prerequisite_weights: BTreeMap<SubskillId, PrerequisiteWeight>,
     #[serde(default)]
     pub initial_notes: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_anchors: Vec<ProposedSourceAnchor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_anchors: Vec<SourceChunkRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,6 +45,12 @@ pub struct MappedCurriculum {
     pub subskills: Vec<ProposedSubskill>,
     #[serde(default)]
     pub overview_markdown: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_scopes: Vec<SourceScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_topic: Option<TopicId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,8 +84,20 @@ pub enum DomainEvent {
         reveal_threshold: u8,
         initial_prompt: String,
         ambiguous_intent: bool,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        allow_code_exercises: bool,
         #[serde(default, skip_serializing_if = "SchedulerConfig::is_default")]
         scheduler: SchedulerConfig,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_ids: Vec<SourceId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_scopes: Vec<SourceScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_topic: Option<TopicId>,
+        /// Subskills of an already-placed topic entered directly in `DeepStudySession`.
+        /// Legacy logs omit it and replay with an empty list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        topic_subskills: Vec<SubskillId>,
         view: ActiveWorkspaceView,
     },
     IntentResolved {
@@ -205,6 +236,10 @@ pub enum DomainEvent {
         artifact: FlawSpotterArtifact,
         view: ActiveWorkspaceView,
     },
+    ExcerptInterrogationPresented {
+        artifact: ExcerptInterrogationArtifact,
+        view: ActiveWorkspaceView,
+    },
     BlockDebriefed {
         debrief: DebriefSummary,
         view: ActiveWorkspaceView,
@@ -263,8 +298,18 @@ pub enum Command {
         target_level: MasteryLevel,
         reveal_threshold: u8,
         ambiguous_intent: bool,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        allow_code_exercises: bool,
         #[serde(default, skip_serializing_if = "SchedulerConfig::is_default")]
         scheduler: SchedulerConfig,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_ids: Vec<SourceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic_id: Option<TopicId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_scopes: Vec<SourceScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_topic: Option<TopicId>,
     },
     ConfirmIntent {
         mastery_track: bool,
@@ -325,6 +370,9 @@ pub enum RuntimeEvent {
     SandboxExerciseAuthored {
         artifact: SandboxExerciseArtifact,
     },
+    ExcerptInterrogationAuthored {
+        artifact: ExcerptInterrogationArtifact,
+    },
     SandboxCheckCompleted {
         result: SandboxRunResult,
         submit_final: bool,
@@ -360,6 +408,11 @@ pub enum VaultMutation {
         before: FsrsState,
         after: FsrsState,
     },
+    /// Marks a topic as explicitly placed so later sessions skip CurriculumMapping and
+    /// Diagnostic. Idempotent: re-applying to an already placed topic rewrites the same value.
+    MarkTopicPlaced {
+        topic_id: TopicId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -369,6 +422,12 @@ pub enum Effect {
         topic_id: TopicId,
         topic_prompt: String,
         target_level: MasteryLevel,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_ids: Vec<SourceId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_scopes: Vec<SourceScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_topic: Option<TopicId>,
     },
     InvokeTutorAgent {
         topic_id: TopicId,
@@ -380,6 +439,10 @@ pub enum Effect {
         /// The multi-skill item during `CompressedSynthesis`, lead skill first. Empty otherwise.
         #[serde(default)]
         synthesis_targets: Vec<SubskillId>,
+        /// The next diagnostic subskill, so a Diagnostic grading turn can write its question for
+        /// the target the engine will ask about next.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_subskill: Option<SubskillId>,
         difficulty: DifficultyBias,
         failed_attempts: u8,
         reveal_threshold: u8,
@@ -413,9 +476,71 @@ pub enum Effect {
         subskill_id: SubskillId,
         difficulty: DifficultyBias,
     },
+    AuthorExcerptInterrogation {
+        subskill_id: SubskillId,
+        source_ids: Vec<SourceId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_scopes: Vec<SourceScope>,
+        difficulty: DifficultyBias,
+    },
     RunSandboxCheck {
         artifact: SandboxExerciseArtifact,
         submitted_artifact: String,
         submit_final: bool,
     },
+}
+
+/// Verifies that every proposed subskill binds to a candidate chunk and stamps the
+/// authoritative citation and content hash from that candidate.
+pub fn validate_and_stamp_grounded_curriculum(
+    mut curriculum: MappedCurriculum,
+    candidates: &[SourceChunk],
+) -> Result<MappedCurriculum, String> {
+    if candidates.is_empty() {
+        return Err("cannot ground curriculum: no candidate source chunks".to_owned());
+    }
+
+    let candidate_map: BTreeMap<(SourceId, u32), &SourceChunk> = candidates
+        .iter()
+        .map(|chunk| ((chunk.source_id.clone(), chunk.chunk_index), chunk))
+        .collect();
+
+    let mut authoritative_sources: Vec<SourceId> = Vec::new();
+    for subskill in &mut curriculum.subskills {
+        if subskill.source_anchors.is_empty() {
+            return Err(format!("subskill `{}` has no source anchors", subskill.id));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut resolved = Vec::with_capacity(subskill.source_anchors.len());
+        for anchor in &subskill.source_anchors {
+            let key = (anchor.source_id.clone(), anchor.chunk_index);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let Some(chunk) = candidate_map.get(&key) else {
+                return Err(format!(
+                    "subskill `{}` anchors missing chunk {} of source `{}`",
+                    subskill.id, anchor.chunk_index, anchor.source_id
+                ));
+            };
+            if !authoritative_sources.contains(&chunk.source_id) {
+                authoritative_sources.push(chunk.source_id.clone());
+            }
+            resolved.push(SourceChunkRef {
+                source_id: chunk.source_id.clone(),
+                chunk_index: chunk.chunk_index,
+                citation: chunk.citation.clone(),
+                content_hash: chunk.content_hash.clone(),
+            });
+        }
+        subskill.resolved_anchors = resolved;
+    }
+
+    // Sources, scopes, and the parent book are Rust's to decide. Never trust LLM metadata.
+    curriculum.sources = authoritative_sources;
+    curriculum.source_scopes.clear();
+    curriculum.parent_topic = None;
+
+    Ok(curriculum)
 }

@@ -11,19 +11,20 @@ use chrono::{TimeZone, Utc};
 use intersect_domain::{
     ActiveWorkspaceView, BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem,
     CaptureStatus, Command, ConfidencePct, DifficultyBias, MasteryLevel, SandboxExerciseArtifact,
-    SandboxLanguage, SemanticSurface, SessionId, SessionStage, SourceRef, SubskillId, TestSpec,
-    TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
+    SandboxLanguage, SemanticSurface, SessionId, SessionStage, SourceId, SourceKind, SourceRef,
+    SubskillId, TestSpec, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
 use intersect_protocol::methods;
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionParams,
     DetachSessionResult, DispatchCommandEnvelope, DispatchCommandParams, DispatchCommandResult,
     FrontierSubskillSummary, GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams,
-    HelloResult, InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcError, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, ListCapturesResult, ListParams, ListSessionsResult,
-    ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams,
-    OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted,
-    SessionKind, SessionStatusParams, SessionSummary, StartReviewParams, StartTrackParams,
+    HelloResult, IngestSourceParams, IngestSourceResult, InspectWorkspaceParams,
+    InspectWorkspaceResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    ListCapturesResult, ListParams, ListSessionsResult, ListSourcesResult, ListTopicsResult,
+    LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult,
+    PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted, SessionKind,
+    SessionStatusParams, SessionSummary, SourceSummary, StartReviewParams, StartTrackParams,
     TopicFrontierSummary, TopicSummary, ViewUpdatedNotification, ViewUpdatedParams, methods as m,
 };
 use serde::Serialize;
@@ -78,6 +79,22 @@ fn at() -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap()
 }
 
+fn source_id() -> SourceId {
+    SourceId::new("src-raft").unwrap()
+}
+
+fn source_summary() -> SourceSummary {
+    SourceSummary {
+        source_id: source_id(),
+        title: "Raft paper notes".into(),
+        kind: SourceKind::Markdown,
+        origin_path: "/notes/raft.md".into(),
+        chunk_count: 12,
+        ingested_at: at(),
+        topics: vec![topic()],
+    }
+}
+
 fn view() -> ActiveWorkspaceView {
     ActiveWorkspaceView {
         header: WorkspaceHeader {
@@ -96,6 +113,7 @@ fn view() -> ActiveWorkspaceView {
             timer_seconds: None,
             hint_locked: false,
         },
+        last_feedback: None,
     }
 }
 
@@ -202,6 +220,9 @@ fn golden_fixtures_round_trip() {
                     title: "Raft Consensus".into(),
                     target_level: MasteryLevel::INDEPENDENT,
                     subskill_count: 4,
+                    parent_topic: None,
+                    sources: Vec::new(),
+                    is_book_container: false,
                 }],
             },
         ),
@@ -264,6 +285,10 @@ fn golden_fixtures_round_trip() {
                 capture_id: Some(capture()),
                 target_level: Some(MasteryLevel::INDEPENDENT),
                 ambiguous: false,
+                source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             },
         ),
     );
@@ -509,6 +534,7 @@ fn golden_fixtures_round_trip() {
     let sandbox_view = ActiveWorkspaceView {
         header: view().header,
         surface: sandbox_surface.clone(),
+        last_feedback: None,
     };
     check(
         "open_surface.request.ndjson",
@@ -751,4 +777,98 @@ fn error_codes_are_stable() {
         .code(),
         intersect_protocol::PROTOCOL_MISMATCH
     );
+}
+
+#[test]
+fn m6_source_ingestion_fixtures_round_trip() {
+    check(
+        "ingest_source.request.ndjson",
+        &JsonRpcRequest::new(
+            20,
+            m::INGEST_SOURCE,
+            IngestSourceParams {
+                path: "/notes/raft.md".into(),
+                source_id: Some(source_id()),
+                title: Some("Raft paper notes".into()),
+                embedder: Some("hash".into()),
+            },
+        ),
+    );
+    check(
+        "ingest_source.response.ndjson",
+        &JsonRpcResponse::success(
+            20,
+            IngestSourceResult {
+                source: source_summary(),
+                chunk_count: 12,
+                reused_existing: true,
+                skipped: Vec::new(),
+            },
+        ),
+    );
+    check(
+        "list_sources.request.ndjson",
+        &JsonRpcRequest::new(21, m::LIST_SOURCES, ListParams {}),
+    );
+    check(
+        "list_sources.response.ndjson",
+        &JsonRpcResponse::success(
+            21,
+            ListSourcesResult {
+                sources: vec![source_summary()],
+            },
+        ),
+    );
+    check(
+        "start_track.sources.request.ndjson",
+        &JsonRpcRequest::new(
+            22,
+            m::START_TRACK,
+            StartTrackParams {
+                topic: Some("Raft Consensus".into()),
+                capture_id: Some(capture()),
+                target_level: Some(MasteryLevel::INDEPENDENT),
+                ambiguous: false,
+                source_ids: vec![source_id()],
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
+            },
+        ),
+    );
+}
+
+#[test]
+fn start_track_accepts_bare_and_extended_params() {
+    let bare_fixture =
+        fs::read_to_string(fixture_dir().join("start_track.request.ndjson")).unwrap();
+    let bare: JsonRpcRequest<StartTrackParams> =
+        serde_json::from_str(bare_fixture.trim_end()).unwrap();
+    let bare = bare.params.unwrap();
+    assert!(bare.source_ids.is_empty());
+    assert_eq!(bare.topic.as_deref(), Some("Raft Consensus"));
+    assert_eq!(bare.capture_id, Some(capture()));
+    assert_eq!(bare.target_level, Some(MasteryLevel::INDEPENDENT));
+    assert!(!bare.ambiguous);
+
+    let extended = r#"{"jsonrpc":"2.0","id":23,"method":"start_track","params":{"topic":"Raft Consensus","capture_id":"cap-00000001","target_level":4,"ambiguous":false,"source_ids":["src-raft"]}}"#;
+    let extended: JsonRpcRequest<StartTrackParams> = serde_json::from_str(extended).unwrap();
+    let extended = extended.params.unwrap();
+    assert_eq!(extended.source_ids, vec![source_id()]);
+    assert_eq!(extended.target_level, Some(MasteryLevel::INDEPENDENT));
+
+    let value = serde_json::to_value(&extended).unwrap();
+    assert_eq!(value["source_ids"][0], "src-raft");
+
+    let without_sources = serde_json::to_value(&bare).unwrap();
+    assert!(
+        without_sources.get("source_ids").is_none(),
+        "an empty source list must not appear on the wire"
+    );
+}
+
+#[test]
+fn m6_methods_are_frozen_strings() {
+    assert_eq!(methods::INGEST_SOURCE, "ingest_source");
+    assert_eq!(methods::LIST_SOURCES, "list_sources");
 }

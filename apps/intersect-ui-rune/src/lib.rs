@@ -19,13 +19,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use intersect_domain::{
-        CodeSpan, Command, ConfidencePct, DifficultyBias, DifficultyDirection, FlawSpotterArtifact,
-        MasteryLevel, SchedulerConfig, SemanticSurface, SessionId, SessionStage, TrackPhase,
-        UserSubmission, validate_flaw_artifact,
+        ActiveWorkspaceView, CodeSpan, Command, ConfidencePct, DifficultyBias, DifficultyDirection,
+        FlawSpotterArtifact, MasteryLevel, SchedulerConfig, SemanticSurface, SessionId,
+        SessionStage, SourceId, SourceScope, SourceSection, TrackPhase, UserSubmission,
+        validate_flaw_artifact,
     };
     use intersect_protocol::{
-        ListCapturesResult, ListSessionsResult, ListTopicsResult, RequestId, RpcError,
-        SessionAccepted, StartTrackParams,
+        GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListTopicsResult,
+        RequestId, RpcError, SessionAccepted, StartTrackParams,
     };
     use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 
@@ -35,6 +36,7 @@ mod tests {
         route_key_event,
     };
     use crate::surfaces::flaw_spotter::strip_line_number_prefix;
+    use crate::surfaces::launcher::{topic_groups, topic_meta};
     use crate::transport::fixture::{FixtureTransport, fixture_for_scene, launcher_fixture};
     use crate::transport::{
         ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
@@ -50,6 +52,7 @@ mod tests {
         StartTrack(StartTrackParams),
         ResumeSession(Option<SessionId>),
         StartReview(bool),
+        GetSourceOutline(SourceId),
         Detach,
     }
 
@@ -126,6 +129,10 @@ mod tests {
             self.record(RecordedRequest::StartReview(quick))
         }
 
+        fn get_source_outline(&self, source_id: SourceId) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::GetSourceOutline(source_id))
+        }
+
         fn detach_session(&self) -> Result<RequestId, TransportError> {
             self.record(RecordedRequest::Detach)
         }
@@ -155,6 +162,11 @@ mod tests {
         state.apply_transport_event(TransportEvent::TopicsListed(ListTopicsResult {
             topics: fixture.topics,
         }));
+        state.apply_transport_event(TransportEvent::SourcesListed(
+            intersect_protocol::ListSourcesResult {
+                sources: fixture.sources,
+            },
+        ));
         let _ = recorder.take_requests();
         (state, recorder)
     }
@@ -271,9 +283,9 @@ mod tests {
             PrimaryCommand::ActivateLauncherRow => {
                 assert_eq!(
                     recorder.take_requests(),
-                    vec![RecordedRequest::Attach(
+                    vec![RecordedRequest::ResumeSession(Some(
                         SessionId::new("sess-00000001").expect("valid session id")
-                    )],
+                    ))],
                     "{context:?} should open the focused row"
                 );
                 assert!(recorder.dispatched().is_empty());
@@ -917,7 +929,6 @@ mod tests {
 
         state.launcher.topic_input = TextEdit::new("Raft Consensus");
         state.set_launcher_target_level(Some(MasteryLevel::INDEPENDENT));
-        state.toggle_launcher_ambiguous();
         state.start_track_from_form();
         assert_eq!(
             recorder.take_requests(),
@@ -925,7 +936,11 @@ mod tests {
                 topic: Some("Raft Consensus".to_owned()),
                 capture_id: None,
                 target_level: Some(MasteryLevel::INDEPENDENT),
-                ambiguous: true,
+                ambiguous: false,
+                source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             })]
         );
         state.launcher.binding = false;
@@ -933,7 +948,6 @@ mod tests {
         // The default target level is omitted so the daemon applies the vault default.
         state.launcher.topic_input = TextEdit::new("Ownership");
         state.set_launcher_target_level(None);
-        state.launcher.ambiguous = false;
         state.start_track_from_form();
         assert_eq!(
             recorder.take_requests(),
@@ -942,6 +956,10 @@ mod tests {
                 capture_id: None,
                 target_level: None,
                 ambiguous: false,
+                source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             })]
         );
         state.launcher.binding = false;
@@ -955,6 +973,10 @@ mod tests {
                 capture_id: Some(capture_id),
                 target_level: None,
                 ambiguous: false,
+                source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             })]
         );
         state.launcher.binding = false;
@@ -972,46 +994,487 @@ mod tests {
         );
         state.launcher.binding = false;
 
-        // A live session attaches; a paused or unattached one resumes.
+        // Every row resumes through one idempotent call, open or paused.
         state.launcher.focus = 0;
         state.activate_launcher_row();
         let live = state.launcher.sessions[0].session_id.clone();
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::Attach(live)]
+            vec![RecordedRequest::ResumeSession(Some(live))]
         );
         state.launcher.binding = false;
 
         state.launcher.focus = 1;
         state.activate_launcher_row();
         let paused = state.launcher.sessions[1].session_id.clone();
-        // Attach works on any session the daemon still holds, paused or not.
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::Attach(paused.clone())]
+            vec![RecordedRequest::ResumeSession(Some(paused))]
         );
-        // A paused row then resumes once the bind lands, so the row does what it says.
-        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
-            session_id: paused,
-            view_seq: 9,
-        }));
-        assert_eq!(
-            recorder.dispatched(),
-            vec![Command::ResumeSession],
-            "a paused row must resume after attaching"
+        assert!(
+            recorder.dispatched().is_empty(),
+            "resume_session alone delivers the active session"
         );
     }
 
     #[test]
-    fn a_closed_session_falls_back_from_attach_to_resume() {
+    fn source_chips_toggle_and_travel_with_start_track_then_clear_on_bind() {
+        let (mut state, recorder) = launcher_state();
+        let ids: Vec<SourceId> = state
+            .launcher
+            .sources
+            .iter()
+            .map(|source| source.source_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+
+        state.toggle_launcher_source(ids[0].clone());
+        state.toggle_launcher_source(ids[1].clone());
+        state.toggle_launcher_source(ids[0].clone());
+        assert_eq!(
+            state.launcher.selected_sources,
+            vec![ids[1].clone()],
+            "selection keeps order and toggles membership"
+        );
+        assert_eq!(
+            recorder.take_requests(),
+            vec![
+                RecordedRequest::GetSourceOutline(ids[0].clone()),
+                RecordedRequest::GetSourceOutline(ids[1].clone()),
+            ],
+            "each sole selected source asks for its outline"
+        );
+
+        state.launcher.topic_input = TextEdit::new("Raft Consensus");
+        state.start_track_from_form();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartTrack(StartTrackParams {
+                topic: Some("Raft Consensus".to_owned()),
+                capture_id: None,
+                target_level: None,
+                ambiguous: false,
+                source_ids: vec![ids[1].clone()],
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
+            })]
+        );
+        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
+            session_id: SessionId::new("sess-sources").unwrap(),
+            view_seq: 3,
+        }));
+        assert!(
+            state.launcher.selected_sources.is_empty(),
+            "a bound session clears the launcher selection"
+        );
+
+        // A list refresh prunes ids the vault no longer has.
+        state.launcher.selected_sources = ids.clone();
+        state.apply_transport_event(TransportEvent::SourcesListed(
+            intersect_protocol::ListSourcesResult {
+                sources: vec![state.launcher.sources[1].clone()],
+            },
+        ));
+        assert_eq!(state.launcher.selected_sources, vec![ids[1].clone()]);
+    }
+
+    #[test]
+    fn launcher_topic_press_starts_that_exact_topic_id() {
+        let (mut state, recorder) = launcher_state();
+        let topic = state.launcher.topics[0].clone();
+        state.start_track_from_topic(0);
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::StartTrack(StartTrackParams {
+                topic: Some(topic.title.clone()),
+                capture_id: None,
+                target_level: None,
+                ambiguous: false,
+                source_ids: Vec::new(),
+                topic_id: Some(topic.topic_id.clone()),
+                source_scopes: Vec::new(),
+                parent_topic: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn book_container_groups_chapters_and_unmapped_chapters_say_not_started() {
+        let (mut state, recorder) = launcher_state();
+        let fixture = launcher_fixture("launcher_many_chapters").expect("many-chapters fixture");
+        state.apply_transport_event(TransportEvent::TopicsListed(ListTopicsResult {
+            topics: fixture.topics.clone(),
+        }));
+        let groups = topic_groups(&state.launcher.topics);
+        assert_eq!(groups.len(), 2);
+        assert!(state.launcher.topics[groups[0].root].is_book_container);
+        assert_eq!(groups[0].children, vec![1, 2, 3]);
+        assert_eq!(groups[1].children, Vec::<usize>::new());
+
+        // The container itself never starts a track.
+        state.start_track_from_topic(groups[0].root);
+        assert!(recorder.take_requests().is_empty());
+
+        let unmapped = topic_meta(&state, &state.launcher.topics[2]);
+        assert_eq!(unmapped, "Not started");
+        assert!(!unmapped.contains("0 skills"));
+        assert!(
+            topic_meta(&state, &state.launcher.topics[1]).starts_with("4 skills"),
+            "a mapped chapter keeps its skill count"
+        );
+
+        let child_id = state.launcher.topics[1].topic_id.clone();
+        state.start_track_from_topic(1);
+        let requests = recorder.take_requests();
+        let [RecordedRequest::StartTrack(params)] = requests.as_slice() else {
+            panic!("expected one start_track request, got {requests:?}");
+        };
+        assert_eq!(params.topic_id, Some(child_id));
+    }
+
+    #[test]
+    fn chapter_selection_populates_sorted_source_scopes_and_clears_on_bind_or_switch() {
+        let (mut state, recorder) = launcher_state();
+        let source = state.launcher.sources[0].clone();
+        state.toggle_launcher_source(source.source_id.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::GetSourceOutline(source.source_id.clone())],
+            "selecting one source asks for its outline once"
+        );
+
+        let sections = (0..4)
+            .map(|index| SourceSection {
+                source_id: source.source_id.clone(),
+                section_index: index,
+                title: format!("Chapter {}", index + 1),
+                level: 1,
+                page_start: Some(index * 10 + 1),
+                page_end: Some(index * 10 + 10),
+                chunk_start: index * 10,
+                chunk_end: index * 10 + 9,
+            })
+            .collect();
+        state.apply_transport_event(TransportEvent::SourceOutlineLoaded(
+            GetSourceOutlineResult {
+                source: source.clone(),
+                sections,
+            },
+        ));
+        assert!(state.launcher.selected_outline().is_some());
+
+        state.toggle_launcher_chapter(3);
+        state.toggle_launcher_chapter(1);
+        state.launcher.topic_input = TextEdit::new("Raft Consensus");
+        state.start_track_from_form();
+        let requests = recorder.take_requests();
+        let [RecordedRequest::StartTrack(params)] = requests.as_slice() else {
+            panic!("expected one start_track request, got {requests:?}");
+        };
+        assert_eq!(params.source_ids, vec![source.source_id.clone()]);
+        assert_eq!(
+            params.source_scopes,
+            vec![SourceScope {
+                source_id: source.source_id.clone(),
+                source_content_hash: String::new(),
+                section_indices: vec![1, 3],
+                page_start: None,
+                page_end: None,
+            }],
+            "toggled chapter indices travel sorted"
+        );
+
+        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
+            session_id: SessionId::new("sess-chapters").unwrap(),
+            view_seq: 4,
+        }));
+        assert!(state.launcher.selected_chapters.is_empty());
+        assert!(state.launcher.chapter_source.is_none());
+
+        // Re-selecting the first source reuses the cached outline; a second source hides
+        // the chooser and clears the merged scope.
+        state.toggle_launcher_source(source.source_id.clone());
+        assert!(state.launcher.selected_outline().is_some());
+        let other = state.launcher.sources[1].source_id.clone();
+        state.toggle_launcher_source(other.clone());
+        assert!(state.launcher.chapter_source.is_none());
+        assert!(state.launcher.selected_chapters.is_empty());
+        assert!(state.launcher.selected_outline().is_none());
+
+        // Only the other source remains, so its own outline is requested.
+        state.toggle_launcher_source(source.source_id.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::GetSourceOutline(other)]
+        );
+    }
+
+    #[test]
+    fn unavailable_outline_degrades_to_no_chapters_without_blocking_the_source() {
+        let (mut state, recorder) = launcher_state();
+        let source = state.launcher.sources[0].source_id.clone();
+        state.toggle_launcher_source(source.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::GetSourceOutline(source.clone())]
+        );
+
+        state.apply_transport_event(TransportEvent::SourceOutlineUnavailable(source.clone()));
+        assert!(state.launcher.outline_pending.is_none());
+        assert!(state.launcher.selected_outline().is_none());
+        assert!(state.last_error.is_none(), "an old daemon is not an error");
+
+        state.launcher.topic_input = TextEdit::new("Raft Consensus");
+        state.start_track_from_form();
+        let requests = recorder.take_requests();
+        let [RecordedRequest::StartTrack(params)] = requests.as_slice() else {
+            panic!("expected one start_track request, got {requests:?}");
+        };
+        assert_eq!(params.source_ids, vec![source.clone()]);
+        assert!(params.source_scopes.is_empty());
+
+        // The failed source is remembered, so toggling it off and on does not spam the daemon.
+        state.launcher.binding = false;
+        state.toggle_launcher_source(source.clone());
+        state.toggle_launcher_source(source);
+        assert!(recorder.take_requests().is_empty());
+    }
+
+    #[test]
+    fn reconnect_retries_a_lost_outline_and_clears_failed_state() {
+        let (mut state, recorder) = launcher_state();
+        let source = state.launcher.sources[0].source_id.clone();
+        state.toggle_launcher_source(source.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::GetSourceOutline(source.clone())]
+        );
+
+        state.apply_transport_event(TransportEvent::SourceOutlineUnavailable(source.clone()));
+        assert!(state.launcher.outline_failed.contains(&source));
+
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Disconnected {
+                reason: "socket closed".to_owned(),
+            },
+        ));
+        assert!(state.launcher.outline_pending.is_none());
+        assert!(state.launcher.outline_failed.is_empty());
+
+        let outline_requests = |requests: &[RecordedRequest]| {
+            requests
+                .iter()
+                .filter(|request| {
+                    matches!(request, RecordedRequest::GetSourceOutline(id) if id == &source)
+                })
+                .count()
+        };
+
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Connected,
+        ));
+        assert_eq!(outline_requests(&recorder.take_requests()), 1);
+        assert_eq!(state.launcher.outline_pending.as_ref(), Some(&source));
+
+        // An in-flight request also dies with the connection and is retried once.
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Reconnecting {
+                attempt: 1,
+                delay_ms: 250,
+            },
+        ));
+        assert!(state.launcher.outline_pending.is_none());
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Connected,
+        ));
+        assert_eq!(outline_requests(&recorder.take_requests()), 1);
+        assert_eq!(state.launcher.outline_pending.as_ref(), Some(&source));
+    }
+
+    #[test]
+    fn many_chapters_fixture_has_fifteen_sections_and_a_book_group() {
+        let fixture = launcher_fixture("launcher_many_chapters").expect("many-chapters fixture");
+        assert_eq!(fixture.outlines.len(), 1);
+        assert_eq!(
+            fixture.outlines[0].sections.len(),
+            15,
+            "the chooser fixture must exercise a 15-chapter book"
+        );
+        assert_eq!(fixture.selected_sources.len(), 1);
+        assert_eq!(fixture.selected_chapters, BTreeSet::from([1, 3]));
+        let container = fixture
+            .topics
+            .iter()
+            .find(|topic| topic.is_book_container)
+            .expect("book container");
+        assert_eq!(
+            fixture
+                .topics
+                .iter()
+                .filter(|topic| topic.parent_topic.as_ref() == Some(&container.topic_id))
+                .count(),
+            3
+        );
+    }
+
+    fn sandbox_fields(
+        view: &ActiveWorkspaceView,
+    ) -> (String, String, String, Vec<intersect_domain::TestSpec>) {
+        match &view.surface {
+            SemanticSurface::SandboxExerciseSurface {
+                starter_artifact,
+                language,
+                exercise_prompt,
+                test_specs,
+                ..
+            } => (
+                starter_artifact.clone(),
+                language.clone(),
+                exercise_prompt.clone(),
+                test_specs.clone(),
+            ),
+            other => panic!("expected sandbox surface, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_rerun_preserves_code_and_confidence_without_an_unsent_note() {
+        let (mut state, _) = state_with_view("sandbox_exercise");
+        let current = state.active_view.clone().expect("sandbox view");
+        let (_, language, exercise_prompt, test_specs) = sandbox_fields(&current);
+        state.draft = SurfaceDraft::SandboxExercise {
+            artifact_draft: TextEdit::new("SELECT count(*) FROM votes;"),
+            confidence_pct: 75,
+        };
+        state.unsent_answer = None;
+
+        let mut echoed = current.clone();
+        echoed.surface = SemanticSurface::SandboxExerciseSurface {
+            starter_artifact: "SELECT count(*) FROM votes;".to_owned(),
+            language,
+            exercise_prompt,
+            test_specs,
+            last_runner_output: Some("FAIL: expected [[2]]".to_owned()),
+        };
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: echoed,
+            is_header_only: false,
+            view_seq: state.last_view_seq.unwrap_or(0) + 1,
+        });
+
+        match &state.draft {
+            SurfaceDraft::SandboxExercise {
+                artifact_draft,
+                confidence_pct,
+            } => {
+                assert_eq!(artifact_draft.text, "SELECT count(*) FROM votes;");
+                assert_eq!(*confidence_pct, 75);
+            }
+            other => panic!("expected sandbox draft, got {other:?}"),
+        }
+        assert!(
+            state.unsent_answer.is_none(),
+            "running tests must not turn the learner's code into an unsent answer"
+        );
+    }
+
+    #[test]
+    fn sandbox_rerun_keeps_local_edit_even_when_echo_carries_original_starter() {
+        let (mut state, _) = state_with_view("sandbox_exercise");
+        let current = state.active_view.clone().expect("sandbox view");
+        let (starter_artifact, language, exercise_prompt, test_specs) = sandbox_fields(&current);
+        let local_edit = "pub fn split_first_mut<T>(slice: &mut [T]) -> Option<(&mut T, &mut [T])> { slice.split_first_mut() }";
+        assert_ne!(starter_artifact, local_edit);
+        state.draft = SurfaceDraft::SandboxExercise {
+            artifact_draft: TextEdit::new(local_edit),
+            confidence_pct: 82,
+        };
+        state.unsent_answer = None;
+
+        let mut echoed = current.clone();
+        echoed.surface = SemanticSurface::SandboxExerciseSurface {
+            starter_artifact,
+            language,
+            exercise_prompt,
+            test_specs,
+            last_runner_output: Some("PASS: 2/2".to_owned()),
+        };
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: echoed,
+            is_header_only: false,
+            view_seq: state.last_view_seq.unwrap_or(0) + 1,
+        });
+
+        match &state.draft {
+            SurfaceDraft::SandboxExercise {
+                artifact_draft,
+                confidence_pct,
+            } => {
+                assert_eq!(artifact_draft.text, local_edit);
+                assert_eq!(*confidence_pct, 82);
+            }
+            other => panic!("expected sandbox draft, got {other:?}"),
+        }
+        assert!(state.unsent_answer.is_none());
+    }
+
+    #[test]
+    fn sandbox_transition_to_a_different_exercise_keeps_the_displaced_draft() {
+        let (mut state, _) = state_with_view("sandbox_exercise");
+        let current = state.active_view.clone().expect("sandbox view");
+        let (_, language, _, test_specs) = sandbox_fields(&current);
+        state.draft = SurfaceDraft::SandboxExercise {
+            artifact_draft: TextEdit::new("SELECT 1;"),
+            confidence_pct: 75,
+        };
+        state.unsent_answer = None;
+
+        let mut next = current.clone();
+        next.surface = SemanticSurface::SandboxExerciseSurface {
+            starter_artifact: "SELECT 0;".to_owned(),
+            language,
+            exercise_prompt: "Write a different query.".to_owned(),
+            test_specs,
+            last_runner_output: None,
+        };
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: next,
+            is_header_only: false,
+            view_seq: state.last_view_seq.unwrap_or(0) + 1,
+        });
+
+        match &state.draft {
+            SurfaceDraft::SandboxExercise {
+                artifact_draft,
+                confidence_pct,
+            } => {
+                assert_eq!(artifact_draft.text, "SELECT 0;");
+                assert_eq!(*confidence_pct, 50, "a different surface resets confidence");
+            }
+            other => panic!("expected sandbox draft, got {other:?}"),
+        }
+        assert!(
+            state
+                .unsent_answer
+                .as_ref()
+                .is_some_and(|note| note.text.contains("SELECT 1;")),
+            "a different exercise must preserve the displaced code as an unsent note"
+        );
+    }
+
+    #[test]
+    fn a_launcher_row_resumes_with_a_single_call() {
         let (mut state, recorder) = launcher_state();
         state.launcher.focus = 1;
         let paused = state.launcher.sessions[1].session_id.clone();
         state.activate_launcher_row();
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::Attach(paused.clone())]
+            vec![RecordedRequest::ResumeSession(Some(paused.clone()))],
+            "a row resumes through one idempotent call"
         );
+        assert!(state.launcher.binding);
 
         state.apply_transport_event(TransportEvent::RequestFailed(ResponseError::Typed(
             RpcError::NotFound {
@@ -1020,10 +1483,10 @@ mod tests {
         )));
         assert_eq!(
             recorder.take_requests(),
-            vec![RecordedRequest::ResumeSession(Some(paused))],
-            "a restarted daemon only restores a closed session through resume"
+            Vec::new(),
+            "a failed resume is reported, not retried through another attach"
         );
-        assert!(state.launcher.binding);
+        assert!(!state.launcher.binding);
         assert!(state.shows_launcher());
     }
 

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use intersect_domain::{
     CodeSpan, DebriefSummary, Effect, MasteryLevel, SchedulerConfig, SessionStage, SkillDag,
-    Subskill, SubskillId, TopicId, TurnMode,
+    Subskill, SubskillId, TopicId, TrackPhase, TurnMode,
 };
 
 use crate::fsrs::retrievability;
@@ -16,6 +16,8 @@ use crate::state::{PacerState, SessionState};
 pub const FLAW_SPOTTER_MIN_TURNS: u8 = 4;
 /// Assessed FrontierClimb turns required between two SandboxExercise turns.
 pub const SANDBOX_EXERCISE_MIN_TURNS: u8 = 6;
+/// Assessed FrontierClimb turns required between two ExcerptInterrogation turns.
+pub const EXCERPT_INTERROGATION_MIN_TURNS: u8 = 3;
 /// Minimum normal turns after a FlawSpotter before scheduling a SandboxExercise, preventing
 /// back-to-back authored surfaces.
 pub const AUTHORED_SURFACE_COOLDOWN: u8 = 2;
@@ -250,21 +252,52 @@ pub fn surprise_candidate(
         .next()
 }
 
-/// A FlawSpotter is scheduled once the focus reached Guided and enough turns have passed.
-pub fn flaw_spotter_due(focus_level: MasteryLevel, turns_since_flaw_spotter: u8) -> bool {
-    focus_level >= MasteryLevel::GUIDED && turns_since_flaw_spotter >= FLAW_SPOTTER_MIN_TURNS
+/// A FlawSpotter is scheduled once the focus reached Guided, enough turns have passed, and no
+/// other authored surface ran inside the cooldown. Code exercises are prose-book gated.
+pub fn flaw_spotter_due(
+    allow_code_exercises: bool,
+    focus_level: MasteryLevel,
+    turns_since_flaw_spotter: u8,
+    turns_since_sandbox: u8,
+    turns_since_excerpt: u8,
+) -> bool {
+    allow_code_exercises
+        && focus_level >= MasteryLevel::GUIDED
+        && turns_since_flaw_spotter >= FLAW_SPOTTER_MIN_TURNS
+        && turns_since_sandbox >= AUTHORED_SURFACE_COOLDOWN
+        && turns_since_excerpt >= AUTHORED_SURFACE_COOLDOWN
 }
 
-/// A SandboxExercise is scheduled once the focus reached Guided, enough turns have passed,
-/// and the learner has had normal Socratic turns since the last FlawSpotter.
+/// A SandboxExercise is scheduled once the focus reached Guided, enough turns have passed, and
+/// no other authored surface ran inside the cooldown. Code exercises are prose-book gated.
 pub fn sandbox_exercise_due(
+    allow_code_exercises: bool,
     focus_level: MasteryLevel,
     turns_since_sandbox: u8,
     turns_since_flaw_spotter: u8,
+    turns_since_excerpt: u8,
 ) -> bool {
-    focus_level >= MasteryLevel::GUIDED
+    allow_code_exercises
+        && focus_level >= MasteryLevel::GUIDED
         && turns_since_sandbox >= SANDBOX_EXERCISE_MIN_TURNS
         && turns_since_flaw_spotter >= AUTHORED_SURFACE_COOLDOWN
+        && turns_since_excerpt >= AUTHORED_SURFACE_COOLDOWN
+}
+
+/// An ExcerptInterrogation is scheduled only for sourced sessions, once the focus reached
+/// Guided, enough turns have passed, and no other authored surface ran inside the cooldown.
+pub fn excerpt_interrogation_due(
+    has_sources: bool,
+    focus_level: MasteryLevel,
+    turns_since_excerpt: u8,
+    turns_since_flaw_spotter: u8,
+    turns_since_sandbox: u8,
+) -> bool {
+    has_sources
+        && focus_level >= MasteryLevel::GUIDED
+        && turns_since_excerpt >= EXCERPT_INTERROGATION_MIN_TURNS
+        && turns_since_flaw_spotter >= AUTHORED_SURFACE_COOLDOWN
+        && turns_since_sandbox >= AUTHORED_SURFACE_COOLDOWN
 }
 
 /// Whether any selected line range touches any flaw range (inclusive on both ends).
@@ -322,6 +355,22 @@ pub fn tutor_effect(
     attempt: u8,
 ) -> Effect {
     let ctx = tutor_context(state);
+    let next_subskill = if state.phase == TrackPhase::Diagnostic
+        && state.pending_submission.is_some()
+        && !state.topic_subskills.is_empty()
+    {
+        let next_completed = state.diagnostic_completed_turns.saturating_add(1);
+        if next_completed < state.diagnostic_target_turns {
+            Some(
+                state.topic_subskills[(next_completed as usize) % state.topic_subskills.len()]
+                    .clone(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Effect::InvokeTutorAgent {
         topic_id: state.topic_id.clone(),
         subskill_id: ctx.subskill_id,
@@ -329,6 +378,7 @@ pub fn tutor_effect(
         turn_mode: ctx.turn_mode,
         stage: ctx.stage,
         synthesis_targets: ctx.synthesis_targets,
+        next_subskill,
         difficulty: state.difficulty,
         failed_attempts: state.failed_attempts,
         reveal_threshold: state.reveal_threshold,

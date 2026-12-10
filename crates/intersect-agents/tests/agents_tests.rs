@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
 use intersect_agents::{
-    AnthropicClient, CliHarnessClient, CompletionRequest, CurriculumArchitect, LiveSocraticTutor,
-    LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, TutorPromptParams,
-    strip_json_fence,
+    AnthropicClient, CliHarnessClient, CompletionRequest, CurriculumArchitect, GroundingPolicy,
+    LiveSocraticTutor, LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry,
+    TutorPromptParams, strip_json_fence,
 };
 use intersect_domain::{DifficultyBias, MasteryLevel, SkillDag, TopicId, TrackPhase, TurnMode};
 use intersect_memory::{HarnessKind, VaultConfig, WireProtocol};
@@ -78,6 +78,51 @@ fn builds_harness_args_and_parses_opencode_and_claude_json_output() {
     assert_eq!(
         CliHarnessClient::parse_harness_output(HarnessKind::ClaudeCode, claude_json).unwrap(),
         "{\"ok\": true}"
+    );
+}
+
+#[test]
+fn claude_code_headless_args_skip_local_settings_hooks_and_mcp() {
+    let req = req_with_model("claude-sonnet-5-5");
+    let cc = CliHarnessClient::build_command_args(HarnessKind::ClaudeCode, &req);
+
+    assert!(
+        cc.windows(2).any(|w| w == ["--setting-sources", ""]),
+        "--setting-sources must be empty so local settings do not load: {cc:?}"
+    );
+    assert!(
+        cc.iter().any(|a| a == "--strict-mcp-config"),
+        "--strict-mcp-config must be present: {cc:?}"
+    );
+    assert!(
+        cc.iter().any(|a| a == "--disable-slash-commands"),
+        "--disable-slash-commands must be present: {cc:?}"
+    );
+
+    assert_eq!(&cc[0..2], &["-p", "--output-format"]);
+    assert_eq!(&cc[2..4], &["json", "--tools"]);
+    assert_eq!(&cc[4..5], &[""]);
+    assert!(cc.windows(2).any(|w| w == ["--system-prompt", "System"]));
+    assert!(cc.windows(2).any(|w| w == ["--model", "claude-sonnet-5-5"]));
+    assert!(cc.iter().any(|a| a == "--no-session-persistence"), "{cc:?}");
+    assert_eq!(cc.last().map(String::as_str), Some("Prompt"));
+
+    for harness in [HarnessKind::Opencode, HarnessKind::Agy, HarnessKind::Codex] {
+        let args = CliHarnessClient::build_command_args(harness, &req);
+        assert!(
+            !args.iter().any(|a| a == "--setting-sources"),
+            "{harness:?} must not gain --setting-sources: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--strict-mcp-config"),
+            "{harness:?} must not gain --strict-mcp-config: {args:?}"
+        );
+    }
+
+    let agy = CliHarnessClient::build_command_args(HarnessKind::Agy, &req);
+    assert!(
+        agy.iter().any(|a| a == "--disable-slash-commands"),
+        "--disable-slash-commands pre-exists on Agy and must stay: {agy:?}"
     );
 }
 
@@ -158,6 +203,10 @@ async fn mock_architect_and_tutor_produce_valid_domain_payloads() {
                 synthesis_targets: &[],
                 flaw_key: None,
                 sandbox_result: None,
+                excerpt_context: None,
+                current_question: None,
+                next_subskill: None,
+                grounding: GroundingPolicy::Unsourced,
             },
         )
         .await

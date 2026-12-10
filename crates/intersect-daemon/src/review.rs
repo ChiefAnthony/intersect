@@ -6,9 +6,10 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use chrono::Utc;
+use intersect_agents::GroundingPolicy;
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, Command, Effect, EventEnvelope, MasteryLevel, RuntimeEvent,
-    SchedulerConfig, SessionId,
+    SchedulerConfig, SessionId, SourceId, SourceScope, SubskillId,
 };
 use intersect_engine::{EngineInput, ReviewReduceOutput, ReviewSessionState, reduce_review};
 use intersect_memory::VaultStore;
@@ -266,7 +267,70 @@ impl ReviewRuntime {
     }
 
     async fn invoke_tutor(&mut self, inv: TutorInvocation) -> Result<Vec<Effect>, RuntimeError> {
+        let dag = self.core.vault.load_dag()?;
         let state = &self.state;
+        let target = inv
+            .subskill_id
+            .clone()
+            .or_else(|| state.active_subskill().cloned());
+        let mut explicit_ids: Vec<SourceId> = Vec::new();
+        let mut explicit_scopes: Vec<SourceScope> = Vec::new();
+        if let Some(subskill_id) = &target
+            && let Some(subskill) = dag.subskills.get(subskill_id)
+        {
+            for topic_id in &subskill.topics {
+                if let Some(topic) = dag.topics.get(topic_id) {
+                    for source_id in &topic.sources {
+                        if !explicit_ids.contains(source_id) {
+                            explicit_ids.push(source_id.clone());
+                        }
+                    }
+                    for scope in &topic.source_scopes {
+                        if !explicit_scopes.contains(scope) {
+                            explicit_scopes.push(scope.clone());
+                        }
+                    }
+                }
+            }
+            for anchor in &subskill.source_anchors {
+                if !explicit_ids.contains(&anchor.source_id) {
+                    explicit_ids.push(anchor.source_id.clone());
+                }
+            }
+        }
+        let scopes =
+            self.core
+                .effective_source_scopes(&dag, None, &explicit_ids, &explicit_scopes)?;
+        let targets: Vec<SubskillId> = target.iter().cloned().collect();
+        // Only a grading turn may retrieve with the answered question. Openers describe the target.
+        let mut query = if state.pending_submission.is_some() {
+            state.active_question.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if query.trim().is_empty()
+            && let Some(subskill_id) = &target
+            && let Some(subskill) = dag.subskills.get(subskill_id)
+        {
+            query = format!("{} {}", subskill.title, subskill.notes_markdown);
+        }
+        let passages = if scopes.is_empty() || targets.is_empty() {
+            None
+        } else {
+            let vectors = self
+                .core
+                .retrieval_plan()
+                .embed_for_grounding(&dag, &targets, &query)
+                .await;
+            Some(
+                self.core
+                    .resolve_closed_source_passages(&dag, &targets, &scopes, &query, &vectors, 5)?,
+            )
+        };
+        let grounding = match &passages {
+            Some(passages) => GroundingPolicy::ClosedSource { passages },
+            None => GroundingPolicy::Unsourced,
+        };
         let empty = VecDeque::new();
         let (out, answered_question) = self
             .core
@@ -276,12 +340,13 @@ impl ReviewRuntime {
                 state.pending_submission.as_ref(),
                 None,
                 None,
-                &state.active_view,
+                None,
+                state.active_question.as_deref(),
+                grounding,
                 |dag, input| reduce_review(Some(state), dag, input, Utc::now()),
             )
             .await?;
         let rest = self.commit_output(out, &answered_question)?;
-        self.core.note_view_question(&self.state.active_view);
         Ok(rest)
     }
 }

@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use intersect_domain::SessionId;
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, DetachSessionParams, DispatchCommandParams,
-    GetKnowledgeFrontierParams, HelloParams, INVALID_REQUEST, InspectWorkspaceParams, JsonRpcError,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListParams, LogMisconceptionParams,
-    METHOD_NOT_FOUND, OpenSurfaceParams, PARSE_ERROR, ResumeSessionParams, RpcError,
-    StartReviewParams, StartTrackParams, methods,
+    GetKnowledgeFrontierParams, GetSourceOutlineParams, HelloParams, INVALID_REQUEST,
+    IngestSourceParams, InspectWorkspaceParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, ListParams, LogMisconceptionParams, METHOD_NOT_FOUND, OpenSurfaceParams,
+    PARSE_ERROR, PlanBookParams, ResumeSessionParams, RpcError, StartReviewParams,
+    StartTrackParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -302,19 +303,49 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
                 Err(error) => failure(error),
             }
         }
+        methods::INGEST_SOURCE => {
+            let params = match parse_required::<IngestSourceParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(connection.ingest_source(params).await, BindingChange::None)
+        }
+        methods::LIST_SOURCES => {
+            if let Err(error) = parse_params_or_empty::<ListParams>(params) {
+                return failure(error);
+            }
+            success(connection.list_sources().await, BindingChange::None)
+        }
+        methods::GET_SOURCE_OUTLINE => {
+            let params = match parse_required::<GetSourceOutlineParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().get_source_outline(params),
+                BindingChange::None,
+            )
+        }
+        methods::PLAN_BOOK => {
+            let params = match parse_required::<PlanBookParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().plan_book(params),
+                BindingChange::None,
+            )
+        }
         methods::RESUME_SESSION => {
             let params = match parse_params_or_empty::<ResumeSessionParams>(params) {
                 Ok(params) => params,
                 Err(error) => return failure(error),
             };
-            match connection.resume_session(params) {
-                Ok(accepted) => {
-                    let session_id = accepted.session_id.clone();
-                    MethodOutcome {
-                        result: to_value(accepted).map_err(MethodError::Typed),
-                        binding: BindingChange::Bound(session_id),
-                    }
-                }
+            match connection.resume_session(params).await {
+                Ok((accepted, subscription)) => MethodOutcome {
+                    result: to_value(accepted).map_err(MethodError::Typed),
+                    binding: BindingChange::Attached(Box::new(subscription)),
+                },
                 Err(error) => failure(error),
             }
         }

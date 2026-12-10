@@ -28,6 +28,16 @@ fn prompt_surface(q: &str) -> SemanticSurface {
     }
 }
 
+fn opener(question: &str) -> TutorTurnOutput {
+    TutorTurnOutput {
+        verdict: None,
+        scaffold_markdown: None,
+        explanation_markdown: None,
+        question: question.into(),
+        surface: prompt_surface(question),
+    }
+}
+
 fn sample_curriculum() -> MappedCurriculum {
     let w = PrerequisiteWeight::new(0.7).unwrap();
     MappedCurriculum {
@@ -40,6 +50,8 @@ fn sample_curriculum() -> MappedCurriculum {
                 prerequisites: vec![],
                 prerequisite_weights: BTreeMap::new(),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
             ProposedSubskill {
                 id: SubskillId::new("leader-election").unwrap(),
@@ -50,6 +62,8 @@ fn sample_curriculum() -> MappedCurriculum {
                     w,
                 )]),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
             ProposedSubskill {
                 id: SubskillId::new("log-replication").unwrap(),
@@ -60,6 +74,8 @@ fn sample_curriculum() -> MappedCurriculum {
                     w,
                 )]),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
             ProposedSubskill {
                 id: SubskillId::new("safety-commit-rule").unwrap(),
@@ -70,9 +86,14 @@ fn sample_curriculum() -> MappedCurriculum {
                     w,
                 )]),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             },
         ],
         overview_markdown: "Raft consensus overview".into(),
+        sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -87,6 +108,10 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
             subskills: curr.subskills.iter().map(|s| s.id.clone()).collect(),
             parent_topic: None,
             overview_markdown: curr.overview_markdown.clone(),
+            sources: Vec::new(),
+            source_scopes: Vec::new(),
+            placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for p in &curr.subskills {
@@ -104,6 +129,7 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
                 evidence_at_current_level: Vec::new(),
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: p.initial_notes.clone(),
+                source_anchors: Vec::new(),
             },
         );
     }
@@ -167,7 +193,12 @@ fn bootstrap_deep_study(target: MasteryLevel) -> (SessionState, SkillDag, Vec<Ev
             target_level: target,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises: true,
             scheduler: Default::default(),
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )
@@ -336,7 +367,12 @@ fn intent_guard_handles_quick_answer_exit_and_mastery_track_entry() {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: true,
+            allow_code_exercises: true,
             scheduler: Default::default(),
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )
@@ -369,6 +405,49 @@ fn intent_guard_handles_quick_answer_exit_and_mastery_track_entry() {
             .effects
             .iter()
             .any(|e| matches!(e, Effect::GenerateCurriculum { .. }))
+    );
+}
+
+#[test]
+fn micro_scaffold_foothold_is_capped_at_seven_hundred_chars() {
+    let mut within = TutorTurnOutput {
+        verdict: None,
+        scaffold_markdown: Some("a".repeat(700)),
+        explanation_markdown: None,
+        question: "What breaks first?".into(),
+        surface: prompt_surface("What breaks first?"),
+    };
+    assert!(
+        validate_turn_fields(
+            &mut within,
+            TrackPhase::DeepStudySession,
+            TurnMode::MicroScaffold,
+            0,
+            2,
+            0,
+            false
+        )
+        .is_ok()
+    );
+
+    let mut too_long = TutorTurnOutput {
+        verdict: None,
+        scaffold_markdown: Some("a".repeat(701)),
+        explanation_markdown: None,
+        question: "What breaks first?".into(),
+        surface: prompt_surface("What breaks first?"),
+    };
+    assert_eq!(
+        validate_turn_fields(
+            &mut too_long,
+            TrackPhase::DeepStudySession,
+            TurnMode::MicroScaffold,
+            0,
+            2,
+            0,
+            false
+        ),
+        Err(ValidationError::ScaffoldTooLong { len: 701, max: 700 })
     );
 }
 
@@ -624,6 +703,27 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     state = out.state;
     assert_eq!(state.turn_mode, TurnMode::DevilsAdvocate);
     assert!(dag.subskills[&focus].evidence_at_current_level.is_empty());
+    assert!(state.awaiting_tutor_turn, "a new mode owes its opener");
+    assert!(out.effects.iter().any(|e| matches!(
+        e,
+        Effect::InvokeTutorAgent {
+            turn_mode: TurnMode::DevilsAdvocate,
+            ..
+        }
+    )));
+
+    // The engine discarded the old-mode question, so the opener must arrive before answering.
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(opener("Defend that claim against a partitioned leader?")),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
+    assert!(!state.awaiting_tutor_turn);
 
     // 2) Fail Devil's Advocate -> held credit dropped, failed_attempts incremented.
     let out = reduce(
@@ -697,6 +797,17 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     .unwrap();
     state = out.state;
     assert_eq!(state.turn_mode, TurnMode::DevilsAdvocate);
+    assert!(state.awaiting_tutor_turn);
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(opener("Defend that against a partitioned leader?")),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
 
     let out = reduce(
         Some(&state),
@@ -736,6 +847,27 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
         dag.subskills[&focus].mastery_level,
         MasteryLevel::INDEPENDENT
     );
+    assert_eq!(state.turn_mode, TurnMode::EdgeCaseProbe);
+    assert!(state.awaiting_tutor_turn);
+    assert!(out.effects.iter().any(|e| matches!(
+        e,
+        Effect::InvokeTutorAgent {
+            turn_mode: TurnMode::EdgeCaseProbe,
+            ..
+        }
+    )));
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(opener(
+                "Identify the nastiest boundary condition in that rule.",
+            )),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
 
     // 4) Second EdgeCase alone is NOT enough for Level 5 (needs TeachBack too).
     let out = reduce(
@@ -775,6 +907,25 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
         dag.subskills[&focus].mastery_level,
         MasteryLevel::INDEPENDENT
     );
+    assert_eq!(state.turn_mode, TurnMode::TeachBack);
+    assert!(state.awaiting_tutor_turn);
+    assert!(out.effects.iter().any(|e| matches!(
+        e,
+        Effect::InvokeTutorAgent {
+            turn_mode: TurnMode::TeachBack,
+            ..
+        }
+    )));
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(opener("Teach that rule to a peer from scratch.")),
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
 
     // 5) Passing TeachBack promotes Level 4 -> Level 5 and clears evidence_at_current_level.
     let out = reduce(
@@ -811,6 +962,144 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     apply_mutations(&mut dag, &out.effects);
     assert_eq!(dag.subskills[&focus].mastery_level, MasteryLevel::CAN_TEACH);
     assert!(dag.subskills[&focus].evidence_at_current_level.is_empty());
+}
+
+#[test]
+fn turn_exchange_pairs_the_shown_question_with_its_answer_not_the_next_one() {
+    let (state, dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
+    let now = fixed_time();
+    let shown = state
+        .active_question
+        .clone()
+        .expect("the deep-study opener is the active question");
+    assert_eq!(shown, "Why does a candidate bump its term?");
+
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Command(Command::SubmitAnswer {
+            submission: submission("because it observes a higher term", 85),
+        }),
+        now,
+    )
+    .unwrap();
+    let out = reduce(
+        Some(&out.state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+            output: Box::new(TutorTurnOutput {
+                verdict: Some(AssessmentVerdict {
+                    verdict: VerdictKind::Correct,
+                    check_kind: CheckKind::CausalExplanation,
+                    explanation_of_gap: None,
+                    suspected_weak_prereq: None,
+                    detected_misconceptions: vec![],
+                }),
+                scaffold_markdown: None,
+                explanation_markdown: None,
+                question: "Follow-up question Q2?".into(),
+                surface: prompt_surface("Follow-up question Q2?"),
+            }),
+        }),
+        now,
+    )
+    .unwrap();
+
+    let exchange = out.state.exchange_window.back().expect("one exchange");
+    assert_eq!(exchange.question, shown, "Q1 must pair with A1");
+    assert_eq!(exchange.final_answer, "because it observes a higher term");
+    assert_ne!(exchange.question, "Follow-up question Q2?");
+    assert_eq!(
+        out.state.active_question.as_deref(),
+        Some("Follow-up question Q2?"),
+        "the next turn grades against Q2"
+    );
+}
+
+fn shown_prompt(state: &SessionState) -> Option<String> {
+    match &state.active_view.surface {
+        SemanticSurface::PromptAndReasonSurface {
+            prompt_markdown, ..
+        } => Some(prompt_markdown.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn final_assessment_displays_every_item_prompt_verbatim() {
+    let (mut state, mut dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
+    let now = fixed_time();
+    for sub in dag.subskills.values_mut() {
+        sub.mastery_level = MasteryLevel::INDEPENDENT;
+    }
+    let items: Vec<FinalExamItem> = state
+        .topic_subskills
+        .iter()
+        .enumerate()
+        .map(|(i, s)| FinalExamItem {
+            target_subskills: vec![s.clone()],
+            prompt: format!("Exam item {i} on {s}?"),
+            integrative: false,
+        })
+        .chain(std::iter::once(FinalExamItem {
+            target_subskills: vec![
+                SubskillId::new("leader-election").unwrap(),
+                SubskillId::new("log-replication").unwrap(),
+            ],
+            prompt: "Integrative final item?".into(),
+            integrative: true,
+        }))
+        .collect();
+
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Runtime(RuntimeEvent::FinalExamGenerated {
+            plan: FinalExamPlan {
+                items: items.clone(),
+            },
+        }),
+        now,
+    )
+    .unwrap();
+    state = out.state;
+
+    for item in &items {
+        assert_eq!(shown_prompt(&state).as_deref(), Some(item.prompt.as_str()));
+        assert_eq!(state.active_question.as_deref(), Some(item.prompt.as_str()));
+        let out = reduce(
+            Some(&state),
+            &dag,
+            EngineInput::Command(Command::SubmitAnswer {
+                submission: submission("exam answer", 85),
+            }),
+            now,
+        )
+        .unwrap();
+        let out = reduce(
+            Some(&out.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
+                output: Box::new(TutorTurnOutput {
+                    verdict: Some(AssessmentVerdict {
+                        verdict: VerdictKind::Correct,
+                        check_kind: CheckKind::TransferApplication,
+                        explanation_of_gap: None,
+                        suspected_weak_prereq: None,
+                        detected_misconceptions: vec![],
+                    }),
+                    scaffold_markdown: None,
+                    explanation_markdown: None,
+                    question: "Not an exam prompt -- ignore me.".into(),
+                    surface: prompt_surface("Not an exam prompt -- ignore me."),
+                }),
+            }),
+            now,
+        )
+        .unwrap();
+        state = out.state;
+    }
+    assert_eq!(state.phase, TrackPhase::Completed);
 }
 
 #[test]
@@ -930,7 +1219,12 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises: true,
             scheduler: Default::default(),
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )
@@ -1723,7 +2017,12 @@ fn curriculum_topic_id_is_owned_by_engine_not_llm() {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises: true,
             scheduler: Default::default(),
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )

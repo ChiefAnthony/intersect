@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use intersect_domain::{ActiveWorkspaceView, Command, SemanticSurface, SessionId, TrackPhase};
+use intersect_domain::{
+    ActiveWorkspaceView, Command, SemanticSurface, SessionId, SourceId, TopicId, TrackPhase,
+};
+use intersect_protocol::StartTrackParams;
 use intersect_ui_rune::SurfaceDraft;
 use intersect_ui_rune::UiAppState;
 use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
@@ -306,10 +309,20 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
         Some("Nothing is due for review.")
     );
 
-    // Launch through the study desk with an ambiguous topic so the intent guard appears.
-    ui.state.launcher.topic_input = TextEdit::new("Raft Consensus");
-    ui.state.launcher.ambiguous = true;
-    ui.state.start_track_from_form();
+    // Launch with an ambiguous topic through the wire protocol directly, so the intent guard
+    // still appears even though the Study Desk no longer exposes the switch.
+    ui.transport
+        .start_track(StartTrackParams {
+            topic: Some("Raft Consensus".to_owned()),
+            capture_id: None,
+            target_level: None,
+            ambiguous: true,
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .expect("ambiguous start_track");
     ui.wait_for("the intent guard", |s| {
         s.bound_session.is_some()
             && s.active_view
@@ -532,8 +545,8 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
     assert!(ended, "Open resume must have bound the session");
     assert!(ui.state.is_paused(), "End Block must pause the debrief");
 
-    // Return to the desk, then open the paused row. The launcher attaches to the open
-    // session and resumes it, rather than calling resume_session on a session it holds.
+    // Return to the desk, then open the paused row. One idempotent resume_session call
+    // reopens the live session and unpauses it before the snapshot lands.
     ui.state.return_to_launcher();
     ui.wait_for("the study desk after detaching", |s| {
         s.shows_launcher() && !s.launcher.binding
@@ -589,4 +602,392 @@ fn run_external_dispatch(
         "intersect ui dispatch {command} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn ingest_path(bin: &Path, vault: &Path, socket: &Path, path: &Path) -> SourceId {
+    let output = ProcessCommand::new(bin)
+        .args([
+            "--daemon-socket",
+            socket.to_str().expect("utf-8 socket path"),
+            "--vault",
+            vault.to_str().expect("utf-8 vault path"),
+            "--mock",
+            "--json",
+            "ingest",
+            path.to_str().expect("utf-8 ingest path"),
+            "--embedder",
+            "hash",
+        ])
+        .output()
+        .expect("run intersect ingest");
+    assert!(
+        output.status.success(),
+        "intersect ingest failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("ingest JSON");
+    SourceId::new(
+        result["source"]["source_id"]
+            .as_str()
+            .expect("source_id in ingest result"),
+    )
+    .expect("valid source id")
+}
+
+fn plan_book(bin: &Path, vault: &Path, socket: &Path, source_id: &SourceId) -> serde_json::Value {
+    let output = ProcessCommand::new(bin)
+        .args([
+            "--daemon-socket",
+            socket.to_str().expect("utf-8 socket path"),
+            "--vault",
+            vault.to_str().expect("utf-8 vault path"),
+            "--mock",
+            "--json",
+            "book",
+            "plan",
+            source_id.as_str(),
+        ])
+        .output()
+        .expect("run intersect book plan");
+    assert!(
+        output.status.success(),
+        "intersect book plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("book plan JSON")
+}
+
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+#[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
+fn live_daemon_ingests_sources_and_presents_a_verified_excerpt_surface() {
+    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+        panic!(
+            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
+
+    let tmp = TempDir::new().expect("temp vault");
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    let socket = tmp.path().join("daemon.sock");
+    let repo = tmp.path().join("mini-repo");
+    std::fs::create_dir_all(repo.join("src")).expect("repo dir");
+    std::fs::write(
+        repo.join("src/raft.md"),
+        "# Leader Election\n\nRaft uses randomized election timeouts to break ties.\n\n# Replication\n\nA leader replicates entries to a majority quorum.\n",
+    )
+    .expect("raft notes");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn quorum(n: usize) -> usize {\n    n / 2 + 1\n}\n",
+    )
+    .expect("rust source");
+
+    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+    let source_id = ingest_path(&bin, &vault, &socket, &repo);
+
+    let mut ui = Harness::connect(&socket);
+    ui.wait_for("the daemon connection", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+    ui.transport.list_sources().expect("list_sources request");
+    ui.wait_for("the ingested source on the study desk", |s| {
+        s.launcher
+            .sources
+            .iter()
+            .any(|source| source.source_id == source_id)
+    });
+    let title = ui
+        .state
+        .launcher
+        .sources
+        .iter()
+        .find(|source| source.source_id == source_id)
+        .map(|source| source.title.clone())
+        .expect("ingested source summary");
+    assert!(!title.is_empty(), "source title must be human-readable");
+
+    ui.state.toggle_launcher_source(source_id.clone());
+    ui.state.launcher.topic_input = TextEdit::new("Raft Consensus");
+    ui.state.start_track_from_form();
+    ui.wait_for("the sourced session to bind", |s| s.bound_session.is_some());
+
+    let mut excerpt = None;
+    for _ in 0..200 {
+        ui.pump();
+        let Some(view) = ui.state.active_view.clone() else {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        if let SemanticSurface::ExcerptInterrogationSurface {
+            source_id,
+            citation,
+            excerpt_markdown,
+            highlighted_anchor,
+            ..
+        } = &view.surface
+        {
+            excerpt = Some((
+                source_id.clone(),
+                citation.clone(),
+                excerpt_markdown.clone(),
+                highlighted_anchor.clone(),
+            ));
+            break;
+        }
+        if ui.state.session_busy || ui.state.awaiting_response() {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        if is_block_debrief(&view) {
+            let before = ui.seq();
+            ui.state.dispatch_command(Command::StartNextBlock);
+            if !ui.settle("the next block", before) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            continue;
+        }
+        match view.header.phase {
+            TrackPhase::IntentGuard => {
+                let before = ui.seq();
+                ui.state.confirm_intent(true);
+                if !ui.settle("intent confirmation", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::CurriculumMapping => thread::sleep(Duration::from_millis(10)),
+            TrackPhase::Diagnostic => {
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, true),
+                    "diagnostic surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a diagnostic answer", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::PlacementReview => {
+                let before = ui.seq();
+                ui.state.confirm_placement();
+                if !ui.settle("placement confirmation", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::DeepStudySession => {
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, false),
+                    "study surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a study turn", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::FinalAssessment => {
+                let before = ui.seq();
+                assert!(
+                    answer_active_surface(&mut ui.state, false),
+                    "final-assessment surface {} is not answerable",
+                    surface_kind(&view)
+                );
+                if !ui.settle("a final-assessment turn", before) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            TrackPhase::Completed | TrackPhase::Review => {
+                panic!("track finished without an ExcerptInterrogationSurface")
+            }
+        }
+    }
+
+    let (excerpt_source, citation, excerpt_markdown, anchor) =
+        excerpt.expect("no ExcerptInterrogationSurface within 200 steps");
+    assert_eq!(
+        excerpt_source, source_id,
+        "the excerpt must come from the attached source"
+    );
+    assert!(!citation.trim().is_empty());
+    assert!(
+        normalize_whitespace(&excerpt_markdown).contains(&normalize_whitespace(&anchor)),
+        "the highlighted anchor must occur verbatim in the excerpt"
+    );
+
+    let before = ui.seq();
+    assert!(
+        answer_active_surface(&mut ui.state, false),
+        "excerpt surface is not answerable"
+    );
+    assert!(
+        ui.settle("the graded excerpt", before),
+        "the excerpt submission did not settle"
+    );
+    assert!(
+        ui.state.last_error.is_none(),
+        "grading the excerpt left an error: {:?}",
+        ui.state.last_error
+    );
+    assert!(
+        !matches!(
+            ui.view().surface,
+            SemanticSurface::ExcerptInterrogationSurface { .. }
+        ),
+        "the graded excerpt must advance to the next surface"
+    );
+
+    daemon.stop();
+}
+
+#[test]
+#[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
+fn live_book_outline_plan_and_chapter_launch_through_study_desk() {
+    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+        panic!(
+            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
+
+    let tmp = TempDir::new().expect("temp vault");
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    let socket = tmp.path().join("daemon.sock");
+    let book_path = tmp.path().join("distributed-systems.md");
+    std::fs::write(
+        &book_path,
+        "# Chapter 1: Foundations\n\nConsensus begins with a shared problem statement.\n\n\
+         # Chapter 2: Consensus\n\nLeaders replicate a log to a quorum.\n\n\
+         # Chapter 3: Recovery\n\nSnapshots and replay restore a failed replica.\n",
+    )
+    .expect("book markdown");
+
+    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+    let source_id = ingest_path(&bin, &vault, &socket, &book_path);
+    let plan = plan_book(&bin, &vault, &socket, &source_id);
+    let book_id = TopicId::new(
+        plan["parent_topic"]["topic_id"]
+            .as_str()
+            .expect("planned book id"),
+    )
+    .expect("valid book id");
+    let chapter_ids: Vec<TopicId> = plan["chapter_topics"]
+        .as_array()
+        .expect("planned chapters")
+        .iter()
+        .map(|chapter| {
+            TopicId::new(chapter["topic_id"].as_str().expect("planned chapter id"))
+                .expect("valid chapter id")
+        })
+        .collect();
+    assert_eq!(chapter_ids.len(), 3);
+    assert_eq!(
+        plan["parent_topic"]["is_book_container"],
+        serde_json::json!(true)
+    );
+
+    let mut ui = Harness::connect(&socket);
+    ui.wait_for("the daemon connection", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+    ui.wait_for("the planned book on the desk", |s| {
+        s.launcher
+            .topics
+            .iter()
+            .any(|topic| topic.topic_id == book_id)
+            && s.launcher
+                .sources
+                .iter()
+                .any(|source| source.source_id == source_id)
+    });
+
+    let book = ui
+        .state
+        .launcher
+        .topics
+        .iter()
+        .find(|topic| topic.topic_id == book_id)
+        .expect("book container in list_topics");
+    assert!(
+        book.is_book_container,
+        "the planned parent must be a container"
+    );
+    assert_eq!(book.subskill_count, 0);
+    let children: Vec<&intersect_protocol::TopicSummary> = ui
+        .state
+        .launcher
+        .topics
+        .iter()
+        .filter(|topic| topic.parent_topic.as_ref() == Some(&book_id))
+        .collect();
+    assert_eq!(children.len(), 3, "three planned chapters");
+    for child in &children {
+        assert_eq!(child.subskill_count, 0, "planned chapters start unmapped");
+        assert!(!child.is_book_container);
+    }
+
+    ui.state.toggle_launcher_source(source_id.clone());
+    ui.wait_for("the live source outline", |s| {
+        s.launcher.selected_outline().is_some()
+    });
+    let sections = ui
+        .state
+        .launcher
+        .selected_outline()
+        .expect("selected outline")
+        .sections
+        .clone();
+    assert_eq!(sections.len(), 3, "{sections:?}");
+    assert_eq!(sections[0].title, "Chapter 1: Foundations");
+    assert_eq!(sections[1].title, "Chapter 2: Consensus");
+    assert_eq!(sections[2].title, "Chapter 3: Recovery");
+
+    ui.state.toggle_launcher_chapter(sections[1].section_index);
+    assert!(
+        ui.state
+            .launcher
+            .selected_chapters
+            .contains(&sections[1].section_index)
+    );
+    ui.state.toggle_launcher_chapter(sections[1].section_index);
+    assert!(ui.state.launcher.selected_chapters.is_empty());
+
+    let chapter_index = ui
+        .state
+        .launcher
+        .topics
+        .iter()
+        .position(|topic| topic.topic_id == chapter_ids[0])
+        .expect("the planned chapter row");
+    ui.state.start_track_from_topic(chapter_index);
+    ui.wait_for("the planned chapter session", |s| {
+        s.bound_session.is_some()
+            && s.active_view
+                .as_ref()
+                .and_then(|view| view.header.topic_id.as_ref())
+                == Some(&chapter_ids[0])
+    });
+    assert_eq!(
+        ui.view().header.topic_id,
+        Some(chapter_ids[0].clone()),
+        "the launched session must keep the exact planned topic id"
+    );
+    assert!(
+        ui.state.last_error.is_none(),
+        "chapter launch left an error: {:?}",
+        ui.state.last_error
+    );
+    assert!(
+        !surface_kind(ui.view()).is_empty(),
+        "the launched surface must render"
+    );
+
+    daemon.stop();
 }

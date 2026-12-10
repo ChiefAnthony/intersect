@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::ids::{DomainError, EventSeq, SessionId, SubskillId, TopicId, TurnNumber};
+use crate::ids::{DomainError, EventSeq, SessionId, SourceId, SubskillId, TopicId, TurnNumber};
+use crate::language::StudyLanguage;
+use crate::source::{SourceChunkRef, SourceScope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 #[serde(transparent)]
@@ -244,6 +246,8 @@ pub struct Subskill {
     pub last_applied_events: BTreeMap<SessionId, EventSeq>,
     #[serde(default)]
     pub notes_markdown: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_anchors: Vec<SourceChunkRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +260,16 @@ pub struct Topic {
     pub parent_topic: Option<TopicId>,
     #[serde(default)]
     pub overview_markdown: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_scopes: Vec<SourceScope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placement_completed: bool,
+    /// Language the tutoring loop writes prose in. Omitted while English so old topics and
+    /// fixtures serialize byte-identically.
+    #[serde(default, skip_serializing_if = "StudyLanguage::is_english")]
+    pub study_language: StudyLanguage,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -393,4 +407,21 @@ impl SkillDag {
         let nodes = self.topic_subskills(topic_id);
         !nodes.is_empty() && nodes.iter().all(|s| s.mastery_level >= s.target_level)
     }
+}
+
+/// Whether a topic has been placed: explicitly marked, or carrying mastery above `UNSEEN` from
+/// a legacy placement before `placement_completed` existed. A mapped topic the learner quit
+/// mid-diagnostic stays unplaced even if diagnostic turns already seeded FSRS stability.
+pub fn is_topic_placed(dag: &SkillDag, topic_id: &TopicId) -> bool {
+    let Some(topic) = dag.topics.get(topic_id) else {
+        return false;
+    };
+    if topic.subskills.is_empty() {
+        return false;
+    }
+    let nodes = dag.topic_subskills(topic_id);
+    if nodes.is_empty() {
+        return false;
+    }
+    topic.placement_completed || nodes.iter().any(|s| s.mastery_level > MasteryLevel::UNSEEN)
 }

@@ -60,6 +60,8 @@ fn chain_curriculum() -> MappedCurriculum {
             .into_iter()
             .collect::<BTreeMap<_, _>>(),
         initial_notes: String::new(),
+        source_anchors: Vec::new(),
+        resolved_anchors: Vec::new(),
     };
     MappedCurriculum {
         topic_id: TopicId::new("raft-consensus").unwrap(),
@@ -75,6 +77,9 @@ fn chain_curriculum() -> MappedCurriculum {
             ),
         ],
         overview_markdown: "Raft consensus overview".into(),
+        sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     }
 }
 
@@ -89,6 +94,10 @@ fn dag_from(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDag {
             subskills: curr.subskills.iter().map(|s| s.id.clone()).collect(),
             parent_topic: None,
             overview_markdown: curr.overview_markdown.clone(),
+            sources: Vec::new(),
+            source_scopes: Vec::new(),
+            placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for p in &curr.subskills {
@@ -106,6 +115,7 @@ fn dag_from(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDag {
                 evidence_at_current_level: Vec::new(),
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: String::new(),
+                source_anchors: Vec::new(),
             },
         );
     }
@@ -278,6 +288,8 @@ struct Harness {
     log: Vec<EventEnvelope>,
     now: DateTime<Utc>,
     last: ReduceOutput,
+    /// Authored effects the reducer emitted, in order: "flaw", "sandbox", "excerpt".
+    authored: Vec<&'static str>,
 }
 
 impl Harness {
@@ -286,6 +298,16 @@ impl Harness {
     fn start(
         target: MasteryLevel,
         scheduler: SchedulerConfig,
+        seed_dag: impl FnOnce(&mut SkillDag),
+    ) -> Self {
+        Self::start_gated(target, scheduler, true, seed_dag)
+    }
+
+    /// Like `start` but lets a test forbid code-bearing authored surfaces.
+    fn start_gated(
+        target: MasteryLevel,
+        scheduler: SchedulerConfig,
+        allow_code_exercises: bool,
         seed_dag: impl FnOnce(&mut SkillDag),
     ) -> Self {
         let curr = chain_curriculum();
@@ -299,7 +321,12 @@ impl Harness {
                 target_level: target,
                 reveal_threshold: 2,
                 ambiguous_intent: false,
+                allow_code_exercises,
                 scheduler,
+                source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             }),
             t0(),
         )
@@ -312,6 +339,7 @@ impl Harness {
             log: out.events.clone(),
             now: t0(),
             last: out,
+            authored: Vec::new(),
         };
         harness.run(EngineInput::Runtime(RuntimeEvent::CurriculumMapped {
             curriculum: curr,
@@ -354,6 +382,14 @@ impl Harness {
             );
         }
         assert!(self.state.repair_stack.len() <= intersect_engine::MAX_REPAIR_DEPTH);
+        for effect in &out.effects {
+            match effect {
+                Effect::AuthorArtifact { .. } => self.authored.push("flaw"),
+                Effect::AuthorSandboxExercise { .. } => self.authored.push("sandbox"),
+                Effect::AuthorExcerptInterrogation { .. } => self.authored.push("excerpt"),
+                _ => {}
+            }
+        }
         self.last = out.clone();
         let replayed = SessionState::replay(&self.log).expect("log must replay");
         assert_eq!(replayed, self.state, "replay must equal the reducer state");
@@ -453,7 +489,12 @@ fn start_track_pins_the_scheduler_in_session_started() {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises: true,
             scheduler: custom.clone(),
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         t0(),
     )
@@ -672,6 +713,10 @@ fn a_held_devils_advocate_defers_the_rating_until_it_resolves() {
     assert!(has_event(&out.events, "DevilsAdvocateHeld"));
     assert!(fsrs_updates(&out.events).is_empty());
     assert_eq!(h.state.turn_mode, TurnMode::DevilsAdvocate);
+    assert!(h.state.awaiting_tutor_turn);
+
+    // The new mode owes an opener before the learner can defend the held claim.
+    h.opener();
 
     // The defence resolves it, and the deferred review lands then.
     let out = h.answer(VerdictKind::Correct, GOOD_CONF);
@@ -1121,6 +1166,10 @@ fn surprise_review_is_stealth_and_a_pass_returns_silently() {
         "silent return to the old question"
     );
     assert_eq!(h.state.active_view.header, before.header);
+    assert!(
+        h.state.active_view.last_feedback.is_none(),
+        "a passing surprise review never leaks feedback into the restored view"
+    );
     assert_eq!(h.state.active_subskill, Some(sid(ELECTION)));
     assert_eq!(h.state.turn_mode, TurnMode::Normal);
     assert_eq!(
@@ -2057,9 +2106,35 @@ mod pure {
 
     #[test]
     fn flaw_spotter_due_needs_guided_and_four_turns() {
-        assert!(!pacer::flaw_spotter_due(MasteryLevel::NOVICE, 9));
-        assert!(!pacer::flaw_spotter_due(MasteryLevel::GUIDED, 3));
-        assert!(pacer::flaw_spotter_due(MasteryLevel::GUIDED, 4));
+        assert!(!pacer::flaw_spotter_due(
+            true,
+            MasteryLevel::NOVICE,
+            9,
+            9,
+            9
+        ));
+        assert!(!pacer::flaw_spotter_due(
+            true,
+            MasteryLevel::GUIDED,
+            3,
+            9,
+            9
+        ));
+        assert!(pacer::flaw_spotter_due(true, MasteryLevel::GUIDED, 4, 9, 9));
+        assert!(!pacer::flaw_spotter_due(
+            false,
+            MasteryLevel::GUIDED,
+            9,
+            9,
+            9
+        ));
+        assert!(!pacer::sandbox_exercise_due(
+            false,
+            MasteryLevel::GUIDED,
+            9,
+            9,
+            9
+        ));
     }
 
     #[test]
@@ -2122,6 +2197,17 @@ fn advance(h: &mut Harness, kind: VerdictKind, confidence: u8) -> bool {
         }));
         return true;
     }
+    if h.last.effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::AuthorSandboxExercise { .. } | Effect::AuthorExcerptInterrogation { .. }
+        )
+    }) {
+        // This harness only materializes FlawSpotter cards; ask the tutor instead so the
+        // committed "Preparing an exercise..." transition is cleanly replaced.
+        h.opener();
+        return true;
+    }
     let tutor_owed = h
         .last
         .effects
@@ -2141,6 +2227,58 @@ fn advance(h: &mut Harness, kind: VerdictKind, confidence: u8) -> bool {
         h.run(EngineInput::Command(Command::SubmitAnswer { submission }));
     }
     true
+}
+
+#[test]
+fn allow_code_exercises_gates_flaw_and_sandbox_surfaces() {
+    fn play(allow_code_exercises: bool) -> Vec<&'static str> {
+        let mut h = Harness::start_gated(
+            MasteryLevel::INDEPENDENT,
+            sched(|c| {
+                c.frontier_turn_budget = 10;
+                c.surprise_interval_min = 40;
+                c.surprise_interval_max = 40;
+            }),
+            allow_code_exercises,
+            |dag| {
+                seed(dag, TERMS, 4, Some((2.0, 10)));
+                seed(dag, ELECTION, 3, Some((1.0, 6)));
+                seed(dag, REPLICATION, 2, None);
+            },
+        );
+        for _ in 0..200 {
+            if !advance(&mut h, VerdictKind::Correct, GOOD_CONF) {
+                break;
+            }
+            if h.authored.contains(&"flaw")
+                && h.authored.contains(&"sandbox")
+                && h.authored.contains(&"excerpt")
+            {
+                break;
+            }
+        }
+        h.authored
+    }
+
+    let enabled = play(true);
+    assert!(
+        enabled.contains(&"flaw"),
+        "a code-enabled session still schedules a FlawSpotter"
+    );
+    assert!(
+        enabled.contains(&"sandbox"),
+        "a code-enabled session still schedules a SandboxExercise"
+    );
+
+    let gated = play(false);
+    assert!(
+        !gated.contains(&"flaw"),
+        "a prose-gated session never schedules a FlawSpotter"
+    );
+    assert!(
+        !gated.contains(&"sandbox"),
+        "a prose-gated session never schedules a SandboxExercise"
+    );
 }
 
 /// A tiny deterministic generator so the coverage run below needs no extra dependency.
@@ -2341,6 +2479,108 @@ fn failed_final_assessment_resets_pacer_block_for_missed_skills() {
         vec![sid("safety-commit-rule")]
     );
     assert_eq!(h.state.pacer.frontier_turns_used, 0);
+}
+
+#[test]
+fn assessed_answers_carry_feedback_and_openers_do_not() {
+    let mut h = Harness::start(
+        MasteryLevel::INDEPENDENT,
+        sched(|c| c.cold_recall_max = 0),
+        decayed_root_guided_frontier,
+    );
+    h.confirm(None);
+    h.opener();
+    assert!(
+        h.state.active_view.last_feedback.is_none(),
+        "an unassessed opener carries no feedback"
+    );
+
+    let mut partial = verdict(VerdictKind::Partial);
+    partial.explanation_of_gap = Some("You named the symptom, not the cause.".into());
+    let out = h.answer_with(partial, GOOD_CONF);
+    let feedback = out
+        .state
+        .active_view
+        .last_feedback
+        .as_ref()
+        .expect("an assessed answer carries feedback");
+    assert_eq!(feedback.verdict, VerdictKind::Partial);
+    assert_eq!(feedback.summary, "You named the symptom, not the cause.");
+
+    h.opener();
+    assert!(
+        h.state.active_view.last_feedback.is_none(),
+        "the next opener clears the feedback line"
+    );
+}
+
+#[test]
+fn feedback_falls_back_to_a_short_line_when_no_gap_explanation_is_given() {
+    let mut h = Harness::start(
+        MasteryLevel::INDEPENDENT,
+        sched(|c| c.cold_recall_max = 0),
+        decayed_root_guided_frontier,
+    );
+    h.confirm(None);
+    h.opener();
+
+    let out = h.answer(VerdictKind::Incorrect, GOOD_CONF);
+    let feedback = out
+        .state
+        .active_view
+        .last_feedback
+        .as_ref()
+        .expect("an assessed answer carries feedback");
+    assert_eq!(feedback.verdict, VerdictKind::Incorrect);
+    assert_eq!(feedback.summary, "Not quite — recheck the invariant.");
+}
+
+#[test]
+fn teach_back_opener_projects_a_teach_back_surface() {
+    let mut h = Harness::start(
+        MasteryLevel::CAN_TEACH,
+        sched(|c| c.cold_recall_max = 0),
+        |dag| {
+            seed(dag, TERMS, 5, None);
+            seed(dag, ELECTION, 4, None);
+        },
+    );
+    h.confirm(None);
+    assert_eq!(h.state.active_subskill, Some(sid(ELECTION)));
+    assert_eq!(h.state.turn_mode, TurnMode::EdgeCaseProbe);
+    h.opener();
+
+    let graded = h.answer(VerdictKind::Correct, EASY_CONF);
+    assert_eq!(
+        graded.state.turn_mode,
+        TurnMode::TeachBack,
+        "a passed edge-case probe moves the engine into teach-back"
+    );
+    assert!(graded.state.awaiting_tutor_turn);
+
+    let out = h.opener();
+    match &out.state.active_view.surface {
+        SemanticSurface::TeachBackSurface {
+            target_concept,
+            evaluation_criteria,
+        } => {
+            assert_eq!(target_concept, "Leader Election");
+            assert_eq!(
+                evaluation_criteria,
+                &vec![
+                    "Here is your next question.".to_owned(),
+                    "State the core invariant clearly enough for a peer to apply without notes."
+                        .into(),
+                    "Explain a concrete failure case or edge case.".into(),
+                ]
+            );
+        }
+        other => panic!("expected a TeachBackSurface, got {other:?}"),
+    }
+    assert!(
+        out.state.active_view.last_feedback.is_none(),
+        "the teach-back opener is not an assessed answer"
+    );
 }
 
 proptest! {

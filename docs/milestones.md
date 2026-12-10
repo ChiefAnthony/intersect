@@ -18,7 +18,7 @@ Use this checklist to resume work cleanly in a new session. Read [roadmap.md](ro
    INTERSECT_BIN=$PWD/../../target/debug/intersect \
      cargo run -- --vault /tmp/intersect-demo --daemon-socket /tmp/intersect-demo.sock
    ```
-3. Pick up at **Milestone 6** below. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M2 and M5 plans live in [m2-plan.md](m2-plan.md) and [m5-plan.md](m5-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
+3. All eight milestones are implemented. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M7 plan lives in [m7-plan.md](m7-plan.md), the M8 course-correction plan in [course-correction-plan.md](course-correction-plan.md), and the live-study guide in [live-study-setup.md](live-study-setup.md); the M2 and M5 plans live in [m2-plan.md](m2-plan.md) and [m5-plan.md](m5-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
 
 ---
 
@@ -108,11 +108,102 @@ Not yet proven, carried forward:
 
 ---
 
-## Milestone 6: Source ingestion and excerpt interrogation
+## Milestone 6: Source ingestion and excerpt interrogation (DONE)
 
-- [ ] `sqlite-vec` vector index in `intersect-memory` (rebuildable from `vault/sources/` + linked source files).
-- [ ] `Embedder` trait using cloud OpenAI-compatible `/v1/embeddings` plus deterministic offline hash embedder for tests.
-- [ ] Async `Source Ingestion Worker` parsing PDFs, Markdown folders, and codebases into semantic chunks, writing `vault/sources/*.md`, and populating `sqlite-vec`.
-- [ ] CLI commands `intersect ingest <path>` and `intersect start "topic" --source <path>`.
-- [ ] `ExcerptInterrogationSurface` wired end-to-end across daemon, CLI, and Rune UI.
-- [ ] Verification: end-to-end test ingests a local repo and PDF, deletes `.intersect-index.sqlite`, rebuilds `sqlite-vec` cleanly, generates a grounded DAG, and completes an `ExcerptInterrogationSurface` turn with verified citations.
+- [x] `sqlite-vec` vector index in `intersect-memory` (schema v3; rebuildable from `vault/sources/*.md` + linked origin paths). `sqlite-vec 0.1.9` registers per `SqliteIndex` connection via `register_vec0`; `sqlite3_auto_extension` is never called, so `intersect-exec` connections stay isolated.
+- [x] `Embedder` trait using cloud OpenAI-compatible `/v1/embeddings` plus deterministic offline hash embedder. Resolution fails fast when no provider/key is configured unless `--embedder hash`, `--mock`, or `[embeddings] provider = "hash"` is set; blank API-key env vars count as unset.
+- [x] Single-writer async `SourceIngestionWorker` parsing PDFs (`pdf-extract 0.12.1`, pure Rust), Markdown folders, and codebases into cited chunks, writing `vault/sources/*.md`, and populating `source_chunks` + `source_chunk_vecs`. It drains on daemon shutdown within `DRAIN_TIMEOUT`.
+- [x] CLI commands `intersect ingest <path> [--embedder hash]`, `intersect start "topic" --source <path>`, and `intersect vault rebuild [--embedder hash]`.
+- [x] `ExcerptInterrogationSurface` wired end-to-end across engine, daemon, and CLI. Rust stamps `source_id`, `citation`, and `excerpt_markdown` from the authoritative `SourceChunk`, validates the anchor and single question, and keeps `grounding_rubric` out of every view, `view_updated`, and `inspect_workspace` payload.
+- [x] Verification: `crates/intersect-cli/tests/m6_e2e_tests.rs` runs the real binary: fail-fast ingest, repo + synthetic 2-page PDF ingest, idempotent reuse, index delete + hash rebuild with vector backfill and restored KNN results, sourced grounded track, a verified excerpt citation/anchor with no rubric on the JSON stream, and clean excerpt grading with mastery/FSRS advance.
+- [x] Audit hardening: metadata-only `vault/sources/*.md` writes preserve existing vectors; ingest reuse compares indexed source/chunk hashes rather than trusting the vault note alone; a per-source model/dimension change fails fast instead of dropping other sources' vectors.
+- [x] **Wave 4b (Rune UI):** Study Desk source chips from `list_sources` (human titles, selection order, cleared on bind, hidden when empty), `StartTrackParams.source_ids` sent directly on start, and the M5 `Run Tests` polish (a non-final rerun preserves edited code and confidence and never fills the unsent-answer note; a different exercise still does). A second ignored live-daemon test ingests a real repo and drives a verified `ExcerptInterrogationSurface` over the Unix socket. Headless `launcher`, `launcher_empty`, `sandbox_exercise`, and `excerpt_interrogation` snapshots at 1280x800 dark have zero off-viewport or traffic-light-overlapping interactive elements.
+
+---
+
+## Milestone 7: Book-first closed-source learning (DONE)
+
+Implemented on `m7` and verified. The plan lives in [m7-plan.md](m7-plan.md).
+
+- [x] Lossless PDF outline extraction: manual `lopdf` `/Outlines` traversal preserving sibling order, duplicate titles, `/Dest` arrays, named destinations, and `/A /GoTo` actions; Markdown heading and codebase module sections; deterministic chapter-heading or 12-page fallback. An optional `pdftotext -layout` adapter preserves interior blank pages and checks physical page count before falling back to pure Rust.
+- [x] Schema v4 source index (`source_sections`, scoped chunks, `subskill_sources`) with section/page-scoped vector and FTS retrieval, pinned content-hash verification, and metadata-only source sync that never wipes chunks or vectors.
+- [x] Revision-pinned `SourceScope` and `SourceChunkRef` across wire, events, persisted topics, sessions, and resume. `Subskill.source_anchors` are validated against Rust-held candidate chunks and stamped with authoritative citations and hashes.
+- [x] `GroundingPolicy::Unsourced` vs `ClosedSource` on tutor, architect, exercise, exam, and review paths. Empty `ClosedSource` fails before any provider call and without advancing mastery or FSRS. `GROUNDING_PASSAGES` and `CLOSED_SOURCE_RULE` stay in the dynamic prompt tail, so static cacheable prefixes remain byte-identical.
+- [x] Book planning: `plan_book` creates a parent container with deterministic namespaced child chapter ids, pinned single-section `SourceScope`s, and preserved mapped subskills. Direct starts on a container are rejected with the child chapters listed.
+- [x] Explicit `topic_id` start inheritance: exact planned topic identity, inherited sources/scopes/parent, hash stamping, and `verify_source_scopes` fail-fast on missing or drifted revisions.
+- [x] CLI `intersect sources {list, outline}`, `intersect book plan`, and `intersect start --topic-id / --chapter / --pages`; daemon RPCs `get_source_outline` and `plan_book`.
+- [x] Rune Study Desk book grouping with non-startable headers, `"Not started"` for unmapped planned chapters, exact `topic_id` launch, and a bounded scrollable `ds::Chip` chapter chooser. A third ignored live-daemon test plans and launches a chapter over the real socket.
+- [x] Verification: `m7_memory_tests` (outline traversal, fallback, scoped retrieval, index rebuild), `m7_grounding_tests` (missing origin, revision drift, page subranges, chapter-scoped anchors, review provenance, authored surfaces), `m7_book_rpc_tests` (outline, plan, container guard, inherited scopes, drift refusal), and three ignored live daemon tests in `apps/intersect-ui-rune`. The `launcher_many_chapters` scene renders 15 long chapter titles at 1280x800 dark with the chooser bounded to three chip rows and no off-viewport card content.
+
+**What Rust guarantees and what it does not.** Rust structurally guarantees that passages come from authoritative indexed chunks, citations are stamped from those chunks, pinned revision hashes match, every grounded subskill has non-empty verified anchors, excerpt anchors occur verbatim, and a sourced turn with no valid passage fails closed before the provider runs. It does not formally prove that free-text tutor prose is entailed by those passages. That semantic boundary rests on `CLOSED_SOURCE_RULE` plus the injected `GROUNDING_PASSAGES`, and is covered by prompt construction and tests rather than a verifier.
+
+---
+
+## Milestone 8: Socratic & study-loop course correction (CC-0–CC-6) (DONE)
+
+Implemented on `m8-course-correction` across five waves. The plan and per-PR file ownership live in
+[course-correction-plan.md](course-correction-plan.md). The goal was to restore Jane Street Socratic
+pedagogy, fix live-LLM grading and turn-routing bugs that `MockLlmProvider` hid, remove redundant
+authored-turn ceremony and daemon resume workarounds, and make a dense technical book coherent
+across days with zero API keys.
+
+- [x] **CC-0 zero-overhead Claude Code.** `CliHarnessClient` emits `--setting-sources ""`,
+  `--strict-mcp-config`, and `--disable-slash-commands` alongside `--tools ""` and
+  `--no-session-persistence`, so a headless call does not load local hooks, memory, MCP servers, or
+  slash commands.
+- [x] **CC-1 grounding and turn routing.** `SessionState` and `ReviewSessionState` own
+  `active_question`, derived from events rather than daemon notes, and the tutor prompt receives
+  `CURRENT_QUESTION` only when a submission is pending. Diagnostic grading carries `NEXT_SUBSKILL`
+  so the `N`th call grades one subskill and writes the next question. The final exam shows the
+  engine's next item rather than the tutor's question. Retrieval on a focus change no longer reuses
+  the previous subskill's question. Per-subskill mastery and focus-filtered beliefs moved out of the
+  static prompt prefix so it stays byte-identical within a topic.
+- [x] **CC-2 Jane Street prompts and footholds.** `SOCRATIC_RULES_PREFIX` leads with one single
+  thing to answer per turn, forced prediction or causal explanation, `REASONING` and
+  `CONFIDENCE_PCT` inspection, and no flattery or vague acceptance. `MicroScaffold` is a
+  read-alongside foothold capped at three sentences and `MAX_SCAFFOLD_CHARS`; the single-question
+  gate rejects multi-clause compounds while keeping short tags; grounding budgets divide evenly
+  across candidate chunks.
+- [x] **CC-3 visible feedback and surfaces.** Additive `TurnFeedback { verdict, summary }` fills
+  `last_feedback` on assessed study turns and renders in the CLI and Rune shell, while diagnostic,
+  final-assessment, and passing surprise-review views omit it. `scaffold_card` renders expanded as
+  "Foothold". Read-time `SkillMapSurface` enrichment keeps `active_misconceptions` fresh across
+  resume and reconnect. `TeachBackSurface` is emitted on teach-back opener turns.
+- [x] **CC-4 authored-turn and code gating.** An authored card is announced with a pre-commit
+  `Transition` that preserves `last_feedback` instead of a throwaway tutor question, with a single
+  tutor-opener fallback when authoring exhausts retries. `allow_code_exercises` is false when every
+  attached source is a PDF or Markdown book, gating both sandbox and flaw-spotter scheduling. The
+  dead-end ambiguous-intent switch is gone from the Rune launcher while `ConfirmIntent` stays on the
+  wire.
+- [x] **CC-5 placed topics and resume.** `Topic.placement_completed` persists on placement (both
+  `ConfirmPlacement` and `OverrideFocus` from `PlacementReview`) with a legacy fallback for topics
+  whose subskills already show `mastery_level > UNSEEN` (ignoring mid-diagnostic FSRS stability so
+  mid-diagnostic quits stay unplaced). `StartTrack` starts a placed topic directly in
+  `DeepStudySession` and keeps mapping and diagnostic for unplaced topics. `intersect study`
+  accepts `--topic-id` and resolves chapter titles and ids before creating a new session.
+  `resume_session` is idempotent on an already-open session, triggers recovery if pending work
+  stalled, and pushes a full `view_updated` snapshot, so the Rune client dropped its
+  `attach_fallback` and `resume_after_bind` workarounds.
+- [x] **CC-6 live eval and setup guide.** `crates/intersect-cli/tests/live_llm_eval.rs` adds the
+  opt-in ignored `live_book_socratic_eval`, which drives the real binary through ingest, book plan,
+  a fresh diagnostic, placement, three assessed `FrontierClimb` turns, and placed-chapter re-entry.
+  It defaults to `claude-code` with `sonnet` and `--embedder hash` (zero keys), accepts
+  `INTERSECT_EVAL_PDF`, and prints a turn-by-turn transcript. A non-ignored fixture test parses the
+  synthetic two-chapter storage-engines book so plain `cargo test` exercises the file.
+  [live-study-setup.md](live-study-setup.md) documents the zero-key quickstart, the other harnesses
+  and cloud providers, the book workflow, the eval, and the caching facts the code actually
+  guarantees.
+- [x] Verification: `./scripts/check-all.sh` passed across both workspaces (root fmt, clippy
+  `-D warnings`, full workspace tests; Rune fmt, clippy `-D warnings`, unit/stub tests, and 3 live
+  daemon end-to-end tests). Measured live run of
+  `INTERSECT_LIVE_EVAL=1 cargo test -p intersect-cli --test live_llm_eval -- --ignored --nocapture`
+  with `claude-code --model sonnet` and `--embedder hash` passed in 130.9 s (9 turns, 7.8–12.4 s
+  per turn: 5 diagnostic turns across distinct subskills with zero hint/feedback leaks, live vault
+  misconceptions on `PlacementReview`, cited Foothold and confidence-calibrated feedback on
+  `FrontierClimb`, zero code surfaces, and direct `DeepStudySession` re-entry).
+
+Not yet proven, carried forward:
+- Live eval has been measured on the bundled 2-chapter storage-engines Markdown book; a full-book
+  PDF run (`INTERSECT_EVAL_PDF=/path/to/ddia.pdf`) remains opt-in for the operator.
+- The semantic entailment of free-text tutor prose remains a prompt-and-test boundary, not a formal
+  verifier, exactly as recorded in Milestone 7.

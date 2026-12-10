@@ -9,16 +9,19 @@ use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use intersect_daemon::{Daemon, DaemonOptions, McpBackend, spawn_duplex_connection};
-use intersect_domain::{ActiveWorkspaceView, CaptureItem, CaptureStatus, Command, SessionId};
+use intersect_domain::{
+    ActiveWorkspaceView, CaptureItem, CaptureStatus, Command, SessionId, SourceId,
+};
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionParams,
     DetachSessionResult, DispatchCommandEnvelope, DispatchCommandParams, DispatchCommandResult,
-    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams, HelloResult,
+    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSourceOutlineParams,
+    GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams, IngestSourceResult,
     InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcRequest, ListCapturesResult, ListParams,
-    ListSessionsResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
-    OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError,
-    SessionAccepted, SessionStatusParams, StartReviewParams, StartTrackParams, ViewUpdatedParams,
-    methods,
+    ListSessionsResult, ListSourcesResult, ListTopicsResult, LogMisconceptionParams,
+    LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams,
+    PlanBookResult, ResumeSessionParams, RpcError, SessionAccepted, SessionStatusParams,
+    StartReviewParams, StartTrackParams, ViewUpdatedParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -175,6 +178,7 @@ impl DaemonClient {
         provider: std::sync::Arc<dyn intersect_agents::LlmProvider>,
         model_override: Option<String>,
         start_watcher: bool,
+        mock: bool,
     ) -> Result<Self, ClientError> {
         let mut options = DaemonOptions::new(vault_path, provider);
         options.socket_path = socket_path;
@@ -182,6 +186,7 @@ impl DaemonClient {
         options.start_watcher = start_watcher;
         options.acquire_vault_lock = false;
         options.reconcile = !intersect_daemon::daemon_lock_is_held(vault_path);
+        options.mock = mock;
         let daemon = Daemon::start(options).await?;
         let (client, server) = tokio::io::duplex(64 * 1024);
         spawn_duplex_connection(&daemon.handle(), server);
@@ -218,6 +223,37 @@ impl DaemonClient {
         self.bind(accepted.session_id.clone(), accepted.view_seq);
         self.hydrate(&accepted.session_id).await?;
         Ok(accepted)
+    }
+
+    pub async fn ingest_source(
+        &mut self,
+        params: IngestSourceParams,
+    ) -> Result<IngestSourceResult, ClientError> {
+        self.request(methods::INGEST_SOURCE, params).await
+    }
+
+    pub async fn list_sources(&mut self) -> Result<ListSourcesResult, ClientError> {
+        self.request(methods::LIST_SOURCES, ListParams {}).await
+    }
+
+    pub async fn get_source_outline(
+        &mut self,
+        source_id: &SourceId,
+    ) -> Result<GetSourceOutlineResult, ClientError> {
+        self.request(
+            methods::GET_SOURCE_OUTLINE,
+            GetSourceOutlineParams {
+                source_id: source_id.clone(),
+            },
+        )
+        .await
+    }
+
+    pub async fn plan_book(
+        &mut self,
+        params: PlanBookParams,
+    ) -> Result<PlanBookResult, ClientError> {
+        self.request(methods::PLAN_BOOK, params).await
     }
 
     pub async fn resume_session(

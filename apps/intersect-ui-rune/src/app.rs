@@ -1,13 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CodeSpan, Command, ConfidencePct, MasteryLevel,
-    SemanticSurface, SessionId, SessionStage, SkillMapNode, SubskillId, TopicId, TrackPhase,
-    UserSubmission,
+    SemanticSurface, SessionId, SessionStage, SkillMapNode, SourceId, SourceScope, SubskillId,
+    TopicId, TrackPhase, UserSubmission,
 };
-use intersect_protocol::{RequestId, RpcError, SessionSummary, StartTrackParams, TopicSummary};
+use intersect_protocol::{
+    GetSourceOutlineResult, RequestId, RpcError, SessionSummary, SourceSummary, StartTrackParams,
+    TopicSummary,
+};
 use rune::{AppSpec, Cx, El, TextEdit, Tx};
 
 use crate::components;
@@ -114,27 +117,115 @@ pub struct LauncherState {
     pub sessions: Vec<SessionSummary>,
     pub captures: Vec<CaptureItem>,
     pub topics: Vec<TopicSummary>,
+    pub sources: Vec<SourceSummary>,
+    pub selected_sources: Vec<SourceId>,
+    /// The topic the learner picked from the list, kept separately from the typed text so a
+    /// title shared by two chapters still starts the exact one that was pressed.
+    pub selected_topic: Option<TopicId>,
     pub topic_input: TextEdit,
     pub target_level: Option<MasteryLevel>,
-    pub ambiguous: bool,
     pub focus: usize,
     pub notice: Option<String>,
     pub binding: bool,
-    /// Set while a row activation is trying `attach_session`; a `NotFound` falls back to
-    /// `resume_session`, because the daemon only restores a closed session through resume.
-    attach_fallback: Option<SessionId>,
-    /// A paused row attaches to an open session, then resumes it so the row does what it says.
-    resume_after_bind: bool,
+    /// Outlines are cached per source so toggling source chips never repeats the RPC.
+    pub outline_cache: HashMap<SourceId, GetSourceOutlineResult>,
+    pub outline_pending: Option<SourceId>,
+    pub outline_failed: BTreeSet<SourceId>,
+    /// The sole selected source whose chapter chips are on offer, and the toggled sections.
+    pub chapter_source: Option<SourceId>,
+    pub selected_chapters: BTreeSet<u32>,
 }
 
 impl LauncherState {
     pub fn from_fixture(fixture: LauncherFixture) -> Self {
+        let chapter_source = if fixture.selected_sources.len() == 1 {
+            fixture.selected_sources.first().cloned()
+        } else {
+            None
+        };
         Self {
             sessions: fixture.sessions,
             captures: fixture.captures,
             topics: fixture.topics,
+            sources: fixture.sources,
+            selected_sources: fixture.selected_sources,
+            selected_topic: None,
+            topic_input: TextEdit::default(),
+            target_level: None,
+            focus: 0,
             notice: fixture.notice,
-            ..Self::default()
+            binding: false,
+            outline_cache: fixture
+                .outlines
+                .into_iter()
+                .map(|outline| (outline.source.source_id.clone(), outline))
+                .collect(),
+            outline_pending: None,
+            outline_failed: BTreeSet::new(),
+            chapter_source,
+            selected_chapters: fixture.selected_chapters,
+        }
+    }
+
+    /// Toggle a source chip while preserving selection order.
+    pub fn toggle_source(&mut self, id: SourceId) {
+        if let Some(index) = self
+            .selected_sources
+            .iter()
+            .position(|selected| selected == &id)
+        {
+            self.selected_sources.remove(index);
+        } else {
+            self.selected_sources.push(id);
+        }
+    }
+
+    /// Keep the chapter chooser tied to exactly one selected source. Returns the source whose
+    /// outline still has to be fetched, if any.
+    pub fn sync_chapter_source(&mut self) -> Option<SourceId> {
+        if self.selected_sources.len() != 1 {
+            self.chapter_source = None;
+            self.selected_chapters.clear();
+            return None;
+        }
+        let id = self.selected_sources[0].clone();
+        if self.chapter_source.as_ref() != Some(&id) {
+            self.chapter_source = Some(id.clone());
+            self.selected_chapters.clear();
+        }
+        let known = self.outline_cache.contains_key(&id)
+            || self.outline_pending.as_ref() == Some(&id)
+            || self.outline_failed.contains(&id);
+        (!known).then_some(id)
+    }
+
+    /// The outline for the sole selected source, once its sections are known.
+    pub fn selected_outline(&self) -> Option<&GetSourceOutlineResult> {
+        if self.selected_sources.len() != 1 {
+            return None;
+        }
+        let id = &self.selected_sources[0];
+        (self.chapter_source.as_ref() == Some(id))
+            .then(|| self.outline_cache.get(id))
+            .flatten()
+    }
+
+    /// The topic id to send, but only while the input still names that topic.
+    pub fn selected_topic_id(&self) -> Option<TopicId> {
+        let selected = self.selected_topic.as_ref()?;
+        let topic = self
+            .topics
+            .iter()
+            .find(|topic| &topic.topic_id == selected)?;
+        (self.topic_input.text.trim() == topic.title).then(|| selected.clone())
+    }
+
+    pub fn toggle_chapter(&mut self, section_index: u32) {
+        if self.chapter_source.is_none() {
+            return;
+        }
+        if !self.selected_chapters.insert(section_index) {
+            self.selected_chapters.remove(&section_index);
         }
     }
 
@@ -207,8 +298,6 @@ pub struct UiAppState {
     /// UI-only: the answer card's Scratchpad chip is on (its field sits beside the answer).
     /// Reset when the view revision changes and by `set_scene`.
     pub scratchpad_open: bool,
-    /// UI-only: the "Show hint" chip is expanded. Reset like `scratchpad_open`.
-    pub hint_open: bool,
     /// UI-only: the Skill Map's "Show prerequisites" chip is expanded. Kept across views so
     /// the choice sticks; reset by `set_scene`.
     pub prerequisites_open: bool,
@@ -245,7 +334,6 @@ impl UiAppState {
             sidebar_open: true,
             difficulty_controls: false,
             scratchpad_open: false,
-            hint_open: false,
             prerequisites_open: false,
             ds_gallery: false,
             markdown_gallery: false,
@@ -282,7 +370,6 @@ impl UiAppState {
         self.sidebar_open = true;
         self.difficulty_controls = false;
         self.scratchpad_open = false;
-        self.hint_open = false;
         self.prerequisites_open = false;
         self.ds_gallery = false;
         self.markdown_gallery = false;
@@ -381,10 +468,6 @@ impl UiAppState {
         self.scratchpad_open = !self.scratchpad_open;
     }
 
-    pub fn toggle_hint(&mut self) {
-        self.hint_open = !self.hint_open;
-    }
-
     pub fn toggle_prerequisites(&mut self) {
         self.prerequisites_open = !self.prerequisites_open;
     }
@@ -436,6 +519,50 @@ impl UiAppState {
         }
     }
 
+    /// Toggle one ingested source in the new-track form.
+    pub fn toggle_launcher_source(&mut self, id: SourceId) {
+        self.launcher.toggle_source(id);
+        self.request_launcher_outline();
+    }
+
+    /// Forget outline requests tied to a connection that no longer exists. The next
+    /// `Connected` transition re-requests the sole selected source's outline.
+    fn clear_launcher_outline_requests(&mut self) {
+        self.launcher.outline_pending = None;
+        self.launcher.outline_failed.clear();
+    }
+
+    /// Ask the daemon for the sole selected source's outline once, and cache the answer.
+    fn request_launcher_outline(&mut self) {
+        let Some(id) = self.launcher.sync_chapter_source() else {
+            return;
+        };
+        self.launcher.outline_pending = Some(id.clone());
+        if self.transport.get_source_outline(id.clone()).is_err() {
+            self.launcher.outline_pending = None;
+            self.launcher.outline_failed.insert(id);
+        }
+    }
+
+    /// Toggle one chapter chip of the sole selected source.
+    pub fn toggle_launcher_chapter(&mut self, section_index: u32) {
+        self.launcher.toggle_chapter(section_index);
+    }
+
+    /// Start the exact topic the learner pressed. Two chapters may share a title, so the id
+    /// travels separately from the display text.
+    pub fn start_track_from_topic(&mut self, index: usize) {
+        let Some(topic) = self.launcher.topics.get(index) else {
+            return;
+        };
+        if topic.is_book_container {
+            return;
+        }
+        self.launcher.selected_topic = Some(topic.topic_id.clone());
+        self.launcher.topic_input = TextEdit::new(topic.title.clone());
+        self.start_track_from_form();
+    }
+
     pub fn start_track_from_form(&mut self) {
         if self.launcher.binding || !self.can_launch() {
             return;
@@ -445,13 +572,31 @@ impl UiAppState {
             self.launcher.notice = Some("Enter a topic to start a mastery track.".to_owned());
             return;
         }
+        let source_ids = self.launcher.selected_sources.clone();
+        let source_scopes = match (&self.launcher.chapter_source, source_ids.as_slice()) {
+            (Some(chapter_source), [only])
+                if chapter_source == only && !self.launcher.selected_chapters.is_empty() =>
+            {
+                vec![SourceScope {
+                    source_id: only.clone(),
+                    source_content_hash: String::new(),
+                    section_indices: self.launcher.selected_chapters.iter().copied().collect(),
+                    page_start: None,
+                    page_end: None,
+                }]
+            }
+            _ => Vec::new(),
+        };
         let params = StartTrackParams {
             topic: Some(topic),
             capture_id: None,
             target_level: self.launcher.target_level,
-            ambiguous: self.launcher.ambiguous,
+            ambiguous: false,
+            source_ids,
+            topic_id: self.launcher.selected_topic_id(),
+            source_scopes,
+            parent_topic: None,
         };
-        self.clear_row_activation();
         let result = self.transport.start_track(params);
         self.begin_request(result);
     }
@@ -465,8 +610,11 @@ impl UiAppState {
             capture_id: Some(capture_id),
             target_level: self.launcher.target_level,
             ambiguous: false,
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         };
-        self.clear_row_activation();
         let result = self.transport.start_track(params);
         self.begin_request(result);
     }
@@ -475,14 +623,12 @@ impl UiAppState {
         if self.launcher.binding || !self.can_launch() {
             return;
         }
-        self.clear_row_activation();
         let result = self.transport.start_review(quick);
         self.begin_request(result);
     }
 
-    /// Attach to any open session; an attach that returns `NotFound` falls back to
-    /// `resume_session`, which is the only call that can reopen a session after the daemon
-    /// restarted. `resume_after_bind` makes a paused row deliver the resume it advertises.
+    /// Resume a launcher row through the single `resume_session` call. The daemon makes this
+    /// idempotent for open sessions, unpauses a paused one, and pushes a full snapshot.
     fn resume_launcher_session(&mut self, index: usize) {
         if self.launcher.binding || !self.can_launch() {
             return;
@@ -490,15 +636,8 @@ impl UiAppState {
         let Some(summary) = self.launcher.sessions.get(index).cloned() else {
             return;
         };
-        self.launcher.attach_fallback = Some(summary.session_id.clone());
-        self.launcher.resume_after_bind = summary.paused;
-        let result = self.transport.attach_session(summary.session_id);
+        let result = self.transport.resume_session(Some(summary.session_id));
         self.begin_request(result);
-    }
-
-    fn clear_row_activation(&mut self) {
-        self.launcher.attach_fallback = None;
-        self.launcher.resume_after_bind = false;
     }
 
     /// Unbind without pausing. The daemon keeps the session resumable from the list.
@@ -519,10 +658,6 @@ impl UiAppState {
 
     pub fn set_launcher_target_level(&mut self, level: Option<MasteryLevel>) {
         self.launcher.target_level = level;
-    }
-
-    pub fn toggle_launcher_ambiguous(&mut self) {
-        self.launcher.ambiguous = !self.launcher.ambiguous;
     }
 
     fn can_launch(&mut self) -> bool {
@@ -546,7 +681,6 @@ impl UiAppState {
             }
             Err(error) => {
                 self.launcher.binding = false;
-                self.clear_row_activation();
                 self.last_error = Some(error.to_string());
             }
         }
@@ -559,6 +693,7 @@ impl UiAppState {
         let _ = self.transport.list_sessions();
         let _ = self.transport.list_captures();
         let _ = self.transport.list_topics();
+        let _ = self.transport.list_sources();
     }
 
     fn show_launcher(&mut self) {
@@ -571,7 +706,6 @@ impl UiAppState {
         self.launcher.binding = false;
         self.launcher.notice = None;
         self.launcher.focus = 0;
-        self.clear_row_activation();
         self.session_busy = false;
         self.refresh_launcher();
     }
@@ -651,10 +785,47 @@ impl UiAppState {
                     self.active_view = Some(view);
                     return;
                 }
+                // A non-final `Run Tests` echoes the same sandbox exercise with new runner
+                // output. That is not a turn transition: keep the learner's edited draft and
+                // confidence in place, and never treat the just-run code as an unsent answer.
+                let same_sandbox = match (
+                    self.active_view.as_ref().map(|current| &current.surface),
+                    &view.surface,
+                ) {
+                    (
+                        Some(SemanticSurface::SandboxExerciseSurface {
+                            exercise_prompt: previous_prompt,
+                            language: previous_language,
+                            test_specs: previous_specs,
+                            ..
+                        }),
+                        SemanticSurface::SandboxExerciseSurface {
+                            exercise_prompt,
+                            language,
+                            test_specs,
+                            ..
+                        },
+                    ) => {
+                        previous_prompt == exercise_prompt
+                            && previous_language == language
+                            && previous_specs == test_specs
+                    }
+                    _ => false,
+                };
+                if same_sandbox {
+                    if !matches!(self.draft, SurfaceDraft::SandboxExercise { .. }) {
+                        self.draft = seed_draft_for_surface(&view.surface);
+                    }
+                    self.view_revision = self.view_revision.wrapping_add(1);
+                    self.validation_error = None;
+                    self.active_view = Some(view);
+                    self.launcher.binding = false;
+                    self.launcher.notice = None;
+                    return;
+                }
                 self.keep_draft_as_note();
                 self.view_revision = self.view_revision.wrapping_add(1);
                 self.scratchpad_open = false;
-                self.hint_open = false;
                 self.draft = seed_draft_for_surface(&view.surface);
                 self.validation_error = None;
                 self.active_view = Some(view);
@@ -683,29 +854,43 @@ impl UiAppState {
             TransportEvent::TopicsListed(listed) => {
                 self.launcher.topics = listed.topics;
             }
+            TransportEvent::SourcesListed(listed) => {
+                self.launcher.sources = listed.sources;
+                self.launcher.selected_sources.retain(|selected| {
+                    self.launcher
+                        .sources
+                        .iter()
+                        .any(|s| &s.source_id == selected)
+                });
+                self.request_launcher_outline();
+            }
+            TransportEvent::SourceOutlineLoaded(outline) => {
+                let id = outline.source.source_id.clone();
+                if self.launcher.outline_pending.as_ref() == Some(&id) {
+                    self.launcher.outline_pending = None;
+                }
+                self.launcher.outline_cache.insert(id, outline);
+            }
+            TransportEvent::SourceOutlineUnavailable(source_id) => {
+                if self.launcher.outline_pending.as_ref() == Some(&source_id) {
+                    self.launcher.outline_pending = None;
+                }
+                self.launcher.outline_failed.insert(source_id);
+            }
             TransportEvent::SessionBound(accepted) => {
                 self.bound_session = Some(accepted.session_id);
                 self.launcher.binding = false;
                 self.launcher.notice = None;
                 self.launcher.topic_input = TextEdit::default();
-                let resume = std::mem::take(&mut self.launcher.resume_after_bind);
-                self.clear_row_activation();
-                if resume {
-                    self.dispatch_command(Command::ResumeSession);
-                }
+                self.launcher.selected_topic = None;
+                self.launcher.selected_sources.clear();
+                self.launcher.selected_chapters.clear();
+                self.launcher.chapter_source = None;
+                self.launcher.outline_pending = None;
             }
             TransportEvent::SessionDetached(_) => self.show_launcher(),
             TransportEvent::RequestFailed(error) => {
                 self.launcher.binding = false;
-                if let Some(session_id) = self.launcher.attach_fallback.take()
-                    && matches!(&error, ResponseError::Typed(RpcError::NotFound { .. }))
-                {
-                    self.launcher.resume_after_bind = false;
-                    let result = self.transport.resume_session(Some(session_id));
-                    self.begin_request(result);
-                    return;
-                }
-                self.clear_row_activation();
                 self.apply_response_error(error);
             }
             TransportEvent::ProtocolMismatch {
@@ -727,19 +912,29 @@ impl UiAppState {
                         self.launcher.binding = false;
                         // The connection indicator carries the calm status; the raw reason is logged.
                         self.last_error = None;
+                        self.clear_launcher_outline_requests();
                     }
                     ConnectionStatus::Reconnecting { .. } => {
                         self.pending_request = None;
                         self.session_busy = false;
                         self.launcher.binding = false;
                         self.last_error = None;
+                        self.clear_launcher_outline_requests();
                     }
-                    ConnectionStatus::Connected => self.last_error = None,
+                    ConnectionStatus::Connected => {
+                        self.last_error = None;
+                        self.clear_launcher_outline_requests();
+                    }
                     ConnectionStatus::Connecting | ConnectionStatus::Fixture => {}
                 }
                 self.connection = status;
-                if self.connection == ConnectionStatus::Connected && self.active_view.is_none() {
-                    self.refresh_launcher();
+                if self.connection == ConnectionStatus::Connected {
+                    if self.active_view.is_none() {
+                        self.refresh_launcher();
+                    }
+                    // A dropped outline request is gone with the old connection. Retry it now
+                    // that the daemon answers again.
+                    self.request_launcher_outline();
                 }
             }
             TransportEvent::Error(msg) => {
@@ -1266,6 +1461,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("prompt_reason", |s| s.set_scene("prompt_reason")),
             ("flaw_spotter", |s| s.set_scene("flaw_spotter")),
             ("teach_back", |s| s.set_scene("teach_back")),
+            ("feedback", |s| s.set_scene("feedback")),
             ("skill_map", |s| s.set_scene("skill_map")),
             ("skill_map_large", |s| s.set_scene("skill_map_large")),
             ("skill_map_prerequisites", |s| {
@@ -1291,6 +1487,9 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("reconnecting", |s| s.scene_reconnecting()),
             ("launcher", |s| s.set_scene("launcher")),
             ("launcher_empty", |s| s.set_scene("launcher_empty")),
+            ("launcher_many_chapters", |s| {
+                s.set_scene("launcher_many_chapters")
+            }),
             ("launcher_connecting", |s| {
                 s.set_scene("launcher_connecting");
                 s.connection = ConnectionStatus::Connecting;

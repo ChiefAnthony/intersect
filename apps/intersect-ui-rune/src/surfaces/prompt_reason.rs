@@ -248,33 +248,22 @@ pub fn view_prompt_reason(
         );
     }
 
-    body = body.child(prompt_prose(&prompt, k));
-
     if let Some(scaffold) = scaffold_card {
-        let open = s.hint_open;
-        let mut hint = col()
-            .key("hint-section")
-            .w_full()
-            .gap(layout::SPACE_2)
-            .child(
-                row().child(
-                    Chip::new(if open { "Hide hint" } else { "Show hint" })
-                        .expanded(open)
-                        .on_press(|st: &mut UiAppState| st.toggle_hint())
-                        .build(k)
-                        .key("btn-hint-toggle"),
-                ),
-            );
-        if open {
-            hint = hint.child(col().key("scaffold-card").w_full().child(inline_markdown(
-                scaffold,
-                theme::lesson_hint_style(k),
-                theme::ink_secondary(),
-                k,
-            )));
-        }
-        body = body.child(hint);
+        body = body.child(
+            col()
+                .key("scaffold-card")
+                .w_full()
+                .gap(layout::SPACE_2)
+                .child(
+                    text("Foothold")
+                        .font(theme::label_style(k))
+                        .color(theme::ink_muted()),
+                )
+                .child(markdown_view(scaffold, k)),
+        );
     }
+
+    body = body.child(prompt_prose(&prompt, k));
 
     // The answer card: label row, fields, any error, then confidence and actions.
     let inner = card_inner_width(s, cx);

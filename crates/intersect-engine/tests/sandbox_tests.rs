@@ -64,6 +64,10 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             subskills: ids.to_vec(),
             parent_topic: None,
             overview_markdown: String::new(),
+            sources: Vec::new(),
+            source_scopes: Vec::new(),
+            placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for id in &ids {
@@ -81,6 +85,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
                 evidence_at_current_level: vec![],
                 last_applied_events: BTreeMap::new(),
                 notes_markdown: String::new(),
+                source_anchors: Vec::new(),
             },
         );
     }
@@ -94,14 +99,32 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             topic_prompt: "SQL Basics".into(),
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
-            ambiguous_intent: false,
+            // Seeded mastery counts as placed; Intent Guard still exercises map + diagnostic.
+            ambiguous_intent: true,
+            allow_code_exercises: true,
             scheduler: SchedulerConfig::default(),
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now(),
     )
     .unwrap();
     log.extend(out.events);
     let mut state = out.state;
+
+    let out = reduce(
+        Some(&state),
+        &dag,
+        EngineInput::Command(Command::ConfirmIntent {
+            mastery_track: true,
+        }),
+        now(),
+    )
+    .unwrap();
+    log.extend(out.events);
+    state = out.state;
 
     let curriculum = MappedCurriculum {
         topic_id: t.clone(),
@@ -114,9 +137,14 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
                 prerequisites: vec![],
                 prerequisite_weights: BTreeMap::new(),
                 initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: Vec::new(),
             })
             .collect(),
         overview_markdown: String::new(),
+        sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
     };
     let out = reduce(
         Some(&state),

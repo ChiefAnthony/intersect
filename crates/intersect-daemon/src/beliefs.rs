@@ -211,7 +211,20 @@ async fn process(
         .into_iter()
         .filter(|b| b.subskills.contains(&job.subskill_id))
         .collect();
+    let study_language = vault
+        .load_dag()
+        .ok()
+        .and_then(|dag| {
+            let topic_id = dag
+                .subskills
+                .get(&job.subskill_id)
+                .and_then(|subskill| subskill.topics.first())
+                .cloned()?;
+            dag.topics.get(&topic_id).map(|topic| topic.study_language)
+        })
+        .unwrap_or_default();
     let extraction = MemoryBeliefExtractor::new(provider, model)
+        .with_study_language(study_language)
         .extract(
             &job.subskill_id,
             &job.question,
