@@ -199,6 +199,137 @@ impl Default for VaultConfig {
     }
 }
 
+impl VaultConfig {
+    /// Adds every built-in provider preset the config does not already define. An id the file
+    /// defines always wins, so an older vault (written before a preset existed) still offers it.
+    pub fn merge_builtin_providers(&mut self) {
+        for (id, preset) in Self::default().providers {
+            self.providers.entry(id).or_insert(preset);
+        }
+    }
+}
+
+/// Model ids worth offering for a provider id. Static; an empty slice means "no suggestions",
+/// and any model string is still accepted.
+pub fn suggested_models(provider_id: &str) -> &'static [&'static str] {
+    match provider_id {
+        "claude-code" => &["sonnet", "opus", "haiku", "fable"],
+        "opencode-cli" => &["opencode/deepseek-v4.1-flash-free"],
+        "anthropic" => &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+        _ => &[],
+    }
+}
+
+fn harness_default_binary(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Opencode => "opencode",
+        HarnessKind::Agy => "agy",
+        HarnessKind::ClaudeCode => "claude",
+        HarnessKind::Codex => "codex",
+    }
+}
+
+/// The binary a CLI harness provider runs: the configured one, else the harness default.
+pub fn provider_binary(config: &ProviderConfig) -> Option<String> {
+    if config.protocol != WireProtocol::CliHarness {
+        return None;
+    }
+    config
+        .binary
+        .clone()
+        .filter(|binary| !binary.trim().is_empty())
+        .or_else(|| {
+            config
+                .harness
+                .map(|harness| harness_default_binary(harness).to_owned())
+        })
+}
+
+fn binary_resolves(binary: &str) -> bool {
+    if binary.contains('/') {
+        return std::path::Path::new(binary).is_file();
+    }
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".local").join("bin"));
+    }
+    dirs.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+    dirs.iter().any(|dir| dir.join(binary).is_file())
+}
+
+/// Whether a provider can run right now. `Err` carries the operator-facing reason.
+pub fn provider_availability(config: &ProviderConfig) -> Result<(), String> {
+    match config.protocol {
+        WireProtocol::CliHarness => {
+            let Some(binary) = provider_binary(config) else {
+                return Err("no harness or binary configured".into());
+            };
+            if binary_resolves(&binary) {
+                Ok(())
+            } else {
+                Err(format!("{binary} not found on PATH"))
+            }
+        }
+        WireProtocol::Anthropic | WireProtocol::OpenAiCompatible => {
+            let env = config.api_key_env.trim();
+            if env.is_empty() {
+                return Err("no api_key_env configured".into());
+            }
+            match std::env::var(env) {
+                Ok(value) if !value.trim().is_empty() => Ok(()),
+                _ => Err(format!("{env} is not set")),
+            }
+        }
+    }
+}
+
+/// Per-role model patch. `None` leaves a role unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleModelsPatch {
+    pub tutor: Option<String>,
+    pub architect: Option<String>,
+    pub extractor: Option<String>,
+    pub ingestion: Option<String>,
+    pub author: Option<String>,
+}
+
+/// A change to the provider and model settings, validated when planned against a vault.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsUpdate {
+    pub default_provider: Option<String>,
+    /// Sets all five roles; applied before `models`.
+    pub model: Option<String>,
+    pub models: RoleModelsPatch,
+}
+
+impl RoleModels {
+    pub fn apply(&mut self, update: &SettingsUpdate) {
+        if let Some(model) = &update.model {
+            let model = model.trim().to_owned();
+            self.tutor = model.clone();
+            self.architect = model.clone();
+            self.extractor = model.clone();
+            self.ingestion = model.clone();
+            self.author = model;
+        }
+        let patch = &update.models;
+        for (slot, value) in [
+            (&mut self.tutor, &patch.tutor),
+            (&mut self.architect, &patch.architect),
+            (&mut self.extractor, &patch.extractor),
+            (&mut self.ingestion, &patch.ingestion),
+            (&mut self.author, &patch.author),
+        ] {
+            if let Some(value) = value {
+                *slot = value.trim().to_owned();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -53,6 +53,8 @@ pub enum AgentError {
     MissingHarnessKind(String),
     #[error("embedding configuration error: {0}")]
     Config(String),
+    #[error("no usable LLM provider: {0}")]
+    ProviderUnavailable(String),
 }
 
 /// Used when the configured model is empty ("provider default").
@@ -475,6 +477,68 @@ impl LlmProvider for CliHarnessClient {
             let content = Self::parse_harness_output(self.harness, &stdout)?;
             Ok(CompletionResponse { content })
         })
+    }
+}
+
+/// A provider whose backing client can be replaced at runtime. Every clone of the `Arc`
+/// delegates to the current client, so a swap reaches every open session on its next call.
+/// A call already in flight finishes on the client it started with.
+pub struct SwappableProvider {
+    current: std::sync::RwLock<Arc<dyn LlmProvider>>,
+}
+
+impl SwappableProvider {
+    pub fn new(inner: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            current: std::sync::RwLock::new(inner),
+        }
+    }
+
+    pub fn swap(&self, next: Arc<dyn LlmProvider>) {
+        match self.current.write() {
+            Ok(mut slot) => *slot = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
+        }
+    }
+
+    fn snapshot(&self) -> Arc<dyn LlmProvider> {
+        match self.current.read() {
+            Ok(slot) => Arc::clone(&slot),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+}
+
+impl LlmProvider for SwappableProvider {
+    fn complete<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
+        let current = self.snapshot();
+        Box::pin(async move { current.complete(req).await })
+    }
+}
+
+/// Stands in when the configured provider cannot be built (for example a missing API key), so
+/// settings commands can still run and repair the configuration. Every completion fails.
+pub struct UnavailableProvider {
+    reason: String,
+}
+
+impl UnavailableProvider {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl LlmProvider for UnavailableProvider {
+    fn complete<'a>(
+        &'a self,
+        _req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
+        Box::pin(async move { Err(AgentError::ProviderUnavailable(self.reason.clone())) })
     }
 }
 

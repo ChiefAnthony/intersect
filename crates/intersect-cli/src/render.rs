@@ -8,7 +8,10 @@ use std::collections::BTreeSet;
 use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, DebriefSummary, SemanticSurface, SourceSection,
 };
-use intersect_protocol::{GetSourceOutlineResult, ListSourcesResult, PlanBookResult, TopicSummary};
+use intersect_protocol::{
+    GetSourceOutlineResult, ListSourcesResult, PlanBookResult, ProviderKind, SettingsResult,
+    TopicSummary,
+};
 
 pub fn render_header(view: &ActiveWorkspaceView) -> String {
     let h = &view.header;
@@ -262,6 +265,58 @@ pub fn render_plan_book(result: &PlanBookResult) -> String {
         ));
     }
     out.push_str("\nStart a chapter with: intersect start --topic-id <topic-id>\n");
+    out
+}
+
+/// Shows the default provider, the model per role, and every provider with its availability.
+pub fn render_settings(settings: &SettingsResult) -> String {
+    let model = |value: &str| {
+        if value.is_empty() {
+            "(provider default)".to_owned()
+        } else {
+            value.to_owned()
+        }
+    };
+    let mut out = format!(
+        "Default provider: {}\n\nModels\n",
+        settings.default_provider
+    );
+    for (role, value) in [
+        ("tutor", &settings.models.tutor),
+        ("architect", &settings.models.architect),
+        ("extractor", &settings.models.extractor),
+        ("ingestion", &settings.models.ingestion),
+        ("author", &settings.models.author),
+    ] {
+        out.push_str(&format!("  {role:<10} {}\n", model(value)));
+    }
+    out.push_str("\nProviders\n");
+    for provider in &settings.providers {
+        let marker = if provider.id == settings.default_provider {
+            "*"
+        } else {
+            " "
+        };
+        let kind = match provider.kind {
+            ProviderKind::CliHarness => "cli",
+            ProviderKind::Http => "http",
+        };
+        let status = match (&provider.available, &provider.unavailable_reason) {
+            (true, _) => "available".to_owned(),
+            (false, Some(reason)) => format!("unavailable: {reason}"),
+            (false, None) => "unavailable".to_owned(),
+        };
+        out.push_str(&format!(
+            "{marker} {:<14} {kind:<5} {status}\n",
+            provider.id
+        ));
+        if !provider.suggested_models.is_empty() {
+            out.push_str(&format!(
+                "    models: {}\n",
+                provider.suggested_models.join(", ")
+            ));
+        }
+    }
     out
 }
 

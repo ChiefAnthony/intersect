@@ -15,13 +15,14 @@ use intersect_domain::{
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionParams,
     DetachSessionResult, DispatchCommandEnvelope, DispatchCommandParams, DispatchCommandResult,
-    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSourceOutlineParams,
-    GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams, IngestSourceResult,
-    InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcRequest, ListCapturesResult, ListParams,
-    ListSessionsResult, ListSourcesResult, ListTopicsResult, LogMisconceptionParams,
-    LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams,
-    PlanBookResult, ResumeSessionParams, RpcError, SessionAccepted, SessionStatusParams,
-    StartReviewParams, StartTrackParams, ViewUpdatedParams, methods,
+    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSettingsParams,
+    GetSourceOutlineParams, GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams,
+    IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcRequest,
+    ListCapturesResult, ListParams, ListSessionsResult, ListSourcesResult, ListTopicsResult,
+    LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult,
+    PROTOCOL_VERSION, PlanBookParams, PlanBookResult, ResumeSessionParams, RpcError,
+    SessionAccepted, SessionStatusParams, SettingsResult, StartReviewParams, StartTrackParams,
+    UpdateSettingsParams, ViewUpdatedParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -138,6 +139,12 @@ impl DaemonClient {
         }
     }
 
+    /// Connects to a daemon that is already running; `None` when nothing answers.
+    #[cfg(unix)]
+    pub async fn connect_existing(socket_path: &Path) -> Result<Option<Self>, ClientError> {
+        Self::try_connect(socket_path).await
+    }
+
     /// Connects to a daemon, spawning a detached one if none answers.
     #[cfg(unix)]
     pub async fn connect_or_spawn(
@@ -176,11 +183,13 @@ impl DaemonClient {
         vault_path: &Path,
         socket_path: PathBuf,
         provider: std::sync::Arc<dyn intersect_agents::LlmProvider>,
+        provider_id: Option<String>,
         model_override: Option<String>,
         start_watcher: bool,
         mock: bool,
     ) -> Result<Self, ClientError> {
         let mut options = DaemonOptions::new(vault_path, provider);
+        options.provider_id = provider_id;
         options.socket_path = socket_path;
         options.model_override = model_override;
         options.start_watcher = start_watcher;
@@ -343,6 +352,18 @@ impl DaemonClient {
 
     pub async fn list_topics(&mut self) -> Result<ListTopicsResult, ClientError> {
         self.request(methods::LIST_TOPICS, ListParams {}).await
+    }
+
+    pub async fn get_settings(&mut self) -> Result<SettingsResult, ClientError> {
+        self.request(methods::GET_SETTINGS, GetSettingsParams {})
+            .await
+    }
+
+    pub async fn update_settings(
+        &mut self,
+        params: UpdateSettingsParams,
+    ) -> Result<SettingsResult, ClientError> {
+        self.request(methods::UPDATE_SETTINGS, params).await
     }
 
     pub async fn list_captures(&mut self) -> Result<ListCapturesResult, ClientError> {

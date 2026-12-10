@@ -2,7 +2,7 @@
 //! provider, the belief worker, and the effect handlers that do not depend on a reducer.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use intersect_agents::{
@@ -16,7 +16,7 @@ use intersect_domain::{
     hash_embed,
 };
 use intersect_exec::{EvaluatorRegistry, ExecutionLimits};
-use intersect_memory::{SqliteIndex, VaultConfig, VaultStore};
+use intersect_memory::{RoleModels, SqliteIndex, VaultConfig, VaultStore};
 
 use crate::beliefs::{BeliefJob, BeliefWorker, DRAIN_TIMEOUT};
 use crate::runtime::RuntimeError;
@@ -183,6 +183,9 @@ pub(crate) struct Core {
     pub evaluators: Arc<EvaluatorRegistry>,
     /// Whether the daemon runs the deterministic mock provider, which enables offline hashing.
     pub mock: bool,
+    /// Daemon-owned per-role models. When set, [`Self::models`] reads these instead of
+    /// `config.models`, so a settings change reaches an open session on its next LLM call.
+    live_models: Option<Arc<RwLock<RoleModels>>>,
 }
 
 impl Core {
@@ -223,6 +226,23 @@ impl Core {
             beliefs,
             evaluators: Arc::new(EvaluatorRegistry::default_local()),
             mock,
+            live_models: None,
+        }
+    }
+
+    pub(crate) fn with_live_models(mut self, models: Arc<RwLock<RoleModels>>) -> Self {
+        self.live_models = Some(models);
+        self
+    }
+
+    /// The per-role models to use for the next LLM call.
+    pub(crate) fn models(&self) -> RoleModels {
+        match &self.live_models {
+            Some(live) => live
+                .read()
+                .map(|models| models.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().clone()),
+            None => self.config.models.clone(),
         }
     }
 
@@ -656,7 +676,7 @@ impl Core {
             + 'a,
     {
         let provider = Arc::clone(&self.provider);
-        let model = self.config.models.tutor.clone();
+        let model = self.models().tutor;
         let vault = self.vault.clone();
         let answered_question = active_question.unwrap_or_default().to_owned();
 
