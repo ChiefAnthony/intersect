@@ -10,6 +10,7 @@ fs4.workspace = true
 intersect-agents = { path = "../intersect-agents" }
 intersect-domain = { path = "../intersect-domain" }
 intersect-engine = { path = "../intersect-engine" }
+intersect-exec = { path = "../intersect-exec" }
 intersect-memory = { path = "../intersect-memory" }
 intersect-protocol = { path = "../intersect-protocol" }
 serde.workspace = true

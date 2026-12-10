@@ -789,9 +789,12 @@ fn finish_frontier_turn(
         begin_synthesis(cx, Some(worked));
     } else if owes_opener {
         cx.ask_tutor();
-    } else if settled && next_mode == TurnMode::Normal && !start_surprise_review(cx, &next_subskill)
+    } else if settled
+        && next_mode == TurnMode::Normal
+        && !start_surprise_review(cx, &next_subskill)
+        && !schedule_flaw_spotter(cx, &next_subskill)
     {
-        schedule_flaw_spotter(cx, &next_subskill);
+        schedule_sandbox_exercise(cx, &next_subskill);
     }
     Ok(())
 }
@@ -824,7 +827,7 @@ fn start_surprise_review(cx: &mut TurnCx<'_>, focus: &SubskillId) -> bool {
     true
 }
 
-fn schedule_flaw_spotter(cx: &mut TurnCx<'_>, focus: &SubskillId) {
+fn schedule_flaw_spotter(cx: &mut TurnCx<'_>, focus: &SubskillId) -> bool {
     let level = cx
         .work
         .subskills
@@ -832,6 +835,23 @@ fn schedule_flaw_spotter(cx: &mut TurnCx<'_>, focus: &SubskillId) {
         .map_or(MasteryLevel::UNSEEN, |s| s.mastery_level);
     if pacer::flaw_spotter_due(level, cx.eb.state.pacer.turns_since_flaw_spotter) {
         cx.effects.push(Effect::AuthorArtifact {
+            subskill_id: focus.clone(),
+            difficulty: cx.state.difficulty,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+fn schedule_sandbox_exercise(cx: &mut TurnCx<'_>, focus: &SubskillId) {
+    let level = cx
+        .work
+        .subskills
+        .get(focus)
+        .map_or(MasteryLevel::UNSEEN, |s| s.mastery_level);
+    if pacer::sandbox_exercise_due(level, cx.eb.state.pacer.turns_since_sandbox) {
+        cx.effects.push(Effect::AuthorSandboxExercise {
             subskill_id: focus.clone(),
             difficulty: cx.state.difficulty,
         });

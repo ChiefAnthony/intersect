@@ -7,7 +7,7 @@ use intersect_domain::{
     EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface,
     SessionStage, SkillDag, SkillMapEdge, SkillMapNode, Subskill, SubskillId, TopicId, TrackPhase,
     TurnMode, TurnNumber, TutorTurnOutput, UserSubmission, VaultMutation, VerdictKind,
-    WorkspaceHeader, validate_flaw_artifact,
+    WorkspaceHeader, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use thiserror::Error;
 
@@ -580,7 +580,10 @@ fn reduce_active(
             if state.turn_mode == TurnMode::ForcedRetest {
                 return Err(EngineError::ForcedRetestLocked);
             }
-            if state.pending_submission.is_some() || state.awaiting_tutor_turn {
+            if state.pending_submission.is_some()
+                || state.awaiting_tutor_turn
+                || state.awaiting_sandbox_check
+            {
                 return Err(EngineError::TutorTurnPending {
                     command: "override_focus",
                 });
@@ -670,19 +673,52 @@ fn reduce_active(
                 });
             }
 
-            if state.pending_submission.is_some() || state.awaiting_tutor_turn {
+            if state.pending_submission.is_some()
+                || state.awaiting_tutor_turn
+                || state.awaiting_sandbox_check
+            {
                 return Err(EngineError::TutorTurnPending {
                     command: "submit_answer",
                 });
             }
 
-            let next_turn = state.turn.next();
-            eb.push(DomainEvent::LearnerSubmitted {
-                turn: next_turn,
-                subskill_id: pacer::tutor_context(state).subskill_id,
-                submission,
-            });
-            effects.push(tutor_effect(&eb.state, None, 0));
+            match (&submission, state.pending_sandbox_exercise.clone()) {
+                (
+                    UserSubmission::SandboxExercise {
+                        submitted_artifact,
+                        submit_final,
+                        ..
+                    },
+                    Some(artifact),
+                ) => {
+                    let submitted = submitted_artifact.clone();
+                    let is_final = *submit_final;
+                    let turn = if is_final {
+                        state.turn.next()
+                    } else {
+                        state.turn
+                    };
+                    eb.push(DomainEvent::LearnerSubmitted {
+                        turn,
+                        subskill_id: pacer::tutor_context(state).subskill_id,
+                        submission,
+                    });
+                    effects.push(Effect::RunSandboxCheck {
+                        artifact,
+                        submitted_artifact: submitted,
+                        submit_final: is_final,
+                    });
+                }
+                _ => {
+                    let next_turn = state.turn.next();
+                    eb.push(DomainEvent::LearnerSubmitted {
+                        turn: next_turn,
+                        subskill_id: pacer::tutor_context(state).subskill_id,
+                        submission,
+                    });
+                    effects.push(tutor_effect(&eb.state, None, 0));
+                }
+            }
         }
 
         EngineInput::Runtime(RuntimeEvent::TutorValidationFailed { reason, attempt }) => {
@@ -721,6 +757,7 @@ fn reduce_active(
             }
 
             gate_flaw_spotter_verdict(state, &mut output);
+            gate_sandbox_verdict(state, &mut output);
             let belief_job = belief_extraction_effect(state, &output);
 
             match state.phase {
@@ -838,6 +875,85 @@ fn reduce_active(
                 view: view.clone(),
             });
             effects.push(Effect::UpdateUiSurface { view });
+        }
+
+        EngineInput::Runtime(RuntimeEvent::SandboxExerciseAuthored { artifact }) => {
+            if state.phase != TrackPhase::DeepStudySession
+                || state.stage != SessionStage::FrontierClimb
+                || state.surprise.is_some()
+                || state.pending_submission.is_some()
+                || state.awaiting_tutor_turn
+                || state.awaiting_sandbox_check
+            {
+                return Err(EngineError::InvalidPhaseForCommand {
+                    command: "sandbox_exercise_authored",
+                    phase: state.phase,
+                });
+            }
+            validate_sandbox_artifact(&artifact).map_err(EngineError::InvalidArtifact)?;
+            let view = ActiveWorkspaceView {
+                header: header_from(state),
+                surface: SemanticSurface::SandboxExerciseSurface {
+                    starter_artifact: artifact.starter_artifact.clone(),
+                    language: artifact.language.as_str().to_owned(),
+                    exercise_prompt: artifact.exercise_prompt.clone(),
+                    test_specs: artifact.test_specs.clone(),
+                    last_runner_output: None,
+                },
+            };
+            eb.push(DomainEvent::SandboxExercisePresented {
+                artifact,
+                view: view.clone(),
+            });
+            effects.push(Effect::UpdateUiSurface { view });
+        }
+
+        EngineInput::Runtime(RuntimeEvent::SandboxCheckCompleted {
+            result,
+            submit_final,
+        }) => {
+            if !state.awaiting_sandbox_check {
+                return Err(EngineError::InvalidPhaseForCommand {
+                    command: "sandbox_check_completed",
+                    phase: state.phase,
+                });
+            }
+            let artifact = state.pending_sandbox_exercise.as_ref().ok_or_else(|| {
+                EngineError::InvalidArtifact(
+                    "sandbox check completed without active exercise".into(),
+                )
+            })?;
+            let submitted_code = match state.pending_submission.as_ref() {
+                Some(UserSubmission::SandboxExercise {
+                    submitted_artifact, ..
+                }) => submitted_artifact.clone(),
+                _ => {
+                    return Err(EngineError::InvalidArtifact(
+                        "sandbox check completed without sandbox submission".into(),
+                    ));
+                }
+            };
+            // Echoing the submitted code into `starter_artifact` lets unmodified UI clients
+            // preserve the learner's edited code across `Run Tests` updates.
+            let view = ActiveWorkspaceView {
+                header: header_from(state),
+                surface: SemanticSurface::SandboxExerciseSurface {
+                    starter_artifact: submitted_code,
+                    language: artifact.language.as_str().to_owned(),
+                    exercise_prompt: artifact.exercise_prompt.clone(),
+                    test_specs: artifact.test_specs.clone(),
+                    last_runner_output: Some(result.summary.clone()),
+                },
+            };
+            eb.push(DomainEvent::SandboxRunRecorded {
+                result,
+                submit_final,
+                view: view.clone(),
+            });
+            effects.push(Effect::UpdateUiSurface { view });
+            if submit_final {
+                effects.push(tutor_effect(&eb.state, None, 0));
+            }
         }
 
         EngineInput::Command(Command::ShowProgress) => {
@@ -1029,6 +1145,28 @@ fn gate_flaw_spotter_verdict(state: &SessionState, output: &mut TutorTurnOutput)
     };
     verdict.check_kind = CheckKind::FlawDetection;
     if !pacer::flaw_spans_overlap(selected_spans, &key.flaw_spans) {
+        verdict.verdict = VerdictKind::Incorrect;
+    }
+}
+
+/// A SandboxExercise submission whose deterministic runner failed cannot be graded Correct.
+fn gate_sandbox_verdict(state: &SessionState, output: &mut TutorTurnOutput) {
+    let (
+        Some(result),
+        Some(UserSubmission::SandboxExercise {
+            submit_final: true, ..
+        }),
+        Some(verdict),
+    ) = (
+        state.pending_sandbox_result.as_ref(),
+        state.pending_submission.as_ref(),
+        output.verdict.as_mut(),
+    )
+    else {
+        return;
+    };
+    verdict.check_kind = CheckKind::SandboxVerified;
+    if !result.passed && verdict.verdict == VerdictKind::Correct {
         verdict.verdict = VerdictKind::Incorrect;
     }
 }
