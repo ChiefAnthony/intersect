@@ -4,6 +4,7 @@ pub mod app;
 pub mod components;
 pub mod launcher;
 pub mod library;
+pub mod removal;
 pub mod settings;
 pub mod shortcuts;
 pub mod surfaces;

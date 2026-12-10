@@ -551,7 +551,10 @@ impl SessionRuntime {
                     parent_topic,
                 } => {
                     let dag = self.core.vault.load_dag()?;
-                    if let Some(curriculum) = existing_curriculum(&dag, &topic_id) {
+                    if self.core.vault.skill_map_kept(&topic_id)
+                        && let Some(curriculum) = existing_curriculum(&dag, &topic_id)
+                    {
+                        self.core.vault.clear_skill_map_kept(&topic_id)?;
                         let out = reduce(
                             Some(&self.state),
                             &dag,

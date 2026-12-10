@@ -6,7 +6,8 @@ use intersect_protocol::{
     BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult, GetSourceOutlineResult,
     IngestSourceParams, IngestSourceResult, ListCapturesResult, ListSessionsResult,
     ListSourcesResult, ListTopicsResult, PlanBookParams, PlanBookResult, RebuildVaultResult,
-    RequestId, RpcError, SessionAccepted, SettingsResult, StartTrackParams, UpdateSettingsParams,
+    RemovalPreview, RemovalResult, RemovalTarget, RequestId, RpcError, SessionAccepted,
+    SessionClosedParams, SettingsResult, StartTrackParams, UpdateSettingsParams,
 };
 use thiserror::Error;
 
@@ -146,6 +147,16 @@ pub enum TransportEvent {
     },
     ConnectionChanged(ConnectionStatus),
     Error(String),
+
+    // ---- Delete and start over (additive, grouped) ----
+    /// What a delete or start-over would change, counted by the daemon.
+    RemovalPreviewed(RemovalPreview),
+    RemovalPreviewFailed(ResponseError),
+    /// A delete or start-over ran; `trash_path` says where the removed files went.
+    RemovalDone(RemovalResult),
+    RemovalFailed(ResponseError),
+    /// The daemon closed a session because its track was deleted or started over.
+    SessionClosed(SessionClosedParams),
 }
 
 fn unsupported() -> Result<RequestId, TransportError> {
@@ -210,6 +221,16 @@ pub trait WorkspaceTransport: Send + Sync {
         unsupported()
     }
     fn detach_session(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+
+    // ---- Delete and start over (additive, grouped) ----
+    /// Ask what deleting or starting over `target` would change.
+    fn preview_removal(&self, _target: RemovalTarget) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    /// Delete or start over `target`; the daemon moves files to the vault's trash.
+    fn remove(&self, _target: RemovalTarget) -> Result<RequestId, TransportError> {
         unsupported()
     }
 

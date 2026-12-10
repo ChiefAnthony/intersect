@@ -142,6 +142,8 @@ struct Plan {
     edited_beliefs: Vec<BeliefId>,
     edited_sources: Vec<SourceId>,
     edited_captures: Vec<CaptureId>,
+    /// Topics started over that keep their skill map (see `mark_skill_map_kept`).
+    kept_maps: Vec<TopicId>,
 }
 
 impl Plan {
@@ -172,6 +174,7 @@ impl Plan {
             removed_captures: Vec::new(),
             removed_sessions: Vec::new(),
             edited_topics: Vec::new(),
+            kept_maps: Vec::new(),
             edited_subskills: Vec::new(),
             edited_beliefs: Vec::new(),
             edited_sources: Vec::new(),
@@ -325,6 +328,31 @@ fn render_markdown(yaml: &serde_yaml_ng::Value, body: &str) -> Option<String> {
 impl VaultStore {
     pub fn trash_dir(&self) -> PathBuf {
         self.root.join(".trash")
+    }
+
+    fn skill_map_kept_path(&self, topic_id: &TopicId) -> PathBuf {
+        self.root.join(".kept-skill-maps").join(topic_id.as_str())
+    }
+
+    /// Records that `topic_id` was started over: its skill map stays, so the next start goes
+    /// straight to the diagnostic without asking the architect again.
+    pub fn mark_skill_map_kept(&self, topic_id: &TopicId) -> Result<(), VaultError> {
+        let path = self.skill_map_kept_path(topic_id);
+        atomic_write(&path, b"started over\n")
+    }
+
+    /// Whether `topic_id` was started over and has not been diagnosed since.
+    pub fn skill_map_kept(&self, topic_id: &TopicId) -> bool {
+        self.skill_map_kept_path(topic_id).is_file()
+    }
+
+    pub fn clear_skill_map_kept(&self, topic_id: &TopicId) -> Result<(), VaultError> {
+        let path = self.skill_map_kept_path(topic_id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(VaultError::Io { path, source }),
+        }
     }
 
     /// Counts what `target` would change, without touching anything.
@@ -737,6 +765,9 @@ impl VaultStore {
         let beliefs = self.plan_beliefs(&reset)?;
         Self::add_belief_plan(&mut plan, beliefs);
         for id in &affected {
+            if dag.topics.get(id).is_some_and(|t| !t.subskills.is_empty()) {
+                plan.kept_maps.push(id.clone());
+            }
             if let Some(t) = dag.topics.get(id)
                 && t.placement_completed
             {
@@ -920,6 +951,16 @@ impl VaultStore {
                 fs::copy(&from, &dest).map_err(|e| io(&from, e))?;
                 fs::remove_file(&from).map_err(|e| io(&from, e))?;
             }
+        }
+        // Start over leaves a note that the skill map is to be kept as it is; deleting a topic
+        // clears any such note so a later topic with the same id starts fresh.
+        if plan.preview.operation == RemovalOperation::ResetTopic {
+            for id in &plan.kept_maps {
+                self.mark_skill_map_kept(id)?;
+            }
+        }
+        for id in &plan.removed_topics {
+            self.clear_skill_map_kept(id)?;
         }
         // Make the renames durable.
         for sub in [

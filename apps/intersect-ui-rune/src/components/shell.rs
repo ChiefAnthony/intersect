@@ -374,6 +374,9 @@ pub fn workspace(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_i
     if state.settings.open {
         shell = shell.child(overlays::settings_overlay(state, k));
     }
+    if let Some(removal) = overlays::removal_overlay(state, k) {
+        shell = shell.child(removal);
+    }
     if state.show_shortcut_help {
         shell = shell.child(overlays::shortcut_help_overlay(state, k));
     }
