@@ -18,7 +18,7 @@ Use this checklist to resume work cleanly in a new session. Read [roadmap.md](ro
    INTERSECT_BIN=$PWD/../../target/debug/intersect \
      cargo run -- --vault /tmp/intersect-demo --daemon-socket /tmp/intersect-demo.sock
    ```
-3. All seven milestones are implemented. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M7 plan lives in [m7-plan.md](m7-plan.md); the M2 and M5 plans live in [m2-plan.md](m2-plan.md) and [m5-plan.md](m5-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
+3. All eight milestones are implemented. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M7 plan lives in [m7-plan.md](m7-plan.md), the M8 course-correction plan in [course-correction-plan.md](course-correction-plan.md), and the live-study guide in [live-study-setup.md](live-study-setup.md); the M2 and M5 plans live in [m2-plan.md](m2-plan.md) and [m5-plan.md](m5-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
 
 ---
 
@@ -136,3 +136,64 @@ Implemented on `m7` and verified. The plan lives in [m7-plan.md](m7-plan.md).
 - [x] Verification: `m7_memory_tests` (outline traversal, fallback, scoped retrieval, index rebuild), `m7_grounding_tests` (missing origin, revision drift, page subranges, chapter-scoped anchors, review provenance, authored surfaces), `m7_book_rpc_tests` (outline, plan, container guard, inherited scopes, drift refusal), and three ignored live daemon tests in `apps/intersect-ui-rune`. The `launcher_many_chapters` scene renders 15 long chapter titles at 1280x800 dark with the chooser bounded to three chip rows and no off-viewport card content.
 
 **What Rust guarantees and what it does not.** Rust structurally guarantees that passages come from authoritative indexed chunks, citations are stamped from those chunks, pinned revision hashes match, every grounded subskill has non-empty verified anchors, excerpt anchors occur verbatim, and a sourced turn with no valid passage fails closed before the provider runs. It does not formally prove that free-text tutor prose is entailed by those passages. That semantic boundary rests on `CLOSED_SOURCE_RULE` plus the injected `GROUNDING_PASSAGES`, and is covered by prompt construction and tests rather than a verifier.
+
+---
+
+## Milestone 8: Socratic & study-loop course correction (CC-0–CC-6) (DONE)
+
+Implemented on `m8-course-correction` across five waves. The plan and per-PR file ownership live in
+[course-correction-plan.md](course-correction-plan.md). The goal was to restore Jane Street Socratic
+pedagogy, fix live-LLM grading and turn-routing bugs that `MockLlmProvider` hid, remove redundant
+authored-turn ceremony and daemon resume workarounds, and make a dense technical book coherent
+across days with zero API keys.
+
+- [x] **CC-0 zero-overhead Claude Code.** `CliHarnessClient` emits `--setting-sources ""`,
+  `--strict-mcp-config`, and `--disable-slash-commands` alongside `--tools ""` and
+  `--no-session-persistence`, so a headless call does not load local hooks, memory, MCP servers, or
+  slash commands.
+- [x] **CC-1 grounding and turn routing.** `SessionState` and `ReviewSessionState` own
+  `active_question`, derived from events rather than daemon notes, and the tutor prompt receives
+  `CURRENT_QUESTION` only when a submission is pending. Diagnostic grading carries `NEXT_SUBSKILL`
+  so the `N`th call grades one subskill and writes the next question. The final exam shows the
+  engine's next item rather than the tutor's question. Retrieval on a focus change no longer reuses
+  the previous subskill's question. Per-subskill mastery and focus-filtered beliefs moved out of the
+  static prompt prefix so it stays byte-identical within a topic.
+- [x] **CC-2 Jane Street prompts and footholds.** `SOCRATIC_RULES_PREFIX` leads with one single
+  thing to answer per turn, forced prediction or causal explanation, `REASONING` and
+  `CONFIDENCE_PCT` inspection, and no flattery or vague acceptance. `MicroScaffold` is a
+  read-alongside foothold capped at three sentences and `MAX_SCAFFOLD_CHARS`; the single-question
+  gate rejects multi-clause compounds while keeping short tags; grounding budgets divide evenly
+  across candidate chunks.
+- [x] **CC-3 visible feedback and surfaces.** Additive `TurnFeedback { verdict, summary }` fills
+  `last_feedback` on assessed study turns and renders in the CLI and Rune shell, while diagnostic,
+  final-assessment, and passing surprise-review views omit it. `scaffold_card` renders expanded as
+  "Foothold". Read-time `SkillMapSurface` enrichment keeps `active_misconceptions` fresh across
+  resume and reconnect. `TeachBackSurface` is emitted on teach-back opener turns.
+- [x] **CC-4 authored-turn and code gating.** An authored card is announced with a pre-commit
+  `Transition` that preserves `last_feedback` instead of a throwaway tutor question, with a single
+  tutor-opener fallback when authoring exhausts retries. `allow_code_exercises` is false when every
+  attached source is a PDF or Markdown book, gating both sandbox and flaw-spotter scheduling. The
+  dead-end ambiguous-intent switch is gone from the Rune launcher while `ConfirmIntent` stays on the
+  wire.
+- [x] **CC-5 placed topics and resume.** `Topic.placement_completed` persists on placement with a
+  legacy fallback for topics whose subskills already show mastery or FSRS state. `StartTrack` starts
+  a placed topic directly in `DeepStudySession` and keeps mapping and diagnostic for unplaced
+  topics. `intersect study` accepts `--topic-id` and resolves chapter titles and ids before creating
+  a new session. `resume_session` is idempotent on an already-open session and pushes a full
+  `view_updated` snapshot, so the Rune client dropped its attach-then-inspect workaround.
+- [x] **CC-6 live eval and setup guide.** `crates/intersect-cli/tests/live_llm_eval.rs` adds the
+  opt-in ignored `live_book_socratic_eval`, which drives the real binary through ingest, book plan,
+  a fresh diagnostic, placement, three assessed `FrontierClimb` turns, and placed-chapter re-entry.
+  It defaults to `claude-code` with `sonnet` and `--embedder hash` (zero keys), accepts
+  `INTERSECT_EVAL_PDF`, and prints a turn-by-turn transcript. A non-ignored fixture test parses the
+  synthetic two-chapter storage-engines book so plain `cargo test` exercises the file.
+  [live-study-setup.md](live-study-setup.md) documents the zero-key quickstart, the other harnesses
+  and cloud providers, the book workflow, the eval, and the caching facts the code actually
+  guarantees.
+- [x] Verification: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` are green. The live LLM eval is opt-in and is not part of the default gate or this worker's run.
+
+Not yet proven, carried forward:
+- The live Socratic eval result is produced by the operator's `claude-code --model sonnet` run. This
+  milestone records the harness and the engine assertions, not a measured live transcript.
+- The semantic entailment of free-text tutor prose remains a prompt-and-test boundary, not a formal
+  verifier, exactly as recorded in Milestone 7.
