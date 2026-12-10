@@ -1123,6 +1123,46 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_rerun_keeps_local_edit_even_when_echo_carries_original_starter() {
+        let (mut state, _) = state_with_view("sandbox_exercise");
+        let current = state.active_view.clone().expect("sandbox view");
+        let (starter_artifact, language, exercise_prompt, test_specs) = sandbox_fields(&current);
+        let local_edit = "pub fn split_first_mut<T>(slice: &mut [T]) -> Option<(&mut T, &mut [T])> { slice.split_first_mut() }";
+        assert_ne!(starter_artifact, local_edit);
+        state.draft = SurfaceDraft::SandboxExercise {
+            artifact_draft: TextEdit::new(local_edit),
+            confidence_pct: 82,
+        };
+        state.unsent_answer = None;
+
+        let mut echoed = current.clone();
+        echoed.surface = SemanticSurface::SandboxExerciseSurface {
+            starter_artifact,
+            language,
+            exercise_prompt,
+            test_specs,
+            last_runner_output: Some("PASS: 2/2".to_owned()),
+        };
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: echoed,
+            is_header_only: false,
+            view_seq: state.last_view_seq.unwrap_or(0) + 1,
+        });
+
+        match &state.draft {
+            SurfaceDraft::SandboxExercise {
+                artifact_draft,
+                confidence_pct,
+            } => {
+                assert_eq!(artifact_draft.text, local_edit);
+                assert_eq!(*confidence_pct, 82);
+            }
+            other => panic!("expected sandbox draft, got {other:?}"),
+        }
+        assert!(state.unsent_answer.is_none());
+    }
+
+    #[test]
     fn sandbox_transition_to_a_different_exercise_keeps_the_displaced_draft() {
         let (mut state, _) = state_with_view("sandbox_exercise");
         let current = state.active_view.clone().expect("sandbox view");

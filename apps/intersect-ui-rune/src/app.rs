@@ -678,8 +678,8 @@ impl UiAppState {
                     return;
                 }
                 // A non-final `Run Tests` echoes the same sandbox exercise with new runner
-                // output. That is not a turn transition: keep the learner's edited code and
-                // confidence, and never treat the just-run code as an unsent answer.
+                // output. That is not a turn transition: keep the learner's edited draft and
+                // confidence in place, and never treat the just-run code as an unsent answer.
                 let same_sandbox = match (
                     self.active_view.as_ref().map(|current| &current.surface),
                     &view.surface,
@@ -688,26 +688,26 @@ impl UiAppState {
                         Some(SemanticSurface::SandboxExerciseSurface {
                             exercise_prompt: previous_prompt,
                             language: previous_language,
+                            test_specs: previous_specs,
                             ..
                         }),
                         SemanticSurface::SandboxExerciseSurface {
                             exercise_prompt,
                             language,
+                            test_specs,
                             ..
                         },
-                    ) => previous_prompt == exercise_prompt && previous_language == language,
+                    ) => {
+                        previous_prompt == exercise_prompt
+                            && previous_language == language
+                            && previous_specs == test_specs
+                    }
                     _ => false,
                 };
                 if same_sandbox {
-                    let confidence = match &self.draft {
-                        SurfaceDraft::SandboxExercise { confidence_pct, .. } => *confidence_pct,
-                        _ => 50,
-                    };
-                    let mut draft = seed_draft_for_surface(&view.surface);
-                    if let SurfaceDraft::SandboxExercise { confidence_pct, .. } = &mut draft {
-                        *confidence_pct = confidence;
+                    if !matches!(self.draft, SurfaceDraft::SandboxExercise { .. }) {
+                        self.draft = seed_draft_for_surface(&view.surface);
                     }
-                    self.draft = draft;
                     self.view_revision = self.view_revision.wrapping_add(1);
                     self.validation_error = None;
                     self.active_view = Some(view);
