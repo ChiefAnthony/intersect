@@ -10,8 +10,8 @@ use intersect_domain::{
     hash_embed,
 };
 use intersect_memory::{
-    ChunkedSource, PdfExtractorMode, SqliteIndex, VaultConfig, VaultStore, chunk_source_path,
-    chunk_source_path_with_mode, parse_pdftotext_pages,
+    ChunkedSource, IndexError, PdfExtractorMode, SqliteIndex, VaultConfig, VaultStore,
+    chunk_source_path, chunk_source_path_with_mode, parse_pdftotext_pages,
 };
 use pdf_extract::content::{Content, Operation};
 use pdf_extract::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
@@ -267,6 +267,170 @@ fn build_outline_pdf() -> Vec<u8> {
     let mut bytes = Vec::new();
     doc.save_to(&mut bytes).unwrap();
     bytes
+}
+
+fn build_blank_chapter_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let texts = ["Chapter one body.", "", "Chapter three body."];
+    let mut pages = Vec::new();
+    for text in texts {
+        pages.push(push_page(&mut doc, pages_id, resources_id, text));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => pages.iter().map(|id| Object::from(*id)).collect::<Vec<_>>(),
+            "Count" => pages.len() as i64,
+        }),
+    );
+    let root = doc.new_object_id();
+    let first = add_item(
+        &mut doc,
+        root,
+        "Chapter 1",
+        dictionary! { "Dest" => dest_array(pages[0]) },
+    );
+    let blank = add_item(
+        &mut doc,
+        root,
+        "Blank Chapter",
+        dictionary! { "Dest" => dest_array(pages[1]) },
+    );
+    let third = add_item(
+        &mut doc,
+        root,
+        "Chapter 3",
+        dictionary! { "Dest" => dest_array(pages[2]) },
+    );
+    set_ref(&mut doc, first, "Next", blank);
+    set_ref(&mut doc, blank, "Prev", first);
+    set_ref(&mut doc, blank, "Next", third);
+    set_ref(&mut doc, third, "Prev", blank);
+    doc.objects.insert(
+        root,
+        Object::Dictionary(dictionary! {
+            "Type" => "Outlines",
+            "First" => first,
+            "Last" => third,
+            "Count" => 3,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "Outlines" => root,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn integer_dest(index: i64) -> Object {
+    Object::Array(vec![Object::Integer(index), Object::Name(b"Fit".to_vec())])
+}
+
+fn build_integer_dest_and_structural_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let pages = [
+        push_page(&mut doc, pages_id, resources_id, "page one body"),
+        push_page(&mut doc, pages_id, resources_id, "page two body"),
+    ];
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => pages.iter().map(|id| Object::from(*id)).collect::<Vec<_>>(),
+            "Count" => pages.len() as i64,
+        }),
+    );
+    let root = doc.new_object_id();
+    let zero = add_item(
+        &mut doc,
+        root,
+        "Zero Page",
+        dictionary! { "Dest" => integer_dest(0) },
+    );
+    let one = add_item(
+        &mut doc,
+        root,
+        "One Page",
+        dictionary! { "Dest" => integer_dest(1) },
+    );
+    let part = add_item(&mut doc, root, "Part A", dictionary! {});
+    let child = add_item(
+        &mut doc,
+        part,
+        "Child B",
+        dictionary! { "Dest" => dest_array(pages[1]) },
+    );
+    set_ref(&mut doc, part, "First", child);
+    set_ref(&mut doc, part, "Last", child);
+    set_int(&mut doc, part, "Count", 1);
+    set_ref(&mut doc, zero, "Next", one);
+    set_ref(&mut doc, one, "Prev", zero);
+    set_ref(&mut doc, one, "Next", part);
+    set_ref(&mut doc, part, "Prev", one);
+    doc.objects.insert(
+        root,
+        Object::Dictionary(dictionary! {
+            "Type" => "Outlines",
+            "First" => zero,
+            "Last" => part,
+            "Count" => 4,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "Outlines" => root,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn delete_index_files(vault: &VaultStore) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = vault.index_path().into_os_string();
+        path.push(suffix);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot remove index file: {error}"),
+        }
+    }
+}
+
+fn anchor_from(chunk: &intersect_domain::SourceChunk) -> SourceChunkRef {
+    SourceChunkRef {
+        source_id: chunk.source_id.clone(),
+        chunk_index: chunk.chunk_index,
+        citation: chunk.citation.clone(),
+        content_hash: chunk.content_hash.clone(),
+    }
 }
 
 fn chunked_pdf(pages: &[&str]) -> (TempDir, ChunkedSource) {
@@ -899,4 +1063,243 @@ fn frontmatter_round_trips_anchors_and_scopes() {
     };
     vault.save_subskill(&subskill).unwrap();
     assert_eq!(vault.load_subskill(&subskill.id).unwrap(), subskill);
+}
+
+#[test]
+fn rebuild_after_offline_origin_edit_fails_closed_on_old_pinned_scope() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    vault.save_config(&hash_config()).unwrap();
+    let source_id = sid("src-book");
+    let path = tmp.path().join("book.md");
+    fs::write(&path, "# Alpha\n\noriginal body\n").unwrap();
+    let original = chunk_source_path(&source_id, &path).unwrap();
+    vault.save_source(&record_for(&original, &path)).unwrap();
+    let old_hash = original.content_hash.clone();
+    let old_scope = source_scope(&old_hash);
+    {
+        let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+        index
+            .verify_source_scopes(std::slice::from_ref(&old_scope))
+            .unwrap();
+    }
+    delete_index_files(&vault);
+
+    fs::write(&path, "# Alpha\n\nedited body after ingest\n").unwrap();
+    let edited = chunk_source_path(&source_id, &path).unwrap();
+    assert_ne!(edited.content_hash, old_hash);
+    let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert_eq!(
+        index.source_content_hash(&source_id).unwrap().as_deref(),
+        Some(edited.content_hash.as_str()),
+        "rebuild must store the revision it actually indexed"
+    );
+
+    let error = index
+        .verify_source_scopes(std::slice::from_ref(&old_scope))
+        .unwrap_err();
+    assert!(
+        matches!(error, IndexError::SourceDrift { .. }),
+        "unexpected verify error: {error}"
+    );
+    let error = index.list_scoped_chunks(&[old_scope], 10).unwrap_err();
+    assert!(
+        matches!(error, IndexError::SourceDrift { .. }),
+        "unexpected scoped-list error: {error}"
+    );
+}
+
+#[test]
+fn remap_replaces_drifted_anchor_and_scope_revisions() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    vault.save_config(&hash_config()).unwrap();
+    let source_id = sid("src-book");
+    let path = tmp.path().join("book.md");
+    fs::write(
+        &path,
+        "# Alpha\n\ncurrent alpha body\n\n# Beta\n\ncurrent beta body\n",
+    )
+    .unwrap();
+    let chunked = chunk_source_path(&source_id, &path).unwrap();
+    assert_eq!(chunked.chunks.len(), 2);
+    vault.save_source(&record_for(&chunked, &path)).unwrap();
+    let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    let current_hash = chunked.content_hash.clone();
+
+    let topic_id = tid("remap-topic");
+    let subskill_id = skid("shared-skill");
+    let stale_scope = SourceScope {
+        source_id: source_id.clone(),
+        source_content_hash: "stale-revision".into(),
+        section_indices: vec![0],
+        page_start: None,
+        page_end: None,
+    };
+    let current_scope = SourceScope {
+        source_id: source_id.clone(),
+        source_content_hash: current_hash.clone(),
+        section_indices: vec![1],
+        page_start: None,
+        page_end: None,
+    };
+    vault
+        .save_topic(&Topic {
+            id: topic_id.clone(),
+            title: "Remap Topic".into(),
+            target_level: MasteryLevel::INDEPENDENT,
+            subskills: vec![subskill_id.clone()],
+            parent_topic: None,
+            sources: vec![source_id.clone()],
+            overview_markdown: String::new(),
+            source_scopes: vec![stale_scope.clone(), current_scope.clone()],
+        })
+        .unwrap();
+    let stale_anchor_zero = anchor(0, "stale-revision");
+    let stale_anchor_one = SourceChunkRef {
+        citation: "old citation".into(),
+        ..anchor(1, "stale-revision")
+    };
+    vault
+        .save_subskill(&Subskill {
+            id: subskill_id.clone(),
+            title: "Shared Skill".into(),
+            topics: vec![topic_id.clone()],
+            mastery_level: MasteryLevel::GUIDED,
+            target_level: MasteryLevel::INDEPENDENT,
+            prerequisites: Vec::new(),
+            prerequisite_weights: BTreeMap::new(),
+            fsrs: Default::default(),
+            evidence_at_current_level: Vec::new(),
+            last_applied_events: BTreeMap::new(),
+            notes_markdown: String::new(),
+            source_anchors: vec![stale_anchor_zero, stale_anchor_one],
+        })
+        .unwrap();
+
+    let new_anchor_zero = anchor_from(&chunked.chunks[0]);
+    let new_anchor_one = anchor_from(&chunked.chunks[1]);
+    let remapped_scope = SourceScope {
+        source_id: source_id.clone(),
+        source_content_hash: current_hash.clone(),
+        section_indices: vec![0],
+        page_start: None,
+        page_end: None,
+    };
+    let curriculum = MappedCurriculum {
+        topic_id: topic_id.clone(),
+        title: "Remap Topic".into(),
+        subskills: vec![ProposedSubskill {
+            id: subskill_id.clone(),
+            title: "Shared Skill".into(),
+            prerequisites: Vec::new(),
+            prerequisite_weights: BTreeMap::new(),
+            initial_notes: String::new(),
+            source_anchors: Vec::new(),
+            resolved_anchors: vec![new_anchor_zero.clone(), new_anchor_one.clone()],
+        }],
+        overview_markdown: String::new(),
+        sources: vec![source_id.clone()],
+        source_scopes: vec![remapped_scope.clone()],
+        parent_topic: None,
+    };
+    vault
+        .merge_mapped_dag(&curriculum, MasteryLevel::INDEPENDENT)
+        .unwrap();
+
+    let topic = vault.load_topic(&topic_id).unwrap();
+    assert_eq!(topic.source_scopes.len(), 2);
+    assert!(
+        topic
+            .source_scopes
+            .iter()
+            .all(|scope| scope.source_content_hash == current_hash),
+        "stale scope revision survived: {:#?}",
+        topic.source_scopes
+    );
+    assert!(topic.source_scopes.contains(&remapped_scope));
+    assert!(topic.source_scopes.contains(&current_scope));
+    assert!(!topic.source_scopes.contains(&stale_scope));
+    index.verify_source_scopes(&topic.source_scopes).unwrap();
+
+    let subskill = vault.load_subskill(&subskill_id).unwrap();
+    assert_eq!(subskill.source_anchors.len(), 2);
+    assert_eq!(
+        subskill.source_anchors[0].content_hash,
+        new_anchor_zero.content_hash
+    );
+    assert_eq!(
+        subskill.source_anchors[1].content_hash,
+        new_anchor_one.content_hash
+    );
+    assert_eq!(
+        subskill.source_anchors[0].citation,
+        new_anchor_zero.citation
+    );
+    assert_eq!(subskill.source_anchors[1].citation, new_anchor_one.citation);
+    index
+        .load_verified_chunks(&subskill.source_anchors)
+        .unwrap();
+}
+
+#[test]
+fn blank_page_outline_section_yields_empty_chunk_span_and_no_leaked_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("blank.pdf");
+    fs::write(&path, build_blank_chapter_pdf()).unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    vault.save_config(&hash_config()).unwrap();
+    let source_id = sid("src-book");
+    let chunked = chunk_source_path(&source_id, &path).unwrap();
+    assert_eq!(chunked.chunks.len(), 2);
+    assert_eq!(chunked.sections.len(), 3);
+    let blank = &chunked.sections[1];
+    assert_eq!(blank.title, "Blank Chapter");
+    assert!(
+        blank.chunk_start > blank.chunk_end,
+        "blank section must use an empty inverted span: {blank:?}"
+    );
+    assert_eq!(
+        chunked
+            .chunks
+            .iter()
+            .find(|chunk| chunk.page == Some(3))
+            .and_then(|chunk| chunk.section_index),
+        Some(2),
+        "page 3 must stay in Chapter 3"
+    );
+
+    vault.save_source(&record_for(&chunked, &path)).unwrap();
+    let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    let mut scope = source_scope(&chunked.content_hash);
+    scope.section_indices = vec![1];
+    let chunks = index.list_scoped_chunks(&[scope], 10).unwrap();
+    assert!(
+        chunks.is_empty(),
+        "blank chapter leaked chunks from a later page: {chunks:#?}"
+    );
+}
+
+#[test]
+fn pdf_outline_handles_zero_based_integer_dests_and_structural_parents() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("integers.pdf");
+    fs::write(&path, build_integer_dest_and_structural_pdf()).unwrap();
+    let chunked = chunk_source_path(&sid("src-book"), &path).unwrap();
+    let by_title = |title: &str| {
+        chunked
+            .sections
+            .iter()
+            .find(|section| section.title == title)
+            .unwrap_or_else(|| panic!("missing section {title}: {:#?}", chunked.sections))
+    };
+    assert_eq!(by_title("Zero Page").page_start, Some(1));
+    assert_eq!(by_title("One Page").page_start, Some(2));
+    let part = by_title("Part A");
+    assert_eq!(
+        part.page_start,
+        Some(2),
+        "structural parent must inherit a page"
+    );
+    assert_eq!(by_title("Child B").page_start, Some(2));
 }
