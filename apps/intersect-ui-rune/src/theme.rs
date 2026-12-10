@@ -29,6 +29,9 @@ pub mod layout {
     pub const SIDEBAR_WIDTH: f32 = 264.0;
     pub const CONTENT_WIDTH: f32 = 720.0;
     pub const CARD_WIDTH: f32 = 760.0;
+    /// The confidence slider's width where it shares a row with other controls; in the
+    /// answer card it takes the card's inner width instead.
+    pub const CONFIDENCE_WIDTH: f32 = 320.0;
 
     pub const SPACE_1: f32 = 4.0;
     pub const SPACE_2: f32 = 8.0;
