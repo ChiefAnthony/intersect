@@ -315,7 +315,7 @@ impl UiAppState {
     }
 
     pub fn open_settings(&mut self) {
-        if self.protocol_mismatch.is_some() {
+        if self.protocol_mismatch.is_some() || self.removal.confirm.is_some() {
             return;
         }
         self.settings.open = true;

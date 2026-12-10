@@ -53,9 +53,17 @@ pub mod methods {
     pub const UPDATE_SETTINGS: &str = "update_settings";
     pub const REBUILD_VAULT: &str = "rebuild_vault";
     pub const BACKFILL_EMBEDDINGS: &str = "backfill_embeddings";
+    pub const PREVIEW_REMOVAL: &str = "preview_removal";
+    pub const DELETE_TOPIC: &str = "delete_topic";
+    pub const RESET_TOPIC: &str = "reset_topic";
+    pub const DELETE_SESSION: &str = "delete_session";
+    pub const DELETE_SOURCE: &str = "delete_source";
+    pub const DELETE_CAPTURE: &str = "delete_capture";
 
     /// Id-less notification carrying a full `ActiveWorkspaceView` snapshot.
     pub const VIEW_UPDATED: &str = "view_updated";
     /// Id-less notification carrying the busy/idle state of a session actor.
     pub const SESSION_STATUS: &str = "session_status";
+    /// Id-less notification: the session this connection viewed was removed or reset.
+    pub const SESSION_CLOSED: &str = "session_closed";
 }

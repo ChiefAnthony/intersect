@@ -4,6 +4,7 @@ pub mod app;
 pub mod components;
 pub mod launcher;
 pub mod library;
+pub mod removal;
 pub mod settings;
 pub mod shortcuts;
 pub mod surfaces;
@@ -2565,6 +2566,55 @@ mod tests {
 
         assert!(handle_key_event(&mut state, &comma, &mut tx));
         assert!(!state.settings.open);
+    }
+
+    #[test]
+    fn the_settings_panel_and_the_removal_card_are_never_open_together() {
+        use crate::removal::{RemovalAction, RemovalItem, TopicKind};
+        let key = |key, shift| KeyEvent {
+            key,
+            mods: Mods {
+                cmd: true,
+                shift,
+                ..Mods::default()
+            },
+        };
+        let comma = key(Key::Command(','), false);
+        let cmd_enter = key(Key::Enter, false);
+        let item = || RemovalItem::Topic {
+            topic_id: intersect_domain::TopicId::new("raft").unwrap(),
+            title: "Raft".into(),
+            kind: TopicKind::Track,
+        };
+        let mut tx = Tx::default();
+
+        // The card is open: Cmd+, must not stack the settings panel on top of it, and Cmd+Enter
+        // must not apply settings behind it.
+        let (mut state, recorder) = settings_state();
+        state.ask_removal(item(), RemovalAction::Delete);
+        assert!(state.removal.confirm.is_some());
+        let _ = recorder.take_requests();
+        assert_eq!(route_key_event(&state, &comma), None);
+        handle_key_event(&mut state, &comma, &mut tx);
+        assert!(!state.settings.open);
+        state.open_settings();
+        assert!(!state.settings.open, "settings do not open over the card");
+        assert_eq!(route_key_event(&state, &cmd_enter), None);
+        assert!(state.removal.confirm.is_some());
+
+        // The panel is open: a removal cannot be asked behind it.
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.ask_removal(item(), RemovalAction::Delete);
+        assert!(state.removal.confirm.is_none());
+        assert_eq!(
+            route_key_event(&state, &cmd_enter),
+            Some(ShortcutAction::ApplySettings)
+        );
+        assert_eq!(
+            route_key_event(&state, &comma),
+            Some(ShortcutAction::ToggleSettings)
+        );
     }
 
     #[test]

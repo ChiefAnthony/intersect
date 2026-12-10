@@ -585,3 +585,132 @@ pub struct BackfillEmbeddingsResult {
     /// Vectors in the index afterwards.
     pub vectors: usize,
 }
+
+// ---------------------------------------------------------------------------------------------
+// Additive delete and start-over methods
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalOperation {
+    DeleteTopic,
+    ResetTopic,
+    DeleteSession,
+    DeleteSource,
+    DeleteCapture,
+}
+
+/// What `preview_removal` is asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemovalTarget {
+    /// Delete a track, or a whole book with its chapters.
+    Topic {
+        topic_id: TopicId,
+        /// Also remove sources no remaining track uses.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_sources: bool,
+    },
+    /// Keep a track and its skill map; clear its sessions and progress.
+    ResetTopic {
+        topic_id: TopicId,
+    },
+    Session {
+        session_id: SessionId,
+    },
+    Source {
+        source_id: SourceId,
+    },
+    Capture {
+        capture_id: CaptureId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewRemovalParams {
+    pub target: RemovalTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteTopicParams {
+    pub topic_id: TopicId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_sources: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetTopicParams {
+    pub topic_id: TopicId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteSessionParams {
+    pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteSourceParams {
+    pub source_id: SourceId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteCaptureParams {
+    pub capture_id: CaptureId,
+}
+
+/// A track that still uses a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicRef {
+    pub topic_id: TopicId,
+    pub title: String,
+}
+
+/// What a removal changes, counted from the same plan that executes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalPreview {
+    pub operation: RemovalOperation,
+    /// Id of the track, session, source or capture acted on.
+    pub target: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_book: bool,
+    /// Chapters under a book (0 for anything else).
+    #[serde(default)]
+    pub chapters: usize,
+    /// Skills deleted (delete) or returned to new (start over).
+    #[serde(default)]
+    pub skills: usize,
+    /// Skills another track also owns; they keep their progress.
+    #[serde(default)]
+    pub shared_skills_kept: usize,
+    #[serde(default)]
+    pub sessions: usize,
+    #[serde(default)]
+    pub beliefs: usize,
+    /// Sources this operation removes.
+    #[serde(default)]
+    pub sources: usize,
+    /// Sources only this track (or book) uses, whether or not they are being removed.
+    #[serde(default)]
+    pub removable_sources: usize,
+    /// Tracks that still use a source; a non-empty list blocks `delete_source`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<TopicRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalResult {
+    pub preview: RemovalPreview,
+    /// Where the removed and pre-edit files went, under `<vault>/.trash/`.
+    pub trash_path: String,
+}
+
+/// Params of the id-less `session_closed` notification: the daemon closed a session because
+/// its track was deleted or started over, or the session itself was deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionClosedParams {
+    pub session_id: SessionId,
+    pub reason: String,
+}
+
+pub type SessionClosedNotification = JsonRpcNotification<SessionClosedParams>;

@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{DateTime, Utc};
 use fs4::fs_std::FileExt;
 use intersect_domain::{
-    BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, DebriefSummary, DomainError,
-    DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, EvidenceRecord, FsrsState,
-    MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, SourceChunkRef,
-    SourceId, SourceScope, StudyLanguage, Subskill, SubskillId, Topic, TopicId, VaultMutation,
+    BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, CaptureStatus, DebriefSummary,
+    DomainError, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, EvidenceRecord,
+    FsrsState, MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag,
+    SourceChunkRef, SourceId, SourceScope, StudyLanguage, Subskill, SubskillId, Topic, TopicId,
+    VaultMutation,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -75,6 +76,19 @@ pub enum VaultError {
     BeliefNotFound(BeliefId),
     #[error("source `{0}` not found in vault")]
     SourceNotFound(SourceId),
+    #[error("topic `{0}` not found in vault")]
+    TopicNotFound(TopicId),
+    #[error("session `{0}` not found in vault")]
+    SessionNotFound(SessionId),
+    #[error("capture `{0}` not found in vault")]
+    CaptureNotFound(CaptureId),
+    #[error("source `{source_id}` is still used by {}", .topics.join(", "))]
+    SourceInUse {
+        source_id: SourceId,
+        topics: Vec<String>,
+    },
+    #[error("{0}")]
+    RemovalRefused(String),
 }
 
 /// A topic/subskill note that could not be parsed and was left out of the loaded DAG.
@@ -1304,6 +1318,8 @@ fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {
 mod beliefs;
 mod captures;
 mod reconcile;
+mod removal;
 mod sources;
 
+pub use removal::{RemovalOperation, RemovalOutcome, RemovalPreview, RemovalTarget, TopicRef};
 pub use sources::source_id_for;

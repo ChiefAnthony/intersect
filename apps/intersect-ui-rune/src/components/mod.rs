@@ -2,6 +2,7 @@ pub mod confidence;
 pub mod ds;
 pub mod markdown_view;
 pub mod overlays;
+pub mod row_menu;
 pub mod shell;
 pub mod sidebar;
 

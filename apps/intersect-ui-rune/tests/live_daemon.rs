@@ -1133,6 +1133,269 @@ fn live_desk_adds_a_source_plans_it_in_swedish_captures_and_maintains_the_vault(
     daemon.stop();
 }
 
+// ---- Delete and start over -------------------------------------------------------------------
+
+/// The skill files in the vault, sorted.
+fn skill_files(vault: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(vault.join("subskills"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Run one removal from the desk the way a learner does: open the menu's action, wait for the
+/// daemon's counts, press the danger button, wait for the card to close.
+fn remove_from_desk(
+    ui: &mut Harness,
+    item: intersect_ui_rune::removal::RemovalItem,
+    action: intersect_ui_rune::removal::RemovalAction,
+    also_sources: bool,
+) -> intersect_protocol::RemovalPreview {
+    ui.state.open_row_menu(item.clone());
+    ui.state.ask_removal(item, action);
+    ui.wait_for("the counted confirm card", |s| {
+        s.removal
+            .confirm
+            .as_ref()
+            .is_some_and(|confirm| confirm.preview.is_some() || confirm.error.is_some())
+    });
+    let confirm = ui.state.removal.confirm.clone().expect("confirm card");
+    assert!(confirm.error.is_none(), "{:?}", confirm.error);
+    if also_sources {
+        assert!(confirm.offers_sources(), "{confirm:?}");
+        ui.state.toggle_removal_sources();
+    }
+    ui.state.confirm_removal();
+    ui.state.confirm_removal();
+    ui.wait_for("the removal to finish", |s| {
+        s.removal.confirm.is_none()
+            || s.removal
+                .confirm
+                .as_ref()
+                .is_some_and(|c| c.error.is_some())
+    });
+    assert!(
+        ui.state.removal.confirm.is_none(),
+        "{:?}",
+        ui.state.removal.confirm
+    );
+    confirm.preview.expect("counted")
+}
+
+#[test]
+#[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
+fn live_desk_starts_over_and_deletes_a_chapter_and_a_book_with_its_source() {
+    use intersect_ui_rune::removal::{RemovalAction, RemovalItem, TopicKind};
+
+    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+        panic!(
+            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
+
+    let tmp = TempDir::new().expect("temp vault");
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    let socket = tmp.path().join("daemon.sock");
+    let book_path = tmp.path().join("replication.md");
+    let original = "# Chapter 1: Leaders\n\nA leader replicates a log to a quorum.\n\n\
+                    # Chapter 2: Terms\n\nTerms only move forward.\n";
+    std::fs::write(&book_path, original).expect("book markdown");
+
+    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+    let mut ui = Harness::connect(&socket);
+    ui.wait_for("the daemon connection", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+
+    // Add the book and plan it.
+    ui.state.add_sources(vec![book_path.clone()]);
+    ui.wait_for("the ingested book", |s| {
+        !s.library.ingest.busy() && s.library.plan.is_some()
+    });
+    ui.state.submit_plan();
+    ui.wait_for("the planned chapters", |s| {
+        s.library
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.result.is_some() || plan.error.is_some())
+    });
+    let planned = ui
+        .state
+        .library
+        .plan
+        .clone()
+        .and_then(|plan| plan.result)
+        .expect("planned book");
+    assert_eq!(planned.chapter_topics.len(), 2);
+    let book_id = planned.parent_topic.topic_id.clone();
+    let chapter = planned.chapter_topics[0].clone();
+    ui.wait_for("the book in the topic list", |s| {
+        s.launcher.topics.iter().any(|t| t.topic_id == book_id)
+    });
+    let source_id = planned.parent_topic.sources[0].clone();
+
+    // Start the first chapter: the daemon maps it, then diagnoses.
+    let index = ui
+        .state
+        .launcher
+        .topics
+        .iter()
+        .position(|t| t.topic_id == chapter.topic_id)
+        .expect("chapter row");
+    ui.state.start_track_from_topic(index);
+    ui.wait_for("the first diagnostic", |s| {
+        s.bound_session.is_some()
+            && s.active_view
+                .as_ref()
+                .is_some_and(|v| v.header.phase == TrackPhase::Diagnostic)
+            && !s.session_busy
+    });
+    assert!(
+        ui.phases.contains(&TrackPhase::CurriculumMapping),
+        "the first start maps the chapter: {:?}",
+        ui.phases
+    );
+    let skills_before = skill_files(&vault);
+    assert!(skills_before.len() >= 4, "{skills_before:?}");
+    ui.state.return_to_launcher();
+    ui.wait_for("the study desk", |s| s.shows_launcher());
+    ui.wait_for("the open session in the list", |s| {
+        s.launcher.sessions.len() == 1
+    });
+
+    // Start the chapter over.
+    let item = RemovalItem::Topic {
+        topic_id: chapter.topic_id.clone(),
+        title: chapter.title.clone(),
+        kind: TopicKind::Chapter,
+    };
+    let counted = remove_from_desk(&mut ui, item.clone(), RemovalAction::StartOver, false);
+    assert_eq!(counted.sessions, 1);
+    assert!(counted.skills >= 4, "{counted:?}");
+    ui.wait_for("the session list to empty", |s| {
+        s.launcher.sessions.is_empty()
+    });
+    assert!(
+        ui.state
+            .launcher
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Started over")),
+        "{:?}",
+        ui.state.launcher.notice
+    );
+    let trash = vault.join(".trash");
+    assert!(
+        std::fs::read_dir(&trash).expect("a trash folder").count() >= 1,
+        "start over copies what it clears to the trash"
+    );
+    assert!(
+        ui.state
+            .launcher
+            .topics
+            .iter()
+            .any(|t| t.topic_id == chapter.topic_id),
+        "start over keeps the chapter"
+    );
+
+    // Starting again begins with the diagnostic and never maps again.
+    let before = ui.phases.len();
+    let index = ui
+        .state
+        .launcher
+        .topics
+        .iter()
+        .position(|t| t.topic_id == chapter.topic_id)
+        .expect("chapter row");
+    ui.state.start_track_from_topic(index);
+    ui.wait_for("the second diagnostic", |s| {
+        s.bound_session.is_some()
+            && s.active_view
+                .as_ref()
+                .is_some_and(|v| v.header.phase == TrackPhase::Diagnostic)
+            && !s.session_busy
+    });
+    // The brief mapping view the reducer passes through is not an architect call: the skill
+    // map is the very same one (the daemon tests count the model calls themselves).
+    assert!(ui.phases.len() > before);
+    assert_eq!(
+        skill_files(&vault),
+        skills_before,
+        "starting over keeps the skill map"
+    );
+    ui.state.return_to_launcher();
+    ui.wait_for("the study desk", |s| s.shows_launcher());
+    ui.wait_for("the open session in the list", |s| {
+        s.launcher.sessions.len() == 1
+    });
+
+    // Delete that chapter: the book and the other chapter stay.
+    remove_from_desk(&mut ui, item, RemovalAction::Delete, false);
+    ui.wait_for("the chapter to leave the list", |s| {
+        !s.launcher
+            .topics
+            .iter()
+            .any(|t| t.topic_id == chapter.topic_id)
+    });
+    assert!(
+        ui.state
+            .launcher
+            .topics
+            .iter()
+            .any(|t| t.topic_id == book_id)
+    );
+    assert!(
+        ui.state
+            .launcher
+            .topics
+            .iter()
+            .any(|t| t.topic_id == planned.chapter_topics[1].topic_id)
+    );
+    ui.wait_for("the session list to empty", |s| {
+        s.launcher.sessions.is_empty()
+    });
+
+    // Delete the book together with its source material.
+    let book = RemovalItem::Topic {
+        topic_id: book_id.clone(),
+        title: planned.parent_topic.title.clone(),
+        kind: TopicKind::Book,
+    };
+    remove_from_desk(&mut ui, book, RemovalAction::Delete, true);
+    ui.wait_for("the lists to empty", |s| {
+        s.launcher.topics.is_empty() && s.launcher.sources.is_empty()
+    });
+
+    // Recoverable, and the learner's own file is untouched.
+    assert_eq!(
+        std::fs::read_to_string(&book_path).expect("original file"),
+        original
+    );
+    let trashed: Vec<_> = vault_files_containing(&trash, source_id.as_str());
+    assert!(!trashed.is_empty(), "the source note is in the trash");
+    assert!(
+        std::fs::read_dir(vault.join("topics"))
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "no topic file is left in the vault"
+    );
+    for entry in std::fs::read_dir(&trash).expect("trash") {
+        let path = entry.expect("entry").path();
+        assert!(path.join("manifest.json").is_file(), "{path:?}");
+    }
+
+    daemon.stop();
+}
+
 #[test]
 #[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
 fn live_panel_gives_the_tutor_and_the_note_taker_different_models() {

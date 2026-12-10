@@ -126,6 +126,19 @@ pub enum Commands {
     },
     /// List topics, grouping planned chapters under their book containers
     Topics,
+    /// Delete a track, book, session, source or capture. Files go to the vault's .trash folder.
+    Delete {
+        #[command(subcommand)]
+        target: DeleteTarget,
+    },
+    /// Start a track or book over: keep its skills and sources, clear sessions and progress
+    Reset {
+        /// Topic id of the track or book
+        topic_id: String,
+        /// Go ahead without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
     /// Vault maintenance commands
     Vault {
         #[command(subcommand)]
@@ -215,6 +228,41 @@ pub enum UiAction {
         session: Option<String>,
         #[arg(long)]
         expected_seq: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeleteTarget {
+    /// Delete a track, or a book with all its chapters
+    Topic {
+        topic_id: String,
+        /// Also remove sources no remaining track uses
+        #[arg(long)]
+        sources: bool,
+        /// Go ahead without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Delete one session. Progress it already earned stays.
+    Session {
+        session_id: String,
+        /// Go ahead without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Delete a source that no track uses. Your original file is never touched.
+    Source {
+        source_id: String,
+        /// Go ahead without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Delete a captured concept
+    Capture {
+        capture_id: String,
+        /// Go ahead without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
