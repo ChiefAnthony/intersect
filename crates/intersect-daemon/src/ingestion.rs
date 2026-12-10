@@ -14,7 +14,7 @@ use chrono::Utc;
 use intersect_agents::{AgentError, EmbedderRegistry};
 use intersect_domain::SourceRecord;
 use intersect_memory::{
-    ChunkedSource, SourceError, SqliteIndex, VaultConfig, VaultStore, chunk_source_path,
+    ChunkedSource, SourceError, SqliteIndex, VaultConfig, VaultStore, chunk_source_path_with_mode,
     source_id_for,
 };
 use intersect_protocol::{IngestSourceParams, IngestSourceResult, SourceSummary};
@@ -189,7 +189,8 @@ async fn ingest(
         Some(id) => id,
         None => source_id_for(&canonical)?,
     };
-    let chunked = chunk_source_path(&source_id, &canonical)?;
+    let chunked =
+        chunk_source_path_with_mode(&source_id, &canonical, config.sources.pdf_extractor)?;
     let embedder = EmbedderRegistry::resolve(config, mock, params.embedder.as_deref())?;
 
     let origin_path = canonical.to_string_lossy().into_owned();
@@ -266,9 +267,10 @@ async fn ingest(
         summary_markdown: chunked.outline_markdown,
     };
     vault.save_source(&record)?;
-    index.upsert_source_with_chunks(
+    index.upsert_source_with_sections(
         &record,
         &chunked.chunks,
+        &chunked.sections,
         Some((embedder.model_id(), dims, &vectors)),
     )?;
     Ok(IngestSourceResult {
