@@ -9,8 +9,8 @@ use intersect_daemon::{Daemon, DaemonHandle, DaemonOptions, SessionEvent};
 use intersect_domain::{Command, ConfidencePct, SessionId, UserSubmission};
 use intersect_memory::VaultStore;
 use intersect_protocol::{
-    DispatchCommandEnvelope, DispatchCommandParams, PartialRoleModels, ProviderKind, RpcError,
-    SettingsResult, StartTrackParams, UpdateSettingsParams,
+    DispatchCommandEnvelope, DispatchCommandParams, PartialRoleEfforts, PartialRoleModels,
+    ProviderKind, RpcError, SettingsResult, StartTrackParams, UpdateSettingsParams,
 };
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -218,6 +218,7 @@ async fn update_settings_round_trips_and_preserves_unrelated_fields() {
                 extractor: Some("haiku".into()),
                 ..PartialRoleModels::default()
             }),
+            efforts: None,
         },
     )
     .unwrap();
@@ -357,4 +358,318 @@ async fn update_settings_swaps_the_provider_client_without_a_restart() {
     assert_eq!(result.default_provider, "codex");
     assert_eq!(handle.get_settings().unwrap().default_provider, "codex");
     assert!(daemon.shutdown().await);
+}
+
+fn efforts_of(result: &SettingsResult) -> [&str; 4] {
+    [
+        &result.efforts.tutor,
+        &result.efforts.architect,
+        &result.efforts.author,
+        &result.efforts.extractor,
+    ]
+}
+
+fn models_of_result(result: &SettingsResult) -> [&str; 4] {
+    [
+        &result.models.tutor,
+        &result.models.architect,
+        &result.models.author,
+        &result.models.extractor,
+    ]
+}
+
+fn provider_named<'a>(
+    settings: &'a SettingsResult,
+    id: &str,
+) -> &'a intersect_protocol::ProviderInfo {
+    settings.providers.iter().find(|p| p.id == id).unwrap()
+}
+
+#[tokio::test]
+async fn get_settings_offers_each_provider_its_split_and_effort_levels() {
+    let tmp = TempDir::new().unwrap();
+    let (daemon, _) = start(&tmp).await;
+    let settings = daemon.handle().get_settings().unwrap();
+    assert_eq!(
+        efforts_of(&settings),
+        ["", "", "", ""],
+        "an old config has none"
+    );
+
+    let claude = provider_named(&settings, "claude-code");
+    let split = claude.recommended_models.as_ref().unwrap();
+    assert_eq!(
+        (
+            &split.tutor[..],
+            &split.architect[..],
+            &split.author[..],
+            &split.extractor[..]
+        ),
+        ("opus", "opus", "sonnet", "haiku")
+    );
+    assert_eq!(split.ingestion, "haiku");
+    let efforts = claude.recommended_efforts.as_ref().unwrap();
+    assert_eq!(
+        (
+            &efforts.tutor[..],
+            &efforts.architect[..],
+            &efforts.author[..],
+            &efforts.extractor[..]
+        ),
+        ("high", "high", "medium", "low")
+    );
+    assert_eq!(
+        claude.effort_levels,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+
+    let codex = provider_named(&settings, "codex");
+    assert_eq!(codex.recommended_models, None);
+    assert_eq!(codex.effort_levels, ["low", "medium", "high"]);
+    let opencode = provider_named(&settings, "opencode-cli");
+    assert!(opencode.recommended_models.is_some());
+    assert_eq!(opencode.recommended_efforts, None);
+    assert!(opencode.effort_levels.is_empty());
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn switching_provider_applies_the_recommended_split_and_writes_it() {
+    let tmp = TempDir::new().unwrap();
+    let (daemon, _) = start(&tmp).await;
+    let handle = daemon.handle();
+    let result = update(
+        &handle,
+        UpdateSettingsParams {
+            default_provider: Some("claude-code".into()),
+            ..UpdateSettingsParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        models_of_result(&result),
+        ["opus", "opus", "sonnet", "haiku"]
+    );
+    assert_eq!(result.models.ingestion, "haiku");
+    assert_eq!(efforts_of(&result), ["high", "high", "medium", "low"]);
+    assert_eq!(handle.get_settings().unwrap(), result);
+
+    let config = VaultStore::open_without_reconcile(tmp.path())
+        .unwrap()
+        .load_config()
+        .unwrap();
+    assert_eq!(config.models.tutor, "opus");
+    assert_eq!(config.efforts.extractor, "low");
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn switching_to_a_provider_without_a_recommendation_clears_to_its_default() {
+    let tmp = TempDir::new().unwrap();
+    let (daemon, _) = start(&tmp).await;
+    let handle = daemon.handle();
+    // The vault starts with old-* models on anthropic; none of them mean anything to opencode.
+    let result = update(
+        &handle,
+        UpdateSettingsParams {
+            default_provider: Some("agy".into()),
+            ..UpdateSettingsParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(models_of_result(&result), ["", "", "", ""]);
+    assert_eq!(result.models.ingestion, "");
+    // agy takes effort, so it gets the effort split even with no model recommendation.
+    assert_eq!(efforts_of(&result), ["high", "high", "medium", "low"]);
+
+    // Then to a provider with models but no effort levels: efforts do not carry over.
+    let result = update(
+        &handle,
+        UpdateSettingsParams {
+            default_provider: Some("opencode-cli".into()),
+            ..UpdateSettingsParams::default()
+        },
+    )
+    .unwrap();
+    let one = "opencode/deepseek-v4.1-flash-free";
+    assert_eq!(models_of_result(&result), [one; 4]);
+    assert_eq!(efforts_of(&result), ["", "", "", ""]);
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn a_switch_that_names_a_model_keeps_it_and_leaves_efforts_on_the_default() {
+    let tmp = TempDir::new().unwrap();
+    let (daemon, _) = start(&tmp).await;
+    let result = update(
+        &daemon.handle(),
+        UpdateSettingsParams {
+            default_provider: Some("claude-code".into()),
+            model: Some("sonnet".into()),
+            ..UpdateSettingsParams::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(models_of_result(&result), ["sonnet"; 4]);
+    assert_eq!(efforts_of(&result), ["", "", "", ""]);
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn update_settings_changes_only_the_efforts_named() {
+    let tmp = TempDir::new().unwrap();
+    let (daemon, _) = start(&tmp).await;
+    let handle = daemon.handle();
+    let set = |efforts: PartialRoleEfforts| UpdateSettingsParams {
+        efforts: Some(efforts),
+        ..UpdateSettingsParams::default()
+    };
+    let result = update(
+        &handle,
+        set(PartialRoleEfforts {
+            tutor: Some("max".into()),
+            extractor: Some("low".into()),
+            ..PartialRoleEfforts::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(efforts_of(&result), ["max", "", "", "low"]);
+    assert_eq!(result.models.tutor, "old-tutor", "models are untouched");
+    let result = update(
+        &handle,
+        set(PartialRoleEfforts {
+            tutor: Some(String::new()),
+            ..PartialRoleEfforts::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(efforts_of(&result), ["", "", "", "low"]);
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn an_effort_the_provider_does_not_accept_is_refused_and_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let (daemon, _) = start(&tmp).await;
+    let handle = daemon.handle();
+    let before = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    let refuse = |params: UpdateSettingsParams| {
+        let err = update(&handle, params).unwrap_err();
+        assert!(matches!(err, RpcError::InvalidParams { .. }), "{err:?}");
+        err.to_string()
+    };
+    let tutor = |level: &str| PartialRoleEfforts {
+        tutor: Some(level.into()),
+        ..PartialRoleEfforts::default()
+    };
+
+    // The live provider (anthropic) has a fixed list.
+    let message = refuse(UpdateSettingsParams {
+        efforts: Some(tutor("turbo")),
+        ..UpdateSettingsParams::default()
+    });
+    assert!(
+        message.contains("low, medium, high, xhigh, max"),
+        "{message}"
+    );
+    // A level one provider has and another lacks is judged against the provider that results.
+    refuse(UpdateSettingsParams {
+        default_provider: Some("codex".into()),
+        efforts: Some(tutor("xhigh")),
+        ..UpdateSettingsParams::default()
+    });
+    // A provider with no effort levels takes none at all.
+    let message = refuse(UpdateSettingsParams {
+        default_provider: Some("opencode-cli".into()),
+        efforts: Some(tutor("high")),
+        ..UpdateSettingsParams::default()
+    });
+    assert!(message.contains("takes no effort"), "{message}");
+
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("config.toml")).unwrap(),
+        before
+    );
+    let settings = handle.get_settings().unwrap();
+    assert_eq!(settings.default_provider, "anthropic");
+    assert_eq!(efforts_of(&settings), ["", "", "", ""]);
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn an_open_session_sends_the_new_effort_from_its_next_call_including_the_note_taker() {
+    let tmp = TempDir::new().unwrap();
+    let (daemon, recorded) = start(&tmp).await;
+    let handle = daemon.handle();
+    let connection = handle.connect();
+
+    let accepted = connection.start_track(track("Raft Consensus")).unwrap();
+    wait_for_idle(&handle, &accepted.session_id).await;
+    update(
+        &handle,
+        UpdateSettingsParams {
+            efforts: Some(PartialRoleEfforts {
+                tutor: Some("high".into()),
+                extractor: Some("low".into()),
+                ..PartialRoleEfforts::default()
+            }),
+            ..UpdateSettingsParams::default()
+        },
+    )
+    .unwrap();
+    recorded.lock().unwrap().clear();
+
+    let mut subscription = handle.subscribe(&accepted.session_id).unwrap();
+    let expected = subscription.status.view_seq;
+    connection
+        .dispatch_command(DispatchCommandParams::Envelope(DispatchCommandEnvelope {
+            command: Command::SubmitAnswer {
+                submission: UserSubmission::PromptAndReason {
+                    reasoning_scratchpad: "quorum intersection".into(),
+                    final_answer: "a majority agrees".into(),
+                    confidence_pct: ConfidencePct::new(90).unwrap(),
+                },
+            },
+            expected_seq: Some(expected),
+        }))
+        .await
+        .unwrap();
+    loop {
+        match subscription.receiver.recv().await {
+            Ok(SessionEvent::Status(status)) if !status.busy => break,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(err) => panic!("session stream closed: {err}"),
+        }
+    }
+    // The note-taker runs on the shared belief worker, after the turn.
+    for _ in 0..100 {
+        if !efforts_for(&recorded, "extractor").is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let tutor = efforts_for(&recorded, "tutor");
+    assert!(!tutor.is_empty(), "no tutor call");
+    assert!(
+        tutor.iter().all(|e| e.as_deref() == Some("high")),
+        "{tutor:?}"
+    );
+    let extractor = efforts_for(&recorded, "extractor");
+    assert!(!extractor.is_empty(), "no note-taker call");
+    assert!(
+        extractor.iter().all(|e| e.as_deref() == Some("low")),
+        "{extractor:?}"
+    );
+    assert!(daemon.shutdown().await);
+}
+
+fn efforts_for(recorded: &Recorded, role: &str) -> Vec<Option<String>> {
+    recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.dynamic_prompt.contains(&format!("ROLE={role}")))
+        .map(|request| request.effort.clone())
+        .collect()
 }

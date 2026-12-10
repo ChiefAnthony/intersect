@@ -401,6 +401,7 @@ async fn mock_diagnostic_question_targets_next_subskill_when_present() {
         dynamic_prompt: "ROLE=tutor\nPHASE=diagnostic\nMODE=normal\nSUBSKILL=current-skill\nNEXT_SUBSKILL=next-skill\nHAS_SUBMISSION=true\n"
             .into(),
         max_tokens: 512,
+        effort: None,
     };
     let response = mock.complete(&request).await.unwrap();
     assert!(

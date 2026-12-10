@@ -458,6 +458,17 @@ pub struct ProviderInfo {
     pub unavailable_reason: Option<String>,
     #[serde(default)]
     pub suggested_models: Vec<String>,
+    /// The tutor-strong, helpers-cheap split worth applying for this provider. Absent when the
+    /// provider has no known models.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub recommended_models: Option<RoleModelsWire>,
+    /// The reasoning effort worth setting per job. Absent when the provider takes no effort.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub recommended_efforts: Option<RoleEffortsWire>,
+    /// Effort levels the provider accepts, weakest first; empty when it takes none. Any other
+    /// value is refused as `InvalidParams`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_levels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +480,20 @@ pub struct RoleModelsWire {
     pub author: String,
 }
 
+/// Reasoning effort per job; an empty string means the provider default. `ingestion` makes no
+/// model call, so it has no effort.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleEffortsWire {
+    #[serde(default)]
+    pub tutor: String,
+    #[serde(default)]
+    pub architect: String,
+    #[serde(default)]
+    pub extractor: String,
+    #[serde(default)]
+    pub author: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetSettingsParams {}
 
@@ -476,6 +501,9 @@ pub struct GetSettingsParams {}
 pub struct SettingsResult {
     pub default_provider: String,
     pub models: RoleModelsWire,
+    /// Reasoning effort per job; absent from older daemons, then all empty.
+    #[serde(default)]
+    pub efforts: RoleEffortsWire,
     /// Available providers first, then by id.
     pub providers: Vec<ProviderInfo>,
 }
@@ -495,6 +523,18 @@ pub struct PartialRoleModels {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialRoleEfforts {
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub tutor: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub architect: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub extractor: Option<String>,
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSettingsParams {
     /// Must name a configured provider, else `InvalidParams`.
     #[serde(default = "none", skip_serializing_if = "Option::is_none")]
@@ -505,6 +545,10 @@ pub struct UpdateSettingsParams {
     /// Per-role overrides, applied after `model`.
     #[serde(default = "none", skip_serializing_if = "Option::is_none")]
     pub models: Option<PartialRoleModels>,
+    /// Per-role effort; each value must be one of the provider's `effort_levels`, or empty for
+    /// the provider default.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<PartialRoleEfforts>,
 }
 
 // ---------------------------------------------------------------------------------------------

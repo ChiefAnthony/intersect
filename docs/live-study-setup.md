@@ -36,10 +36,20 @@ every role in `vault/config.toml` for that invocation.
 
 ```bash
 target/debug/intersect config show                       # default provider, models per role, availability
+target/debug/intersect config use claude-code                  # switch provider; each job takes its recommended model, else the provider default
 target/debug/intersect config use claude-code --model sonnet   # default provider; every role to sonnet
-target/debug/intersect config model opus --role architect      # one role (tutor, architect, extractor, ingestion, author)
+target/debug/intersect config recommended                      # apply the provider's suggested split: strong tutor, cheaper helpers
+target/debug/intersect config model opus --role tutor --effort high   # one job (tutor, architect, extractor, author), with its effort
 target/debug/intersect config model haiku                      # every role
+target/debug/intersect config effort low --role extractor      # effort only (`default` clears it; providers that take none refuse it)
 ```
+
+The jobs: `tutor` asks the questions and judges your answers, `architect` plans courses, `author`
+writes exercises, `extractor` takes notes on what you understand after each answer. `ingestion` is
+unused (source ingestion makes no model call); its `config.toml` key stays for compatibility, and
+`config show` marks it unused. Effort is per job (`[efforts]` in `config.toml`, only written once
+one is set), takes the levels `config show` lists for the provider, and an empty effort leaves the
+provider's own default. In the desktop app all of this is in the Study Desk settings panel.
 
 All three accept `--json`. They talk to a running daemon when one answers on the vault socket, so
 an open desktop app and its open sessions pick the change up on their next LLM call. With no daemon
