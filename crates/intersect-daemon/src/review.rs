@@ -317,15 +317,15 @@ impl ReviewRuntime {
         let passages = if scopes.is_empty() || targets.is_empty() {
             None
         } else {
-            let query_vector = self.core.retrieval_plan().query_vector(&query).await;
-            Some(self.core.resolve_closed_source_passages(
-                &dag,
-                &targets,
-                &scopes,
-                &query,
-                query_vector.as_deref(),
-                5,
-            )?)
+            let vectors = self
+                .core
+                .retrieval_plan()
+                .embed_for_grounding(&dag, &targets, &query)
+                .await;
+            Some(
+                self.core
+                    .resolve_closed_source_passages(&dag, &targets, &scopes, &query, &vectors, 5)?,
+            )
         };
         let grounding = match &passages {
             Some(passages) => GroundingPolicy::ClosedSource { passages },

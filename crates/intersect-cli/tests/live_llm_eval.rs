@@ -20,10 +20,11 @@ use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Output, S
 use std::time::{Duration, Instant};
 
 use intersect_domain::{
-    ActiveWorkspaceView, Command, ConfidencePct, HASH_EMBEDDING_DIMS, SemanticSurface,
-    SessionStage, SourceId, SourceKind, TrackPhase, TurnMode, UserSubmission,
+    ActiveWorkspaceView, Command, ConfidencePct, DomainEvent, EventEnvelope, HASH_EMBEDDING_DIMS,
+    SemanticSurface, SessionStage, SourceId, SourceKind, TrackPhase, TurnMode, UserSubmission,
+    is_front_or_back_matter,
 };
-use intersect_engine::validate_single_question;
+use intersect_engine::{SessionState, validate_single_question};
 use intersect_memory::{EmbeddingConfig, VaultStore, chunk_source_path};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -211,6 +212,7 @@ fn run_cli_ok(vault: &Path, args: &[&str]) -> Value {
 
 /// One `--json` frame printed by the CLI.
 struct Frame {
+    session_id: Option<String>,
     view: ActiveWorkspaceView,
 }
 
@@ -219,9 +221,10 @@ impl Frame {
         let raw: Value = serde_json::from_str(line.trim())
             .unwrap_or_else(|err| panic!("frame is not JSON ({err}): {line:?}"));
         assert!(raw.get("error").is_none(), "engine error frame: {raw}");
+        let session_id = raw["session_id"].as_str().map(str::to_owned);
         let view = serde_json::from_value(raw["view"].clone())
             .unwrap_or_else(|err| panic!("frame has no view ({err}): {raw}"));
-        Self { view }
+        Self { session_id, view }
     }
 }
 
@@ -462,6 +465,161 @@ fn assert_assessed_feedback(previous: &ActiveWorkspaceView, next: &ActiveWorkspa
     );
 }
 
+fn select_eval_chapter<'a>(chapters: &'a [Value], selector: Option<&str>) -> &'a Value {
+    assert!(!chapters.is_empty(), "book plan produced no chapters");
+    let chosen = match selector.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if let Ok(one_based) = raw.parse::<usize>() {
+                assert!(
+                    one_based >= 1 && one_based <= chapters.len(),
+                    "INTERSECT_EVAL_CHAPTER={one_based} is out of range 1..={}",
+                    chapters.len()
+                );
+                &chapters[one_based - 1]
+            } else {
+                let needle = raw.to_ascii_lowercase();
+                chapters
+                    .iter()
+                    .find(|chapter| {
+                        chapter["title"]
+                            .as_str()
+                            .is_some_and(|title| title.to_ascii_lowercase().contains(&needle))
+                    })
+                    .unwrap_or_else(|| {
+                        let available: Vec<&str> = chapters
+                            .iter()
+                            .filter_map(|chapter| chapter["title"].as_str())
+                            .collect();
+                        panic!(
+                            "INTERSECT_EVAL_CHAPTER=`{raw}` matched no planned chapter; available: {available:?}"
+                        )
+                    })
+            }
+        }
+        None => chapters
+            .iter()
+            .find(|chapter| {
+                chapter["title"].as_str().is_some_and(|title| {
+                    title
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("chapter")
+                })
+            })
+            .unwrap_or(&chapters[0]),
+    };
+    let title = chosen["title"].as_str().unwrap_or("<untitled>");
+    assert!(
+        !is_front_or_back_matter(title),
+        "selected chapter `{title}` is front or back matter; book planning must exclude it"
+    );
+    chosen
+}
+
+fn explanation_text(view: &ActiveWorkspaceView) -> Option<String> {
+    match &view.surface {
+        SemanticSurface::PromptAndReasonSurface {
+            explanation_card, ..
+        } => explanation_card.as_ref().map(|card| card.trim().to_owned()),
+        _ => None,
+    }
+}
+
+/// Replays the persisted session log to verify that every visible deep-study question on a
+/// specialized mode turn came from a prompt built with the matching `MODE` (no 1-turn lag),
+/// and returns every `(prompt_mode, shown_mode)` pair observed during `DeepStudySession`.
+fn verify_session_log_mode_alignment(vault: &Path, session_id: &str) -> Vec<(TurnMode, TurnMode)> {
+    let path = vault
+        .join("sessions")
+        .join(format!("{session_id}.events.jsonl"));
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("session log {} is unreadable: {err}", path.display()));
+    let events: Vec<EventEnvelope> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(!events.is_empty(), "session log is empty");
+
+    let mut deep_study_modes = Vec::new();
+    for i in 1..events.len() {
+        let pre_state = SessionState::replay(&events[..i]).unwrap();
+        let env = &events[i];
+        let pre_phase = pre_state.phase;
+        let pre_mode = pre_state.turn_mode;
+        if let DomainEvent::TutorTurnCommitted {
+            view,
+            awaiting_opener,
+            ..
+        } = &env.event
+            && pre_phase == TrackPhase::DeepStudySession
+            && !awaiting_opener
+        {
+            let shown_mode = view.header.turn_mode;
+            deep_study_modes.push((pre_mode, shown_mode));
+            if matches!(
+                shown_mode,
+                TurnMode::DevilsAdvocate | TurnMode::EdgeCaseProbe | TurnMode::TeachBack
+            ) {
+                assert_eq!(
+                    pre_mode,
+                    shown_mode,
+                    "mode lag detected in event log: prompt ran with MODE={pre_mode:?} but displayed {shown_mode:?} (seq {})",
+                    env.seq.as_u64()
+                );
+            }
+            if pre_mode == TurnMode::JustTellMe {
+                assert_eq!(
+                    shown_mode,
+                    TurnMode::ForcedRetest,
+                    "JustTellMe turn must lock ForcedRetest immediately"
+                );
+                assert!(
+                    explanation_text(view).is_some(),
+                    "JustTellMe turn must carry a non-empty explanation_card"
+                );
+            }
+        }
+    }
+    deep_study_modes
+}
+
+#[test]
+fn select_eval_chapter_prefers_chapter_headings_and_rejects_front_matter() {
+    let chapters = vec![
+        serde_json::json!({ "topic_id": "t-1", "title": "Chapter 1. Trade-Offs" }),
+        serde_json::json!({ "topic_id": "t-2", "title": "Chapter 2. Nonfunctional Requirements" }),
+    ];
+    assert_eq!(
+        select_eval_chapter(&chapters, None)["topic_id"],
+        serde_json::json!("t-1")
+    );
+    assert_eq!(
+        select_eval_chapter(&chapters, Some("2"))["topic_id"],
+        serde_json::json!("t-2")
+    );
+    assert_eq!(
+        select_eval_chapter(&chapters, Some("nonfunctional"))["topic_id"],
+        serde_json::json!("t-2")
+    );
+
+    let with_front = vec![
+        serde_json::json!({ "topic_id": "t-0", "title": "Cover" }),
+        serde_json::json!({ "topic_id": "t-1", "title": "Chapter 1. Trade-Offs" }),
+    ];
+    assert_eq!(
+        select_eval_chapter(&with_front, None)["topic_id"],
+        serde_json::json!("t-1")
+    );
+}
+
+#[test]
+#[should_panic(expected = "front or back matter")]
+fn select_eval_chapter_panics_on_front_matter() {
+    let chapters = vec![serde_json::json!({ "topic_id": "t-0", "title": "Cover" })];
+    let _ = select_eval_chapter(&chapters, None);
+}
+
 #[test]
 #[ignore = "live LLM eval; run with INTERSECT_LIVE_EVAL=1 cargo test -p intersect-cli --test live_llm_eval -- --ignored --nocapture"]
 fn live_book_socratic_eval() {
@@ -478,8 +636,12 @@ fn live_book_socratic_eval() {
     fs::create_dir_all(&vault).unwrap();
     write_hash_embedding_config(&vault);
 
-    let source_path = match env::var("INTERSECT_EVAL_PDF") {
-        Ok(raw) if !raw.trim().is_empty() => {
+    let custom_pdf = env::var("INTERSECT_EVAL_PDF")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty());
+    let source_path = match &custom_pdf {
+        Some(raw) => {
             let path = PathBuf::from(raw);
             assert!(
                 path.is_file(),
@@ -488,7 +650,7 @@ fn live_book_socratic_eval() {
             );
             path
         }
-        _ => write_synthetic_book(tmp.path()),
+        None => write_synthetic_book(tmp.path()),
     };
 
     println!(
@@ -520,28 +682,34 @@ fn live_book_socratic_eval() {
     assert!(chunk_count > 0, "ingest produced no chunks");
     println!("Ingested {source_id}: {chunk_count} chunks");
 
-    // 2. Plan the book and take the first chapter.
-    let plan = run_cli_ok(
-        &vault,
-        &[
-            "--provider",
-            &provider,
-            "--model",
-            &model,
-            "--embedded",
-            "--json",
-            "book",
-            "plan",
-            &source_id,
-            "--title",
-            "Storage Engines",
-        ],
-    );
+    // 2. Plan the book using INTERSECT_EVAL_TITLE when provided, "Storage Engines" for the
+    //    synthetic fixture, or the source's own title for a real PDF.
+    let eval_title = env::var("INTERSECT_EVAL_TITLE")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+        .or_else(|| custom_pdf.is_none().then(|| "Storage Engines".to_owned()));
+    let mut plan_args: Vec<&str> = vec![
+        "--provider",
+        &provider,
+        "--model",
+        &model,
+        "--embedded",
+        "--json",
+        "book",
+        "plan",
+        &source_id,
+    ];
+    if let Some(title) = eval_title.as_deref() {
+        plan_args.push("--title");
+        plan_args.push(title);
+    }
+    let plan = run_cli_ok(&vault, &plan_args);
     let chapters = plan["chapter_topics"]
         .as_array()
         .expect("plan result has no chapter_topics");
-    assert!(!chapters.is_empty(), "book plan produced no chapters");
-    let chapter = &chapters[0];
+    let eval_chapter = env::var("INTERSECT_EVAL_CHAPTER").ok();
+    let chapter = select_eval_chapter(chapters, eval_chapter.as_deref());
     let chapter_topic_id = chapter["topic_id"]
         .as_str()
         .expect("chapter has no topic_id")
@@ -559,6 +727,11 @@ fn live_book_socratic_eval() {
         &model,
         &["start", "--topic-id", &chapter_topic_id],
     );
+    let session_id = session
+        .first
+        .session_id
+        .clone()
+        .expect("first frame has no session_id");
     let first_view = session.first.view.clone();
     assert_no_code_surface(&first_view, "first frame");
     assert_eq!(
@@ -567,26 +740,32 @@ fn live_book_socratic_eval() {
         "a fresh chapter should reach the placement diagnostic first"
     );
 
+    // Book-agnostic diagnostic responses anchored to the chapter title so the eval works cleanly
+    // on DDIA or any other book without off-topic storage-engine scripts.
     let diagnostic_answers = [
         Answer::new(
-            "The log records the before and after image before the page is written, so a restart can redo committed work and undo uncommitted work.",
-            "A write-ahead log records intent before the data page; recovery replays durable records in LSN order, which restores a consistent state after a crash.",
-            80,
+            &format!(
+                "Thinking through the core trade-offs and causal mechanism in {chapter_title}: separating responsibilities changes latency, consistency, and failure boundaries."
+            ),
+            &format!(
+                "In {chapter_title}, the design trades consistency or coordination cost against latency and fault isolation, so skipping the required invariant breaks correctness under failure."
+            ),
+            70,
         ),
         Answer::new(
-            "it writes things down first",
-            "it just writes stuff safely",
+            "Not completely sure of the exact mechanism here.",
+            "It mostly just depends on the workload and how the system is configured.",
             55,
         ),
         Answer::new(
-            "There is a log and a checkpoint.",
-            "The log stores the changes, and later they get applied to the pages.",
+            &format!("Focusing on the boundary condition in {chapter_title}."),
+            "One component can observe stale or partial state if ordering and durability guarantees are not enforced across the boundary.",
             60,
         ),
         Answer::new(
-            "Order matters: force the log record, then write the page.",
-            "fsync the log before the page write, then replay from the last checkpoint on restart.",
-            70,
+            &format!("Checking the failure mode in {chapter_title}."),
+            "If a node crashes or messages are delayed before state is synchronized, recovery must reconcile conflicting or incomplete state to preserve the invariant.",
+            65,
         ),
     ];
 
@@ -640,29 +819,43 @@ fn live_book_socratic_eval() {
         "topic note did not persist placement_completed: true\n{note}"
     );
 
-    // 6. Three assessed FrontierClimb turns with a vague, a partial, and a strong answer.
+    // 6. Four frontier steps:
+    //    - Turn 1: low-confidence (40%) conceptual attempt (invites Devil's Advocate if correct).
+    //    - Turn 2: high-confidence (85%) vague hand-wave (tests calibrated feedback).
+    //    - Turn 3: explicit `JustTellMe` request (guarantees a JustTellMe -> ForcedRetest mode switch).
+    //    - Turn 4: answer the ForcedRetest prompt under MODE=ForcedRetest.
     let frontier_answers = [
         Answer::new(
-            "compaction squashes the files",
-            "compaction just merges files together",
+            &format!(
+                "I'm not fully certain, working from the mechanism in {chapter_title}: the trade-off depends on where state is stored, how updates propagate, and which failure mode dominates."
+            ),
+            &format!(
+                "In {chapter_title}, changing that architectural choice shifts the bottleneck between throughput, latency, and correctness under partial failure, though I am only 40% sure of the exact boundary."
+            ),
+            40,
+        ),
+        Answer::new(
+            "It probably just balances itself out.",
+            "The system handles it automatically in the background.",
             85,
         ),
         Answer::new(
-            "The memtable is flushed to an SSTable.",
-            "The memtable becomes an SSTable, and compaction removes obsolete keys.",
-            60,
-        ),
-        Answer::new(
-            "SSTables are sorted by key and compaction keeps the newest version per key. A tombstone can only be dropped once no lower level can still hold an older value, otherwise the deleted key comes back.",
-            "Each SSTable is sorted by key; compaction keeps the newest version per key and drops a tombstone only when no deeper level can still hold an older value, because dropping it early resurrects deleted data.",
-            80,
+            &format!(
+                "Re-applying the direct explanation from {chapter_title} to this new scenario."
+            ),
+            &format!(
+                "Applying the core mechanism from {chapter_title} to this fresh scenario: the invariant fails when updates cross the boundary out of order or without isolation, so the system must enforce the constraint before exposing results."
+            ),
+            70,
         ),
     ];
 
     let mut frontier_turns = 0usize;
+    let mut answer_idx = 0usize;
+    let mut ran_just_tell_me = false;
     let mut saw_foothold = false;
     let mut saw_excerpt = false;
-    while frontier_turns < frontier_answers.len() {
+    while frontier_turns < 4 {
         assert_eq!(
             view.header.phase,
             TrackPhase::DeepStudySession,
@@ -675,6 +868,7 @@ fn live_book_socratic_eval() {
             SemanticSurface::PromptAndReasonSurface {
                 prompt_markdown,
                 scaffold_card,
+                explanation_card,
                 ..
             } => {
                 assert_eq!(
@@ -688,7 +882,37 @@ fn live_book_socratic_eval() {
                     &format!("frontier turn {}", frontier_turns + 1),
                 );
                 saw_foothold |= scaffold_card.is_some();
-                let answer = &frontier_answers[frontier_turns.min(frontier_answers.len() - 1)];
+
+                if frontier_turns == 2 && !ran_just_tell_me {
+                    ran_just_tell_me = true;
+                    let (next, latency) = session.send(&Command::JustTellMe);
+                    let turn = log_turn(
+                        format!("frontier {} (just_tell_me)", frontier_turns + 1),
+                        &view,
+                        latency,
+                    );
+                    print_turn(&turn);
+                    turns.push(turn);
+                    assert_no_code_surface(&next.view, "just_tell_me");
+                    assert_eq!(
+                        next.view.header.turn_mode,
+                        TurnMode::ForcedRetest,
+                        "JustTellMe must transition immediately into ForcedRetest"
+                    );
+                    assert!(
+                        explanation_text(&next.view).is_some(),
+                        "JustTellMe must present a direct explanation_card"
+                    );
+                    view = next.view;
+                    frontier_turns += 1;
+                    continue;
+                }
+
+                if let Some(expl) = explanation_card {
+                    println!("  [Explanation card shown]: {}", expl.trim());
+                }
+                let answer = &frontier_answers[answer_idx.min(frontier_answers.len() - 1)];
+                answer_idx += 1;
                 let (next, latency) = session.send(&answer.submission());
                 let turn = log_turn(format!("frontier {}", frontier_turns + 1), &view, latency);
                 print_turn(&turn);
@@ -705,7 +929,8 @@ fn live_book_socratic_eval() {
                     "frontier turn {} left the frontier",
                     frontier_turns + 1
                 );
-                let answer = &frontier_answers[frontier_turns.min(frontier_answers.len() - 1)];
+                let answer = &frontier_answers[answer_idx.min(frontier_answers.len() - 1)];
+                answer_idx += 1;
                 let (next, latency) = session.send(&Command::SubmitAnswer {
                     submission: UserSubmission::TeachBack {
                         structured_explanation: answer.final_answer.clone(),
@@ -732,7 +957,8 @@ fn live_book_socratic_eval() {
                     frontier_turns + 1
                 );
                 saw_excerpt = true;
-                let answer = &frontier_answers[frontier_turns.min(frontier_answers.len() - 1)];
+                let answer = &frontier_answers[answer_idx.min(frontier_answers.len() - 1)];
+                answer_idx += 1;
                 let (next, latency) = session.send(&Command::SubmitAnswer {
                     submission: UserSubmission::ExcerptInterrogation {
                         reasoning_scratchpad: answer.scratchpad.clone(),
@@ -772,9 +998,30 @@ fn live_book_socratic_eval() {
         }
     }
 
-    // 7. End the first session, then start the placed chapter again. The very first committed
-    //    view must already be DeepStudySession; mapping and diagnostic are skipped.
+    // 7. End the first session, verify event-log mode alignment (proving at least one mode switch
+    //    landed with matching prompt MODE), then start the placed chapter again.
     session.finish();
+    let mode_pairs = verify_session_log_mode_alignment(&vault, &session_id);
+    let saw_mode_switch = mode_pairs.iter().any(|(prompt_mode, shown_mode)| {
+        matches!(
+            prompt_mode,
+            TurnMode::DevilsAdvocate
+                | TurnMode::EdgeCaseProbe
+                | TurnMode::TeachBack
+                | TurnMode::JustTellMe
+                | TurnMode::ForcedRetest
+        ) || matches!(
+            shown_mode,
+            TurnMode::DevilsAdvocate
+                | TurnMode::EdgeCaseProbe
+                | TurnMode::TeachBack
+                | TurnMode::ForcedRetest
+        )
+    });
+    assert!(
+        saw_mode_switch,
+        "live eval must exercise at least one specialized mode switch; observed: {mode_pairs:?}"
+    );
     let reentry = LiveSession::spawn(
         &vault,
         &provider,
@@ -806,7 +1053,7 @@ fn live_book_socratic_eval() {
     );
     for turn in &turns {
         println!(
-            "  {:<24} {:>9}  {:?}/{:?}/{:?}",
+            "  {:<28} {:>9}  {:?}/{:?}/{:?}",
             turn.label,
             format_latency(turn.latency),
             turn.phase,
@@ -814,6 +1061,7 @@ fn live_book_socratic_eval() {
             turn.mode
         );
     }
+    println!("verified prompt_mode -> shown_mode pairs: {mode_pairs:?}");
     println!(
         "foothold appeared: {saw_foothold}  excerpt interrogation appeared: {saw_excerpt}  code surfaces: none"
     );

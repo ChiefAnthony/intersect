@@ -649,6 +649,9 @@ async fn flaw_spotter_and_sandbox_authoring_receive_grounding() {
             "Grounded authoring passage two.",
         ],
     );
+    let mut record = vault.load_source(&source_id).unwrap();
+    record.kind = SourceKind::Codebase;
+    vault.save_source(&record).unwrap();
     let topic_id = TopicId::new("authoring-book").unwrap();
     save_topic(
         &vault,

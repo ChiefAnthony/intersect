@@ -625,3 +625,89 @@ async fn drifted_source_scope_fails_fast() {
 
     assert!(daemon.shutdown().await);
 }
+
+#[tokio::test]
+async fn plan_book_filters_front_back_matter_and_folds_nested_sections() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+
+    let mut md = String::new();
+    md.push_str("# Cover\n\nBook cover blurb.\n\n");
+    md.push_str("# Copyright\n\nAll rights reserved.\n\n");
+    md.push_str("# Table of Contents\n\nContents list.\n\n");
+    md.push_str(
+        "# Preface\n\nWhy this book exists.\n\n## Who Should Read This Book?\n\nEngineers.\n\n",
+    );
+    for ch in 1..=14 {
+        md.push_str(&format!(
+            "# Chapter {ch}. Distributed Topic {ch}\n\nChapter {ch} overview.\n\n\
+             ## Section {ch}.1 Core Mechanism\n\nDetailed mechanism for chapter {ch}.\n\n\
+             ### Failure Case {ch}.1.1\n\nConcrete crash scenario for chapter {ch}.\n\n\
+             ## Summary\n\nSummary for chapter {ch}.\n\n"
+        ));
+    }
+    md.push_str("# Glossary\n\nKey definitions.\n\n# Index\n\nAlphabetical index.\n\n# About the Authors\n\nBios.\n\n# Colophon\n\nTypesetting.\n");
+    let book_path = dir.path().join("ddia-shaped.md");
+    std::fs::write(&book_path, md).unwrap();
+
+    let source_id = ingest_source(&mut client, &book_path, "DDIA").await;
+    let plan = client
+        .call_ok(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_id, "title": "DDIA" }),
+        )
+        .await;
+    let chapters = plan["chapter_topics"].as_array().unwrap();
+    assert_eq!(
+        chapters.len(),
+        14,
+        "expected exactly 14 chapters (excluding front/back matter and folding subsections), got {}",
+        chapters.len()
+    );
+    assert_eq!(
+        chapters[0]["title"],
+        json!("Chapter 1. Distributed Topic 1")
+    );
+    assert_eq!(
+        chapters[0]["topic_id"],
+        json!("ddia-ch01-chapter-1-distributed-topic-1")
+    );
+    assert_eq!(
+        chapters[13]["title"],
+        json!("Chapter 14. Distributed Topic 14")
+    );
+
+    // Verify Chapter 1's SourceScope folds all 4 sections (root + 2 level-2 + 1 level-3).
+    let vault = open_vault(&daemon);
+    let ch1 = vault
+        .load_topic(&TopicId::new("ddia-ch01-chapter-1-distributed-topic-1").unwrap())
+        .unwrap();
+    assert_eq!(ch1.source_scopes.len(), 1);
+    assert_eq!(
+        ch1.source_scopes[0].section_indices.len(),
+        4,
+        "chapter 1 should fold its nested subsections: {:?}",
+        ch1.source_scopes[0]
+    );
+
+    // Re-planning must keep all 14 chapter topic ids identical.
+    let replan = client
+        .call_ok(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_id, "title": "DDIA" }),
+        )
+        .await;
+    let ids_before: Vec<&str> = chapters
+        .iter()
+        .map(|c| c["topic_id"].as_str().unwrap())
+        .collect();
+    let ids_after: Vec<&str> = replan["chapter_topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["topic_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids_after, ids_before);
+
+    assert!(daemon.shutdown().await);
+}

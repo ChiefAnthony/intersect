@@ -95,6 +95,17 @@ impl SessionRuntime {
             Core::override_models(&mut config, &model);
         }
         let core = Core::open(vault, provider.into_shared(), config)?;
+        let allow_code_exercises = TopicId::from_title(&topic_prompt)
+            .ok()
+            .and_then(|id| {
+                core.vault
+                    .load_dag()
+                    .ok()
+                    .and_then(|dag| dag.topics.get(&id).cloned())
+            })
+            .filter(|topic| !topic.sources.is_empty())
+            .and_then(|topic| derive_allow_code_exercises(&core.vault, &topic.sources).ok())
+            .unwrap_or(true);
         let (mut rt, effects) = Self::start_track_pending(
             core,
             StartTrackInput {
@@ -102,7 +113,7 @@ impl SessionRuntime {
                 topic_id: None,
                 target_level,
                 ambiguous_intent,
-                allow_code_exercises: true,
+                allow_code_exercises,
                 source_ids: Vec::new(),
                 source_scopes: Vec::new(),
                 parent_topic: None,
@@ -606,14 +617,13 @@ impl SessionRuntime {
                         .await?
                     } else {
                         let budget = (subskills.len() * 2).max(12);
-                        let query_vector = self.core.retrieval_plan().query_vector(&query).await;
+                        let vectors = self
+                            .core
+                            .retrieval_plan()
+                            .embed_for_grounding(dag, &subskills, &query)
+                            .await;
                         let passages = self.core.resolve_closed_source_passages(
-                            dag,
-                            &subskills,
-                            &scopes,
-                            &query,
-                            query_vector.as_deref(),
-                            budget,
+                            dag, &subskills, &scopes, &query, &vectors, budget,
                         )?;
                         let grounding = GroundingPolicy::ClosedSource {
                             passages: &passages,
@@ -740,14 +750,13 @@ impl SessionRuntime {
             None
         } else {
             let budget = targets.len().max(5);
-            let query_vector = self.core.retrieval_plan().query_vector(&query).await;
+            let vectors = self
+                .core
+                .retrieval_plan()
+                .embed_for_grounding(&dag, &targets, &query)
+                .await;
             Some(self.core.resolve_closed_source_passages(
-                &dag,
-                &targets,
-                &scopes,
-                &query,
-                query_vector.as_deref(),
-                budget,
+                &dag, &targets, &scopes, &query, &vectors, budget,
             )?)
         };
         let grounding = match &passages {
@@ -825,13 +834,17 @@ impl SessionRuntime {
                 .get(subskill_id)
                 .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
                 .unwrap_or_else(|| subskill_id.to_string());
-            let query_vector = self.core.retrieval_plan().query_vector(&query).await;
+            let vectors = self
+                .core
+                .retrieval_plan()
+                .embed_for_grounding(&dag, std::slice::from_ref(subskill_id), &query)
+                .await;
             Some(self.core.resolve_closed_source_passages(
                 &dag,
                 std::slice::from_ref(subskill_id),
                 &scopes,
                 &query,
-                query_vector.as_deref(),
+                &vectors,
                 5,
             )?)
         };
@@ -912,13 +925,17 @@ impl SessionRuntime {
                 .get(subskill_id)
                 .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
                 .unwrap_or_else(|| subskill_id.to_string());
-            let query_vector = self.core.retrieval_plan().query_vector(&query).await;
+            let vectors = self
+                .core
+                .retrieval_plan()
+                .embed_for_grounding(&dag, std::slice::from_ref(subskill_id), &query)
+                .await;
             Some(self.core.resolve_closed_source_passages(
                 &dag,
                 std::slice::from_ref(subskill_id),
                 &scopes,
                 &query,
-                query_vector.as_deref(),
+                &vectors,
                 5,
             )?)
         };

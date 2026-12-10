@@ -12,7 +12,7 @@ use intersect_domain::{
     ActiveWorkspaceView, BeliefRecord, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
     SkillDag, SourceId, SourceRecord, SourceScope, SourceSection, SubskillId, Topic, TopicId,
-    slugify,
+    plan_book_chapters, slugify,
 };
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
@@ -579,9 +579,11 @@ fn bounded_slug(input: &str, max_len: usize, fallback: &str) -> String {
     }
 }
 
-/// True when a pinned scope already owns this exact source section.
+/// True when a pinned scope's root section already owns this exact source section.
+/// Checking the root section (`first()`) keeps chapter ownership stable when nested subsections
+/// are folded into a chapter's scope, without letting a subsection request hijack its parent.
 fn scope_owns_section(scope: &SourceScope, source_id: &SourceId, section_index: u32) -> bool {
-    &scope.source_id == source_id && scope.section_indices.contains(&section_index)
+    &scope.source_id == source_id && scope.section_indices.first() == Some(&section_index)
 }
 
 /// The existing chapter under `parent` that already owns this source section, if any.
@@ -803,10 +805,7 @@ impl DaemonInner {
                 }
             }
         }
-        let selected: Vec<_> = sections
-            .iter()
-            .filter(|section| requested.is_empty() || requested.contains(&section.section_index))
-            .collect();
+        let planned = plan_book_chapters(&sections, &params.section_indices);
 
         let book_title = params
             .title
@@ -851,17 +850,10 @@ impl DaemonInner {
 
         let book_slug = bounded_slug(&book_title, 48, "book");
         let mut used = BTreeSet::new();
-        let mut chapter_topics = Vec::with_capacity(selected.len());
-        for section in &selected {
-            // Chapter identity follows the full outline and the section's pinned scope, never
-            // the filtered position in a re-plan subset.
-            let full_position = sections
-                .iter()
-                .position(|candidate| candidate.section_index == section.section_index)
-                .ok_or_else(|| RpcError::Internal {
-                    message: "selected section vanished from the outline".into(),
-                })?;
-            let ordinal = full_position + 1;
+        let mut chapter_topics = Vec::with_capacity(planned.len());
+        for chapter in &planned {
+            let section = &chapter.root_section;
+            let ordinal = chapter.ordinal;
             let child_id =
                 match chapter_owning_section(&dag, &parent_id, &source.id, section.section_index) {
                     Some(existing_id) => {
@@ -876,9 +868,9 @@ impl DaemonInner {
             let scope = SourceScope {
                 source_id: source.id.clone(),
                 source_content_hash: source.content_hash.clone(),
-                section_indices: vec![section.section_index],
-                page_start: section.page_start,
-                page_end: section.page_end,
+                section_indices: chapter.section_indices.clone(),
+                page_start: chapter.page_start,
+                page_end: chapter.page_end,
             };
             let overview_markdown = existing
                 .map(|topic| topic.overview_markdown.clone())
@@ -913,7 +905,7 @@ impl DaemonInner {
             parent_topic: None,
             overview_markdown: format!(
                 "# {book_title}\n\n{} from *{}*.\n",
-                pluralize(selected.len(), "chapter", "chapters"),
+                pluralize(planned.len(), "chapter", "chapters"),
                 source.title
             ),
             sources: vec![source.id.clone()],

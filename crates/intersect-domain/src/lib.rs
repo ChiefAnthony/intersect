@@ -28,8 +28,9 @@ pub use skill::{
     is_topic_placed,
 };
 pub use source::{
-    HASH_EMBEDDING_DIMS, ProposedSourceAnchor, SourceChunk, SourceChunkRef, SourceKind,
-    SourceRecord, SourceScope, SourceSection, hash_embed,
+    HASH_EMBEDDING_DIMS, PlannedChapter, ProposedSourceAnchor, SourceChunk, SourceChunkRef,
+    SourceKind, SourceRecord, SourceScope, SourceSection, hash_embed, is_front_or_back_matter,
+    plan_book_chapters,
 };
 pub use surface::{
     ActiveWorkspaceView, CodeSpan, DebriefSummary, ExcerptInterrogationArtifact,

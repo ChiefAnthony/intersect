@@ -147,6 +147,8 @@ Environment variables:
 | `INTERSECT_EVAL_PROVIDER`| `claude-code` | Provider preset passed to the binary.               |
 | `INTERSECT_EVAL_MODEL`   | `sonnet`      | Model passed to the binary.                         |
 | `INTERSECT_EVAL_PDF`     | unset         | Optional real PDF; otherwise a synthetic two-chapter storage-engines Markdown book is used. |
+| `INTERSECT_EVAL_CHAPTER` | unset         | Optional 1-based chapter index or title substring; defaults to the first `Chapter` entry. |
+| `INTERSECT_EVAL_TITLE`   | unset         | Optional `--title` for `book plan`; defaults to the source title for PDFs. |
 
 Run against a real book:
 

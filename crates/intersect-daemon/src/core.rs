@@ -54,17 +54,68 @@ impl<T: LlmProvider + 'static> IntoSharedProvider for Arc<T> {
     }
 }
 
+/// Pre-embedded vectors for one closed-source retrieval pass: the primary turn query plus
+/// per-target vectors for any subskill whose retrieval text differs from the primary query.
+#[derive(Default)]
+pub(crate) struct RetrievalVectors {
+    pub query: Option<Vec<f32>>,
+    pub targets: std::collections::BTreeMap<SubskillId, Vec<f32>>,
+}
+
 /// The embedder half of a retrieval query, owned so it can be awaited without borrowing `Core`.
 pub(crate) struct RetrievalPlan {
     embedder: Option<Arc<dyn intersect_agents::Embedder>>,
 }
 
 impl RetrievalPlan {
-    /// Embeds the query. `None` lets the caller fall back to hash or FTS retrieval.
-    pub(crate) async fn query_vector(mut self, query: &str) -> Option<Vec<f32>> {
-        let embedder = self.embedder.take()?;
-        let mut vectors = embedder.embed_batch(&[query]).await.ok()?;
-        vectors.pop()
+    /// Embeds the primary query and every distinct target subskill query in one batch call so
+    /// focus changes and multi-target turns never search a target with a stale question vector.
+    pub(crate) async fn embed_for_grounding(
+        mut self,
+        dag: &SkillDag,
+        targets: &[SubskillId],
+        query: &str,
+    ) -> RetrievalVectors {
+        let Some(embedder) = self.embedder.take() else {
+            return RetrievalVectors::default();
+        };
+        let mut texts: Vec<String> = Vec::with_capacity(1 + targets.len());
+        let has_query = !query.trim().is_empty();
+        if has_query {
+            texts.push(query.to_owned());
+        }
+        let mut target_slots: Vec<(SubskillId, usize)> = Vec::new();
+        for target in targets {
+            let text = dag
+                .subskills
+                .get(target)
+                .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
+                .unwrap_or_else(|| target.as_str().to_owned());
+            if has_query && text == query {
+                target_slots.push((target.clone(), 0));
+            } else if !text.trim().is_empty() {
+                let idx = texts.len();
+                texts.push(text);
+                target_slots.push((target.clone(), idx));
+            }
+        }
+        if texts.is_empty() {
+            return RetrievalVectors::default();
+        }
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let Ok(vectors) = embedder.embed_batch(&refs).await else {
+            return RetrievalVectors::default();
+        };
+        let mut out = RetrievalVectors::default();
+        if has_query && let Some(vec) = vectors.first() {
+            out.query = Some(vec.clone());
+        }
+        for (target, idx) in target_slots {
+            if let Some(vec) = vectors.get(idx) {
+                out.targets.insert(target, vec.clone());
+            }
+        }
+        out
     }
 }
 
@@ -330,7 +381,7 @@ impl Core {
         targets: &[SubskillId],
         scopes: &[SourceScope],
         query: &str,
-        query_vector: Option<&[f32]>,
+        vectors: &RetrievalVectors,
         budget: usize,
     ) -> Result<Vec<SourceChunk>, RuntimeError> {
         if scopes.is_empty() {
@@ -384,10 +435,12 @@ impl Core {
                 }
                 if candidates.is_empty() {
                     let target_query = format!("{} {}", subskill.title, subskill.notes_markdown);
-                    candidates = self.scoped_retrieval(scopes, &target_query, query_vector, 8)?;
+                    let vec_ref = vectors.targets.get(target).map(Vec::as_slice);
+                    candidates = self.scoped_retrieval(scopes, &target_query, vec_ref, 8)?;
                 }
             } else {
-                candidates = self.scoped_retrieval(scopes, target.as_str(), query_vector, 8)?;
+                let vec_ref = vectors.targets.get(target).map(Vec::as_slice);
+                candidates = self.scoped_retrieval(scopes, target.as_str(), vec_ref, 8)?;
             }
 
             if candidates.is_empty() {
@@ -431,7 +484,9 @@ impl Core {
             } else {
                 query.to_owned()
             };
-            for chunk in self.scoped_retrieval(scopes, &query, query_vector, remaining)? {
+            for chunk in
+                self.scoped_retrieval(scopes, &query, vectors.query.as_deref(), remaining)?
+            {
                 let key = (chunk.source_id.clone(), chunk.chunk_index);
                 if !seen.contains(&key) {
                     seen.push(key);
@@ -789,7 +844,14 @@ mod grounding_tests {
         }
 
         let passages = core
-            .resolve_closed_source_passages(&dag, &targets, &scopes, "synthesis query", None, 3)
+            .resolve_closed_source_passages(
+                &dag,
+                &targets,
+                &scopes,
+                "synthesis query",
+                &super::RetrievalVectors::default(),
+                3,
+            )
             .unwrap();
         assert_eq!(passages.len(), 3);
         let mut indices: Vec<u32> = passages.iter().map(|chunk| chunk.chunk_index).collect();

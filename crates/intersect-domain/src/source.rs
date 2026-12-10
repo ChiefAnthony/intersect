@@ -144,3 +144,200 @@ pub fn hash_embed(text: &str, dims: usize) -> Vec<f32> {
     }
     vector
 }
+
+/// One studyable chapter selected from a source outline, with its nested subsections folded into
+/// one section list and page range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedChapter {
+    pub root_section: SourceSection,
+    pub section_indices: Vec<u32>,
+    pub page_start: Option<u32>,
+    pub page_end: Option<u32>,
+    pub ordinal: usize,
+}
+
+fn normalize_heading_title(title: &str) -> String {
+    let collapsed: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    collapsed
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_owned()
+}
+
+/// True when a top-level outline entry is front matter or back matter rather than a study chapter.
+/// Deliberately preserves "Introduction" because many technical books open with a real chapter or
+/// section by that name.
+pub fn is_front_or_back_matter(title: &str) -> bool {
+    let norm = normalize_heading_title(title);
+    if norm.is_empty() {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "cover",
+        "front cover",
+        "back cover",
+        "title page",
+        "half title",
+        "copyright",
+        "copyright page",
+        "table of contents",
+        "contents",
+        "brief contents",
+        "list of figures",
+        "list of tables",
+        "list of listings",
+        "list of examples",
+        "foreword",
+        "preface",
+        "acknowledgments",
+        "acknowledgements",
+        "dedication",
+        "about this book",
+        "about the book",
+        "how to read this book",
+        "who should read this book",
+        "conventions used in this book",
+        "glossary",
+        "index",
+        "bibliography",
+        "references",
+        "further reading",
+        "about the author",
+        "about the authors",
+        "colophon",
+        "afterword",
+        "epilogue",
+        "errata",
+        "credits",
+        "notes",
+        "endnotes",
+        "o'reilly online learning",
+        "o\u{2019}reilly online learning",
+        "how to contact us",
+    ];
+    if EXACT.contains(&norm.as_str()) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "praise for ",
+        "about the author",
+        "acknowledgment",
+        "acknowledgement",
+        "table of contents",
+    ];
+    PREFIXES.iter().any(|prefix| norm.starts_with(prefix))
+}
+
+fn looks_like_chapter_heading(title: &str) -> bool {
+    let norm = normalize_heading_title(title);
+    norm.starts_with("chapter ") || norm.starts_with("ch ")
+}
+
+fn looks_like_part_heading(title: &str) -> bool {
+    let norm = normalize_heading_title(title);
+    norm.starts_with("part ")
+}
+
+/// Groups a source's hierarchical outline into top-level study chapters, folding nested
+/// subsections into each chapter's section indices and page span.
+///
+/// When `requested` is empty, selects top-level chapters (promoting one level below `Part`
+/// containers when chapters live there) and excludes front and back matter (falling back to all
+/// top-level groups if filtering would leave zero chapters).
+///
+/// When `requested` is non-empty, honors those exact section indices (allowing optional front or
+/// back matter or individual sections when asked explicitly) while still folding unrequested
+/// nested descendants and preserving default chapter ordinals for stable IDs across re-plans.
+pub fn plan_book_chapters(sections: &[SourceSection], requested: &[u32]) -> Vec<PlannedChapter> {
+    if sections.is_empty() {
+        return Vec::new();
+    }
+
+    let min_level = sections.iter().map(|s| s.level).min().unwrap_or(1);
+    let min_has_chapters = sections
+        .iter()
+        .any(|s| s.level == min_level && looks_like_chapter_heading(&s.title));
+    let min_has_parts = sections
+        .iter()
+        .any(|s| s.level == min_level && looks_like_part_heading(&s.title));
+    let next_level_chapters = sections
+        .iter()
+        .filter(|s| s.level == min_level.saturating_add(1) && looks_like_chapter_heading(&s.title))
+        .count();
+    let chapter_level = if !min_has_chapters && min_has_parts && next_level_chapters >= 2 {
+        min_level.saturating_add(1)
+    } else {
+        min_level
+    };
+
+    let mut top_groups: Vec<PlannedChapter> = Vec::new();
+    for (i, section) in sections.iter().enumerate() {
+        if section.level != chapter_level {
+            continue;
+        }
+        let mut end = i + 1;
+        while end < sections.len() && sections[end].level > chapter_level {
+            end += 1;
+        }
+        let span = &sections[i..end];
+        top_groups.push(PlannedChapter {
+            root_section: section.clone(),
+            section_indices: span.iter().map(|s| s.section_index).collect(),
+            page_start: span.iter().filter_map(|s| s.page_start).min(),
+            page_end: span.iter().filter_map(|s| s.page_end).max(),
+            ordinal: 0,
+        });
+    }
+
+    let mut default_chapters: Vec<PlannedChapter> = top_groups
+        .iter()
+        .filter(|group| !is_front_or_back_matter(&group.root_section.title))
+        .cloned()
+        .collect();
+    if default_chapters.is_empty() {
+        default_chapters = top_groups;
+    }
+    for (idx, chapter) in default_chapters.iter_mut().enumerate() {
+        chapter.ordinal = idx + 1;
+    }
+
+    if requested.is_empty() {
+        return default_chapters;
+    }
+
+    let req_set: std::collections::BTreeSet<u32> = requested.iter().copied().collect();
+    let default_ordinal: std::collections::BTreeMap<u32, usize> = default_chapters
+        .iter()
+        .map(|chapter| (chapter.root_section.section_index, chapter.ordinal))
+        .collect();
+
+    let mut planned = Vec::new();
+    for (i, section) in sections.iter().enumerate() {
+        if !req_set.contains(&section.section_index) {
+            continue;
+        }
+        let mut end = i + 1;
+        while end < sections.len()
+            && sections[end].level > section.level
+            && !req_set.contains(&sections[end].section_index)
+        {
+            end += 1;
+        }
+        let span = &sections[i..end];
+        let ordinal = default_ordinal
+            .get(&section.section_index)
+            .copied()
+            .unwrap_or(i + 1);
+        planned.push(PlannedChapter {
+            root_section: section.clone(),
+            section_indices: span.iter().map(|s| s.section_index).collect(),
+            page_start: span.iter().filter_map(|s| s.page_start).min(),
+            page_end: span.iter().filter_map(|s| s.page_end).max(),
+            ordinal,
+        });
+    }
+    planned
+}
