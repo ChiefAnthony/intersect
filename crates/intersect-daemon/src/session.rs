@@ -1,7 +1,7 @@
 //! Daemon session manager: one actor per active session, shared services, and the safe
 //! projection the transports serve.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use intersect_agents::{AgentError, LlmProvider};
 use intersect_domain::{
     ActiveWorkspaceView, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
-    TopicId,
+    SkillDag, SourceId, SourceRecord, SourceScope, Topic, TopicId, slugify,
 };
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
@@ -21,12 +21,13 @@ use intersect_memory::{
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionResult,
     DispatchCommandParams, DispatchCommandResult, FrontierSubskillSummary,
-    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams, HelloResult,
-    IngestSourceParams, IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult,
-    ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult,
-    LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult,
-    PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted, SessionKind,
-    SessionStatusParams, SessionSummary, StartReviewParams, StartTrackParams, TopicFrontierSummary,
+    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSourceOutlineParams,
+    GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams, IngestSourceResult,
+    InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult, ListSessionsResult,
+    ListSourcesResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
+    OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult,
+    ResumeSessionParams, RpcError, SessionAccepted, SessionKind, SessionStatusParams,
+    SessionSummary, SourceSummary, StartReviewParams, StartTrackParams, TopicFrontierSummary,
     TopicSummary, ViewUpdatedParams,
 };
 use thiserror::Error;
@@ -208,6 +209,17 @@ impl DaemonHandle {
 
     pub fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
         self.inner.list_topics()
+    }
+
+    pub fn get_source_outline(
+        &self,
+        params: GetSourceOutlineParams,
+    ) -> Result<GetSourceOutlineResult, RpcError> {
+        self.inner.get_source_outline(params)
+    }
+
+    pub fn plan_book(&self, params: PlanBookParams) -> Result<PlanBookResult, RpcError> {
+        self.inner.plan_book(params)
     }
 
     pub fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
@@ -478,6 +490,123 @@ pub enum SessionEvent {
     Status(SessionStatusParams),
 }
 
+/// A parent book topic: no parent, no subskills of its own, and at least one child chapter.
+fn is_book_container(dag: &SkillDag, topic: &Topic) -> bool {
+    topic.parent_topic.is_none()
+        && topic.subskills.is_empty()
+        && dag
+            .topics
+            .values()
+            .any(|child| child.parent_topic.as_ref() == Some(&topic.id))
+}
+
+fn topic_summary(dag: &SkillDag, topic: &Topic) -> TopicSummary {
+    TopicSummary {
+        topic_id: topic.id.clone(),
+        title: topic.title.clone(),
+        target_level: topic.target_level,
+        subskill_count: topic.subskills.len(),
+        parent_topic: topic.parent_topic.clone(),
+        sources: topic.sources.clone(),
+        is_book_container: is_book_container(dag, topic),
+    }
+}
+
+fn source_summary(record: &SourceRecord) -> SourceSummary {
+    SourceSummary {
+        source_id: record.id.clone(),
+        title: record.title.clone(),
+        kind: record.kind,
+        origin_path: record.origin_path.clone(),
+        chunk_count: record.chunk_count,
+        ingested_at: record.ingested_at,
+        topics: record.topics.clone(),
+    }
+}
+
+fn pluralize(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn map_source_error(err: VaultError, source_id: &SourceId) -> RpcError {
+    match err {
+        VaultError::SourceNotFound(_) => RpcError::NotFound {
+            what: format!("source {source_id}"),
+        },
+        other => RpcError::Internal {
+            message: other.to_string(),
+        },
+    }
+}
+
+fn push_source_id(ids: &mut Vec<SourceId>, seen: &mut BTreeSet<SourceId>, id: &SourceId) {
+    if seen.insert(id.clone()) {
+        ids.push(id.clone());
+    }
+}
+
+fn push_scope(scopes: &mut Vec<SourceScope>, scope: &SourceScope) {
+    if !scopes.contains(scope) {
+        scopes.push(scope.clone());
+    }
+}
+
+/// A slug bounded for a namespaced topic id, never empty and never ending in a hyphen.
+fn bounded_slug(input: &str, max_len: usize, fallback: &str) -> String {
+    let mut slug = slugify(input).unwrap_or_default();
+    if slug.is_empty() {
+        slug = fallback.to_owned();
+    }
+    if slug.len() > max_len {
+        slug.truncate(max_len);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        fallback.to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Deterministic chapter id: reuse an existing child of this book, otherwise take the first
+/// free suffix so two sections titled "Introduction" still get distinct ids.
+fn chapter_topic_id(
+    dag: &SkillDag,
+    parent: &TopicId,
+    book_slug: &str,
+    ordinal: usize,
+    section_title: &str,
+    used: &mut BTreeSet<String>,
+) -> Result<TopicId, RpcError> {
+    let section_slug = bounded_slug(section_title, 48, "chapter");
+    let base = format!("{book_slug}-ch{ordinal:02}-{section_slug}");
+    let mut candidate = base.clone();
+    let mut suffix = 2usize;
+    loop {
+        let free = !used.contains(&candidate);
+        let reusable = match dag
+            .topics
+            .get(
+                &TopicId::new(candidate.clone()).map_err(|err| RpcError::InvalidParams {
+                    message: format!("invalid chapter topic id `{candidate}`: {err}"),
+                })?,
+            ) {
+            Some(existing) => existing.parent_topic.as_ref() == Some(parent),
+            None => true,
+        };
+        if free && reusable {
+            used.insert(candidate.clone());
+            return TopicId::new(candidate).map_err(|err| RpcError::InvalidParams {
+                message: format!("invalid chapter topic id: {err}"),
+            });
+        }
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+}
+
 struct DaemonInner {
     vault: VaultStore,
     config: VaultConfig,
@@ -544,17 +673,216 @@ impl DaemonInner {
         let topics = dag
             .topics
             .values()
-            .map(|topic| TopicSummary {
-                topic_id: topic.id.clone(),
-                title: topic.title.clone(),
-                target_level: topic.target_level,
-                subskill_count: topic.subskills.len(),
-                parent_topic: None,
-                sources: Vec::new(),
-                is_book_container: false,
-            })
+            .map(|topic| topic_summary(&dag, topic))
             .collect();
         Ok(ListTopicsResult { topics })
+    }
+
+    fn get_source_outline(
+        &self,
+        params: GetSourceOutlineParams,
+    ) -> Result<GetSourceOutlineResult, RpcError> {
+        let source = self
+            .vault
+            .load_source(&params.source_id)
+            .map_err(|err| map_source_error(err, &params.source_id))?;
+        let index =
+            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        let sections = index
+            .list_source_sections(&params.source_id)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        Ok(GetSourceOutlineResult {
+            source: source_summary(&source),
+            sections,
+        })
+    }
+
+    fn plan_book(&self, params: PlanBookParams) -> Result<PlanBookResult, RpcError> {
+        let mut source = self
+            .vault
+            .load_source(&params.source_id)
+            .map_err(|err| map_source_error(err, &params.source_id))?;
+        let mut index =
+            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        let sections = index
+            .list_source_sections(&params.source_id)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        if sections.is_empty() {
+            return Err(RpcError::InvalidParams {
+                message: "source has no extracted outline sections".into(),
+            });
+        }
+
+        let requested: BTreeSet<u32> = params.section_indices.iter().copied().collect();
+        if !requested.is_empty() {
+            for section_index in &requested {
+                if !sections
+                    .iter()
+                    .any(|section| section.section_index == *section_index)
+                {
+                    return Err(RpcError::InvalidParams {
+                        message: format!("unknown section index {section_index}"),
+                    });
+                }
+            }
+        }
+        let selected: Vec<_> = sections
+            .iter()
+            .filter(|section| requested.is_empty() || requested.contains(&section.section_index))
+            .collect();
+
+        let book_title = params
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| source.title.clone());
+        let target_level = params
+            .target_level
+            .unwrap_or(self.config.default_target_level);
+        let parent_id = TopicId::from_title(&book_title)
+            .or_else(|_| TopicId::new(source.id.as_str()))
+            .map_err(|err| RpcError::InvalidParams {
+                message: format!("could not derive book topic id: {err}"),
+            })?;
+        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
+            message: err.to_string(),
+        })?;
+        if let Some(existing) = dag.topics.get(&parent_id)
+            && !existing.subskills.is_empty()
+        {
+            return Err(RpcError::InvalidParams {
+                message: format!(
+                    "topic `{parent_id}` already has skills; pass a different --title for this book"
+                ),
+            });
+        }
+
+        let book_slug = bounded_slug(&book_title, 48, "book");
+        let mut used = BTreeSet::new();
+        let mut chapter_topics = Vec::with_capacity(selected.len());
+        for (offset, section) in selected.iter().enumerate() {
+            let ordinal = offset + 1;
+            let child_id = chapter_topic_id(
+                &dag,
+                &parent_id,
+                &book_slug,
+                ordinal,
+                &section.title,
+                &mut used,
+            )?;
+            let existing = dag.topics.get(&child_id);
+            let scope = SourceScope {
+                source_id: source.id.clone(),
+                source_content_hash: source.content_hash.clone(),
+                section_indices: vec![section.section_index],
+                page_start: section.page_start,
+                page_end: section.page_end,
+            };
+            let overview_markdown = existing
+                .map(|topic| topic.overview_markdown.clone())
+                .filter(|overview| !overview.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "# {}\n\nChapter {ordinal} of *{}*.\n",
+                        section.title, book_title
+                    )
+                });
+            let topic = Topic {
+                id: child_id,
+                title: section.title.clone(),
+                target_level,
+                subskills: existing
+                    .map(|topic| topic.subskills.clone())
+                    .unwrap_or_default(),
+                parent_topic: Some(parent_id.clone()),
+                overview_markdown,
+                sources: vec![source.id.clone()],
+                source_scopes: vec![scope],
+            };
+            self.vault
+                .save_topic(&topic)
+                .map_err(|err| RpcError::Internal {
+                    message: err.to_string(),
+                })?;
+            index
+                .upsert_topic(&topic)
+                .map_err(|err| RpcError::Internal {
+                    message: err.to_string(),
+                })?;
+            source.topics.push(topic.id.clone());
+            chapter_topics.push(topic);
+        }
+
+        let parent = Topic {
+            id: parent_id.clone(),
+            title: book_title.clone(),
+            target_level,
+            subskills: Vec::new(),
+            parent_topic: None,
+            overview_markdown: format!(
+                "# {book_title}\n\n{} from *{}*.\n",
+                pluralize(selected.len(), "chapter", "chapters"),
+                source.title
+            ),
+            sources: vec![source.id.clone()],
+            source_scopes: Vec::new(),
+        };
+        self.vault
+            .save_topic(&parent)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        index
+            .upsert_topic(&parent)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+
+        source.topics.push(parent_id);
+        let mut seen = BTreeSet::new();
+        source
+            .topics
+            .retain(|topic_id| seen.insert(topic_id.clone()));
+        self.vault
+            .save_source(&source)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        index
+            .upsert_source_record(&source)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+
+        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
+            message: err.to_string(),
+        })?;
+        let parent_topic = dag
+            .topics
+            .get(&parent.id)
+            .map(|topic| topic_summary(&dag, topic))
+            .ok_or_else(|| RpcError::Internal {
+                message: "book container was not saved".into(),
+            })?;
+        let chapter_topics = chapter_topics
+            .iter()
+            .filter_map(|topic| dag.topics.get(&topic.id))
+            .map(|topic| topic_summary(&dag, topic))
+            .collect();
+        Ok(PlanBookResult {
+            parent_topic,
+            chapter_topics,
+        })
     }
 
     fn list_captures(&self) -> Result<ListCapturesResult, RpcError> {
@@ -872,41 +1200,157 @@ impl DaemonInner {
     }
 
     fn spawn_study(&self, params: StartTrackParams) -> Result<Arc<SessionHandle>, RpcError> {
-        for source_id in &params.source_ids {
-            self.vault
-                .load_source(source_id)
-                .map_err(|_| RpcError::NotFound {
-                    what: format!("source {source_id}"),
-                })?;
-        }
-        let (topic_prompt, capture_id) = match (params.topic, params.capture_id) {
-            (Some(topic), _) => (topic, None),
+        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
+            message: err.to_string(),
+        })?;
+        let explicit = params
+            .topic_id
+            .as_ref()
+            .and_then(|id| dag.topics.get(id))
+            .cloned();
+        let named = params
+            .topic
+            .as_deref()
+            .and_then(|title| TopicId::from_title(title).ok())
+            .and_then(|id| dag.topics.get(&id))
+            .cloned();
+        let existing = explicit.or(named);
+
+        let (topic_prompt, capture_id) = match (&params.topic, &params.capture_id) {
+            (Some(topic), _) => (topic.clone(), None),
             (None, Some(capture_id)) => {
                 let capture =
                     self.vault
-                        .load_capture(&capture_id)
+                        .load_capture(capture_id)
                         .map_err(|_| RpcError::NotFound {
                             what: format!("capture {capture_id}"),
                         })?;
-                (capture.concept, Some(capture_id))
+                (capture.concept, Some(capture_id.clone()))
             }
             (None, None) => {
-                return Err(RpcError::InvalidParams {
-                    message: "start_track requires `topic` or `capture_id`".into(),
-                });
+                let topic_id = params
+                    .topic_id
+                    .as_ref()
+                    .ok_or_else(|| RpcError::InvalidParams {
+                        message: "start_track requires `topic`, `capture_id`, or `topic_id`".into(),
+                    })?;
+                let topic = dag.topics.get(topic_id).ok_or_else(|| RpcError::NotFound {
+                    what: format!("topic {topic_id}"),
+                })?;
+                (topic.title.clone(), None)
             }
         };
+
+        if let Some(existing) = &existing
+            && is_book_container(&dag, existing)
+        {
+            let chapters: Vec<String> = dag
+                .topics
+                .values()
+                .filter(|child| child.parent_topic.as_ref() == Some(&existing.id))
+                .map(|child| format!("{} ({})", child.title, child.id))
+                .collect();
+            let hint = if chapters.is_empty() {
+                "the book has no child chapters yet".to_owned()
+            } else {
+                format!("choose a child chapter: {}", chapters.join(", "))
+            };
+            return Err(RpcError::InvalidParams {
+                message: format!(
+                    "cannot start book container `{}` directly; {hint}",
+                    existing.id
+                ),
+            });
+        }
+
+        let mut effective_source_ids = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut referenced_source_ids = Vec::new();
+        let mut referenced_seen = BTreeSet::new();
+        let mut effective_scopes = Vec::new();
+        for id in &params.source_ids {
+            push_source_id(&mut effective_source_ids, &mut seen_ids, id);
+            push_source_id(&mut referenced_source_ids, &mut referenced_seen, id);
+        }
+        for scope in &params.source_scopes {
+            push_source_id(&mut effective_source_ids, &mut seen_ids, &scope.source_id);
+            push_scope(&mut effective_scopes, scope);
+        }
+        if let Some(existing) = &existing {
+            for id in &existing.sources {
+                push_source_id(&mut effective_source_ids, &mut seen_ids, id);
+                push_source_id(&mut referenced_source_ids, &mut referenced_seen, id);
+            }
+            for scope in &existing.source_scopes {
+                push_source_id(&mut effective_source_ids, &mut seen_ids, &scope.source_id);
+                push_scope(&mut effective_scopes, scope);
+            }
+        }
+
+        for id in &referenced_source_ids {
+            self.vault.load_source(id).map_err(|_| RpcError::NotFound {
+                what: format!("source {id}"),
+            })?;
+        }
+
+        let index =
+            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        for scope in &mut effective_scopes {
+            if scope.source_content_hash.is_empty() {
+                scope.source_content_hash = index
+                    .source_content_hash(&scope.source_id)
+                    .map_err(|err| RpcError::Internal {
+                        message: err.to_string(),
+                    })?
+                    .ok_or_else(|| RpcError::InvalidParams {
+                        message: format!("source `{}` is not indexed", scope.source_id),
+                    })?;
+            }
+        }
+        for id in &effective_source_ids {
+            if effective_scopes.iter().any(|scope| &scope.source_id == id) {
+                continue;
+            }
+            let hash = index
+                .source_content_hash(id)
+                .map_err(|err| RpcError::Internal {
+                    message: err.to_string(),
+                })?
+                .ok_or_else(|| RpcError::InvalidParams {
+                    message: format!("source `{id}` is not indexed"),
+                })?;
+            effective_scopes.push(SourceScope {
+                source_id: id.clone(),
+                source_content_hash: hash,
+                section_indices: Vec::new(),
+                page_start: None,
+                page_end: None,
+            });
+        }
+        index
+            .verify_source_scopes(&effective_scopes)
+            .map_err(|err| RpcError::InvalidParams {
+                message: err.to_string(),
+            })?;
+
+        let parent_topic = params.parent_topic.clone().or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|topic| topic.parent_topic.clone())
+        });
         let core = self.core_for_actor()?;
         let (mut runtime, effects) = SessionRuntime::start_track_pending(
             core,
             StartTrackInput {
                 topic_prompt,
-                topic_id: None,
+                topic_id: params.topic_id.clone(),
                 target_level: params.target_level,
                 ambiguous_intent: params.ambiguous,
-                source_ids: params.source_ids,
-                source_scopes: Vec::new(),
-                parent_topic: None,
+                source_ids: effective_source_ids,
+                source_scopes: effective_scopes,
+                parent_topic,
             },
         )
         .map_err(|err| self.map_runtime_error(err))?;
