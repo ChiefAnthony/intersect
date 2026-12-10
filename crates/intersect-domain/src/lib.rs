@@ -25,6 +25,7 @@ pub use skill::{
     MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig, SkillDag, Subskill, Topic,
 };
 pub use surface::{
-    ActiveWorkspaceView, CodeSpan, DebriefSummary, FlawSpotterArtifact, SemanticSurface,
-    SkillMapEdge, SkillMapNode, TestSpec, UserSubmission, WorkspaceHeader, validate_flaw_artifact,
+    ActiveWorkspaceView, CodeSpan, DebriefSummary, FlawSpotterArtifact, SandboxExerciseArtifact,
+    SandboxLanguage, SandboxRunResult, SemanticSurface, SkillMapEdge, SkillMapNode, TestSpec,
+    UserSubmission, WorkspaceHeader, validate_flaw_artifact, validate_sandbox_artifact,
 };

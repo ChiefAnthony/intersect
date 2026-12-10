@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":13,"method":"get_knowledge_frontier","params":{"topic_id":"raft-consensus"}}
