@@ -1,16 +1,17 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;
 
 use chrono::{TimeZone, Utc};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DebriefSummary,
     DifficultyBias, DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage,
-    SkillMapEdge, SkillMapNode, SourceId, SourceKind, SourceRef, SubskillId, TestSpec, TopicId,
-    TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
+    SkillMapEdge, SkillMapNode, SourceId, SourceKind, SourceRef, SourceSection, SubskillId,
+    TestSpec, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
 use intersect_protocol::{
-    ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult, RequestId,
-    SessionAccepted, SessionKind, SessionSummary, SourceSummary, StartTrackParams, TopicSummary,
+    GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListSourcesResult,
+    ListTopicsResult, RequestId, SessionAccepted, SessionKind, SessionSummary, SourceSummary,
+    StartTrackParams, TopicSummary,
 };
 
 use super::{ConnectionStatus, TransportError, TransportEvent, WorkspaceTransport};
@@ -22,6 +23,9 @@ pub struct LauncherFixture {
     pub captures: Vec<CaptureItem>,
     pub topics: Vec<TopicSummary>,
     pub sources: Vec<SourceSummary>,
+    pub selected_sources: Vec<SourceId>,
+    pub outlines: Vec<GetSourceOutlineResult>,
+    pub selected_chapters: BTreeSet<u32>,
     pub notice: Option<String>,
 }
 
@@ -294,6 +298,23 @@ impl WorkspaceTransport for FixtureTransport {
 
     fn start_track(&self, _params: StartTrackParams) -> Result<RequestId, TransportError> {
         self.bind_view(Self::prompt_view())
+    }
+
+    fn get_source_outline(&self, source_id: SourceId) -> Result<RequestId, TransportError> {
+        let (id, waker) = {
+            let mut inner = self.lock()?;
+            let id = inner.next_request_id();
+            let event = match fixture_outline(&inner.launcher.sources, &source_id) {
+                Some(outline) => TransportEvent::SourceOutlineLoaded(outline),
+                None => TransportEvent::SourceOutlineUnavailable(source_id),
+            };
+            inner.queue.push_back(event);
+            (id, inner.waker.clone())
+        };
+        if let Some(wake) = waker {
+            wake();
+        }
+        Ok(id)
     }
 
     fn resume_session(&self, _session_id: Option<SessionId>) -> Result<RequestId, TransportError> {
@@ -1073,6 +1094,9 @@ pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
                 },
             ],
             notice: None,
+            selected_sources: Vec::new(),
+            outlines: Vec::new(),
+            selected_chapters: BTreeSet::new(),
         }
     };
 
@@ -1080,6 +1104,7 @@ pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
         "launcher" => Some(populated()),
         "launcher_empty" => Some(LauncherFixture::default()),
         "launcher_connecting" => Some(LauncherFixture::default()),
+        "launcher_many_chapters" => Some(launcher_many_chapters()),
         "launcher_nothing_due" => {
             let mut fixture = populated();
             fixture.notice = Some("Nothing is due for review.".to_owned());
@@ -1087,4 +1112,163 @@ pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
         }
         _ => None,
     }
+}
+
+const BOOK_SOURCE: &str = "distributed-systems-handbook";
+const BOOK_TOPIC: &str = "distributed-systems";
+
+/// Fifteen realistic long chapter titles for the bounded chapter chooser.
+const BOOK_CHAPTERS: [&str; 15] = [
+    "Chapter 1: Foundations of Distributed Consensus and Fault Models",
+    "Chapter 2: Reliable Message Delivery and Failure Detectors",
+    "Chapter 3: Leader Election and Terms in Partial Synchrony",
+    "Chapter 4: Log Replication Under Network Partitions",
+    "Chapter 5: Quorum Intersection and Commitment Safety",
+    "Chapter 6: Membership Changes Without Split Brain",
+    "Chapter 7: Snapshot Installation and Log Compaction",
+    "Chapter 8: Client Sessions, Linearizability, and Exactly-Once Semantics",
+    "Chapter 9: Byzantine Fault Tolerance and Authenticated Channels",
+    "Chapter 10: Clock Skew, Linearizable Reads, and Lease Invariants",
+    "Chapter 11: Multi-Raft, Sharding, and Cross-Shard Transactions",
+    "Chapter 12: Testing Distributed Systems with Deterministic Simulation",
+    "Chapter 13: Observability, Tracing, and Debugging Liveness Failures",
+    "Chapter 14: Disaster Recovery, Backups, and Restore Verification",
+    "Chapter 15: Operationalizing Replicated State Machines at Scale",
+];
+
+fn fixture_at() -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0)
+        .single()
+        .expect("valid fixture timestamp")
+}
+
+fn book_source_summary(topics: Vec<TopicId>) -> SourceSummary {
+    SourceSummary {
+        source_id: SourceId::new(BOOK_SOURCE).expect("valid source id"),
+        title: "Distributed systems handbook".to_owned(),
+        kind: SourceKind::Pdf,
+        origin_path: "/books/distributed-systems.pdf".to_owned(),
+        chunk_count: 300,
+        ingested_at: fixture_at(),
+        topics,
+    }
+}
+
+fn launcher_many_chapters() -> LauncherFixture {
+    let book = TopicId::new(BOOK_TOPIC).expect("valid book topic id");
+    let source = SourceId::new(BOOK_SOURCE).expect("valid source id");
+    let chapter = |index: usize, title: &str, subskill_count: usize| TopicSummary {
+        topic_id: TopicId::new(format!("{BOOK_TOPIC}-ch{:02}-chapter", index + 1))
+            .expect("valid chapter topic id"),
+        title: title.to_owned(),
+        target_level: MasteryLevel::GUIDED,
+        subskill_count,
+        parent_topic: Some(book.clone()),
+        sources: vec![source.clone()],
+        is_book_container: false,
+    };
+    LauncherFixture {
+        sessions: Vec::new(),
+        captures: Vec::new(),
+        topics: vec![
+            TopicSummary {
+                topic_id: book.clone(),
+                title: "Distributed systems".to_owned(),
+                target_level: MasteryLevel::INDEPENDENT,
+                subskill_count: 0,
+                parent_topic: None,
+                sources: vec![source.clone()],
+                is_book_container: true,
+            },
+            chapter(0, "Foundations of consensus", 4),
+            chapter(1, "Fault models and failure detectors", 0),
+            chapter(2, "Replication and log compaction", 0),
+            TopicSummary {
+                topic_id: topic("raft-consensus"),
+                title: "Raft Consensus".to_owned(),
+                target_level: MasteryLevel::INDEPENDENT,
+                subskill_count: 4,
+                parent_topic: None,
+                sources: Vec::new(),
+                is_book_container: false,
+            },
+        ],
+        sources: vec![
+            book_source_summary(vec![book]),
+            SourceSummary {
+                source_id: SourceId::new("raft-consensus-paper").expect("valid source id"),
+                title: "Raft consensus paper".to_owned(),
+                kind: SourceKind::Pdf,
+                origin_path: "/notes/raft-consensus.pdf".to_owned(),
+                chunk_count: 12,
+                ingested_at: fixture_at(),
+                topics: vec![topic("raft-consensus")],
+            },
+        ],
+        selected_sources: vec![source],
+        outlines: vec![book_outline()],
+        selected_chapters: BTreeSet::from([1, 3]),
+        notice: None,
+    }
+}
+
+fn section(
+    source_id: &SourceId,
+    index: u32,
+    title: &str,
+    page_start: u32,
+    page_end: u32,
+) -> SourceSection {
+    SourceSection {
+        source_id: source_id.clone(),
+        section_index: index,
+        title: title.to_owned(),
+        level: 1,
+        page_start: Some(page_start),
+        page_end: Some(page_end),
+        chunk_start: page_start.saturating_sub(1),
+        chunk_end: page_end.saturating_sub(1),
+    }
+}
+
+fn book_outline() -> GetSourceOutlineResult {
+    let source_id = SourceId::new(BOOK_SOURCE).expect("valid source id");
+    let sections = BOOK_CHAPTERS
+        .iter()
+        .enumerate()
+        .map(|(index, title)| {
+            let first_page = index as u32 * 20 + 1;
+            section(&source_id, index as u32, title, first_page, first_page + 19)
+        })
+        .collect();
+    GetSourceOutlineResult {
+        source: book_source_summary(vec![TopicId::new(BOOK_TOPIC).expect("valid book topic id")]),
+        sections,
+    }
+}
+
+/// A deterministic outline for every fixture source, so the chapter chooser works offline.
+fn fixture_outline(
+    sources: &[SourceSummary],
+    source_id: &SourceId,
+) -> Option<GetSourceOutlineResult> {
+    let source = sources
+        .iter()
+        .find(|source| &source.source_id == source_id)?
+        .clone();
+    let sections = match source_id.as_str() {
+        BOOK_SOURCE => book_outline().sections,
+        "raft-consensus-paper" => vec![
+            section(source_id, 0, "Introduction and problem statement", 1, 3),
+            section(source_id, 1, "Leader election and log replication", 4, 8),
+            section(source_id, 2, "Safety proof and cluster changes", 9, 12),
+        ],
+        "intersect-core" => vec![
+            section(source_id, 0, "Source ingestion and chunking", 0, 0),
+            section(source_id, 1, "Retrieval and grounded tutoring", 0, 0),
+            section(source_id, 2, "Vault storage and recovery", 0, 0),
+        ],
+        _ => return None,
+    };
+    Some(GetSourceOutlineResult { source, sections })
 }
