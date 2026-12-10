@@ -11,7 +11,9 @@ use crate::app::{LauncherRow, UiAppState};
 use crate::components::ds::{
     self, Chip, PrimaryButton, QuietButton, Severity, focusable, level_name,
 };
+use crate::components::row_menu::with_row_menu;
 use crate::components::shell::SurfaceLayout;
+use crate::removal::{RemovalItem, TopicKind};
 use crate::surfaces::desk_library;
 use crate::theme::{self, layout};
 use crate::transport::ConnectionStatus;
@@ -189,7 +191,6 @@ fn topic_row(s: &UiAppState, index: usize, indented: bool, k: &Kit) -> El {
         .key(format!("launcher-topic-{index}"))
         .role("button")
         .label(format!("Start {}", topic.title))
-        .w_full()
         .h(TOPIC_ROW_HEIGHT)
         .px(layout::SPACE_3)
         .pl(if indented {
@@ -229,17 +230,32 @@ fn topic_row(s: &UiAppState, index: usize, indented: bool, k: &Kit) -> El {
                         .a11y_hidden(),
                 ),
         );
-    focusable(e, true).on_press(move |state: &mut UiAppState| {
+    let e = focusable(e, true).on_press(move |state: &mut UiAppState| {
         state.start_track_from_topic(index);
-    })
+    });
+    with_row_menu(e, topic_item(topic), s, k)
+}
+
+/// The "…" menu's item for a topic row: a track, a chapter of a book, or the book itself.
+pub(crate) fn topic_item(topic: &TopicSummary) -> RemovalItem {
+    RemovalItem::Topic {
+        topic_id: topic.topic_id.clone(),
+        title: topic.title.clone(),
+        kind: if topic.is_book_container {
+            TopicKind::Book
+        } else if topic.parent_topic.is_some() {
+            TopicKind::Chapter
+        } else {
+            TopicKind::Track
+        },
+    }
 }
 
 /// A non-startable book row: human title over its chapter count.
 fn book_header(s: &UiAppState, index: usize, k: &Kit) -> El {
     let topic = &s.launcher.topics[index];
-    row()
+    let header = row()
         .key(format!("launcher-book-{index}"))
-        .w_full()
         .px(layout::SPACE_3)
         .pt(layout::SPACE_2)
         .pb(layout::SPACE_1)
@@ -260,7 +276,8 @@ fn book_header(s: &UiAppState, index: usize, k: &Kit) -> El {
                         .color(theme::ink_muted())
                         .truncate(),
                 ),
-        )
+        );
+    with_row_menu(header, topic_item(topic), s, k)
 }
 
 fn source_chips(s: &UiAppState, k: &Kit) -> El {
@@ -457,13 +474,16 @@ fn group_heading(label: &str, k: &Kit) -> El {
         .pb(layout::SPACE_1)
 }
 
-/// A short, clickable sidebar row; the focused row takes `fill_selected()`.
+/// A short, clickable sidebar row; the focused row takes `fill_selected()`. `menu` adds the
+/// row's "…" control.
+#[allow(clippy::too_many_arguments)]
 fn sidebar_row(
     key: String,
     a11y: String,
     name: String,
     trailing: Option<El>,
     row_index: usize,
+    menu: Option<RemovalItem>,
     s: &UiAppState,
     k: &Kit,
 ) -> El {
@@ -473,7 +493,6 @@ fn sidebar_row(
         .key(key)
         .role("button")
         .label(a11y)
-        .w_full()
         .h(SIDEBAR_ROW_HEIGHT)
         .px(layout::SPACE_2)
         .gap(layout::SPACE_2)
@@ -504,10 +523,14 @@ fn sidebar_row(
     if let Some(trailing) = trailing {
         e = e.child(spacer()).child(trailing);
     }
-    focusable(e, ready).on_press(move |state: &mut UiAppState| {
+    let e = focusable(e, ready).on_press(move |state: &mut UiAppState| {
         state.launcher.focus = row_index;
         state.activate_launcher_row();
-    })
+    });
+    match menu {
+        Some(item) => with_row_menu(e, item, s, k),
+        None => e.w_full(),
+    }
 }
 
 fn muted_label(label: impl Into<String>, k: &Kit) -> El {
@@ -561,6 +584,10 @@ pub fn sidebar_section(state: &UiAppState, k: &Kit) -> Option<El> {
                 name,
                 trailing,
                 index,
+                Some(RemovalItem::Session {
+                    session_id: summary.session_id.clone(),
+                    title: session_name(state, summary),
+                }),
                 state,
                 k,
             ));
@@ -579,6 +606,7 @@ pub fn sidebar_section(state: &UiAppState, k: &Kit) -> Option<El> {
                 "Quick".to_owned(),
                 Some(muted_label("Short queue", k)),
                 sessions + 1,
+                None,
                 state,
                 k,
             ))
@@ -588,6 +616,7 @@ pub fn sidebar_section(state: &UiAppState, k: &Kit) -> Option<El> {
                 "Full".to_owned(),
                 Some(muted_label("Everything due", k)),
                 sessions + 2,
+                None,
                 state,
                 k,
             )),
@@ -605,6 +634,10 @@ pub fn sidebar_section(state: &UiAppState, k: &Kit) -> Option<El> {
                 capture.concept.clone(),
                 None,
                 sessions + 3 + index,
+                Some(RemovalItem::Capture {
+                    capture_id: capture.id.clone(),
+                    concept: capture.concept.clone(),
+                }),
                 state,
                 k,
             ));

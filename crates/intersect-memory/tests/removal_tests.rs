@@ -735,11 +735,10 @@ fn reset_keeps_the_track_and_returns_its_exclusive_skills_to_new() {
         .unwrap();
     assert_eq!(mixed.subskills, vec![skid("own-skill")]);
     assert!(outcome.trash_path.join("subskills/log-skill.md").exists());
-    assert_eq!(
+    assert!(
         fs::read_to_string(outcome.trash_path.join("subskills/log-skill.md"))
             .unwrap()
-            .contains("My own notes about log-skill"),
-        true
+            .contains("My own notes about log-skill")
     );
 }
 
@@ -1117,4 +1116,28 @@ fn a_crash_midway_leaves_an_openable_vault_and_rerunning_finishes_a_reset() {
     crash_and_rerun(&RemovalTarget::ResetTopic {
         topic_id: tid("ddia"),
     });
+}
+
+#[test]
+fn starting_over_notes_that_the_skill_map_is_kept_until_the_topic_is_deleted() {
+    let w = world();
+    assert!(!w.vault.skill_map_kept(&tid("ddia-c1")));
+    w.vault
+        .apply_removal(&RemovalTarget::ResetTopic {
+            topic_id: tid("ddia"),
+        })
+        .unwrap();
+    assert!(w.vault.skill_map_kept(&tid("ddia-c1")));
+    assert!(w.vault.skill_map_kept(&tid("ddia-c2")));
+    assert!(
+        !w.vault.skill_map_kept(&tid("rust-basics")),
+        "other tracks are untouched"
+    );
+    w.vault
+        .apply_removal(&RemovalTarget::DeleteTopic {
+            topic_id: tid("ddia"),
+            delete_sources: false,
+        })
+        .unwrap();
+    assert!(!w.vault.skill_map_kept(&tid("ddia-c1")));
 }

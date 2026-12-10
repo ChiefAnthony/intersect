@@ -9,7 +9,9 @@ use rune_kit::{Kit, TextInput};
 
 use crate::app::UiAppState;
 use crate::components::ds::{self, Chip, QuietButton, Severity};
+use crate::components::row_menu::with_row_menu;
 use crate::library::{AddedSource, IngestOutcome, PlanState, StudyLanguageChoice, can_plan_book};
+use crate::removal::RemovalItem;
 use crate::theme::{self, layout};
 
 const SOURCE_ROW_HEIGHT: f32 = 44.0;
@@ -389,7 +391,6 @@ pub(crate) fn sources_list(s: &UiAppState, k: &Kit) -> Option<El> {
     for (index, source) in s.launcher.sources.iter().enumerate() {
         let mut line = row()
             .key(format!("desk-source-{index}"))
-            .w_full()
             .h(SOURCE_ROW_HEIGHT)
             .px(layout::SPACE_3)
             .gap(layout::SPACE_3)
@@ -421,7 +422,11 @@ pub(crate) fn sources_list(s: &UiAppState, k: &Kit) -> Option<El> {
                     .key(format!("btn-plan-source-{index}")),
             );
         }
-        list = list.child(line);
+        let item = RemovalItem::Source {
+            source_id: source.source_id.clone(),
+            title: source.title.clone(),
+        };
+        list = list.child(with_row_menu(line, item, s, k));
     }
     Some(list)
 }

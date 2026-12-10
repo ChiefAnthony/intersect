@@ -201,6 +201,11 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
         return None;
     }
 
+    // The delete and start-over card is modal too: Esc and its buttons are the only way out.
+    if state.removal.confirm.is_some() {
+        return None;
+    }
+
     if ev.is_command('\\') && !ev.mods.shift {
         return Some(ShortcutAction::ToggleSidebar);
     }
