@@ -844,3 +844,72 @@ async fn swedish_book_plans_two_chapters_and_tutors_in_swedish() {
 
     assert!(daemon.shutdown().await);
 }
+
+#[tokio::test]
+async fn plan_book_study_language_overrides_detection_for_that_books_topics() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let book = write_book(dir.path());
+    let source_id = ingest_book(&mut client, &book).await;
+    let vault = open_vault(&daemon);
+    let source = vault
+        .load_source(&SourceId::new(source_id.clone()).unwrap())
+        .unwrap();
+    assert_eq!(source.detected_language, StudyLanguage::English);
+
+    let plan = client
+        .call_ok(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_id, "title": "Systems", "study_language": "sv" }),
+        )
+        .await;
+    let parent = TopicId::new(plan["parent_topic"]["topic_id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        vault.load_topic(&parent).unwrap().study_language,
+        StudyLanguage::Swedish
+    );
+    for chapter in plan["chapter_topics"].as_array().unwrap() {
+        let id = TopicId::new(chapter["topic_id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            vault.load_topic(&id).unwrap().study_language,
+            StudyLanguage::Swedish,
+            "chapter {id} must carry the override"
+        );
+    }
+
+    // A second book without the field keeps detection (English here).
+    let other = write_other_book(dir.path());
+    let other_id = ingest_source(&mut client, &other, "Other Systems").await;
+    let plan = client
+        .call_ok(
+            methods::PLAN_BOOK,
+            json!({ "source_id": other_id, "title": "Other" }),
+        )
+        .await;
+    let id = TopicId::new(plan["chapter_topics"][0]["topic_id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        vault.load_topic(&id).unwrap().study_language,
+        StudyLanguage::English
+    );
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn plan_book_rejects_an_unknown_study_language() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let book = write_book(dir.path());
+    let source_id = ingest_book(&mut client, &book).await;
+    let error = client
+        .call_error(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_id, "study_language": "klingon" }),
+        )
+        .await;
+    assert_eq!(error["data"]["kind"], json!("invalid_params"));
+    assert!(
+        error["message"].as_str().unwrap().contains("klingon"),
+        "{error}"
+    );
+    assert!(daemon.shutdown().await);
+}

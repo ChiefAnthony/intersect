@@ -342,7 +342,7 @@ Four additive methods support `intersect daemon --mcp` and external workflows wh
 
 Milestone 6 adds source ingestion and excerpt interrogation. The following shapes are additive under protocol version `1`; the daemon serves them directly.
 
-1. **`ingest_source`** (`IngestSourceParams` -> `IngestSourceResult`). `IngestSourceParams` carries `path: String` plus optional `source_id: SourceId`, `title: String`, and `embedder: String`. `IngestSourceResult` returns a `SourceSummary`, the resulting `chunk_count`, and `reused_existing: bool` for an unchanged re-ingest.
+1. **`ingest_source`** (`IngestSourceParams` -> `IngestSourceResult`). `IngestSourceParams` carries `path: String` plus optional `source_id: SourceId`, `title: String`, and `embedder: String`. `IngestSourceResult` returns a `SourceSummary`, the resulting `chunk_count`, and `reused_existing: bool` for an unchanged re-ingest. `embedder` accepts the special value `auto`: use the vault's `[embeddings]` provider, and fall back to offline `hash` when the vault configures none (a client that omits `embedder` keeps the fail-fast behaviour).
 2. **`list_sources`** (`ListParams` -> `ListSourcesResult`). Returns every ingested `SourceSummary`.
 3. **`SourceSummary`** exposes `source_id`, `title`, `kind` (`pdf`, `markdown`, `codebase`, or `file`), `origin_path`, `chunk_count`, `ingested_at`, and linked `topics`. It never carries raw chunk text, vectors, or the excerpt grading rubric.
 4. **`start_track` with sources.** `StartTrackParams` carries `source_ids: Vec<SourceId>` directly (the intermediate `StartTrackWithSourcesParams` was removed). The v1 four-field JSON `{"topic":…,"capture_id":…,"target_level":…,"ambiguous":…}` still deserializes, and an empty `source_ids` is omitted rather than serialized as `[]`.
@@ -352,7 +352,7 @@ Milestone 6 adds source ingestion and excerpt interrogation. The following shape
 Milestone 7 adds book-first closed-source learning. The following shapes are additive under protocol version `1`; every new field on an existing shape is serde-defaulted and omitted when default, so M1 through M6 payloads and golden fixtures stay byte-identical.
 
 1. **`get_source_outline`** (`GetSourceOutlineParams` -> `GetSourceOutlineResult`). Accepts `source_id` and returns the `SourceSummary` plus the ordered `SourceSection` outline (section index, title, level, optional page range, and chunk span).
-2. **`plan_book`** (`PlanBookParams` -> `PlanBookResult`). Accepts `source_id`, an optional `title`, an optional `target_level`, and optional `section_indices`. Returns the parent book-container `TopicSummary` and one planned chapter `TopicSummary` per section.
+2. **`plan_book`** (`PlanBookParams` -> `PlanBookResult`). Accepts `source_id`, an optional `title`, an optional `target_level`, optional `section_indices`, and an optional `study_language` (`en` or `sv`). `study_language` overrides the vault's `study_language` setting and the language detected at ingest for this book's container and chapter topics (`Topic.study_language`); any other value is `InvalidParams`, and omitting it keeps the previous behaviour. Returns the parent book-container `TopicSummary` and one planned chapter `TopicSummary` per section.
 3. **`StartTrackParams` additively carries `topic_id: Option<TopicId>`, `source_scopes: Vec<SourceScope>`, and `parent_topic: Option<TopicId>`.** `topic_id` launches an existing topic by exact id instead of deriving one from the prompt; `source_scopes` pins chapter or page selections to the ingested source's content hash; `parent_topic` records the book container for a chapter topic. All three are omitted when unset.
 4. **`TopicSummary` additively carries `parent_topic: Option<TopicId>`, `sources: Vec<SourceId>`, and `is_book_container: bool`.** `is_book_container` is omitted when `false`, so existing topic lists serialize exactly as before. A book container is a parent topic with no subskills whose children are the planned chapter topics.
 5. **Source grounding value types.** `SourceSection`, `SourceChunkRef`, `ProposedSourceAnchor`, and `SourceScope` live in `intersect-domain` and travel through these wire shapes. `SourceChunkRef` and `SourceScope` pin a `content_hash` / `source_content_hash` so retrieval can fail closed on revision drift instead of binding stale chunk ordinals to new text.
@@ -378,6 +378,24 @@ Two additive methods let a client switch the LLM provider and per-role models wi
 - Presets: the built-in provider presets (`opencode-cli`, `agy`, `claude-code`, `codex`, `anthropic`, `openai`, `opencode`, `openrouter`) are merged into every loaded config for ids the file lacks, so an older vault still offers `claude-code`. The file wins for ids it defines. The merge alone never rewrites the file.
 - Effect: no restart. New and resumed sessions use the new settings. Open sessions also switch live: every session shares one provider client and reads the per-role models for each call, so the next LLM call after `update_settings` returns uses the new provider and model. A call already in flight finishes on the old one. Under `--mock` the provider client is not replaced (models still change).
 - A daemon started with `--provider` / `--model` reports and applies those per-invocation overrides until `update_settings` replaces them.
+
+### Additive vault maintenance methods
+
+Two additive methods run the work `intersect vault rebuild` does, so a client never needs the terminal. The CLI calls the same code (`intersect_daemon::maintenance`). Protocol version stays `1`.
+
+1. **`rebuild_vault`** (`RebuildVaultParams {}` -> `RebuildVaultResult`). Rebuilds the SQLite index strictly from the vault's Markdown and event logs. The result carries `topics`, `subskills`, `dag_edges`, `sources`, and `vectors` (a rebuild drops source-chunk vectors, so `vectors` is usually `0` until `backfill_embeddings` runs). Params may be omitted.
+2. **`backfill_embeddings`** (`BackfillEmbeddingsParams` -> `BackfillEmbeddingsResult`). Embeds every source chunk that has no vector. `embedder` is optional and accepts a configured provider, `hash`, or `auto` (see `ingest_source`); omitted uses the vault's `[embeddings]` config. The result carries `backfilled` (chunks that received a vector) and `vectors` (vectors in the index afterwards). It resolves no embedder, so cannot fail on configuration, when no chunk is missing a vector.
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"rebuild_vault","params":{}}
+{"jsonrpc":"2.0","id":11,"result":{"topics":3,"subskills":12,"dag_edges":9,"sources":1,"vectors":0}}
+{"jsonrpc":"2.0","id":12,"method":"backfill_embeddings","params":{"embedder":"auto"}}
+{"jsonrpc":"2.0","id":12,"result":{"backfilled":42,"vectors":42}}
+```
+
+- Both run on the source-ingestion worker, queued behind any ingest already running, so index writes stay single-writer.
+- `rebuild_vault` reconciles every session log, so it is refused with an `Engine` error ("a study session is open; close it before rebuilding the index") while any session is mid-turn or has an attached client. A session that is open but idle and detached does not block it. `backfill_embeddings` only adds vectors and is never refused for that reason.
+- An embedder that cannot be configured (for example `[embeddings]` names a provider whose API key is unset) is `InvalidParams` with the configuration hint.
 
 ### `intersect daemon` CLI contract (Handoff 2)
 

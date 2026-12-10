@@ -408,6 +408,8 @@ fn cli_parses_sources_book_plan_and_scoped_start() {
         "1",
         "--chapter",
         "Consensus",
+        "--language",
+        "sv",
     ])
     .unwrap();
     match cli.command {
@@ -418,8 +420,10 @@ fn cli_parses_sources_book_plan_and_scoped_start() {
                     title,
                     target_level,
                     chapter,
+                    language,
                 },
         } => {
+            assert_eq!(language.as_deref(), Some("sv"));
             assert_eq!(source_id, "raft-book");
             assert_eq!(title.as_deref(), Some("Raft Book"));
             assert_eq!(target_level, Some(3));

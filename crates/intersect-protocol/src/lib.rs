@@ -51,6 +51,8 @@ pub mod methods {
     pub const PLAN_BOOK: &str = "plan_book";
     pub const GET_SETTINGS: &str = "get_settings";
     pub const UPDATE_SETTINGS: &str = "update_settings";
+    pub const REBUILD_VAULT: &str = "rebuild_vault";
+    pub const BACKFILL_EMBEDDINGS: &str = "backfill_embeddings";
 
     /// Id-less notification carrying a full `ActiveWorkspaceView` snapshot.
     pub const VIEW_UPDATED: &str = "view_updated";
