@@ -71,8 +71,24 @@ pub mod layout {
 }
 
 /// UI and code font families, as `AppSpec::families` takes them (CSS lists). Inter is Rune's
-/// built-in sans; JetBrains Mono is used when installed and falls back to the system mono.
+/// built-in sans; JetBrains Mono is bundled (`assets/fonts`, SIL OFL) and registered by
+/// [`register_fonts`], with the system mono as the fallback.
 pub const FONT_FAMILIES: (&str, &str) = ("Inter", "JetBrains Mono, ui-monospace");
+
+const JETBRAINS_MONO: [&[u8]; 2] = [
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
+];
+
+/// Adds the bundled code font to Rune's process-wide collection, beside the built-in Inter
+/// (`AppSpec::fonts` would replace Inter instead). Call once before the app starts. Returns the
+/// family names registered.
+pub fn register_fonts() -> Vec<String> {
+    JETBRAINS_MONO
+        .iter()
+        .flat_map(|bytes| rune_text::add_font(*bytes))
+        .collect()
+}
 
 /// Rune-Kit tokens seeded from the Intersect palette, so kit controls (buttons, fields,
 /// sliders) share the app's neutral ground and white accent instead of the kit's defaults.
@@ -430,4 +446,16 @@ pub fn shadow_glass() -> [Shadow; 2] {
             ..Shadow::default()
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bundled_code_font_registers_as_jetbrains_mono() {
+        let families = super::register_fonts();
+        assert!(
+            families.iter().any(|f| f == "JetBrains Mono"),
+            "registered families: {families:?}"
+        );
+    }
 }
