@@ -6,7 +6,7 @@
 //! onto the new layout.
 
 use intersect_domain::MasteryLevel;
-use rune::{Color, TextStyle};
+use rune::{Color, Shadow, TextStyle};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed};
 
 /// A token colour from its sRGB hex, as written in the design system's `tokens.json`.
@@ -53,6 +53,10 @@ pub mod layout {
     pub const BLUR_SIDEBAR: f32 = 30.0;
     pub const BLUR_CARD: f32 = 28.0;
 }
+
+/// UI and code font families, as `AppSpec::families` takes them (CSS lists). Inter is Rune's
+/// built-in sans; JetBrains Mono is used when installed and falls back to the system mono.
+pub const FONT_FAMILIES: (&str, &str) = ("Inter", "JetBrains Mono, ui-monospace");
 
 /// Rune-Kit tokens seeded from the Intersect palette, so kit controls (buttons, fields,
 /// sliders) share the app's neutral ground and white accent instead of the kit's defaults.
@@ -289,4 +293,125 @@ pub fn mono_style(k: &Kit) -> TextStyle {
         size: 12.5,
         ..k.ty.mono
     }
+}
+
+/// `lesson-title` 25/30 semibold: one per screen.
+pub fn lesson_title_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 25.0,
+        weight: 600.0,
+        line_height: 30.0,
+        ..k.ty.ui
+    }
+}
+
+/// `lesson-body` 15/25.
+pub fn lesson_body_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 15.0,
+        line_height: 25.0,
+        ..k.ty.ui
+    }
+}
+
+/// `lesson-question` 15/25 medium, in `ink_strong`.
+pub fn lesson_question_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        weight: 500.0,
+        ..lesson_body_style(k)
+    }
+}
+
+/// `lesson-hint` 14/23, in `ink_secondary`.
+pub fn lesson_hint_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 14.0,
+        line_height: 23.0,
+        ..k.ty.ui
+    }
+}
+
+/// `status-line` 13, in `ink_muted`.
+pub fn status_line_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 13.0,
+        line_height: 18.0,
+        ..k.ty.ui
+    }
+}
+
+/// `ui` 13.5: buttons, rows, switch labels.
+pub fn ui_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 13.5,
+        line_height: 20.0,
+        ..k.ty.ui
+    }
+}
+
+/// `ui` at medium weight: primary and quiet button labels.
+pub fn ui_medium_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        weight: 500.0,
+        ..ui_style(k)
+    }
+}
+
+/// `ui-small` 13: sidebar rows, notices.
+pub fn ui_small_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 13.0,
+        line_height: 18.0,
+        ..k.ty.ui
+    }
+}
+
+/// `label` 12: field labels and section labels, sentence case.
+pub fn label_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 12.0,
+        weight: 500.0,
+        line_height: 16.0,
+        ..k.ty.ui
+    }
+}
+
+/// `caption` 11: the confidence words and fine print.
+pub fn micro_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 11.0,
+        line_height: 16.0,
+        ..k.ty.ui
+    }
+}
+
+/// `code` 12.5/21 mono: code blocks.
+pub fn code_style(k: &Kit) -> TextStyle {
+    TextStyle {
+        size: 12.5,
+        line_height: 21.0,
+        ..k.ty.mono
+    }
+}
+
+/// `code-inline`: mono at 0.86em of the surrounding text.
+pub const CODE_INLINE_SCALE: f32 = 0.86;
+
+/// `shadow-glass`: a 0 20 50 black 45% drop and an inset top highlight (white 8%), for glass
+/// cards. Rune boxes take one shadow per layer, so this is the pair.
+pub fn shadow_glass() -> [Shadow; 2] {
+    [
+        Shadow {
+            y: 20.0,
+            blur: 50.0,
+            color: hex("#000000").alpha(0.45),
+            ..Shadow::default()
+        },
+        Shadow {
+            y: 1.0,
+            color: hex("#ffffff").alpha(0.08),
+            inset: true,
+            ..Shadow::default()
+        },
+    ]
 }
