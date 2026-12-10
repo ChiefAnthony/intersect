@@ -10,8 +10,8 @@ use fs4::fs_std::FileExt;
 use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, DebriefSummary, DomainError,
     DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, EvidenceRecord, FsrsState,
-    MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, SourceId, Subskill,
-    SubskillId, Topic, TopicId, VaultMutation,
+    MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, SourceChunkRef,
+    SourceId, SourceScope, Subskill, SubskillId, Topic, TopicId, VaultMutation,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -170,6 +170,8 @@ struct SubskillFrontmatter {
     evidence_at_current_level: Vec<EvidenceRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     last_applied_events: BTreeMap<SessionId, EventSeq>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_anchors: Vec<SourceChunkRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +185,8 @@ struct TopicFrontmatter {
     parent_topic: Option<TopicId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_scopes: Vec<SourceScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +251,19 @@ pub(crate) fn wikilink_inner(raw: &str) -> &str {
 
 fn format_wikilink(id: &SubskillId) -> String {
     format_id_wikilink(id.as_str())
+}
+
+fn union_source_anchors(target: &mut Vec<SourceChunkRef>, incoming: &[SourceChunkRef]) {
+    for anchor in incoming {
+        let duplicate = target.iter().any(|existing| {
+            existing.source_id == anchor.source_id
+                && existing.chunk_index == anchor.chunk_index
+                && existing.content_hash == anchor.content_hash
+        });
+        if !duplicate {
+            target.push(anchor.clone());
+        }
+    }
 }
 
 fn parse_source_wikilink(raw: &str) -> Result<SourceId, DomainError> {
@@ -726,7 +743,7 @@ impl VaultStore {
             evidence_at_current_level: fm.evidence_at_current_level,
             last_applied_events: fm.last_applied_events,
             notes_markdown: body.to_owned(),
-            source_anchors: Vec::new(),
+            source_anchors: fm.source_anchors,
         })
     }
 
@@ -743,6 +760,7 @@ impl VaultStore {
             fsrs: subskill.fsrs.clone(),
             evidence_at_current_level: subskill.evidence_at_current_level.clone(),
             last_applied_events: subskill.last_applied_events.clone(),
+            source_anchors: subskill.source_anchors.clone(),
         };
         let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
             path: self.subskill_path(&subskill.id),
@@ -787,7 +805,7 @@ impl VaultStore {
             parent_topic: fm.parent_topic,
             sources,
             overview_markdown: body.to_owned(),
-            source_scopes: Vec::new(),
+            source_scopes: fm.source_scopes,
         })
     }
 
@@ -803,6 +821,7 @@ impl VaultStore {
                 .iter()
                 .map(|source| format_id_wikilink(source.as_str()))
                 .collect(),
+            source_scopes: topic.source_scopes.clone(),
         };
         let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
             path: self.topic_path(&topic.id),
@@ -924,6 +943,14 @@ impl VaultStore {
                     existing_topic.sources.push(source.clone());
                 }
             }
+            for scope in &curriculum.source_scopes {
+                if !existing_topic.source_scopes.contains(scope) {
+                    existing_topic.source_scopes.push(scope.clone());
+                }
+            }
+            if existing_topic.parent_topic.is_none() && curriculum.parent_topic.is_some() {
+                existing_topic.parent_topic = curriculum.parent_topic.clone();
+            }
             existing_topic
         } else {
             Topic {
@@ -931,14 +958,14 @@ impl VaultStore {
                 title: curriculum.title.clone(),
                 target_level,
                 subskills: curriculum.subskills.iter().map(|s| s.id.clone()).collect(),
-                parent_topic: None,
+                parent_topic: curriculum.parent_topic.clone(),
                 sources: curriculum.sources.clone(),
                 overview_markdown: if curriculum.overview_markdown.is_empty() {
                     format!("# {}\n", curriculum.title)
                 } else {
                     curriculum.overview_markdown.clone()
                 },
-                source_scopes: Vec::new(),
+                source_scopes: curriculum.source_scopes.clone(),
             }
         };
         self.save_topic(&topic)?;
@@ -961,6 +988,7 @@ impl VaultStore {
                             .or_insert(*w);
                     }
                 }
+                union_source_anchors(&mut existing_sub.source_anchors, &proposed.resolved_anchors);
                 self.save_subskill(&existing_sub)?;
             } else {
                 let notes = if proposed.initial_notes.is_empty() {
@@ -968,6 +996,8 @@ impl VaultStore {
                 } else {
                     proposed.initial_notes.clone()
                 };
+                let mut source_anchors = Vec::new();
+                union_source_anchors(&mut source_anchors, &proposed.resolved_anchors);
                 let sub = Subskill {
                     id: proposed.id.clone(),
                     title: proposed.title.clone(),
@@ -980,7 +1010,7 @@ impl VaultStore {
                     evidence_at_current_level: Vec::new(),
                     last_applied_events: BTreeMap::new(),
                     notes_markdown: notes,
-                    source_anchors: Vec::new(),
+                    source_anchors,
                 };
                 self.save_subskill(&sub)?;
             }

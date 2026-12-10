@@ -4,21 +4,21 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, SecondsFormat, Utc};
 use intersect_domain::{
     BeliefId, BeliefRecord, CaptureId, CaptureItem, CaptureStatus, EventEnvelope, FsrsState,
-    HASH_EMBEDDING_DIMS, SessionId, SourceChunk, SourceId, SourceKind, SourceRecord, Subskill,
-    SubskillId, Topic, TopicId, hash_embed,
+    HASH_EMBEDDING_DIMS, SessionId, SourceChunk, SourceChunkRef, SourceId, SourceKind,
+    SourceRecord, SourceScope, SourceSection, Subskill, SubskillId, Topic, TopicId, hash_embed,
 };
 use rusqlite::{Connection, Row, params, params_from_iter};
 use thiserror::Error;
 
-use crate::chunker::chunk_source_path;
+use crate::chunker::{chunk_source_path, chunk_source_path_with_mode};
 use crate::config::VaultConfig;
 use crate::vault::{VaultError, VaultStore};
 use crate::vec_ext::{embedding_to_blob, register_vec0};
 
-const INDEX_SCHEMA_VERSION: i64 = 3;
+const INDEX_SCHEMA_VERSION: i64 = 4;
 
 const SOURCE_CHUNK_COLUMNS: &str = "sc.source_id, sc.chunk_index, sc.citation, sc.file_path, \
-     sc.start_line, sc.end_line, sc.page, sc.heading, sc.content, sc.content_hash";
+     sc.start_line, sc.end_line, sc.page, sc.heading, sc.section_index, sc.content, sc.content_hash";
 
 fn due_text(fsrs: &FsrsState) -> Option<String> {
     fsrs.due
@@ -50,6 +50,30 @@ pub enum IndexError {
     Json(#[from] serde_json::Error),
     #[error("invalid vector: {0}")]
     Vector(String),
+    #[error("source `{0}` is not indexed")]
+    SourceMissing(SourceId),
+    #[error(
+        "source `{source_id}` changed since it was scoped: expected revision `{expected}`, found `{actual}`; re-ingest or re-map the curriculum"
+    )]
+    SourceDrift {
+        source_id: SourceId,
+        expected: String,
+        actual: String,
+    },
+    #[error("chunk {chunk_index} of source `{source_id}` is missing from the index")]
+    ChunkMissing {
+        source_id: SourceId,
+        chunk_index: u32,
+    },
+    #[error(
+        "chunk {chunk_index} of source `{source_id}` changed since it was anchored: expected `{expected}`, found `{actual}`"
+    )]
+    ChunkDrift {
+        source_id: SourceId,
+        chunk_index: u32,
+        expected: String,
+        actual: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +82,9 @@ pub struct FtsHit {
     pub id: String,
     pub title: String,
 }
+
+/// Alias for the memory crate's index error, used by the M7 scoped retrieval API.
+pub type MemoryError = IndexError;
 
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -173,9 +200,11 @@ fn chunk_from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<SourceChunk>
             .get::<_, Option<i64>>(offset + 6)?
             .map(|value| value as u32),
         heading: row.get(offset + 7)?,
-        section_index: None,
-        content: row.get(offset + 8)?,
-        content_hash: row.get(offset + 9)?,
+        section_index: row
+            .get::<_, Option<i64>>(offset + 8)?
+            .map(|value| value as u32),
+        content: row.get(offset + 9)?,
+        content_hash: row.get(offset + 10)?,
     })
 }
 
@@ -183,8 +212,8 @@ fn insert_chunk(tx: &rusqlite::Transaction<'_>, chunk: &SourceChunk) -> Result<i
     tx.execute(
         "INSERT INTO source_chunks
              (source_id, chunk_index, citation, file_path, start_line, end_line, page, heading,
-              content, content_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              section_index, content, content_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             chunk.source_id.as_str(),
             chunk.chunk_index as i64,
@@ -194,6 +223,7 @@ fn insert_chunk(tx: &rusqlite::Transaction<'_>, chunk: &SourceChunk) -> Result<i
             chunk.end_line.map(i64::from),
             chunk.page.map(i64::from),
             chunk.heading,
+            chunk.section_index.map(i64::from),
             chunk.content,
             chunk.content_hash,
         ],
@@ -210,6 +240,7 @@ fn write_source(
     tx: &rusqlite::Transaction<'_>,
     record: &SourceRecord,
     chunks: &[SourceChunk],
+    sections: &[SourceSection],
     embeddings: Option<(&str, usize, &[Vec<f32>])>,
 ) -> Result<(), IndexError> {
     tx.execute(
@@ -227,6 +258,10 @@ fn write_source(
             params![record.id.as_str()],
         )?;
     }
+    tx.execute(
+        "DELETE FROM source_sections WHERE source_id = ?1",
+        params![record.id.as_str()],
+    )?;
     tx.execute(
         "DELETE FROM source_chunks WHERE source_id = ?1",
         params![record.id.as_str()],
@@ -261,6 +296,7 @@ fn write_source(
         "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
         params![record.id.as_str(), record.title, record.summary_markdown],
     )?;
+    write_source_sections(tx, &record.id, sections)?;
     for (index, chunk) in chunks.iter().enumerate() {
         let chunk_id = insert_chunk(tx, chunk)?;
         if let Some((_, _, vectors)) = embeddings {
@@ -271,6 +307,172 @@ fn write_source(
         }
     }
     Ok(())
+}
+
+fn sections_for_record(record: &SourceRecord, chunks: &[SourceChunk]) -> Vec<SourceSection> {
+    if let Ok(chunked) = chunk_source_path(&record.id, Path::new(&record.origin_path))
+        && chunked.chunks.len() == chunks.len()
+        && chunked.content_hash == record.content_hash
+        && !chunked.sections.is_empty()
+    {
+        return chunked.sections;
+    }
+    let page_start = chunks.iter().filter_map(|chunk| chunk.page).min();
+    let page_end = chunks.iter().filter_map(|chunk| chunk.page).max();
+    vec![SourceSection {
+        source_id: record.id.clone(),
+        section_index: 0,
+        title: record.title.clone(),
+        level: 0,
+        page_start,
+        page_end,
+        chunk_start: 0,
+        chunk_end: chunks.len().saturating_sub(1) as u32,
+    }]
+}
+
+fn write_source_sections(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &SourceId,
+    sections: &[SourceSection],
+) -> Result<(), IndexError> {
+    tx.execute(
+        "DELETE FROM source_sections WHERE source_id = ?1",
+        params![source_id.as_str()],
+    )?;
+    for section in sections {
+        tx.execute(
+            "INSERT OR REPLACE INTO source_sections
+                 (source_id, section_index, title, level, page_start, page_end, chunk_start,
+                  chunk_end)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                section.source_id.as_str(),
+                section.section_index as i64,
+                section.title,
+                section.level as i64,
+                section.page_start.map(i64::from),
+                section.page_end.map(i64::from),
+                section.chunk_start as i64,
+                section.chunk_end as i64,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn section_from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<SourceSection> {
+    let source_id: String = row.get(offset)?;
+    let source_id = SourceId::new(&source_id).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(SourceSection {
+        source_id,
+        section_index: row.get::<_, i64>(offset + 1)? as u32,
+        title: row.get(offset + 2)?,
+        level: row.get::<_, i64>(offset + 3)? as u8,
+        page_start: row
+            .get::<_, Option<i64>>(offset + 4)?
+            .map(|value| value as u32),
+        page_end: row
+            .get::<_, Option<i64>>(offset + 5)?
+            .map(|value| value as u32),
+        chunk_start: row.get::<_, i64>(offset + 6)? as u32,
+        chunk_end: row.get::<_, i64>(offset + 7)? as u32,
+    })
+}
+
+fn insert_subskill_source(
+    tx: &rusqlite::Transaction<'_>,
+    subskill_id: &SubskillId,
+    anchor: &SourceChunkRef,
+) -> Result<(), IndexError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO subskill_sources
+             (subskill_id, source_id, chunk_index, citation, content_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            subskill_id.as_str(),
+            anchor.source_id.as_str(),
+            anchor.chunk_index as i64,
+            anchor.citation,
+            anchor.content_hash,
+        ],
+    )?;
+    Ok(())
+}
+
+fn delete_subskill_sources(
+    tx: &rusqlite::Transaction<'_>,
+    subskill_id: &SubskillId,
+) -> Result<(), IndexError> {
+    tx.execute(
+        "DELETE FROM subskill_sources WHERE subskill_id = ?1",
+        params![subskill_id.as_str()],
+    )?;
+    Ok(())
+}
+
+fn push_scope_filter(
+    scopes: &[SourceScope],
+    sql: &mut String,
+    values: &mut Vec<rusqlite::types::Value>,
+) {
+    if scopes.is_empty() {
+        return;
+    }
+    sql.push_str(" AND (");
+    for (scope_index, scope) in scopes.iter().enumerate() {
+        if scope_index > 0 {
+            sql.push_str(" OR ");
+        }
+        sql.push('(');
+        values.push(rusqlite::types::Value::Text(
+            scope.source_id.as_str().to_owned(),
+        ));
+        sql.push_str(&format!("sc.source_id = ?{}", values.len()));
+        if !scope.section_indices.is_empty() {
+            sql.push_str(" AND sc.section_index IN (");
+            for (index, section_index) in scope.section_indices.iter().enumerate() {
+                if index > 0 {
+                    sql.push(',');
+                }
+                values.push(rusqlite::types::Value::Integer(i64::from(*section_index)));
+                sql.push_str(&format!("?{}", values.len()));
+            }
+            sql.push(')');
+        }
+        if let Some(page_start) = scope.page_start {
+            values.push(rusqlite::types::Value::Integer(i64::from(page_start)));
+            sql.push_str(&format!(" AND sc.page >= ?{}", values.len()));
+        }
+        if let Some(page_end) = scope.page_end {
+            values.push(rusqlite::types::Value::Integer(i64::from(page_end)));
+            sql.push_str(&format!(" AND sc.page <= ?{}", values.len()));
+        }
+        sql.push(')');
+    }
+    sql.push(')');
+}
+
+fn sample_evenly(chunks: Vec<SourceChunk>, limit: usize) -> Vec<SourceChunk> {
+    if limit == 0 || chunks.len() <= limit {
+        return chunks;
+    }
+    if limit == 1 {
+        return chunks.into_iter().take(1).collect();
+    }
+    let count = chunks.len();
+    let mut sampled = Vec::with_capacity(limit);
+    let mut last = None;
+    for index in 0..limit {
+        let position = index * (count - 1) / (limit - 1);
+        if last != Some(position) {
+            sampled.push(chunks[position].clone());
+            last = Some(position);
+        }
+    }
+    sampled
 }
 
 pub struct SqliteIndex {
@@ -365,6 +567,8 @@ impl SqliteIndex {
             DROP TABLE IF EXISTS topics;
             DROP TABLE IF EXISTS vault_fts;
             DROP TABLE IF EXISTS source_chunk_vecs;
+            DROP TABLE IF EXISTS source_sections;
+            DROP TABLE IF EXISTS subskill_sources;
             DROP TABLE IF EXISTS source_chunks;
             DROP TABLE IF EXISTS source_topics;
             DROP TABLE IF EXISTS sources;
@@ -456,11 +660,31 @@ impl SqliteIndex {
                 end_line INTEGER,
                 page INTEGER,
                 heading TEXT,
+                section_index INTEGER,
                 content TEXT NOT NULL,
                 content_hash TEXT NOT NULL,
                 UNIQUE (source_id, chunk_index)
             );
             CREATE INDEX source_chunks_by_source ON source_chunks (source_id, chunk_index);
+            CREATE TABLE source_sections (
+                source_id TEXT NOT NULL,
+                section_index INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                level INTEGER NOT NULL,
+                page_start INTEGER,
+                page_end INTEGER,
+                chunk_start INTEGER NOT NULL,
+                chunk_end INTEGER NOT NULL,
+                PRIMARY KEY (source_id, section_index)
+            );
+            CREATE TABLE subskill_sources (
+                subskill_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                citation TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                PRIMARY KEY (subskill_id, source_id, chunk_index)
+            );
             ",
         )?;
 
@@ -530,6 +754,9 @@ impl SqliteIndex {
                 "INSERT INTO vault_fts (kind, id, title, content) VALUES ('subskill', ?1, ?2, ?3)",
                 params![sub.id.as_str(), sub.title, sub.notes_markdown],
             )?;
+            for anchor in &sub.source_anchors {
+                insert_subskill_source(&tx, &sub.id, anchor)?;
+            }
         }
 
         for belief in &beliefs {
@@ -612,17 +839,22 @@ impl SqliteIndex {
                 "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
                 params![source.id.as_str(), source.title, source.summary_markdown],
             )?;
-            let chunks = match chunk_source_path(&source.id, Path::new(&source.origin_path)) {
-                Ok(chunked) => chunked.chunks,
+            let chunked = match chunk_source_path_with_mode(
+                &source.id,
+                Path::new(&source.origin_path),
+                config.sources.pdf_extractor,
+            ) {
+                Ok(chunked) => chunked,
                 Err(err) => {
                     eprintln!(
                         "intersect index: source {} has no readable origin ({}); keeping metadata only",
                         source.id, err
                     );
-                    Vec::new()
+                    continue;
                 }
             };
-            for chunk in &chunks {
+            write_source_sections(&tx, &source.id, &chunked.sections)?;
+            for chunk in &chunked.chunks {
                 let chunk_id = insert_chunk(&tx, chunk)?;
                 if use_hash_embeddings {
                     let vector = hash_embed(&chunk.content, embedding_dims);
@@ -640,10 +872,25 @@ impl SqliteIndex {
     }
 
     /// Replaces a source's metadata, chunks, and FTS rows in one transaction.
+    ///
+    /// Sections are recovered by re-chunking the source's current origin; callers that already
+    /// hold a chunked source can use [`Self::upsert_source_with_sections`] to pass them directly.
     pub fn upsert_source_with_chunks(
         &mut self,
         record: &SourceRecord,
         chunks: &[SourceChunk],
+        embeddings: Option<(&str, usize, &[Vec<f32>])>,
+    ) -> Result<(), IndexError> {
+        let sections = sections_for_record(record, chunks);
+        self.upsert_source_with_sections(record, chunks, &sections, embeddings)
+    }
+
+    /// Replaces a source's metadata, chunks, sections, and FTS rows in one transaction.
+    pub fn upsert_source_with_sections(
+        &mut self,
+        record: &SourceRecord,
+        chunks: &[SourceChunk],
+        sections: &[SourceSection],
         embeddings: Option<(&str, usize, &[Vec<f32>])>,
     ) -> Result<(), IndexError> {
         if let Some((model, dims, vectors)) = embeddings {
@@ -671,7 +918,19 @@ impl SqliteIndex {
             ensure_vec_table(&self.conn, model, dims)?;
         }
         let tx = self.conn.transaction()?;
-        write_source(&tx, record, chunks, embeddings)?;
+        write_source(&tx, record, chunks, sections, embeddings)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces only a source's section outline, leaving chunks and vectors untouched.
+    pub fn upsert_source_sections(
+        &mut self,
+        source_id: &SourceId,
+        sections: &[SourceSection],
+    ) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        write_source_sections(&tx, source_id, sections)?;
         tx.commit()?;
         Ok(())
     }
@@ -745,6 +1004,10 @@ impl SqliteIndex {
             params![id.as_str()],
         )?;
         tx.execute(
+            "DELETE FROM source_sections WHERE source_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM source_topics WHERE source_id = ?1",
             params![id.as_str()],
         )?;
@@ -807,7 +1070,7 @@ impl SqliteIndex {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params_from_iter(values), |row| {
-                Ok((chunk_from_row(row, 0)?, row.get::<_, f64>(10)?))
+                Ok((chunk_from_row(row, 0)?, row.get::<_, f64>(11)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -863,6 +1126,204 @@ impl SqliteIndex {
         let rows = stmt
             .query_map(params![source_id.as_str(), limit as i64], |row| {
                 chunk_from_row(row, 0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_source_sections(
+        &self,
+        source_id: &SourceId,
+    ) -> Result<Vec<SourceSection>, IndexError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_id, section_index, title, level, page_start, page_end, chunk_start,
+                    chunk_end
+             FROM source_sections WHERE source_id = ?1 ORDER BY section_index",
+        )?;
+        let rows = stmt
+            .query_map(params![source_id.as_str()], |row| section_from_row(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Verifies that every scope's source exists and, when pinned, still has the expected
+    /// content hash. Fails closed on a missing source or revision drift.
+    pub fn verify_source_scopes(&self, scopes: &[SourceScope]) -> Result<(), IndexError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT content_hash FROM sources WHERE id = ?1")?;
+        for scope in scopes {
+            let mut rows = stmt.query(params![scope.source_id.as_str()])?;
+            let Some(row) = rows.next()? else {
+                return Err(IndexError::SourceMissing(scope.source_id.clone()));
+            };
+            let actual: String = row.get(0)?;
+            if !scope.source_content_hash.is_empty() && actual != scope.source_content_hash {
+                return Err(IndexError::SourceDrift {
+                    source_id: scope.source_id.clone(),
+                    expected: scope.source_content_hash.clone(),
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns chunks matching any scope's section/page filters, sampled evenly across the
+    /// matching set when it exceeds `limit`.
+    pub fn list_scoped_chunks(
+        &self,
+        scopes: &[SourceScope],
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, IndexError> {
+        self.verify_source_scopes(scopes)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sql = format!("SELECT {SOURCE_CHUNK_COLUMNS} FROM source_chunks sc WHERE 1 = 1");
+        let mut values = Vec::new();
+        push_scope_filter(scopes, &mut sql, &mut values);
+        sql.push_str(" ORDER BY sc.source_id, sc.chunk_index");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let chunks = stmt
+            .query_map(params_from_iter(values), |row| chunk_from_row(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(sample_evenly(chunks, limit))
+    }
+
+    /// Loads the referenced chunks in order, failing closed if any is missing or its content
+    /// hash no longer matches the anchored revision.
+    pub fn load_verified_chunks(
+        &self,
+        refs: &[SourceChunkRef],
+    ) -> Result<Vec<SourceChunk>, IndexError> {
+        let sql = format!(
+            "SELECT {SOURCE_CHUNK_COLUMNS} FROM source_chunks sc
+             WHERE sc.source_id = ?1 AND sc.chunk_index = ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut chunks = Vec::with_capacity(refs.len());
+        for reference in refs {
+            let mut rows = stmt.query(params![
+                reference.source_id.as_str(),
+                reference.chunk_index as i64
+            ])?;
+            let Some(row) = rows.next()? else {
+                return Err(IndexError::ChunkMissing {
+                    source_id: reference.source_id.clone(),
+                    chunk_index: reference.chunk_index,
+                });
+            };
+            let chunk = chunk_from_row(row, 0)?;
+            if !reference.content_hash.is_empty() && chunk.content_hash != reference.content_hash {
+                return Err(IndexError::ChunkDrift {
+                    source_id: reference.source_id.clone(),
+                    chunk_index: reference.chunk_index,
+                    expected: reference.content_hash.clone(),
+                    actual: chunk.content_hash,
+                });
+            }
+            chunks.push(chunk);
+        }
+        Ok(chunks)
+    }
+
+    /// KNN over source chunk vectors restricted to scoped sections and page ranges.
+    pub fn search_source_chunks_vec_scoped(
+        &self,
+        scopes: &[SourceScope],
+        query_embedding: &[f32],
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, IndexError> {
+        self.verify_source_scopes(scopes)?;
+        if limit == 0 || !table_exists(&self.conn, "source_chunk_vecs") {
+            return Ok(Vec::new());
+        }
+        let k = limit.saturating_mul(32).max(64);
+        let mut sql = format!(
+            "WITH knn AS (
+                 SELECT chunk_id, distance FROM source_chunk_vecs
+                 WHERE embedding MATCH ?1 AND k = ?2
+             )
+             SELECT {SOURCE_CHUNK_COLUMNS}
+             FROM knn JOIN source_chunks sc ON sc.chunk_id = knn.chunk_id
+             WHERE 1 = 1"
+        );
+        let mut values = vec![
+            rusqlite::types::Value::Blob(embedding_to_blob(query_embedding)),
+            rusqlite::types::Value::Integer(k as i64),
+        ];
+        push_scope_filter(scopes, &mut sql, &mut values);
+        sql.push_str(&format!(
+            " ORDER BY knn.distance ASC LIMIT ?{}",
+            values.len() + 1
+        ));
+        values.push(rusqlite::types::Value::Integer(limit as i64));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let chunks = stmt
+            .query_map(params_from_iter(values), |row| chunk_from_row(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(chunks)
+    }
+
+    /// FTS5 search restricted to scoped sections and page ranges.
+    pub fn search_source_chunks_fts_scoped(
+        &self,
+        scopes: &[SourceScope],
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, IndexError> {
+        self.verify_source_scopes(scopes)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sql = format!(
+            "SELECT {SOURCE_CHUNK_COLUMNS}
+             FROM vault_fts
+             JOIN source_chunks sc
+               ON sc.source_id || ':' || sc.chunk_index = vault_fts.id
+             WHERE vault_fts MATCH ?1 AND vault_fts.kind = 'source_chunk'"
+        );
+        let mut values = vec![rusqlite::types::Value::Text(query.to_owned())];
+        push_scope_filter(scopes, &mut sql, &mut values);
+        sql.push_str(&format!(
+            " ORDER BY vault_fts.rank LIMIT ?{}",
+            values.len() + 1
+        ));
+        values.push(rusqlite::types::Value::Integer(limit as i64));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let chunks = stmt
+            .query_map(params_from_iter(values), |row| chunk_from_row(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(chunks)
+    }
+
+    /// Anchors persisted for a subskill, ordered deterministically.
+    pub fn subskill_source_anchors(
+        &self,
+        id: &SubskillId,
+    ) -> Result<Vec<SourceChunkRef>, IndexError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_id, chunk_index, citation, content_hash
+             FROM subskill_sources WHERE subskill_id = ?1
+             ORDER BY source_id, chunk_index",
+        )?;
+        let rows = stmt
+            .query_map(params![id.as_str()], |row| {
+                let source_id: String = row.get(0)?;
+                let source_id = SourceId::new(&source_id).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                Ok(SourceChunkRef {
+                    source_id,
+                    chunk_index: row.get::<_, i64>(1)? as u32,
+                    citation: row.get(2)?,
+                    content_hash: row.get(3)?,
+                })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -1111,6 +1572,10 @@ impl SqliteIndex {
                 params![topic_id.as_str(), sub.id.as_str()],
             )?;
         }
+        delete_subskill_sources(&tx, &sub.id)?;
+        for anchor in &sub.source_anchors {
+            insert_subskill_source(&tx, &sub.id, anchor)?;
+        }
         tx.execute(
             "DELETE FROM dag_edges WHERE dependent_id = ?1",
             params![sub.id.as_str()],
@@ -1227,6 +1692,10 @@ impl SqliteIndex {
         tx.execute("DELETE FROM subskills WHERE id = ?1", params![id.as_str()])?;
         tx.execute(
             "DELETE FROM topic_subskills WHERE subskill_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM subskill_sources WHERE subskill_id = ?1",
             params![id.as_str()],
         )?;
         tx.execute(
