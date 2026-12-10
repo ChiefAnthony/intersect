@@ -112,6 +112,7 @@ pub fn view_flaw_spotter(
     body = body.child(
         CodeBlock::new(display_code(numbered_artifact))
             .key_prefix("flaw-line")
+            .language(language_or_domain)
             .selected(&selected_lines.iter().copied().collect::<Vec<_>>())
             .disabled(disabled)
             .build_selectable(k, |st: &mut UiAppState, line, shift| {

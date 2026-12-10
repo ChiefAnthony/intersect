@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use rune::{Align, El, col, row, text};
+use rune::{Align, El, Span, col, rich, row, text};
 use rune_kit::Kit;
 
 use super::focusable;
@@ -27,6 +27,7 @@ pub struct CodeBlock {
     first_line: u32,
     selected: Vec<u32>,
     disabled: bool,
+    language: Option<String>,
 }
 
 impl CodeBlock {
@@ -37,6 +38,7 @@ impl CodeBlock {
             first_line: 1,
             selected: Vec::new(),
             disabled: false,
+            language: None,
         }
     }
 
@@ -55,6 +57,13 @@ impl CodeBlock {
     /// Line numbers (as shown, not indices) drawn selected.
     pub fn selected(mut self, lines: &[u32]) -> Self {
         self.selected = lines.to_vec();
+        self
+    }
+
+    /// Colours the code as `language` (a fence-style name such as `rust`; unknown names draw
+    /// plain), with `theme::syntax_theme`.
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        self.language = Some(language.into());
         self
     }
 
@@ -85,6 +94,7 @@ impl CodeBlock {
         let last_number = self.first_line + lines.len().saturating_sub(1) as u32;
         let gutter = last_number.to_string().len() as f32 * DIGIT_WIDTH;
         let font = theme::code_style(k);
+        let line_spans = line_highlights(&self.code, self.language.as_deref(), k);
 
         let mut block = col()
             .w_full()
@@ -112,18 +122,23 @@ impl CodeBlock {
                         .a11y_hidden(),
                 )
                 .child(
-                    // An empty line still takes its row height.
-                    text(if line.is_empty() { " " } else { line })
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .font(font)
-                        .color(if selected {
-                            theme::ink_strong()
-                        } else {
-                            theme::ink_body()
-                        })
-                        .a11y_hidden(),
+                    // An empty line still takes its row height. Selected lines draw in
+                    // `ink_strong` without token colours so the selection reads first.
+                    if line.is_empty() || selected {
+                        text(if line.is_empty() { " " } else { line })
+                    } else {
+                        rich(*line, line_spans[index].clone())
+                    }
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .font(font)
+                    .color(if selected {
+                        theme::ink_strong()
+                    } else {
+                        theme::ink_body()
+                    })
+                    .a11y_hidden(),
                 );
             if let Some(prefix) = &self.key_prefix {
                 line_row = line_row.key(format!("{prefix}-{number}"));
@@ -153,5 +168,74 @@ impl CodeBlock {
             block = block.child(line_row);
         }
         block
+    }
+}
+
+/// Syntax-coloured spans for each line of `code` (byte ranges relative to the line), empty
+/// when there is no language or the highlighter doesn't know it.
+fn line_highlights(code: &str, language: Option<&str>, k: &Kit) -> Vec<Vec<Span>> {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut out = vec![Vec::new(); lines.len()];
+    let Some(language) = language.filter(|l| rune_kit::syntax::known(l)) else {
+        return out;
+    };
+    let palette = theme::syntax_theme(k);
+    let highlights = rune_kit::syntax::highlight(Some(language), code);
+    // Byte offset of each line's start in `code`.
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut offset = 0;
+    for line in &lines {
+        starts.push(offset);
+        offset += line.len();
+        if code[offset..].starts_with("\r\n") {
+            offset += 2;
+        } else if code[offset..].starts_with('\n') {
+            offset += 1;
+        }
+    }
+    for (range, paint) in highlights.iter() {
+        let color = match paint {
+            rune_kit::syntax::Paint::Kind(kind) => palette.color(*kind),
+            rune_kit::syntax::Paint::Color(c) => *c,
+        };
+        for (index, line) in lines.iter().enumerate() {
+            let (start, end) = (starts[index], starts[index] + line.len());
+            let (a, b) = (range.start.max(start), range.end.min(end));
+            if a < b {
+                out[index].push(Span::new(a - start, b - start).color(color));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_highlights;
+
+    #[test]
+    fn highlights_split_per_line_and_stay_inside_each_line() {
+        let code = "fn main() {\n    let x = \"hi\";\n}";
+        let k = crate::theme::kit();
+        let spans = line_highlights(code, Some("rust"), &k);
+        assert_eq!(spans.len(), 3);
+        assert!(!spans[0].is_empty(), "`fn main` is coloured");
+        assert!(!spans[1].is_empty(), "`let` and the string are coloured");
+        for (line, line_spans) in code.lines().zip(&spans) {
+            for span in line_spans {
+                assert!(span.end as usize <= line.len(), "{span:?} past {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_or_missing_language_draws_plain() {
+        let k = crate::theme::kit();
+        assert!(line_highlights("a\nb", None, &k).iter().all(Vec::is_empty));
+        assert!(
+            line_highlights("a\nb", Some("not-a-language"), &k)
+                .iter()
+                .all(Vec::is_empty)
+        );
     }
 }
