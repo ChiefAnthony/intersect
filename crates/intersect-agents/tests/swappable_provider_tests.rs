@@ -11,6 +11,7 @@ fn request(model: &str) -> CompletionRequest {
         static_system_prefix: "ROLE=tutor".into(),
         dynamic_prompt: "hello".into(),
         max_tokens: 16,
+        effort: None,
     }
 }
 

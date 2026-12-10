@@ -17,8 +17,8 @@ use intersect_domain::{
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
 use intersect_memory::{
-    RoleModels, SettingsError, SettingsUpdate, SqliteIndex, VaultConfig, VaultError, VaultStore,
-    VaultWatcher, WatcherHandle, new_capture_id,
+    RoleEfforts, RoleModels, SettingsError, SettingsUpdate, SqliteIndex, VaultConfig, VaultError,
+    VaultStore, VaultWatcher, WatcherHandle, new_capture_id,
 };
 use intersect_protocol::{
     AttachSessionParams, BackfillEmbeddingsParams, BackfillEmbeddingsResult, CreateCaptureParams,
@@ -43,7 +43,7 @@ use crate::ingestion::{IngestionError, SourceIngestionWorker};
 use crate::lock::{VaultDaemonLock, VaultLockError};
 use crate::review::ReviewRuntime;
 use crate::runtime::{RuntimeError, SessionRuntime, StartTrackInput, derive_allow_code_exercises};
-use crate::settings::{settings_result, settings_update};
+use crate::settings::{settings_result, settings_update, validate_efforts};
 
 /// How many notifications a slow subscriber may fall behind before it starts losing frames.
 const BROADCAST_CAPACITY: usize = 256;
@@ -134,12 +134,14 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| config.default_provider.clone());
         let models = Arc::new(RwLock::new(config.models.clone()));
+        let efforts = Arc::new(RwLock::new(config.efforts.clone()));
         let worker_index = SqliteIndex::open_or_rebuild(&vault)?;
         let beliefs = Arc::new(BeliefWorker::spawn(
             vault.clone(),
             worker_index,
             Arc::clone(&provider),
             config.models.extractor.clone(),
+            config.efforts.extractor.clone(),
         ));
         let ingestion = Arc::new(SourceIngestionWorker::spawn(
             vault.clone(),
@@ -165,6 +167,7 @@ impl Daemon {
                 provider,
                 swappable,
                 models,
+                efforts,
                 active_provider: Mutex::new(active_provider),
                 settings_lock: Mutex::new(()),
                 beliefs,
@@ -699,6 +702,7 @@ struct DaemonInner {
     swappable: Arc<SwappableProvider>,
     /// Live per-role models, read by every open session on its next LLM call.
     models: Arc<RwLock<RoleModels>>,
+    efforts: Arc<RwLock<RoleEfforts>>,
     active_provider: Mutex<String>,
     settings_lock: Mutex<()>,
     beliefs: Arc<BeliefWorker>,
@@ -791,6 +795,13 @@ impl DaemonInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
+    fn live_efforts(&self) -> RoleEfforts {
+        self.efforts
+            .read()
+            .map(|efforts| efforts.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
     fn live_provider_id(&self) -> String {
         self.active_provider
             .lock()
@@ -807,6 +818,7 @@ impl DaemonInner {
             &config,
             &self.live_provider_id(),
             &self.live_models(),
+            &self.live_efforts(),
         ))
     }
 
@@ -817,10 +829,17 @@ impl DaemonInner {
         let _serial = self.settings_lock.lock().map_err(|_| RpcError::Internal {
             message: "settings lock is poisoned".into(),
         })?;
-        let update = settings_update(params);
+        // Model names and efforts belong to one provider: a switch must not carry the old
+        // provider's across, so unnamed roles take the new one's recommendation or default.
+        let update = settings_update(params).with_provider_defaults(&self.live_provider_id());
         if update == SettingsUpdate::default() {
             return self.get_settings();
         }
+        let provider_after = update
+            .default_provider
+            .clone()
+            .unwrap_or_else(|| self.live_provider_id());
+        validate_efforts(&update, &provider_after)?;
         let plan = self
             .vault
             .plan_settings_update(&update)
@@ -868,12 +887,21 @@ impl DaemonInner {
             models.apply(&update);
             models.extractor.clone()
         };
-        self.beliefs.set_model(extractor);
+        let extractor_effort = {
+            let mut efforts = self
+                .efforts
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            efforts.apply(&update);
+            efforts.extractor.clone()
+        };
+        self.beliefs.set_target(extractor, extractor_effort);
 
         Ok(settings_result(
             &plan.config,
             &self.live_provider_id(),
             &self.live_models(),
+            &self.live_efforts(),
         ))
     }
 
@@ -1767,7 +1795,8 @@ impl DaemonInner {
             Arc::clone(&self.beliefs),
             self.mock,
         )
-        .with_live_models(Arc::clone(&self.models)))
+        .with_live_models(Arc::clone(&self.models))
+        .with_live_efforts(Arc::clone(&self.efforts)))
     }
 
     async fn ingest_source(

@@ -13,9 +13,9 @@ use intersect_protocol::{
     BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult, GetSourceOutlineResult,
     IngestSourceParams, IngestSourceResult, ListCapturesResult, ListSessionsResult,
     ListSourcesResult, ListTopicsResult, PlanBookParams, PlanBookResult, ProviderInfo,
-    ProviderKind, RebuildVaultResult, RequestId, RoleModelsWire, RpcError, SessionAccepted,
-    SessionKind, SessionSummary, SettingsResult, SourceSummary, StartTrackParams, TopicSummary,
-    UpdateSettingsParams,
+    ProviderKind, RebuildVaultResult, RequestId, RoleEffortsWire, RoleModelsWire, RpcError,
+    SessionAccepted, SessionKind, SessionSummary, SettingsResult, SourceSummary, StartTrackParams,
+    TopicSummary, UpdateSettingsParams,
 };
 
 use super::{ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport};
@@ -1141,73 +1141,181 @@ fn skill_map_large_surface() -> SemanticSurface {
 }
 
 /// Launcher data for `--fixture launcher*`. `None` means the name is a session scene.
-/// The canned provider list the offline app serves: two ready providers and two that are not,
-/// so the panel's muted rows are visible in `--snap`.
+/// The canned provider list the offline app serves: the daemon's eight real providers, two
+/// ready and six that are not, so the panel's muted rows and its scrolling are visible in
+/// `--snap`. The tutor runs on the strong model and the helpers on cheaper ones.
 pub fn fixture_settings() -> SettingsResult {
-    let cli = |id: &str, available: bool, reason: &str, models: &[&str]| ProviderInfo {
-        id: id.to_owned(),
-        kind: ProviderKind::CliHarness,
-        available,
-        unavailable_reason: (!available).then(|| reason.to_owned()),
-        suggested_models: models.iter().map(|m| (*m).to_owned()).collect(),
+    let wire = |tutor_and_planner: &str, writer: &str, notes: &str| RoleModelsWire {
+        tutor: tutor_and_planner.to_owned(),
+        architect: tutor_and_planner.to_owned(),
+        author: writer.to_owned(),
+        extractor: notes.to_owned(),
+        ingestion: notes.to_owned(),
     };
-    let model = "sonnet".to_owned();
+    let efforts = || RoleEffortsWire {
+        tutor: "high".to_owned(),
+        architect: "high".to_owned(),
+        author: "medium".to_owned(),
+        extractor: "low".to_owned(),
+    };
+    let levels = |levels: &[&str]| -> Vec<String> {
+        levels.iter().map(|level| (*level).to_owned()).collect()
+    };
+    let provider = |id: &str,
+                    kind: ProviderKind,
+                    reason: Option<&str>,
+                    models: &[&str],
+                    split: Option<RoleModelsWire>,
+                    effort_levels: Vec<String>| ProviderInfo {
+        id: id.to_owned(),
+        kind,
+        available: reason.is_none(),
+        unavailable_reason: reason.map(str::to_owned),
+        suggested_models: models.iter().map(|m| (*m).to_owned()).collect(),
+        recommended_models: split,
+        recommended_efforts: (!effort_levels.is_empty()).then(efforts),
+        effort_levels,
+    };
+    let one = "opencode/deepseek-v4.1-flash-free";
+    let all = ["low", "medium", "high", "xhigh", "max"];
     SettingsResult {
         default_provider: "claude-code".to_owned(),
-        models: RoleModelsWire {
-            tutor: model.clone(),
-            architect: model.clone(),
-            extractor: model.clone(),
-            ingestion: model.clone(),
-            author: model,
-        },
+        models: wire("opus", "sonnet", "haiku"),
+        efforts: efforts(),
         providers: vec![
-            cli(
+            provider(
                 "claude-code",
-                true,
-                "",
+                ProviderKind::CliHarness,
+                None,
                 &["sonnet", "opus", "haiku", "fable"],
+                Some(wire("opus", "sonnet", "haiku")),
+                levels(&all),
             ),
-            cli(
+            provider(
                 "opencode-cli",
-                true,
-                "",
-                &["opencode/deepseek-v4.1-flash-free"],
+                ProviderKind::CliHarness,
+                None,
+                &[one],
+                Some(wire(one, one, one)),
+                Vec::new(),
             ),
-            ProviderInfo {
-                id: "anthropic".to_owned(),
-                kind: ProviderKind::Http,
-                available: false,
-                unavailable_reason: Some("ANTHROPIC_API_KEY is not set".to_owned()),
-                suggested_models: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
-                    .iter()
-                    .map(|m| (*m).to_owned())
-                    .collect(),
-            },
-            cli("codex", false, "codex not found on PATH", &[]),
+            provider(
+                "agy",
+                ProviderKind::CliHarness,
+                Some("agy not found on PATH"),
+                &[],
+                None,
+                levels(&all),
+            ),
+            provider(
+                "anthropic",
+                ProviderKind::Http,
+                Some("ANTHROPIC_API_KEY is not set"),
+                &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+                Some(wire(
+                    "claude-opus-5-5",
+                    "claude-sonnet-5-5",
+                    "claude-haiku-5-5",
+                )),
+                levels(&all),
+            ),
+            provider(
+                "codex",
+                ProviderKind::CliHarness,
+                Some("codex not found on PATH"),
+                &[],
+                None,
+                levels(&["low", "medium", "high"]),
+            ),
+            provider(
+                "openai",
+                ProviderKind::Http,
+                Some("OPENAI_API_KEY is not set"),
+                &[],
+                None,
+                Vec::new(),
+            ),
+            provider(
+                "opencode",
+                ProviderKind::Http,
+                Some("OPENCODE_API_KEY is not set"),
+                &[],
+                None,
+                Vec::new(),
+            ),
+            provider(
+                "openrouter",
+                ProviderKind::Http,
+                Some("OPENROUTER_API_KEY is not set"),
+                &[],
+                None,
+                Vec::new(),
+            ),
         ],
     }
 }
 
-/// What the fixture "daemon" does with an update: an unknown or unavailable provider is
-/// `InvalidParams`, anything else lands in the canned state.
+/// What the fixture "daemon" does with an update, in the daemon's own terms: an unknown or
+/// unavailable provider is `InvalidParams`; an effort the resulting provider does not list is
+/// `InvalidParams`; a provider switch that names no model takes the new provider's
+/// recommendation (else the provider default); anything else lands in the canned state.
 fn apply_fixture_settings(
     settings: &mut SettingsResult,
     params: UpdateSettingsParams,
 ) -> TransportEvent {
-    if let Some(id) = &params.default_provider {
-        let usable = settings
-            .providers
-            .iter()
-            .any(|provider| &provider.id == id && provider.available);
-        if !usable {
-            return TransportEvent::SettingsUpdateFailed(ResponseError::Typed(
-                RpcError::InvalidParams {
-                    message: format!("provider `{id}` is not available"),
-                },
+    let invalid = |message: String| {
+        TransportEvent::SettingsUpdateFailed(ResponseError::Typed(RpcError::InvalidParams {
+            message,
+        }))
+    };
+    let provider_id = params
+        .default_provider
+        .clone()
+        .unwrap_or_else(|| settings.default_provider.clone());
+    let Some(info) = settings
+        .providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .cloned()
+    else {
+        return invalid(format!("unknown provider `{provider_id}`"));
+    };
+    if params.default_provider.is_some() && !info.available {
+        return invalid(format!("provider `{provider_id}` is not available"));
+    }
+    let switching = provider_id != settings.default_provider;
+    let efforts = params.efforts.clone().unwrap_or_default();
+    for value in [
+        &efforts.tutor,
+        &efforts.architect,
+        &efforts.extractor,
+        &efforts.author,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !value.is_empty() && !info.effort_levels.contains(value) {
+            return invalid(format!(
+                "`{value}` is not an effort level `{provider_id}` accepts"
             ));
         }
-        settings.default_provider = id.clone();
+    }
+
+    if switching {
+        settings.default_provider = provider_id;
+        let split = info.recommended_models.clone().unwrap_or(RoleModelsWire {
+            tutor: String::new(),
+            architect: String::new(),
+            extractor: String::new(),
+            ingestion: String::new(),
+            author: String::new(),
+        });
+        if params.model.is_none() {
+            settings.models = split;
+            settings.efforts = info.recommended_efforts.clone().unwrap_or_default();
+        } else {
+            settings.efforts = RoleEffortsWire::default();
+        }
     }
     if let Some(model) = params.model {
         settings.models = RoleModelsWire {
@@ -1218,6 +1326,27 @@ fn apply_fixture_settings(
             author: model,
         };
     }
+    if let Some(models) = params.models {
+        let set = |slot: &mut String, value: Option<String>| {
+            if let Some(value) = value {
+                *slot = value.trim().to_owned();
+            }
+        };
+        set(&mut settings.models.tutor, models.tutor);
+        set(&mut settings.models.architect, models.architect);
+        set(&mut settings.models.extractor, models.extractor);
+        set(&mut settings.models.ingestion, models.ingestion);
+        set(&mut settings.models.author, models.author);
+    }
+    let set = |slot: &mut String, value: Option<String>| {
+        if let Some(value) = value {
+            *slot = value.trim().to_owned();
+        }
+    };
+    set(&mut settings.efforts.tutor, efforts.tutor);
+    set(&mut settings.efforts.architect, efforts.architect);
+    set(&mut settings.efforts.extractor, efforts.extractor);
+    set(&mut settings.efforts.author, efforts.author);
     TransportEvent::SettingsUpdated(settings.clone())
 }
 

@@ -18,6 +18,7 @@ use intersect_domain::{
 use intersect_protocol::StartTrackParams;
 use intersect_ui_rune::SurfaceDraft;
 use intersect_ui_rune::UiAppState;
+use intersect_ui_rune::settings::Job;
 use intersect_ui_rune::transport::daemon_rpc::{DaemonEndpoint, DaemonRpcTransport};
 use intersect_ui_rune::transport::{ConnectionStatus, TransportEvent, WorkspaceTransport};
 use rune::TextEdit;
@@ -1127,6 +1128,92 @@ fn live_desk_adds_a_source_plans_it_in_swedish_captures_and_maintains_the_vault(
         ui.state.settings.maintenance.error.is_none(),
         "{:?}",
         ui.state.settings.maintenance.error
+    );
+
+    daemon.stop();
+}
+
+#[test]
+#[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
+fn live_panel_gives_the_tutor_and_the_note_taker_different_models() {
+    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+        panic!(
+            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
+
+    let tmp = TempDir::new().expect("temp vault");
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    let socket = tmp.path().join("daemon.sock");
+    let config_path = vault.join("config.toml");
+
+    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+    let mut ui = Harness::connect(&socket);
+    ui.wait_for("the daemon connection", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+    ui.state.open_settings();
+    ui.wait_for("the daemon's settings", |s| s.settings.current.is_some());
+    let in_use = ui
+        .state
+        .settings
+        .current
+        .as_ref()
+        .expect("settings")
+        .default_provider
+        .clone();
+    assert_eq!(ui.state.settings.provider.as_deref(), Some(in_use.as_str()));
+
+    // A strong tutor and a cheap note-taker, set from the panel and applied in one request.
+    ui.state.settings.type_model(Job::Tutor, "tutor-strong");
+    ui.state.settings.type_model(Job::NoteTaker, "notes-cheap");
+    assert!(ui.state.settings.can_apply());
+    ui.state.apply_settings();
+    ui.wait_for("the applied settings", |s| {
+        !s.settings.applying && (s.settings.applied || s.settings.error.is_some())
+    });
+    assert_eq!(ui.state.settings.error, None);
+
+    let models = ui.state.settings.current.clone().expect("settings").models;
+    assert_eq!(models.tutor, "tutor-strong");
+    assert_eq!(models.extractor, "notes-cheap");
+    assert_eq!(
+        models.architect, "",
+        "jobs that were not named stay as they were"
+    );
+    assert_eq!(models.author, "");
+    assert_eq!(
+        ui.state.settings.summary().as_deref(),
+        Some(format!("{in_use} · tutor-strong + helpers").as_str())
+    );
+
+    // Read the file back: each job's model is on its own line under [models], and no effort
+    // was set, so the file gains no [efforts] table.
+    let written = std::fs::read_to_string(&config_path).expect("config.toml");
+    let models_table = written
+        .split("[models]")
+        .nth(1)
+        .expect("a [models] table")
+        .split("\n[")
+        .next()
+        .expect("the table body");
+    let line = |key: &str| {
+        models_table
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(key)?.trim().strip_prefix('='))
+            .map(|v| v.trim().trim_matches('"').to_owned())
+            .unwrap_or_else(|| panic!("`{key}` in {models_table:?}"))
+    };
+    assert_eq!(line("tutor"), "tutor-strong");
+    assert_eq!(line("extractor"), "notes-cheap");
+    assert_eq!(line("architect"), "");
+    assert_eq!(line("author"), "");
+    assert!(
+        !written.contains("[efforts]"),
+        "no effort was set, so the file gains no table:\n{written}"
     );
 
     daemon.stop();
