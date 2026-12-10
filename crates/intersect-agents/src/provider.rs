@@ -618,6 +618,9 @@ impl MockLlmProvider {
         if Self::has_role(prompt, "author") {
             return Some(mock_flaw_artifact_json());
         }
+        if Self::has_role(prompt, "sandbox_author") {
+            return Some(mock_sandbox_artifact_json());
+        }
         None
     }
 
@@ -839,6 +842,24 @@ pub fn mock_flaw_artifact_json() -> String {
         "prompt_question": "What is wrong with this function, and where?",
         "flaw_spans": [{"start_line": 3, "end_line": 3}],
         "answer_explanation": "The range 0..=n is inclusive, so it sums n + 1 elements and can index out of bounds; it should be 0..n."
+    })
+    .to_string()
+}
+
+/// The deterministic SQL sandbox exercise returned for `ROLE=sandbox_author`.
+pub fn mock_sandbox_artifact_json() -> String {
+    json!({
+        "language": "sql",
+        "starter_artifact": "SELECT 0;",
+        "exercise_prompt": "Write a SQL query that counts rows in `votes` where `granted = 1`.",
+        "test_specs": [
+            {
+                "name": "counts_granted_votes",
+                "description": "Returns the exact count of granted votes."
+            }
+        ],
+        "test_code": "{\"setup\":\"CREATE TABLE votes(id INT, granted INT); INSERT INTO votes VALUES (1,1),(2,0),(3,1);\",\"expected\":[[2]]}",
+        "reference_solution": "SELECT COUNT(*) FROM votes WHERE granted = 1;"
     })
     .to_string()
 }

@@ -4,15 +4,17 @@ pub mod roles;
 
 pub use prompt::{
     TutorPromptParams, assemble_architect_prompt, assemble_author_prompt,
-    assemble_extractor_prompt, assemble_final_exam_prompt, assemble_tutor_prompt,
+    assemble_extractor_prompt, assemble_final_exam_prompt,
+    assemble_sandbox_author_prompt_with_feedback, assemble_tutor_prompt,
 };
 pub use provider::{
     AgentError, AnthropicClient, CliHarnessClient, CompletionRequest, CompletionResponse,
     LlmProvider, MockLlmProvider, OpenAiCompatibleClient, ProviderRegistry, ResolvedProvider,
+    mock_flaw_artifact_json, mock_sandbox_artifact_json,
 };
 pub use roles::{
     BeliefExtraction, CurriculumArchitect, ExerciseAuthor, ExtractedBelief, LiveSocraticTutor,
     MemoryBeliefExtractor, strip_json_fence,
 };
-// The flaw-artifact validator lives in the domain so the engine can use it without agents.
-pub use intersect_domain::validate_flaw_artifact;
+// The artifact validators live in the domain so the engine can use them without agents.
+pub use intersect_domain::{validate_flaw_artifact, validate_sandbox_artifact};

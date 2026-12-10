@@ -8,7 +8,10 @@ use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode, TutorTu
 use crate::skill::{
     EvidenceRecord, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit, SchedulerConfig,
 };
-use crate::surface::{ActiveWorkspaceView, DebriefSummary, FlawSpotterArtifact, UserSubmission};
+use crate::surface::{
+    ActiveWorkspaceView, DebriefSummary, FlawSpotterArtifact, SandboxExerciseArtifact,
+    SandboxRunResult, UserSubmission,
+};
 
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
 
@@ -232,6 +235,15 @@ pub enum DomainEvent {
     SurpriseReviewDeferred {
         target: SubskillId,
     },
+    SandboxExercisePresented {
+        artifact: SandboxExerciseArtifact,
+        view: ActiveWorkspaceView,
+    },
+    SandboxRunRecorded {
+        result: SandboxRunResult,
+        submit_final: bool,
+        view: ActiveWorkspaceView,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,11 +298,29 @@ pub enum DifficultyDirection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEvent {
-    CurriculumMapped { curriculum: MappedCurriculum },
-    TutorTurnGenerated { output: Box<TutorTurnOutput> },
-    TutorValidationFailed { reason: String, attempt: u8 },
-    FinalExamGenerated { plan: FinalExamPlan },
-    ArtifactAuthored { artifact: FlawSpotterArtifact },
+    CurriculumMapped {
+        curriculum: MappedCurriculum,
+    },
+    TutorTurnGenerated {
+        output: Box<TutorTurnOutput>,
+    },
+    TutorValidationFailed {
+        reason: String,
+        attempt: u8,
+    },
+    FinalExamGenerated {
+        plan: FinalExamPlan,
+    },
+    ArtifactAuthored {
+        artifact: FlawSpotterArtifact,
+    },
+    SandboxExerciseAuthored {
+        artifact: SandboxExerciseArtifact,
+    },
+    SandboxCheckCompleted {
+        result: SandboxRunResult,
+        submit_final: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -365,5 +395,14 @@ pub enum Effect {
     AuthorArtifact {
         subskill_id: SubskillId,
         difficulty: DifficultyBias,
+    },
+    AuthorSandboxExercise {
+        subskill_id: SubskillId,
+        difficulty: DifficultyBias,
+    },
+    RunSandboxCheck {
+        artifact: SandboxExerciseArtifact,
+        submitted_artifact: String,
+        submit_final: bool,
     },
 }

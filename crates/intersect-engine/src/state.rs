@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, VecDeque};
 use intersect_domain::{
     ActiveWorkspaceView, DifficultyBias, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope,
     EventSeq, EvidenceRecord, FinalExamItem, FlawSpotterArtifact, MasteryLevel, ReviewCredit,
-    SchedulerConfig, SessionId, SessionStage, SubskillId, TopicId, TrackPhase, TurnExchange,
-    TurnMode, TurnNumber, UserSubmission, VerdictKind,
+    SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SessionStage,
+    SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, TurnNumber, UserSubmission,
+    VerdictKind,
 };
 
 use crate::reducer::EngineError;
@@ -23,6 +24,8 @@ pub struct PacerState {
     pub turns_since_surprise: u8,
     /// Assessed FrontierClimb turns since the last FlawSpotter (or block start).
     pub turns_since_flaw_spotter: u8,
+    /// Assessed FrontierClimb turns since the last SandboxExercise (or block start).
+    pub turns_since_sandbox: u8,
     /// Cold-recall items that failed this block. They join the synthesis stage.
     pub cold_failures: Vec<SubskillId>,
     /// The head synthesis item already took a PrereqCheck detour, so it is a retry.
@@ -90,6 +93,9 @@ pub struct SessionState {
     pub surprise: Option<SurpriseState>,
     pub repair_stack: Vec<RepairFrame>,
     pub pending_flaw_key: Option<FlawSpotterArtifact>,
+    pub pending_sandbox_exercise: Option<SandboxExerciseArtifact>,
+    pub pending_sandbox_result: Option<SandboxRunResult>,
+    pub awaiting_sandbox_check: bool,
     /// Where a PrereqCheck turn returns to. Set while the mode is `PrereqCheck`.
     pub prereq_origin: Option<SubskillId>,
 }
@@ -172,6 +178,9 @@ impl SessionState {
             surprise: None,
             repair_stack: Vec::new(),
             pending_flaw_key: None,
+            pending_sandbox_exercise: None,
+            pending_sandbox_result: None,
+            awaiting_sandbox_check: false,
             prereq_origin: None,
         };
 
@@ -260,9 +269,20 @@ impl SessionState {
             DomainEvent::LearnerSubmitted {
                 turn, submission, ..
             } => {
-                self.turn = *turn;
-                self.pending_submission = Some(submission.clone());
-                self.awaiting_tutor_turn = true;
+                if let UserSubmission::SandboxExercise { submit_final, .. } = submission
+                    && self.pending_sandbox_exercise.is_some()
+                {
+                    if *submit_final {
+                        self.turn = *turn;
+                    }
+                    self.pending_submission = Some(submission.clone());
+                    self.awaiting_sandbox_check = true;
+                    self.awaiting_tutor_turn = false;
+                } else {
+                    self.turn = *turn;
+                    self.pending_submission = Some(submission.clone());
+                    self.awaiting_tutor_turn = true;
+                }
             }
             DomainEvent::TutorTurnCommitted {
                 turn,
@@ -337,6 +357,9 @@ impl SessionState {
                 self.active_view = view.clone();
                 self.previous_study_view = None;
                 self.pending_flaw_key = None;
+                self.pending_sandbox_exercise = None;
+                self.pending_sandbox_result = None;
+                self.awaiting_sandbox_check = false;
             }
             DomainEvent::DevilsAdvocateHeld {
                 held_evidence,
@@ -474,6 +497,9 @@ impl SessionState {
                 self.held_devils_advocate = None;
                 self.surprise = None;
                 self.pending_flaw_key = None;
+                self.pending_sandbox_exercise = None;
+                self.pending_sandbox_result = None;
+                self.awaiting_sandbox_check = false;
                 self.awaiting_tutor_turn = true;
                 self.active_view = view.clone();
             }
@@ -592,6 +618,29 @@ impl SessionState {
                 self.pacer.turns_since_flaw_spotter = 0;
                 self.active_view = view.clone();
             }
+            DomainEvent::SandboxExercisePresented { artifact, view } => {
+                self.pending_sandbox_exercise = Some(artifact.clone());
+                self.pending_sandbox_result = None;
+                self.awaiting_sandbox_check = false;
+                self.pacer.turns_since_sandbox = 0;
+                self.active_view = view.clone();
+            }
+            DomainEvent::SandboxRunRecorded {
+                result,
+                submit_final,
+                view,
+            } => {
+                self.awaiting_sandbox_check = false;
+                self.active_view = view.clone();
+                if *submit_final {
+                    self.pending_sandbox_result = Some(result.clone());
+                    self.awaiting_tutor_turn = true;
+                } else {
+                    self.pending_submission = None;
+                    self.pending_sandbox_result = None;
+                    self.awaiting_tutor_turn = false;
+                }
+            }
             DomainEvent::BlockDebriefed { view, .. } => {
                 self.stage = SessionStage::Debrief;
                 self.awaiting_tutor_turn = false;
@@ -631,6 +680,7 @@ impl SessionState {
                 self.pacer.turns_since_surprise = self.pacer.turns_since_surprise.saturating_add(1);
                 self.pacer.turns_since_flaw_spotter =
                     self.pacer.turns_since_flaw_spotter.saturating_add(1);
+                self.pacer.turns_since_sandbox = self.pacer.turns_since_sandbox.saturating_add(1);
             }
             SessionStage::CompressedSynthesis => {
                 // PrereqCheck and repair turns are detours: the item they interrupt is re-asked.
