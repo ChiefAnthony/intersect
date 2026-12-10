@@ -1251,6 +1251,57 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_retries_a_lost_outline_and_clears_failed_state() {
+        let (mut state, recorder) = launcher_state();
+        let source = state.launcher.sources[0].source_id.clone();
+        state.toggle_launcher_source(source.clone());
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::GetSourceOutline(source.clone())]
+        );
+
+        state.apply_transport_event(TransportEvent::SourceOutlineUnavailable(source.clone()));
+        assert!(state.launcher.outline_failed.contains(&source));
+
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Disconnected {
+                reason: "socket closed".to_owned(),
+            },
+        ));
+        assert!(state.launcher.outline_pending.is_none());
+        assert!(state.launcher.outline_failed.is_empty());
+
+        let outline_requests = |requests: &[RecordedRequest]| {
+            requests
+                .iter()
+                .filter(|request| {
+                    matches!(request, RecordedRequest::GetSourceOutline(id) if id == &source)
+                })
+                .count()
+        };
+
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Connected,
+        ));
+        assert_eq!(outline_requests(&recorder.take_requests()), 1);
+        assert_eq!(state.launcher.outline_pending.as_ref(), Some(&source));
+
+        // An in-flight request also dies with the connection and is retried once.
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Reconnecting {
+                attempt: 1,
+                delay_ms: 250,
+            },
+        ));
+        assert!(state.launcher.outline_pending.is_none());
+        state.apply_transport_event(TransportEvent::ConnectionChanged(
+            ConnectionStatus::Connected,
+        ));
+        assert_eq!(outline_requests(&recorder.take_requests()), 1);
+        assert_eq!(state.launcher.outline_pending.as_ref(), Some(&source));
+    }
+
+    #[test]
     fn many_chapters_fixture_has_fifteen_sections_and_a_book_group() {
         let fixture = launcher_fixture("launcher_many_chapters").expect("many-chapters fixture");
         assert_eq!(fixture.outlines.len(), 1);

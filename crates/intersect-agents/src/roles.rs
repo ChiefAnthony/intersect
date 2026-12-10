@@ -10,7 +10,7 @@ use intersect_domain::{
 };
 
 use crate::prompt::{
-    GroundingPolicy, TutorPromptParams, assemble_architect_prompt_with_sources,
+    GroundingPolicy, TutorPromptParams, assemble_architect_prompt_with_rendered_sources,
     assemble_author_prompt_with_grounding_and_feedback,
     assemble_excerpt_author_prompt_with_feedback, assemble_extractor_prompt,
     assemble_final_exam_prompt_with_grounding,
@@ -185,13 +185,14 @@ impl<'a> CurriculumArchitect<'a> {
                 passages
             }
         };
-        let (static_system_prefix, dynamic_prompt) = assemble_architect_prompt_with_sources(
-            topic_id,
-            topic_prompt,
-            target_level,
-            source_excerpts,
-            validation_feedback,
-        );
+        let (static_system_prefix, dynamic_prompt, rendered_excerpts) =
+            assemble_architect_prompt_with_rendered_sources(
+                topic_id,
+                topic_prompt,
+                target_level,
+                source_excerpts,
+                validation_feedback,
+            );
         let resp = self
             .provider
             .complete(&CompletionRequest {
@@ -210,7 +211,7 @@ impl<'a> CurriculumArchitect<'a> {
         if source_excerpts.is_empty() {
             return Ok(curriculum);
         }
-        validate_and_stamp_grounded_curriculum(curriculum, source_excerpts).map_err(|error| {
+        validate_and_stamp_grounded_curriculum(curriculum, &rendered_excerpts).map_err(|error| {
             AgentError::Parse(format!(
                 "grounded curriculum failed source-anchor validation: {error}"
             ))

@@ -542,6 +542,13 @@ impl UiAppState {
         self.request_launcher_outline();
     }
 
+    /// Forget outline requests tied to a connection that no longer exists. The next
+    /// `Connected` transition re-requests the sole selected source's outline.
+    fn clear_launcher_outline_requests(&mut self) {
+        self.launcher.outline_pending = None;
+        self.launcher.outline_failed.clear();
+    }
+
     /// Ask the daemon for the sole selected source's outline once, and cache the answer.
     fn request_launcher_outline(&mut self) {
         let Some(id) = self.launcher.sync_chapter_source() else {
@@ -954,19 +961,29 @@ impl UiAppState {
                         self.launcher.binding = false;
                         // The connection indicator carries the calm status; the raw reason is logged.
                         self.last_error = None;
+                        self.clear_launcher_outline_requests();
                     }
                     ConnectionStatus::Reconnecting { .. } => {
                         self.pending_request = None;
                         self.session_busy = false;
                         self.launcher.binding = false;
                         self.last_error = None;
+                        self.clear_launcher_outline_requests();
                     }
-                    ConnectionStatus::Connected => self.last_error = None,
+                    ConnectionStatus::Connected => {
+                        self.last_error = None;
+                        self.clear_launcher_outline_requests();
+                    }
                     ConnectionStatus::Connecting | ConnectionStatus::Fixture => {}
                 }
                 self.connection = status;
-                if self.connection == ConnectionStatus::Connected && self.active_view.is_none() {
-                    self.refresh_launcher();
+                if self.connection == ConnectionStatus::Connected {
+                    if self.active_view.is_none() {
+                        self.refresh_launcher();
+                    }
+                    // A dropped outline request is gone with the old connection. Retry it now
+                    // that the daemon answers again.
+                    self.request_launcher_outline();
                 }
             }
             TransportEvent::Error(msg) => {
