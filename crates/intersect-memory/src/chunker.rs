@@ -401,17 +401,30 @@ fn walk_outline_siblings(
             .ok()
             .and_then(|value| pdf_text(document, value));
         let page = outline_target_page(document, catalog, dict, page_map);
-        if let (Some(title), Some(page)) = (title, page)
+        let mut placeholder = None;
+        if let Some(title) = title
             && !title.trim().is_empty()
-            && page >= 1
         {
-            out.push(RawSection {
-                title: title.trim().to_owned(),
-                level: level.max(1),
-                page_start: page,
-                page_end: page,
-            });
+            match page {
+                Some(page) if page >= 1 => out.push(RawSection {
+                    title: title.trim().to_owned(),
+                    level: level.max(1),
+                    page_start: page,
+                    page_end: page,
+                }),
+                _ if dict.has(b"First") => {
+                    placeholder = Some(out.len());
+                    out.push(RawSection {
+                        title: title.trim().to_owned(),
+                        level: level.max(1),
+                        page_start: 0,
+                        page_end: 0,
+                    });
+                }
+                _ => {}
+            }
         }
+        let child_start = out.len();
         if level < 32
             && let Ok(child_first) = dict.get(b"First")
         {
@@ -424,6 +437,19 @@ fn walk_outline_siblings(
                 visited,
                 out,
             );
+        }
+        if let Some(index) = placeholder {
+            let child_end = out.len();
+            if let Some(page) = out[child_start..child_end]
+                .iter()
+                .map(|section| section.page_start)
+                .find(|page| *page >= 1)
+            {
+                out[index].page_start = page;
+                out[index].page_end = page;
+            } else {
+                out.remove(index);
+            }
         }
         match dict.get(b"Next") {
             Ok(next) => cursor = next.clone(),
@@ -481,7 +507,7 @@ fn resolve_destination(
         Object::String(name, _) => {
             resolve_named_destination(document, catalog, name, page_map, depth + 1)
         }
-        Object::Integer(page) if *page > 0 => Some(*page as u32),
+        Object::Integer(page) if *page >= 0 => u32::try_from(*page).ok()?.checked_add(1),
         _ => None,
     }
 }
@@ -503,7 +529,7 @@ fn page_number_from_object(
         return Some(*page);
     }
     match object {
-        Object::Integer(page) if *page > 0 => Some(*page as u32),
+        Object::Integer(page) if *page >= 0 => u32::try_from(*page).ok()?.checked_add(1),
         _ => None,
     }
 }
@@ -730,7 +756,6 @@ fn sections_from_page_ranges(
     } else {
         raw.to_vec()
     };
-    let fallback_end = chunks.len().saturating_sub(1) as u32;
     let mut sections = Vec::with_capacity(raw.len());
     for (index, section) in raw.iter().enumerate() {
         let section_index = index as u32;
@@ -747,14 +772,9 @@ fn sections_from_page_ranges(
         }
         let (chunk_start, chunk_end) = match (first, last) {
             (Some(first), Some(last)) => (first, last),
-            _ => {
-                let insertion = chunks
-                    .iter()
-                    .position(|chunk| chunk.page.is_some_and(|page| page >= section.page_start))
-                    .map(|position| position as u32)
-                    .unwrap_or(fallback_end);
-                (insertion, insertion)
-            }
+            // A blank section must not borrow the next section's first chunk. An inverted
+            // inclusive span matches zero chunks and reports zero chunks in the CLI.
+            _ => (1, 0),
         };
         sections.push(SourceSection {
             source_id: source_id.clone(),
