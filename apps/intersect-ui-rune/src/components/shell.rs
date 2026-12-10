@@ -27,26 +27,6 @@ pub struct SurfaceLayout {
 }
 
 impl SurfaceLayout {
-    /// A surface's existing content as the body: no title, no card, the status line from the
-    /// workspace header (phase, stage, focus).
-    pub fn legacy(state: &UiAppState, body: El) -> Self {
-        Self {
-            title: None,
-            status: header_status(state),
-            status_right: None,
-            // These bodies scroll themselves; give them a definite height so they do not
-            // collapse inside the shell's scrolling column. Screens drop this as they move
-            // onto the shell (no own scroll or padding) and build `SurfaceLayout` directly.
-            body: col()
-                .key("legacy-body")
-                .w_full()
-                .h(layout::LEGACY_BODY_HEIGHT)
-                .child(body),
-            card: None,
-            wide: false,
-        }
-    }
-
     pub fn wide(mut self) -> Self {
         self.wide = true;
         self
@@ -58,9 +38,9 @@ pub(crate) fn phase_label(phase: TrackPhase) -> &'static str {
         TrackPhase::IntentGuard => "Intent",
         TrackPhase::CurriculumMapping => "Mapping",
         TrackPhase::Diagnostic => "Diagnostic",
-        TrackPhase::PlacementReview => "Placement Review",
-        TrackPhase::DeepStudySession => "Deep Study",
-        TrackPhase::FinalAssessment => "Final Assessment",
+        TrackPhase::PlacementReview => "Placement review",
+        TrackPhase::DeepStudySession => "Deep study",
+        TrackPhase::FinalAssessment => "Final assessment",
         TrackPhase::Completed => "Completed",
         TrackPhase::Review => "Review",
     }
@@ -68,8 +48,8 @@ pub(crate) fn phase_label(phase: TrackPhase) -> &'static str {
 
 pub(crate) fn stage_label(stage: SessionStage) -> &'static str {
     match stage {
-        SessionStage::ColdRecall => "Cold Recall",
-        SessionStage::FrontierClimb => "Frontier Climb",
+        SessionStage::ColdRecall => "Cold recall",
+        SessionStage::FrontierClimb => "Frontier climb",
         SessionStage::CompressedSynthesis => "Synthesis",
         SessionStage::Debrief => "Debrief",
     }
@@ -81,23 +61,6 @@ fn difficulty_label(diff: DifficultyBias) -> &'static str {
         DifficultyBias::Standard => "Standard",
         DifficultyBias::Harder => "Harder",
     }
-}
-
-/// Phase, stage and the stealth-safe `visible_focus` verbatim (never a substituted hidden
-/// subskill), as status-line items. Empty with no session open.
-pub fn header_status(state: &UiAppState) -> Vec<String> {
-    let Some(view) = &state.active_view else {
-        return Vec::new();
-    };
-    let h = &view.header;
-    let mut items = vec![
-        phase_label(h.phase).to_owned(),
-        stage_label(h.stage).to_owned(),
-    ];
-    if let Some(focus) = &h.visible_focus {
-        items.push(format!("Focus: {}", focus.as_str()));
-    }
-    items
 }
 
 /// Specific calm feedback for phases where the daemon is evaluating an answer.

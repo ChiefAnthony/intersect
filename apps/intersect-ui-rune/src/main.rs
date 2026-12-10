@@ -107,5 +107,11 @@ fn main() {
     };
 
     configure_initial_transport(transport);
-    rune::App::new(app_spec()).args(rune_args).run();
+    rune::App::new(app_spec())
+        .chrome(rune::Chrome {
+            traffic_lights: Some(intersect_ui_rune::theme::layout::TRAFFIC_LIGHTS),
+            ..rune::Chrome::DEFAULT
+        })
+        .args(rune_args)
+        .run();
 }

@@ -30,13 +30,14 @@ pub mod layout {
     /// The sidebar's chrome row (traffic lights and toggle), and the space above it.
     pub const CHROME_ROW_HEIGHT: f32 = 28.0;
     pub const CHROME_ROW_TOP: f32 = 18.0;
+    /// Where macOS draws the close button (points from the window's top-left): inset like the
+    /// sidebar's rows and centred on the chrome row (the buttons are 14pt tall).
+    pub const TRAFFIC_LIGHTS: (f32, f32) =
+        (SPACE_5, CHROME_ROW_TOP + (CHROME_ROW_HEIGHT - 14.0) / 2.0);
     /// Status dots (connection, notices).
     pub const STATUS_DOT: f32 = 6.0;
     /// Room the lesson column keeps at its end for the floating answer card to sit over.
     pub const CARD_HEIGHT_ESTIMATE: f32 = 320.0;
-    /// Height given to a surface body that still scrolls itself (wave 2 only: each screen
-    /// drops its own scroll and padding when it moves onto the shell's column).
-    pub const LEGACY_BODY_HEIGHT: f32 = 640.0;
     pub const CONTENT_WIDTH: f32 = 720.0;
     pub const CARD_WIDTH: f32 = 760.0;
     /// Width of the pause and shortcut-sheet cards.
