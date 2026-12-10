@@ -1,28 +1,88 @@
 use intersect_domain::{Command, SkillMapEdge, SkillMapNode, SubskillId};
-use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune::{Color, Cx, El, col, row, spacer, text};
+use rune_kit::Kit;
 
 use crate::app::{SurfaceDraft, UiAppState};
+use crate::components::ds::{self, PrimaryButton, QuietButton, Severity};
 use crate::components::shell::SurfaceLayout;
-use crate::theme;
+use crate::theme::{self, layout};
 
-fn badge(label: impl Into<String>, border: rune::Color, ink: rune::Color, k: &Kit) -> El {
-    row()
-        .px(7.0)
-        .py(2.0)
-        .radius(5.0)
-        .fill(theme::code_bg())
-        .border(1.0, border)
-        .child(text(label).font(theme::caption_style(k)).color(ink))
+/// A skill id as a name when the data carries no title: `aliasing-and-borrowing` becomes
+/// `Aliasing and borrowing`.
+pub(crate) fn slug_name(slug: &str) -> String {
+    let words = slug.replace(['-', '_'], " ");
+    let mut chars = words.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
-fn node_card(
+/// The skill's title from the map, falling back to its id as a name.
+fn display_name(nodes: &[SkillMapNode], id: &SubskillId) -> String {
+    nodes
+        .iter()
+        .find(|n| &n.id == id)
+        .map(|n| n.title.clone())
+        .unwrap_or_else(|| slug_name(id.as_str()))
+}
+
+/// Skills at or past their target level.
+fn skills_at_target(nodes: &[SkillMapNode]) -> usize {
+    nodes
+        .iter()
+        .filter(|n| n.mastery_level.as_u8() >= n.target_level.as_u8())
+        .count()
+}
+
+/// Freshness is plain `ink_muted` text; only a stale skill takes the warning or danger colour.
+fn freshness_ink(retrievability: f64) -> Color {
+    let band = theme::freshness_color(retrievability);
+    if band == theme::ink_secondary() {
+        theme::ink_muted()
+    } else {
+        band
+    }
+}
+
+/// The meta line under a skill's name: "Frontier", "Proposed focus" and freshness as quiet
+/// words joined by dots. An unseen skill has no freshness to show.
+fn meta_line(node: &SkillMapNode, is_proposed: bool, k: &Kit) -> Option<El> {
+    let font = theme::ui_small_style(k);
+    let word = |label: String, ink: Color| text(label).font(font).color(ink);
+    let mut items: Vec<El> = Vec::new();
+    if node.on_frontier {
+        items.push(word("Frontier".to_owned(), theme::ink_muted()));
+    }
+    if is_proposed {
+        items.push(word("Proposed focus".to_owned(), theme::ink_muted()));
+    }
+    if node.mastery_level.as_u8() > 0 {
+        let pct = (node.retrievability * 100.0).round().clamp(0.0, 100.0) as u8;
+        items.push(word(
+            format!("Freshness {pct}%"),
+            freshness_ink(node.retrievability),
+        ));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut line = row().w_full().gap(layout::SPACE_2).center_y();
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            line = line.child(word("·".to_owned(), theme::ink_muted()).a11y_hidden());
+        }
+        line = line.child(item);
+    }
+    Some(line)
+}
+
+fn node_row(
     s: &UiAppState,
     k: &Kit,
     node: &SkillMapNode,
     proposed_focus: Option<&SubskillId>,
     disabled: bool,
-    in_grid: bool,
 ) -> El {
     let is_selected = match &s.draft {
         SurfaceDraft::SkillMap { selected_subskill } => {
@@ -31,193 +91,113 @@ fn node_card(
         _ => false,
     };
     let is_proposed = proposed_focus == Some(&node.id);
-    let mastery_col = theme::mastery_color(node.mastery_level);
-    let freshness_col = theme::freshness_color(node.retrievability);
-    let freshness_pct = (node.retrievability * 100.0).round().clamp(0.0, 100.0) as u8;
+    let name_ink = if is_selected || is_proposed {
+        theme::ink_strong()
+    } else {
+        theme::ink_body()
+    };
 
-    let header_row = row()
+    let name_line = row()
         .w_full()
-        .gap(8.0)
+        .gap(layout::SPACE_3)
         .center_y()
         .child(
             text(&node.title)
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap()
-                .font(theme::heading_style(k))
-                .color(theme::text_primary()),
+                .font(theme::ui_style(k))
+                .color(name_ink),
         )
-        .child(spacer())
         .child(
-            text(format!("Freshness {freshness_pct}%"))
-                .font(theme::caption_style(k))
-                .color(freshness_col),
-        );
+            text(ds::level_name(node.mastery_level))
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_muted()),
+        )
+        .child(ds::mastery_bar(node.mastery_level));
 
-    let mut badges = row().w_full().gap(6.0).center_y().child(badge(
-        format!(
-            "L{}/L{} {}",
-            node.mastery_level.as_u8(),
-            node.target_level.as_u8(),
-            node.mastery_level.label()
-        ),
-        mastery_col,
-        mastery_col,
-        k,
-    ));
-    if node.on_frontier {
-        badges = badges.child(badge(
-            "FRONTIER",
-            theme::accent_color(),
-            theme::accent_color(),
-            k,
-        ));
-    }
-    if is_proposed {
-        badges = badges.child(badge(
-            "PROPOSED FOCUS",
-            theme::success_color(),
-            theme::success_color(),
-            k,
-        ));
-    }
-
-    let mut card = col()
+    let mut item = col()
         .key(format!("skill-node-{}", node.id.as_str()))
         .role("button")
         .label(format!("Select subskill {}", node.title))
-        .focusable(!disabled)
-        .padding(10.0)
-        .gap(4.0)
-        .radius(theme::layout::CARD_RADIUS)
+        .w_full()
+        .px(layout::SPACE_3)
+        .py(layout::SPACE_2)
+        .gap(layout::SPACE_1)
+        .radius(layout::RADIUS_SM)
         .fill(if is_selected {
-            theme::elevated_bg()
+            theme::fill_selected()
         } else {
-            theme::panel_bg()
+            Color::TRANSPARENT
         })
-        .border(
-            if is_selected { 2.0 } else { 1.0 },
-            if is_selected {
-                theme::accent_color()
-            } else {
-                theme::border_subtle()
-            },
-        )
-        .child(header_row)
-        .child(badges);
-
-    if !node.active_misconceptions.is_empty() {
-        let mut mis_col = col().w_full().gap(3.0);
-        for mis in &node.active_misconceptions {
-            mis_col = mis_col.child(
-                text(format!("Misconception: {mis}"))
-                    .w_full()
-                    .wrap()
-                    .font(theme::caption_style(k))
-                    .color(theme::warning_color()),
-            );
-        }
-        card = card.child(mis_col);
+        .hover_fill(if is_selected {
+            theme::fill_selected()
+        } else {
+            theme::fill_subtle()
+        })
+        .child(name_line);
+    if let Some(meta) = meta_line(node, is_proposed, k) {
+        item = item.child(meta);
     }
+    for mis in &node.active_misconceptions {
+        item = item.child(ds::notice(Severity::Warning, "Misconception.", mis, k));
+    }
+    if is_selected {
+        item = item.checked(true);
+    }
+    item = ds::focusable(item, !disabled);
 
     if !disabled {
         let id_clone = node.id.clone();
-        card = card.on_press(move |st: &mut UiAppState| {
+        item = item.on_press(move |st: &mut UiAppState| {
             st.draft = SurfaceDraft::SkillMap {
                 selected_subskill: Some(id_clone.clone()),
             };
         });
     }
-
-    if in_grid {
-        card.grow(1.0).min_w(0.0)
-    } else {
-        card.w_full()
-    }
+    item
 }
 
-fn node_grid(
+fn node_list(
     s: &UiAppState,
     k: &Kit,
     nodes: &[SkillMapNode],
     proposed_focus: Option<&SubskillId>,
     disabled: bool,
 ) -> El {
-    let in_grid = nodes.len() > 5;
-    let cards: Vec<El> = nodes
-        .iter()
-        .map(|node| node_card(s, k, node, proposed_focus, disabled, in_grid))
-        .collect();
-
-    let mut list = col().key("skill-map-nodes").w_full().gap(10.0);
-    if !in_grid {
-        for card in cards {
-            list = list.child(card);
-        }
-        return list;
-    }
-
-    let mut cards = cards.into_iter();
-    while let Some(first) = cards.next() {
-        let mut grid_row = row().w_full().gap(10.0).items_start().child(first);
-        grid_row = match cards.next() {
-            Some(second) => grid_row.child(second),
-            None => grid_row.child(col().grow(1.0)),
-        };
-        list = list.child(grid_row);
+    let mut list = col().key("skill-map-nodes").w_full().gap(layout::SPACE_1);
+    for node in nodes {
+        list = list.child(node_row(s, k, node, proposed_focus, disabled));
     }
     list
 }
 
-fn edge_summary(edges: &[SkillMapEdge], k: &Kit) -> El {
-    let two_columns = edges.len() > 4;
-    let edge_line = |edge: &SkillMapEdge| {
-        text(format!(
-            "{} -> {} ({:.2})",
-            edge.from.as_str(),
-            edge.to.as_str(),
-            edge.weight
-        ))
-        .font(theme::caption_style(k))
-        .color(theme::text_secondary())
-    };
-
-    let mut body = col().w_full().gap(8.0);
-    if two_columns {
-        let mut edges = edges.iter();
-        while let Some(first) = edges.next() {
-            let mut edge_row = row()
-                .w_full()
-                .gap(16.0)
-                .items_start()
-                .child(edge_line(first).grow(1.0).min_w(0.0));
-            if let Some(second) = edges.next() {
-                edge_row = edge_row.child(edge_line(second).grow(1.0).min_w(0.0));
-            } else {
-                edge_row = edge_row.child(col().grow(1.0));
-            }
-            body = body.child(edge_row);
-        }
-    } else {
-        for edge in edges {
-            body = body.child(edge_line(edge));
-        }
-    }
-
-    col()
+/// Prerequisites as a quiet list under a sentence-case label, by skill name.
+fn prerequisites(nodes: &[SkillMapNode], edges: &[SkillMapEdge], k: &Kit) -> El {
+    let mut list = col()
         .key("skill-map-edges")
         .w_full()
-        .padding(10.0)
-        .gap(4.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(theme::code_bg())
-        .border(1.0, theme::border_subtle())
+        .px(layout::SPACE_3)
+        .gap(layout::SPACE_2)
         .child(
-            text("PREREQUISITE DEPENDENCIES")
-                .font(theme::caption_style(k))
-                .color(theme::text_secondary()),
-        )
-        .child(body)
+            text("Prerequisites")
+                .font(theme::label_style(k))
+                .color(theme::ink_muted()),
+        );
+    for edge in edges {
+        list = list.child(
+            text(format!(
+                "{} → {}",
+                display_name(nodes, &edge.from),
+                display_name(nodes, &edge.to)
+            ))
+            .w_full()
+            .wrap()
+            .font(theme::ui_small_style(k))
+            .color(theme::ink_secondary()),
+        );
+    }
+    list
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,52 +216,45 @@ pub fn view_skill_map(
         _ => None,
     };
 
-    let heading = if placement_review {
-        "Placement Review"
+    let (title, hint) = if placement_review {
+        (
+            "Placement review",
+            "Confirm the proposed starting focus, or choose another skill to start with.",
+        )
     } else {
-        "Knowledge Frontier & Skill Map"
+        (
+            "Skill map",
+            "Choose a skill to focus on, or go back to your session.",
+        )
     };
-    let subtitle = if placement_review {
-        "Review your diagnostic placement. Confirm the proposed starting focus or select another subskill to override."
-    } else {
-        "Select any subskill node to override your active study focus, or return to your current session."
-    };
+    let status = vec![format!(
+        "{} of {} skills at target",
+        skills_at_target(nodes),
+        nodes.len()
+    )];
 
-    let mut content = col()
+    let mut body = col()
         .key("skill-map-content")
         .w_full()
-        .max_w(theme::layout::MAX_SURFACE_WIDTH)
-        .self_center()
-        .gap(theme::layout::SECTION_GAP);
-
-    content = content.child(
-        col()
-            .w_full()
-            .gap(4.0)
-            .child(
-                text(heading)
-                    .key("skill-map-title")
-                    .font(theme::title_style(k))
-                    .color(theme::text_primary()),
-            )
-            .child(
-                text(subtitle)
-                    .font(theme::body_style(k))
-                    .color(theme::text_secondary()),
-            ),
-    );
-
-    content = content.child(node_grid(s, k, nodes, proposed_focus, disabled));
+        .gap(layout::SPACE_6)
+        .child(
+            text(hint)
+                .w_full()
+                .wrap()
+                .font(theme::lesson_hint_style(k))
+                .color(theme::ink_secondary()),
+        )
+        .child(node_list(s, k, nodes, proposed_focus, disabled));
 
     if !edges.is_empty() {
-        content = content.child(edge_summary(edges, k));
+        body = body.child(prerequisites(nodes, edges, k));
     }
 
-    // Action bar
+    // One primary action; "Back to session" is quiet.
     let mut actions = row()
         .key("skill-map-actions")
         .w_full()
-        .gap(12.0)
+        .gap(layout::SPACE_2)
         .center_y()
         .child(spacer());
 
@@ -290,16 +263,13 @@ pub fn view_skill_map(
             .filter(|sel| Some(*sel) != proposed_focus)
             .cloned();
         let label = if override_focus.is_some() {
-            "Confirm Placement (Override)"
+            "Confirm placement (override)"
         } else {
-            "Confirm Placement"
+            "Confirm placement"
         };
         actions = actions.child(
-            Button::new(label)
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
+            PrimaryButton::new(label)
                 .shortcut("cmd+enter")
-                .show_shortcut()
                 .disabled(disabled)
                 .on_press(move |st: &mut UiAppState| {
                     st.dispatch_command(Command::ConfirmPlacement {
@@ -311,11 +281,8 @@ pub fn view_skill_map(
         );
     } else {
         actions = actions.child(
-            Button::new("Return to Study")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
+            QuietButton::new("Back to session")
                 .shortcut("cmd+m")
-                .show_shortcut()
                 .disabled(disabled)
                 .on_press(|st: &mut UiAppState| st.dispatch_command(Command::ReturnToStudy))
                 .build(k)
@@ -323,9 +290,7 @@ pub fn view_skill_map(
         );
         if let Some(subskill_id) = selected_subskill.cloned() {
             actions = actions.child(
-                Button::new(format!("Focus: {}", subskill_id.as_str()))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Large)
+                PrimaryButton::new(format!("Focus on {}", display_name(nodes, &subskill_id)))
                     .disabled(disabled)
                     .on_press(move |st: &mut UiAppState| {
                         st.dispatch_command(Command::OverrideFocus {
@@ -337,20 +302,14 @@ pub fn view_skill_map(
             );
         }
     }
+    body = body.child(actions);
 
-    content = content.child(actions);
-
-    SurfaceLayout::legacy(
-        s,
-        col()
-            .key("skill-map-surface")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .padding(24.0)
-            .align(Align::Center)
-            .child(content),
-    )
-    .wide()
+    SurfaceLayout {
+        title: Some(title.to_owned()),
+        status,
+        status_right: None,
+        body,
+        card: None,
+        wide: false,
+    }
 }
