@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, DifficultyBias, ExcerptInterrogationArtifact,
     FinalExamPlan, FlawSpotterArtifact, MappedCurriculum, MasteryLevel, SandboxExerciseArtifact,
-    SkillDag, SourceChunk, SubskillId, TopicId, TurnExchange, TutorTurnOutput,
+    SkillDag, SourceChunk, SourceId, SubskillId, TopicId, TurnExchange, TutorTurnOutput,
     validate_excerpt_against_chunk,
 };
 
@@ -454,16 +454,39 @@ impl<'a> ExerciseAuthor<'a> {
                 "invalid ExcerptInterrogation proposal JSON: {e} (raw: {cleaned})"
             ))
         })?;
-        let chunk = candidates
-            .iter()
-            .find(|chunk| chunk.chunk_index == proposal.chunk_index)
-            .ok_or_else(|| {
-                AgentError::Parse(format!(
-                    "excerpt_author selected chunk_index {} which is not among the {} candidate chunks",
-                    proposal.chunk_index,
-                    candidates.len()
-                ))
-            })?;
+        let chunk = {
+            let mut matches = candidates.iter().filter(|chunk| {
+                chunk.chunk_index == proposal.chunk_index
+                    && proposal
+                        .source_id
+                        .as_ref()
+                        .is_none_or(|source_id| &chunk.source_id == source_id)
+            });
+            let selected = match &proposal.source_id {
+                Some(source_id) => {
+                    format!(
+                        "source_id `{source_id}` chunk_index {}",
+                        proposal.chunk_index
+                    )
+                }
+                None => format!("chunk_index {} with no source_id", proposal.chunk_index),
+            };
+            match (matches.next(), matches.next()) {
+                (Some(chunk), None) => chunk,
+                (Some(_), Some(_)) => {
+                    return Err(AgentError::Parse(format!(
+                        "excerpt_author selected {selected}, which is ambiguous across candidates; \
+                         include the candidate's source_id"
+                    )));
+                }
+                (None, _) => {
+                    return Err(AgentError::Parse(format!(
+                        "excerpt_author selected {selected}, which is not among the {} candidate chunks",
+                        candidates.len()
+                    )));
+                }
+            }
+        };
         let artifact = ExcerptInterrogationArtifact {
             source_id: chunk.source_id.clone(),
             chunk_index: chunk.chunk_index,
@@ -484,6 +507,8 @@ impl<'a> ExerciseAuthor<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ExcerptAuthorProposal {
+    #[serde(default)]
+    source_id: Option<SourceId>,
     chunk_index: u32,
     highlighted_anchor: String,
     question: String,

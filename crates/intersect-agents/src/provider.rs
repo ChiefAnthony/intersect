@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use intersect_domain::{
     AssessmentVerdict, CheckKind, FinalExamItem, FinalExamPlan, MappedCurriculum,
-    PrerequisiteWeight, ProposedSubskill, SemanticSurface, SubskillId, TopicId, TutorTurnOutput,
-    VerdictKind,
+    PrerequisiteWeight, ProposedSubskill, SemanticSurface, SourceId, SubskillId, TopicId,
+    TutorTurnOutput, VerdictKind,
 };
 use intersect_memory::{HarnessKind, ProviderConfig, VaultConfig, WireProtocol};
 use reqwest::Client;
@@ -594,9 +594,9 @@ impl MockLlmProvider {
             .is_some_and(|l| l.trim() == format!("ROLE={role}"))
     }
 
-    /// Returns `(chunk_index, formatted body)` for the first candidate in an
+    /// Returns `(source_id, chunk_index, formatted body)` for the first candidate in an
     /// `ROLE=excerpt_author` prompt.
-    fn first_candidate(prompt: &str) -> Option<(u32, String)> {
+    fn first_candidate(prompt: &str) -> Option<(SourceId, u32, String)> {
         let mut lines = prompt.lines();
         let mut in_block = false;
         while let Some(line) = lines.next() {
@@ -613,10 +613,19 @@ impl MockLlmProvider {
             let Some(rest) = line.strip_prefix("[chunk_index=") else {
                 continue;
             };
-            let (index, _) = rest.split_once(']')?;
+            let (index, tail) = rest.split_once(']')?;
             let Ok(index) = index.parse::<u32>() else {
                 continue;
             };
+            let tail = tail.trim_start();
+            let Some(tail) = tail.strip_prefix("source_id=") else {
+                continue;
+            };
+            let (source_id, tail) = tail.split_once(char::is_whitespace)?;
+            let source_id = SourceId::new(source_id).ok()?;
+            if !tail.trim_start().starts_with("citation=") {
+                continue;
+            }
             let mut body = Vec::new();
             for next in lines.by_ref() {
                 if next.starts_with("[chunk_index=") || next.trim() == "END_CANDIDATE_CHUNKS" {
@@ -624,7 +633,7 @@ impl MockLlmProvider {
                 }
                 body.push(next);
             }
-            return Some((index, body.join("\n")));
+            return Some((source_id, index, body.join("\n")));
         }
         None
     }
@@ -921,10 +930,18 @@ impl LlmProvider for MockLlmProvider {
 }
 
 fn mock_excerpt_interrogation_json(prompt: &str) -> String {
-    let (chunk_index, body) = MockLlmProvider::first_candidate(prompt).unwrap_or_default();
+    let (source_id, chunk_index, body) =
+        MockLlmProvider::first_candidate(prompt).unwrap_or_else(|| {
+            (
+                SourceId::new("candidate").expect("static mock slug is valid"),
+                0,
+                String::new(),
+            )
+        });
     let anchor =
         MockLlmProvider::mock_anchor(&body).unwrap_or_else(|| "candidate excerpt".to_owned());
     json!({
+        "source_id": source_id,
         "chunk_index": chunk_index,
         "highlighted_anchor": anchor,
         "question": format!("What does \"{anchor}\" imply about the author's claim?"),

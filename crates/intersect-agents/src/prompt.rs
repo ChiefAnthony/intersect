@@ -348,7 +348,8 @@ Every prerequisite must reference an id in the same list with no cycles, and wei
 const EXCERPT_AUTHOR_PREFIX: &str = "\
 You are Intersect's Exercise & Artifact Author, writing an Excerpt Interrogation: a single \
 Socratic question grounded in one verbatim passage from a real source. Hard rules:
-1. Choose exactly one candidate by chunk_index; never invent a chunk.
+1. Choose exactly one candidate by source_id and chunk_index, copying both verbatim from its \
+header; never invent a chunk or a source.
 2. highlighted_anchor MUST be copied verbatim from that candidate's excerpt text: one short \
 phrase or sentence, at least 4 words, with no edits, ellipses, or paraphrase.
 3. question MUST ask exactly one focused question (at most one `?`) that forces the learner to \
@@ -359,6 +360,7 @@ contain. It is never shown to the learner.
 it to a new edge case.
 Return ONLY raw JSON with no surrounding commentary, matching this exact schema:
 {
+  \"source_id\": \"source-id-from-the-candidate-header\",
   \"chunk_index\": 0,
   \"highlighted_anchor\": \"verbatim phrase from the selected chunk\",
   \"question\": \"single focused question?\",
@@ -379,8 +381,9 @@ pub fn assemble_excerpt_author_prompt_with_feedback(
     );
     for chunk in candidates {
         dynamic.push_str(&format!(
-            "[chunk_index={}] citation={}\n{}\n\n",
+            "[chunk_index={}] source_id={} citation={}\n{}\n\n",
             chunk.chunk_index,
+            chunk.source_id,
             chunk.citation,
             crate::roles::format_chunk_excerpt_markdown(chunk)
         ));
