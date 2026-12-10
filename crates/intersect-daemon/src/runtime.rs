@@ -575,8 +575,12 @@ impl SessionRuntime {
                         })
                         .await?
                     } else {
-                        let query_vector =
-                            self.core.retrieval_plan().query_vector(&topic_prompt).await;
+                        let query_vector = self
+                            .core
+                            .retrieval_plan()
+                            .embed_for_grounding(dag, &[], &topic_prompt)
+                            .await
+                            .query;
                         let chunks = self.core.retrieve_topic_curriculum_chunks(
                             &scopes,
                             &topic_prompt,
