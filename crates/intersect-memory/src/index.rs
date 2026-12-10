@@ -10,8 +10,8 @@ use intersect_domain::{
 use rusqlite::{Connection, Row, params, params_from_iter};
 use thiserror::Error;
 
-use crate::chunker::{chunk_source_path, chunk_source_path_with_mode};
-use crate::config::VaultConfig;
+use crate::chunker::chunk_source_path_with_mode;
+use crate::config::{PdfExtractorMode, VaultConfig};
 use crate::vault::{VaultError, VaultStore};
 use crate::vec_ext::{embedding_to_blob, register_vec0};
 
@@ -309,8 +309,13 @@ fn write_source(
     Ok(())
 }
 
-fn sections_for_record(record: &SourceRecord, chunks: &[SourceChunk]) -> Vec<SourceSection> {
-    if let Ok(chunked) = chunk_source_path(&record.id, Path::new(&record.origin_path))
+fn sections_for_record(
+    record: &SourceRecord,
+    chunks: &[SourceChunk],
+    mode: PdfExtractorMode,
+) -> Vec<SourceSection> {
+    if let Ok(chunked) =
+        chunk_source_path_with_mode(&record.id, Path::new(&record.origin_path), mode)
         && chunked.chunks.len() == chunks.len()
         && chunked.content_hash == record.content_hash
         && !chunked.sections.is_empty()
@@ -822,6 +827,37 @@ impl SqliteIndex {
         }
 
         for source in &sources {
+            let chunked = match chunk_source_path_with_mode(
+                &source.id,
+                Path::new(&source.origin_path),
+                config.sources.pdf_extractor,
+            ) {
+                Ok(chunked) => Some(chunked),
+                Err(err) => {
+                    eprintln!(
+                        "intersect index: source {} has no readable origin ({}); keeping metadata only",
+                        source.id, err
+                    );
+                    None
+                }
+            };
+            let indexed_hash = match &chunked {
+                Some(chunked) if chunked.content_hash != source.content_hash => {
+                    eprintln!(
+                        "intersect index: source {} origin changed since its last ingest \
+                         (vault revision {}, indexed revision {}); storing the indexed revision so \
+                         scopes pinned to the old one fail closed until the source is re-ingested",
+                        source.id, source.content_hash, chunked.content_hash
+                    );
+                    chunked.content_hash.clone()
+                }
+                Some(chunked) => chunked.content_hash.clone(),
+                None => source.content_hash.clone(),
+            };
+            let indexed_chunk_count = chunked
+                .as_ref()
+                .map(|chunked| chunked.chunks.len())
+                .unwrap_or(source.chunk_count);
             tx.execute(
                 "INSERT OR REPLACE INTO sources
                      (id, title, kind, origin_path, content_hash, ingested_at, chunk_count,
@@ -832,9 +868,9 @@ impl SqliteIndex {
                     source.title,
                     kind_text(source.kind),
                     source.origin_path,
-                    source.content_hash,
+                    indexed_hash,
                     source.ingested_at.to_rfc3339(),
-                    source.chunk_count as i64,
+                    indexed_chunk_count as i64,
                     source.summary_markdown,
                 ],
             )?;
@@ -848,19 +884,8 @@ impl SqliteIndex {
                 "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
                 params![source.id.as_str(), source.title, source.summary_markdown],
             )?;
-            let chunked = match chunk_source_path_with_mode(
-                &source.id,
-                Path::new(&source.origin_path),
-                config.sources.pdf_extractor,
-            ) {
-                Ok(chunked) => chunked,
-                Err(err) => {
-                    eprintln!(
-                        "intersect index: source {} has no readable origin ({}); keeping metadata only",
-                        source.id, err
-                    );
-                    continue;
-                }
+            let Some(chunked) = chunked else {
+                continue;
             };
             write_source_sections(&tx, &source.id, &chunked.sections)?;
             for chunk in &chunked.chunks {
@@ -890,7 +915,18 @@ impl SqliteIndex {
         chunks: &[SourceChunk],
         embeddings: Option<(&str, usize, &[Vec<f32>])>,
     ) -> Result<(), IndexError> {
-        let sections = sections_for_record(record, chunks);
+        self.upsert_source_with_chunks_and_mode(record, chunks, PdfExtractorMode::Auto, embeddings)
+    }
+
+    /// Replaces a source's chunks while resolving sections with the configured PDF extractor.
+    pub fn upsert_source_with_chunks_and_mode(
+        &mut self,
+        record: &SourceRecord,
+        chunks: &[SourceChunk],
+        mode: PdfExtractorMode,
+        embeddings: Option<(&str, usize, &[Vec<f32>])>,
+    ) -> Result<(), IndexError> {
+        let sections = sections_for_record(record, chunks, mode);
         self.upsert_source_with_sections(record, chunks, &sections, embeddings)
     }
 

@@ -11,7 +11,7 @@ use intersect_domain::{BeliefId, CaptureId, SourceId, SubskillId, TopicId};
 use notify::{EventKind, RecursiveMode, Watcher};
 use thiserror::Error;
 
-use crate::chunker::{SourceError, chunk_source_path};
+use crate::chunker::{SourceError, chunk_source_path_with_mode};
 use crate::index::{IndexError, SqliteIndex, embedding_settings};
 use crate::vault::{VaultError, VaultStore};
 
@@ -165,8 +165,12 @@ fn sync_path_with_dirs(
                 if indexed_hash.as_deref() == Some(record.content_hash.as_str()) && has_chunks {
                     index.upsert_source_record(&record)?;
                 } else {
-                    let chunked = chunk_source_path(&id, Path::new(&record.origin_path))?;
                     let config = vault.load_config()?;
+                    let chunked = chunk_source_path_with_mode(
+                        &id,
+                        Path::new(&record.origin_path),
+                        config.sources.pdf_extractor,
+                    )?;
                     let (model, dims) = embedding_settings(&config);
                     let vectors = (config.embeddings.provider == "hash").then(|| {
                         chunked
@@ -175,9 +179,10 @@ fn sync_path_with_dirs(
                             .map(|chunk| intersect_domain::hash_embed(&chunk.content, dims))
                             .collect::<Vec<_>>()
                     });
-                    index.upsert_source_with_chunks(
+                    index.upsert_source_with_sections(
                         &record,
                         &chunked.chunks,
+                        &chunked.sections,
                         vectors
                             .as_ref()
                             .map(|vectors| (model.as_str(), dims, vectors.as_slice())),

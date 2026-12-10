@@ -255,12 +255,12 @@ fn format_wikilink(id: &SubskillId) -> String {
 
 fn union_source_anchors(target: &mut Vec<SourceChunkRef>, incoming: &[SourceChunkRef]) {
     for anchor in incoming {
-        let duplicate = target.iter().any(|existing| {
-            existing.source_id == anchor.source_id
-                && existing.chunk_index == anchor.chunk_index
-                && existing.content_hash == anchor.content_hash
-        });
-        if !duplicate {
+        if let Some(existing) = target.iter_mut().find(|existing| {
+            existing.source_id == anchor.source_id && existing.chunk_index == anchor.chunk_index
+        }) {
+            // The same chunk re-anchored at a newer revision replaces the stale hash in place.
+            *existing = anchor.clone();
+        } else {
             target.push(anchor.clone());
         }
     }
@@ -944,6 +944,12 @@ impl VaultStore {
                 }
             }
             for scope in &curriculum.source_scopes {
+                // A re-mapped scope at a newer revision replaces every stale revision for that
+                // source, while scopes that already share the current revision still union.
+                existing_topic.source_scopes.retain(|existing| {
+                    existing.source_id != scope.source_id
+                        || existing.source_content_hash == scope.source_content_hash
+                });
                 if !existing_topic.source_scopes.contains(scope) {
                     existing_topic.source_scopes.push(scope.clone());
                 }
