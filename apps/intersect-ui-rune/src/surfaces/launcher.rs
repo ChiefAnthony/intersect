@@ -17,13 +17,13 @@ use crate::transport::ConnectionStatus;
 
 const TOPIC_ROW_HEIGHT: f32 = 56.0;
 const SIDEBAR_ROW_HEIGHT: f32 = 28.0;
-/// Four chapter-chip rows (28px) plus their gaps, on the 4px grid.
-const CHAPTERS_MAX_HEIGHT: f32 = layout::SPACE_8 * 4.0;
+/// Three full chapter-chip rows (28px) plus two 8px gaps: 100px, on the 4px grid.
+const CHAPTERS_MAX_HEIGHT: f32 = layout::SPACE_8 * 3.0 + layout::SPACE_1;
 /// Two chapter chips fit side by side in the 760px card at this bound.
 const CHAPTER_CHIP_WIDTH: f32 = layout::SPACE_8 * 10.0;
-/// The chooser grows the floating card by four chip rows plus its label and gap. Keep the
+/// The chooser grows the floating card by three chip rows plus its label and gap. Keep the
 /// Study Desk body clear of the taller card when it is scrolled to the end.
-const CHAPTER_CHOOSER_CLEARANCE: f32 = layout::SPACE_12 * 3.0 + layout::SPACE_6;
+const CHAPTER_CHOOSER_CLEARANCE: f32 = layout::SPACE_8 * 4.0 + layout::SPACE_3;
 
 /// Rows and buttons act only while the daemon answers and no request is in flight.
 fn launcher_ready(s: &UiAppState) -> bool {
