@@ -51,6 +51,8 @@ pub enum AgentError {
     MissingModel(String),
     #[error("cli harness provider `{0}` is missing `harness` kind in config.toml")]
     MissingHarnessKind(String),
+    #[error("embedding configuration error: {0}")]
+    Config(String),
 }
 
 /// Used when the configured model is empty ("provider default").
@@ -60,7 +62,7 @@ pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
 /// Deadline for one generation, for both HTTP requests and CLI harness runs.
 pub const GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
 
-fn http_client() -> Client {
+pub(crate) fn http_client() -> Client {
     Client::builder()
         .timeout(GENERATION_TIMEOUT)
         .build()
