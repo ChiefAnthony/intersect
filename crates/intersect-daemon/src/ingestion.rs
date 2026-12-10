@@ -14,7 +14,8 @@ use chrono::Utc;
 use intersect_agents::{AgentError, EmbedderRegistry};
 use intersect_domain::SourceRecord;
 use intersect_memory::{
-    SourceError, SqliteIndex, VaultConfig, VaultStore, chunk_source_path, source_id_for,
+    ChunkedSource, SourceError, SqliteIndex, VaultConfig, VaultStore, chunk_source_path,
+    source_id_for,
 };
 use intersect_protocol::{IngestSourceParams, IngestSourceResult, SourceSummary};
 use thiserror::Error;
@@ -196,7 +197,13 @@ async fn ingest(
     if let Some(record) = &existing
         && record.content_hash == chunked.content_hash
         && record.origin_path == origin_path
-        && source_vectors_are_current(index, record, embedder.model_id(), embedder.dimensions())?
+        && source_vectors_are_current(
+            index,
+            record,
+            &chunked,
+            embedder.model_id(),
+            embedder.dimensions(),
+        )?
     {
         return Ok(IngestSourceResult {
             source: summary_of(record),
@@ -223,6 +230,21 @@ async fn ingest(
         return Err(IngestionError::Worker(
             "embedder returned empty or inconsistent vector dimensions".into(),
         ));
+    }
+
+    // A single-source ingest must never drop another source's vectors by recreating the shared
+    // `vec0` table at a new width/model. Fail fast and point at the full rebuild instead.
+    if let (Some(index_model), Some(index_dims)) =
+        (index.embedding_model()?, index.embedding_dims()?)
+    {
+        let model_mismatch = index_model != embedder.model_id();
+        let dims_mismatch = index_dims != dims;
+        if (model_mismatch || dims_mismatch) && index.has_vectors_for_other_sources(&source_id)? {
+            return Err(IngestionError::Worker(format!(
+                "embedding model/dimensions changed: the index holds {index_model}/{index_dims}                  vectors for other sources, but this ingest resolved {} / {dims}. Re-run                  `intersect vault rebuild --embedder <provider>` to re-index every source                  consistently.",
+                embedder.model_id()
+            )));
+        }
     }
 
     let (title, topics) = match existing {
@@ -256,11 +278,30 @@ async fn ingest(
 fn source_vectors_are_current(
     index: &SqliteIndex,
     record: &SourceRecord,
+    chunked: &ChunkedSource,
     model: &str,
     dims: usize,
 ) -> Result<bool, IngestionError> {
+    // The vault note and the index are separate stores. A crash or a failed index write can
+    // leave the note ahead of the index, so reuse must compare the indexed content itself.
+    if index.source_content_hash(&record.id)?.as_deref() != Some(chunked.content_hash.as_str()) {
+        return Ok(false);
+    }
     let chunks = index.list_source_chunks(&record.id, usize::MAX)?;
-    if chunks.is_empty() || chunks.len() != record.chunk_count {
+    if chunks.is_empty()
+        || chunks.len() != record.chunk_count
+        || chunks.len() != chunked.chunks.len()
+    {
+        return Ok(false);
+    }
+    let mut expected: Vec<&intersect_domain::SourceChunk> = chunked.chunks.iter().collect();
+    expected.sort_by_key(|chunk| chunk.chunk_index);
+    let chunks_match = chunks.iter().zip(expected.iter()).all(|(indexed, fresh)| {
+        indexed.chunk_index == fresh.chunk_index
+            && indexed.citation == fresh.citation
+            && indexed.content_hash == fresh.content_hash
+    });
+    if !chunks_match {
         return Ok(false);
     }
     let model_matches = index.embedding_model()?.as_deref() == Some(model);

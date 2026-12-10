@@ -685,3 +685,55 @@ fn changing_embedding_dimensions_recreates_the_vector_table() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].0.source_id, id);
 }
+
+#[test]
+fn metadata_only_source_sync_preserves_vectors_and_updates_topics() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultStore::open(tmp.path()).unwrap();
+    let origin = tmp.path().join("sync-note.md");
+    fs::write(&origin, "# Keep\n\nunchanged source text\n").unwrap();
+    let canonical = fs::canonicalize(&origin).unwrap();
+    let id = source_id_for(&canonical).unwrap();
+    let chunked = chunk_source_path(&id, &canonical).unwrap();
+    let record = test_record(&id, &canonical, &chunked);
+    vault.save_source(&record).unwrap();
+
+    let mut index = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    let vector = vec![1.0f32, 0.25, 0.0, 0.0];
+    index
+        .upsert_source_with_chunks(&record, &chunked.chunks, Some(("cloud-4", 4, &[vector])))
+        .unwrap();
+    assert_eq!(index.source_vector_count().unwrap(), 1);
+
+    let topic = Topic {
+        id: tid("linked-topic"),
+        title: "Linked".into(),
+        target_level: MasteryLevel::INDEPENDENT,
+        subskills: vec![],
+        parent_topic: None,
+        sources: vec![],
+        overview_markdown: String::new(),
+    };
+    vault.save_topic(&topic).unwrap();
+    // This is the metadata-only rewrite the audit flagged: same content hash, new topic link.
+    vault.link_source_topic(&id, &topic.id).unwrap();
+    assert_eq!(
+        sync_path(&vault, &mut index, &vault.source_path(&id)).unwrap(),
+        SyncOutcome::Upserted(SyncKind::Source)
+    );
+
+    assert_eq!(
+        index.source_vector_count().unwrap(),
+        1,
+        "a metadata-only source write must not erase vectors"
+    );
+    assert_eq!(index.source_topics(&id).unwrap(), vec![topic.id.clone()]);
+    assert_eq!(
+        index.source_content_hash(&id).unwrap().as_deref(),
+        Some(record.content_hash.as_str())
+    );
+    assert_eq!(
+        index.list_source_chunks(&id, 100).unwrap().len(),
+        chunked.chunks.len()
+    );
+}
