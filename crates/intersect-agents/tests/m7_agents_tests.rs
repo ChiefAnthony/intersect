@@ -105,6 +105,7 @@ ROLE=tutor
 PHASE=deep_study_session
 MODE=normal
 DIFFICULTY=standard
+DIFFICULTY_RULE: standard means mechanism and invariant: ask why it holds and what it guarantees.
 FAILED_ATTEMPTS=0
 REVEAL_THRESHOLD=3
 SCAFFOLDS_USED=0
@@ -353,7 +354,7 @@ async fn empty_closed_source_curriculum_fails_before_the_provider() {
 
 #[tokio::test]
 async fn grounded_curriculum_rejects_anchors_for_chunks_the_prompt_never_rendered() {
-    let chunks: Vec<SourceChunk> = (0..12)
+    let chunks: Vec<SourceChunk> = (0..18)
         .map(|index| {
             chunk(
                 "raft-notes",
@@ -374,16 +375,16 @@ async fn grounded_curriculum_rejects_anchors_for_chunks_the_prompt_never_rendere
     let rendered_indexes: Vec<u32> = rendered.iter().map(|chunk| chunk.chunk_index).collect();
     assert!(rendered_indexes.contains(&0));
     assert!(
-        !rendered_indexes.contains(&11),
-        "chunk 11 must not fit the prompt budget"
+        !rendered_indexes.contains(&17),
+        "chunk 17 exceeds MAX_SOURCE_EXCERPTS and must not render"
     );
-    assert!(!prompt.contains("citation=big.md:11"));
+    assert!(!prompt.contains("citation=big.md:17"));
 
     let (mock, _) = recorder();
     let architect = CurriculumArchitect::new(&mock, "mock-architect");
     mock.push_response(curriculum_json(json!([subskill_json(
         "raft-elections",
-        Some(anchor("raft-notes", 11))
+        Some(anchor("raft-notes", 17))
     )])));
     let err = architect
         .map_curriculum_with_sources(
@@ -397,7 +398,7 @@ async fn grounded_curriculum_rejects_anchors_for_chunks_the_prompt_never_rendere
         .unwrap_err();
     assert!(matches!(err, AgentError::Parse(_)), "{err}");
     assert!(
-        err.to_string().contains("anchors missing chunk 11"),
+        err.to_string().contains("anchors missing chunk 17"),
         "{err}"
     );
 

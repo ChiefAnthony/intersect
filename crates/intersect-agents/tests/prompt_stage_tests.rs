@@ -390,7 +390,10 @@ fn architect_prompt_appends_bounded_source_excerpts_without_touching_the_prefix(
         &many,
         None,
     );
-    assert!(bounded.matches("[chunk_index=").count() <= 16);
+    // 16 rendered excerpts plus the one `[chunk_index=N]` anchor-rule template.
+    assert!(bounded.matches("[chunk_index=").count() <= 17);
+    assert!(bounded.contains("chunk_index=15]"));
+    assert!(!bounded.contains("chunk_index=16]"));
     assert!(
         bounded.len() < 13_500,
         "excerpt block was not bounded: {}",

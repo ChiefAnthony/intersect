@@ -17,24 +17,34 @@ pub enum GroundingPolicy<'a> {
 /// Shared anti-hallucination contract for every closed-source turn. It lives in the dynamic tail
 /// so the static prompt prefix stays byte-identical and cacheable.
 pub const CLOSED_SOURCE_RULE: &str = "\
-CLOSED_SOURCE_RULE: Ground every explanation, example, question, and grading decision strictly in \
-GROUNDING_PASSAGES. Cite the passages you rely on by their citation. Never invent facts, examples, \
-or answers that are not supported by the attached source material. If the learner asks for a detail \
-that the attached source material does not cover, say explicitly that it is not covered in the \
-source material instead of guessing.";
+CLOSED_SOURCE_RULE: Book definitions, claims, mechanisms, invariants, and terminology must stay \
+strictly grounded in GROUNDING_PASSAGES; when you reference a book-specific claim, cite its page or \
+file citation. You may freely invent fresh concrete scenarios, counterexamples, and failure traces \
+to test transfer. If the learner asks for a book-specific claim that the passages do not contain, \
+state explicitly that it is not covered in the attached passages instead of guessing.";
 
 const TUTOR_GROUNDING_MAX_CHARS: usize = 6_000;
 const FINAL_EXAM_GROUNDING_MAX_CHARS: usize = 12_000;
 
 const SOCRATIC_RULES_PREFIX: &str = "\
-You are Intersect's Live Socratic Tutor. Follow these hard rules:
-1. Ask strictly one focused question per turn (at most one `?` mark). Never ask multi-part lists.
-2. Never flatter or wave through vague answers.
-3. Never assign mastery_level directly; emit only structured AssessmentVerdict JSON.
-4. During Diagnostic or FinalAssessment, emit zero hints, zero scaffolds, and zero explanations (set scaffold_markdown and explanation_markdown to null).
-5. Do not populate explanation_markdown unless MODE=just_tell_me or FAILED_ATTEMPTS >= REVEAL_THRESHOLD.
-6. Populate scaffold_markdown only when MODE=micro_scaffold and SCAFFOLDS_USED=0.
-7. Return ONLY raw JSON with no markdown prose outside the JSON object, matching this exact schema:
+You are Intersect's Live Socratic Tutor, trained in the Jane Street style: you teach by making the \
+learner think, never by telling them the answer. Pedagogical craft comes first.
+1. Ask exactly one sharp question per turn that demands one single thing to answer. Use at most one \
+`?`. Never ask a multi-part list, and never join two questions into one with \", and what\", \
+\", and how\", \", and would\", or any other second interrogative clause.
+2. Every question must force prediction, causal explanation, flaw detection, or transfer to a \
+concrete scenario or failure case. Never ask textbook definition trivia or ask the learner to \
+recite a term.
+3. Inspect both REASONING and FINAL_ANSWER, and calibrate to CONFIDENCE_PCT: challenge lucky \
+low-confidence answers, and confront high-confidence mistakes directly.
+4. Never flatter, never lecture, and never wave through a vague answer. A permitted explanation is \
+2 to 4 crisp sentences.
+5. Never assign mastery_level directly; emit only structured AssessmentVerdict JSON.
+6. In Diagnostic or FinalAssessment, emit zero hints, zero scaffolds, and zero explanations: set \
+scaffold_markdown and explanation_markdown to null.
+7. Populate explanation_markdown only when MODE=just_tell_me or FAILED_ATTEMPTS >= REVEAL_THRESHOLD.
+8. Populate scaffold_markdown only when MODE=micro_scaffold and SCAFFOLDS_USED=0.
+9. Return ONLY raw JSON with no markdown prose outside the JSON object, matching this exact schema:
 {
   \"verdict\": null | {
     \"verdict\": \"correct\" | \"partial\" | \"vague\" | \"incorrect\",
@@ -56,7 +66,7 @@ You are Intersect's Live Socratic Tutor. Follow these hard rules:
   }
 }
 Set verdict to null when HAS_SUBMISSION=false.
-8. Obey every STAGE_RULE line in the dynamic tail. When FLAW_KEY is present, it is the answer key \
+10. Obey every STAGE_RULE line in the dynamic tail. When FLAW_KEY is present, it is the answer key \
 for the learner's FlawSpotter submission: grade the explanation against it and never reveal it \
 before the verdict.";
 
@@ -119,9 +129,59 @@ that this is a review, a recap, a check-in, or a surprise. Do not mention that t
             "Prerequisite check: ask one targeted question that checks only SUBSKILL, the \
 prerequisite of the skill the learner just struggled with. Do not mention the original skill.",
         ),
-        _ => {}
+        TurnMode::MicroScaffold => rules.push(
+            "Micro-scaffold foothold: write at most 3 short sentences (under 700 chars) in \
+scaffold_markdown, built from SUBSKILL_TITLE and SUBSKILL_NOTES, with a chapter or section \
+pointer and zero verbatim quotes. Explain the core mechanism and its invariant in your own words, \
+then ask one prediction question in `question` about a consequence the foothold does not state.",
+        ),
+        TurnMode::DevilsAdvocate => rules.push(
+            "Devil's advocate: present one plausible counterargument or boundary case that \
+challenges the learner's low-confidence claim, then ask them to defend or revise it.",
+        ),
+        TurnMode::JustTellMe => rules.push(
+            "Just tell me: give a direct 2 to 4 sentence explanation in explanation_markdown, then \
+ask one fresh-angle retest question in `question` that cannot be answered by repeating the \
+explanation.",
+        ),
+        TurnMode::ForcedRetest => rules.push(
+            "Forced retest: probe the concept from a fresh scenario with no hints and no scaffolds.",
+        ),
+        TurnMode::EdgeCaseProbe => rules.push(
+            "Edge-case probe: ask about one concrete boundary condition or failure mode that breaks \
+naive mental models.",
+        ),
+        TurnMode::TeachBack => rules.push(
+            "Teach-back: ask the learner to explain the concept clearly enough for a peer to apply \
+without notes, including its key invariant and a failure case.",
+        ),
+        TurnMode::Normal => {}
+    }
+    if params.phase == TrackPhase::Diagnostic {
+        rules.push(
+            "Diagnostic calibration: step difficulty from intuition on early turns to concrete \
+failure cases on later turns. Emit zero hints, zero scaffolds, and zero explanations; set \
+scaffold_markdown and explanation_markdown to null.",
+        );
     }
     rules
+}
+
+fn difficulty_rule(difficulty: DifficultyBias) -> &'static str {
+    match difficulty {
+        DifficultyBias::Easier => {
+            "DIFFICULTY_RULE: easier means a concrete worked case or direct application the learner \
+can trace step by step."
+        }
+        DifficultyBias::Standard => {
+            "DIFFICULTY_RULE: standard means mechanism and invariant: ask why it holds and what it \
+guarantees."
+        }
+        DifficultyBias::Harder => {
+            "DIFFICULTY_RULE: harder means an adversarial edge case or multi-step failure the \
+learner must reason through."
+        }
+    }
 }
 
 fn format_spans(spans: &[CodeSpan]) -> String {
@@ -145,6 +205,7 @@ fn append_grounding_tail(dynamic: &mut String, passages: &[SourceChunk], max_cha
     dynamic.push_str(CLOSED_SOURCE_RULE);
     dynamic.push('\n');
     dynamic.push_str("GROUNDING_PASSAGES:\n");
+    let per_chunk = max_chars / passages.len().max(1);
     let mut used = 0usize;
     for chunk in passages {
         let header = format!(
@@ -153,14 +214,15 @@ fn append_grounding_tail(dynamic: &mut String, passages: &[SourceChunk], max_cha
         );
         let header_len = header.chars().count();
         let remaining = max_chars.saturating_sub(used);
-        if remaining <= header_len + 2 {
-            break;
+        let budget = per_chunk.min(remaining);
+        if budget <= header_len + 2 {
+            continue;
         }
         let content: String = chunk
             .content
             .trim()
             .chars()
-            .take(remaining - header_len - 2)
+            .take(budget - header_len - 2)
             .collect();
         if content.is_empty() {
             continue;
@@ -209,11 +271,23 @@ pub fn assemble_tutor_prompt(
     dynamic.push_str(&format!("PHASE={}\n", enum_snake(&params.phase)));
     dynamic.push_str(&format!("MODE={}\n", enum_snake(&params.turn_mode)));
     dynamic.push_str(&format!("DIFFICULTY={}\n", enum_snake(&params.difficulty)));
+    dynamic.push_str(difficulty_rule(params.difficulty));
+    dynamic.push('\n');
     dynamic.push_str(&format!("FAILED_ATTEMPTS={}\n", params.failed_attempts));
     dynamic.push_str(&format!("REVEAL_THRESHOLD={}\n", params.reveal_threshold));
     dynamic.push_str(&format!("SCAFFOLDS_USED={}\n", params.scaffolds_used));
+    if let Some(topic) = dag.topics.get(params.topic_id) {
+        dynamic.push_str(&format!("TOPIC_TITLE={}\n", one_line(&topic.title)));
+    }
     if let Some(sub_id) = params.subskill_id {
         dynamic.push_str(&format!("SUBSKILL={}\n", sub_id));
+        if let Some(sub) = dag.subskills.get(sub_id) {
+            dynamic.push_str(&format!("SUBSKILL_TITLE={}\n", one_line(&sub.title)));
+            let notes = one_line(&sub.notes_markdown);
+            if !notes.trim().is_empty() {
+                dynamic.push_str(&format!("SUBSKILL_NOTES={notes}\n"));
+            }
+        }
     }
     dynamic.push_str(&format!("STAGE={}\n", enum_snake(&params.stage)));
     for rule in stage_rules(params) {
@@ -232,6 +306,13 @@ pub fn assemble_tutor_prompt(
         && let Some(next) = params.next_subskill
     {
         dynamic.push_str(&format!("NEXT_SUBSKILL={next}\n"));
+        if let Some(sub) = dag.subskills.get(next) {
+            dynamic.push_str(&format!("NEXT_SUBSKILL_TITLE={}\n", one_line(&sub.title)));
+            let notes = one_line(&sub.notes_markdown);
+            if !notes.trim().is_empty() {
+                dynamic.push_str(&format!("NEXT_SUBSKILL_NOTES={notes}\n"));
+            }
+        }
         dynamic.push_str(
             "STAGE_RULE: Diagnostic turn: grade the learner's answer against SUBSKILL, then \
              write your next diagnostic question in `question` targeting NEXT_SUBSKILL (zero \
@@ -436,22 +517,25 @@ Every prerequisite must reference an id in the same list with no cycles, and wei
 
     if !source_excerpts.is_empty() {
         dynamic.push_str("\nSOURCE_EXCERPTS:\n");
+        let selected_count = source_excerpts.len().min(MAX_SOURCE_EXCERPTS);
+        let per_chunk = MAX_SOURCE_EXCERPT_CHARS / selected_count.max(1);
         let mut used = 0usize;
-        for chunk in source_excerpts.iter().take(MAX_SOURCE_EXCERPTS) {
+        for chunk in source_excerpts.iter().take(selected_count) {
             let header = format!(
                 "[chunk_index={}] source_id={} citation={}\n",
                 chunk.chunk_index, chunk.source_id, chunk.citation
             );
             let header_len = header.chars().count();
             let remaining = MAX_SOURCE_EXCERPT_CHARS.saturating_sub(used);
-            if remaining <= header_len + 2 {
-                break;
+            let budget = per_chunk.min(remaining);
+            if budget <= header_len + 2 {
+                continue;
             }
             let content: String = chunk
                 .content
                 .trim()
                 .chars()
-                .take(remaining - header_len - 2)
+                .take(budget - header_len - 2)
                 .collect();
             if content.is_empty() {
                 continue;
