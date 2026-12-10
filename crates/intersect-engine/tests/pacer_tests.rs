@@ -302,6 +302,7 @@ impl Harness {
                 reveal_threshold: 2,
                 ambiguous_intent: false,
                 scheduler,
+                source_ids: Vec::new(),
             }),
             t0(),
         )
@@ -456,6 +457,7 @@ fn start_track_pins_the_scheduler_in_session_started() {
             reveal_threshold: 2,
             ambiguous_intent: false,
             scheduler: custom.clone(),
+            source_ids: Vec::new(),
         }),
         t0(),
     )
@@ -2059,9 +2061,9 @@ mod pure {
 
     #[test]
     fn flaw_spotter_due_needs_guided_and_four_turns() {
-        assert!(!pacer::flaw_spotter_due(MasteryLevel::NOVICE, 9));
-        assert!(!pacer::flaw_spotter_due(MasteryLevel::GUIDED, 3));
-        assert!(pacer::flaw_spotter_due(MasteryLevel::GUIDED, 4));
+        assert!(!pacer::flaw_spotter_due(MasteryLevel::NOVICE, 9, 9, 9));
+        assert!(!pacer::flaw_spotter_due(MasteryLevel::GUIDED, 3, 9, 9));
+        assert!(pacer::flaw_spotter_due(MasteryLevel::GUIDED, 4, 9, 9));
     }
 
     #[test]

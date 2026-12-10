@@ -7,7 +7,8 @@ use intersect_domain::{
     EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface,
     SessionStage, SkillDag, SkillMapEdge, SkillMapNode, Subskill, SubskillId, TopicId, TrackPhase,
     TurnMode, TurnNumber, TutorTurnOutput, UserSubmission, VaultMutation, VerdictKind,
-    WorkspaceHeader, validate_flaw_artifact, validate_sandbox_artifact,
+    WorkspaceHeader, validate_excerpt_artifact_structure, validate_flaw_artifact,
+    validate_sandbox_artifact,
 };
 use thiserror::Error;
 
@@ -305,6 +306,7 @@ pub fn reduce(
             reveal_threshold,
             ambiguous_intent,
             scheduler,
+            source_ids,
         }) => {
             if current.is_some() {
                 return Err(EngineError::SessionAlreadyStarted);
@@ -364,6 +366,7 @@ pub fn reduce(
                     initial_prompt: topic_prompt.clone(),
                     ambiguous_intent,
                     scheduler,
+                    source_ids: source_ids.clone(),
                     view: view.clone(),
                 },
             }];
@@ -375,6 +378,7 @@ pub fn reduce(
                     topic_id,
                     topic_prompt,
                     target_level,
+                    source_ids,
                 });
             }
             Ok(ReduceOutput {
@@ -453,6 +457,7 @@ fn reduce_active(
                     topic_id: state.topic_id.clone(),
                     topic_prompt: state.topic_title.clone(),
                     target_level: state.target_level,
+                    source_ids: state.source_ids.clone(),
                 });
             }
         }
@@ -902,6 +907,39 @@ fn reduce_active(
                 },
             };
             eb.push(DomainEvent::SandboxExercisePresented {
+                artifact,
+                view: view.clone(),
+            });
+            effects.push(Effect::UpdateUiSurface { view });
+        }
+
+        EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored { artifact }) => {
+            if state.phase != TrackPhase::DeepStudySession
+                || state.stage != SessionStage::FrontierClimb
+                || state.surprise.is_some()
+                || state.pending_submission.is_some()
+                || state.awaiting_tutor_turn
+                || state.awaiting_sandbox_check
+            {
+                return Err(EngineError::InvalidPhaseForCommand {
+                    command: "excerpt_interrogation_authored",
+                    phase: state.phase,
+                });
+            }
+            validate_excerpt_artifact_structure(&artifact).map_err(EngineError::InvalidArtifact)?;
+            validate_single_question(&artifact.question)?;
+            let view = ActiveWorkspaceView {
+                header: header_from(state),
+                surface: SemanticSurface::ExcerptInterrogationSurface {
+                    source_id: artifact.source_id.clone(),
+                    citation: artifact.citation.clone(),
+                    excerpt_markdown: artifact.excerpt_markdown.clone(),
+                    highlighted_anchor: artifact.highlighted_anchor.clone(),
+                    question: artifact.question.clone(),
+                },
+            };
+            // The rubric travels in the event only. The view never carries it.
+            eb.push(DomainEvent::ExcerptInterrogationPresented {
                 artifact,
                 view: view.clone(),
             });

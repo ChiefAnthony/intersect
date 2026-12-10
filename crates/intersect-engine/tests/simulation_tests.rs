@@ -1151,6 +1151,7 @@ impl DeepSim {
                 reveal_threshold: 2,
                 ambiguous_intent: false,
                 scheduler,
+                source_ids: Vec::new(),
             }),
             t0(),
         )

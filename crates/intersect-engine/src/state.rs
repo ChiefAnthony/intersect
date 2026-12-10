@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use intersect_domain::{
     ActiveWorkspaceView, DifficultyBias, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope,
-    EventSeq, EvidenceRecord, FinalExamItem, FlawSpotterArtifact, MasteryLevel, ReviewCredit,
-    SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SessionStage,
-    SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, TurnNumber, UserSubmission,
-    VerdictKind,
+    EventSeq, EvidenceRecord, ExcerptInterrogationArtifact, FinalExamItem, FlawSpotterArtifact,
+    MasteryLevel, ReviewCredit, SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig,
+    SessionId, SessionStage, SourceId, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode,
+    TurnNumber, UserSubmission, VerdictKind,
 };
 
 use crate::reducer::EngineError;
@@ -26,6 +26,8 @@ pub struct PacerState {
     pub turns_since_flaw_spotter: u8,
     /// Assessed FrontierClimb turns since the last SandboxExercise (or block start).
     pub turns_since_sandbox: u8,
+    /// Assessed FrontierClimb turns since the last ExcerptInterrogation (or block start).
+    pub turns_since_excerpt: u8,
     /// Cold-recall items that failed this block. They join the synthesis stage.
     pub cold_failures: Vec<SubskillId>,
     /// The head synthesis item already took a PrereqCheck detour, so it is a retry.
@@ -96,6 +98,10 @@ pub struct SessionState {
     pub pending_sandbox_exercise: Option<SandboxExerciseArtifact>,
     pub pending_sandbox_result: Option<SandboxRunResult>,
     pub awaiting_sandbox_check: bool,
+    /// Attached sources that ground curriculum mapping and excerpt interrogation.
+    pub source_ids: Vec<SourceId>,
+    /// The excerpt awaiting the learner's answer, including the hidden grading rubric.
+    pub pending_excerpt: Option<ExcerptInterrogationArtifact>,
     /// Where a PrereqCheck turn returns to. Set while the mode is `PrereqCheck`.
     pub prereq_origin: Option<SubskillId>,
 }
@@ -130,6 +136,7 @@ impl SessionState {
             reveal_threshold,
             ambiguous_intent,
             scheduler,
+            source_ids,
             view,
             ..
         } = &first.event
@@ -181,6 +188,8 @@ impl SessionState {
             pending_sandbox_exercise: None,
             pending_sandbox_result: None,
             awaiting_sandbox_check: false,
+            source_ids: source_ids.clone(),
+            pending_excerpt: None,
             prereq_origin: None,
         };
 
@@ -359,6 +368,7 @@ impl SessionState {
                 self.pending_flaw_key = None;
                 self.pending_sandbox_exercise = None;
                 self.pending_sandbox_result = None;
+                self.pending_excerpt = None;
                 self.awaiting_sandbox_check = false;
             }
             DomainEvent::DevilsAdvocateHeld {
@@ -499,6 +509,7 @@ impl SessionState {
                 self.pending_flaw_key = None;
                 self.pending_sandbox_exercise = None;
                 self.pending_sandbox_result = None;
+                self.pending_excerpt = None;
                 self.awaiting_sandbox_check = false;
                 self.awaiting_tutor_turn = true;
                 self.active_view = view.clone();
@@ -618,6 +629,11 @@ impl SessionState {
                 self.pacer.turns_since_flaw_spotter = 0;
                 self.active_view = view.clone();
             }
+            DomainEvent::ExcerptInterrogationPresented { artifact, view } => {
+                self.pending_excerpt = Some(artifact.clone());
+                self.pacer.turns_since_excerpt = 0;
+                self.active_view = view.clone();
+            }
             DomainEvent::SandboxExercisePresented { artifact, view } => {
                 self.pending_sandbox_exercise = Some(artifact.clone());
                 self.pending_sandbox_result = None;
@@ -695,6 +711,7 @@ impl SessionState {
                 self.pacer.turns_since_flaw_spotter =
                     self.pacer.turns_since_flaw_spotter.saturating_add(1);
                 self.pacer.turns_since_sandbox = self.pacer.turns_since_sandbox.saturating_add(1);
+                self.pacer.turns_since_excerpt = self.pacer.turns_since_excerpt.saturating_add(1);
             }
             SessionStage::CompressedSynthesis => {
                 // PrereqCheck and repair turns are detours: the item they interrupt is re-asked.

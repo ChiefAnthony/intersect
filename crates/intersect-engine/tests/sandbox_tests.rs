@@ -97,6 +97,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             reveal_threshold: 2,
             ambiguous_intent: false,
             scheduler: SchedulerConfig::default(),
+            source_ids: Vec::new(),
         }),
         now(),
     )
