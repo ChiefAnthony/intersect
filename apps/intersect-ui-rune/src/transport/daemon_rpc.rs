@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use intersect_domain::{Command, SessionId, SourceId};
 use intersect_protocol::{
     AttachSessionParams, DetachSessionParams, DetachSessionResult, DispatchCommandParams,
-    GetSourceOutlineParams, GetSourceOutlineResult, HelloParams, HelloResult,
+    GetSettingsParams, GetSourceOutlineParams, GetSourceOutlineResult, HelloParams, HelloResult,
     InspectWorkspaceParams, InspectWorkspaceResult, JSONRPC_VERSION, JsonRpcNotification,
     JsonRpcRequest, JsonRpcResponse, ListParams, PROTOCOL_VERSION, RequestId, ResumeSessionParams,
-    RpcError, SessionAccepted, SessionStatusParams, StartReviewParams, StartTrackParams,
-    ViewUpdatedParams, methods,
+    RpcError, SessionAccepted, SessionStatusParams, SettingsResult, StartReviewParams,
+    StartTrackParams, UpdateSettingsParams, ViewUpdatedParams, methods,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -56,6 +56,8 @@ enum PendingKind {
     ListTopics,
     ListSources,
     GetSourceOutline(SourceId),
+    GetSettings,
+    UpdateSettings,
     Detach,
     ReconnectAttach,
     ReconnectResume,
@@ -262,6 +264,22 @@ impl WorkspaceTransport for DaemonRpcTransport {
                 source_id: source_id.clone(),
             },
             PendingKind::GetSourceOutline(source_id),
+        )
+    }
+
+    fn get_settings(&self) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::GET_SETTINGS,
+            GetSettingsParams {},
+            PendingKind::GetSettings,
+        )
+    }
+
+    fn update_settings(&self, params: UpdateSettingsParams) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::UPDATE_SETTINGS,
+            params,
+            PendingKind::UpdateSettings,
         )
     }
 
@@ -553,6 +571,11 @@ fn response_event(
                 Some(TransportEvent::SourceOutlineUnavailable(source_id)),
                 None,
             ),
+            // An older daemon has no settings; the Study Desk simply shows no provider line.
+            PendingKind::GetSettings => (Some(TransportEvent::SettingsUnavailable), None),
+            PendingKind::UpdateSettings => {
+                (Some(TransportEvent::SettingsUpdateFailed(error)), None)
+            }
             _ => (Some(TransportEvent::RequestFailed(error)), None),
         };
     }
@@ -636,6 +659,14 @@ fn response_event(
         PendingKind::ListSources => (map_result(result, TransportEvent::SourcesListed), None),
         PendingKind::GetSourceOutline(_) => (
             map_result::<GetSourceOutlineResult>(result, TransportEvent::SourceOutlineLoaded),
+            None,
+        ),
+        PendingKind::GetSettings => (
+            map_result::<SettingsResult>(result, TransportEvent::SettingsLoaded),
+            None,
+        ),
+        PendingKind::UpdateSettings => (
+            map_result::<SettingsResult>(result, TransportEvent::SettingsUpdated),
             None,
         ),
         PendingKind::Detach => match serde_json::from_value::<DetachSessionResult>(result) {

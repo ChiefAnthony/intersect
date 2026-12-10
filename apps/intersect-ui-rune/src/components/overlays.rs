@@ -3,9 +3,9 @@
 
 use intersect_domain::Command;
 use rune::{El, col, row, spacer, text};
-use rune_kit::Kit;
+use rune_kit::{Kit, TextInput};
 
-use super::ds::{self, PrimaryButton, QuietButton};
+use super::ds::{self, Chip, PrimaryButton, QuietButton, Severity, focusable};
 use crate::app::UiAppState;
 use crate::shortcuts;
 use crate::theme::{self, layout};
@@ -25,9 +25,13 @@ fn scrim(key: &str, label: &str) -> El {
 
 /// The glass card at the overlay width.
 fn overlay_card(key: &str, content: El) -> El {
+    overlay_card_width(key, layout::OVERLAY_WIDTH, content)
+}
+
+fn overlay_card_width(key: &str, width: f32, content: El) -> El {
     ds::glass_card()
         .key(key.to_owned())
-        .w(layout::OVERLAY_WIDTH)
+        .w(width)
         .max_w(layout::CARD_WIDTH)
         .padding(layout::SPACE_6)
         .gap(layout::SPACE_4)
@@ -172,6 +176,213 @@ pub fn shortcut_help_overlay(state: &UiAppState, k: &Kit) -> El {
     scrim("shortcut-help-overlay", "Shortcuts")
         .on_escape(|s: &mut UiAppState, _| s.show_shortcut_help = false)
         .child(overlay_card("shortcut-help-card", content))
+}
+
+/// The settings card is a little wider than the pause and shortcut cards: provider rows carry
+/// the reason a provider is unavailable.
+const SETTINGS_CARD_WIDTH: f32 = 520.0;
+const PROVIDER_ROW_HEIGHT: f32 = 40.0;
+
+/// One provider as a quiet row: its id, then "In use" for the daemon's default or, for an
+/// unavailable one, the reason. Unavailable rows are muted and do nothing when pressed.
+fn provider_row(state: &UiAppState, provider: &intersect_protocol::ProviderInfo, k: &Kit) -> El {
+    let settings = &state.settings;
+    let picked = settings.provider.as_deref() == Some(provider.id.as_str());
+    let in_use = settings
+        .current
+        .as_ref()
+        .is_some_and(|current| current.default_provider == provider.id);
+    let trailing = if !provider.available {
+        provider
+            .unavailable_reason
+            .clone()
+            .unwrap_or_else(|| "Not available".to_owned())
+    } else if in_use {
+        "In use".to_owned()
+    } else {
+        String::new()
+    };
+    let label = if provider.available {
+        format!("Use {}", provider.id)
+    } else {
+        format!("{}, unavailable: {trailing}", provider.id)
+    };
+    let selected = picked && provider.available;
+    let e = row()
+        .key(format!("settings-provider-{}", provider.id))
+        .role("button")
+        .label(label)
+        .w_full()
+        .h(PROVIDER_ROW_HEIGHT)
+        .px(layout::SPACE_3)
+        .gap(layout::SPACE_3)
+        .center_y()
+        .radius(layout::RADIUS_SM)
+        .fill(if selected {
+            theme::fill_selected()
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .child(
+            text(provider.id.clone())
+                .font(theme::ui_style(k))
+                .color(if provider.available {
+                    theme::ink()
+                } else {
+                    theme::ink_muted()
+                })
+                .a11y_hidden(),
+        )
+        .child(spacer())
+        .child(
+            text(trailing)
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_muted())
+                .truncate()
+                .a11y_hidden(),
+        );
+    if !provider.available {
+        return focusable(e, false);
+    }
+    let id = provider.id.clone();
+    focusable(e, true)
+        .hover_fill(if selected {
+            theme::fill_selected()
+        } else {
+            theme::fill_subtle()
+        })
+        .press_fill(theme::fill_selected())
+        .on_press(move |s: &mut UiAppState| s.pick_settings_provider(&id))
+}
+
+/// The provider and model panel, opened from the Study Desk's status line or by `Cmd+,`.
+/// Everything shown is the daemon's last answer plus the unapplied draft.
+pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
+    let settings = &state.settings;
+    let mut content = col().w_full().gap(layout::SPACE_4).child(
+        col()
+            .w_full()
+            .gap(layout::SPACE_2)
+            .child(
+                text("Provider and model")
+                    .font(theme::lesson_title_style(k))
+                    .color(theme::ink_strong()),
+            )
+            .child(
+                text("Changes apply without a restart.")
+                    .w_full()
+                    .wrap()
+                    .font(theme::lesson_hint_style(k))
+                    .color(theme::ink_secondary()),
+            ),
+    );
+
+    if settings.current.is_none() {
+        content = content.child(
+            ds::notice_busy("Waiting for the daemon to report its settings…", k)
+                .key("settings-loading"),
+        );
+    } else {
+        let mut list = col().key("settings-providers").w_full().child(
+            text("Provider")
+                .font(theme::label_style(k))
+                .color(theme::ink_muted())
+                .px(layout::SPACE_3)
+                .pb(layout::SPACE_1),
+        );
+        for provider in settings.providers() {
+            list = list.child(provider_row(state, provider, k));
+        }
+        content = content.child(list);
+
+        let mut model = col()
+            .key("settings-model")
+            .w_full()
+            .gap(layout::SPACE_2)
+            .child(
+                text("Model, for every role")
+                    .font(theme::label_style(k))
+                    .color(theme::ink_muted()),
+            )
+            .child(
+                TextInput::new(&settings.model)
+                    .placeholder("Model name")
+                    .label("Model")
+                    .width(None)
+                    .on_edit(|state: &mut UiAppState| &mut state.settings.model)
+                    .on_submit(|state: &mut UiAppState, _tx| state.apply_settings())
+                    .build(k)
+                    .key("settings-model-input"),
+            );
+        if !settings.suggestions().is_empty() {
+            let mut chips = row()
+                .key("settings-suggestions")
+                .w_full()
+                .gap(layout::SPACE_2)
+                .flex_wrap();
+            for suggestion in settings.suggestions() {
+                let value = suggestion.clone();
+                chips = chips.child(
+                    Chip::new(suggestion.clone())
+                        .pressed(settings.model.text.trim() == suggestion)
+                        .on_press(move |s: &mut UiAppState| s.pick_settings_model(&value))
+                        .build(k),
+                );
+            }
+            model = model.child(chips);
+        }
+        content = content.child(model);
+    }
+
+    if let Some(error) = &settings.error {
+        content = content.child(ds::notice(Severity::Danger, error, "", k).key("settings-error"));
+    } else if settings.applied && !settings.can_apply() {
+        content = content.child(
+            text("Applied.")
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_secondary())
+                .key("settings-applied"),
+        );
+    }
+
+    content = content.child(
+        row()
+            .w_full()
+            .gap(layout::SPACE_2)
+            .center_y()
+            .child(
+                text("Esc to close")
+                    .font(theme::label_style(k))
+                    .color(theme::ink_muted()),
+            )
+            .child(spacer())
+            .child(
+                QuietButton::new("Close")
+                    .on_press(|s: &mut UiAppState| s.close_settings())
+                    .build(k)
+                    .key("btn-settings-close"),
+            )
+            .child(
+                PrimaryButton::new(if settings.applying {
+                    "Applying…"
+                } else {
+                    "Apply"
+                })
+                .shortcut("cmd+enter")
+                .disabled(!settings.can_apply() || !state.transport_ready())
+                .on_press(|s: &mut UiAppState| s.apply_settings())
+                .build(k)
+                .key("btn-settings-apply"),
+            ),
+    );
+
+    scrim("settings-overlay", "Provider and model")
+        .on_escape(|s: &mut UiAppState, _| s.close_settings())
+        .child(overlay_card_width(
+            "settings-card",
+            SETTINGS_CARD_WIDTH,
+            content,
+        ))
 }
 
 #[cfg(test)]

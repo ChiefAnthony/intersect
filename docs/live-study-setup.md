@@ -32,6 +32,22 @@ target/debug/intersect --embedded --provider claude-code --model sonnet --json \
 `--provider` and `--model` are global flags. They override `default_provider` and the model used for
 every role in `vault/config.toml` for that invocation.
 
+### Switching provider and model without editing config
+
+```bash
+target/debug/intersect config show                       # default provider, models per role, availability
+target/debug/intersect config use claude-code --model sonnet   # default provider; every role to sonnet
+target/debug/intersect config model opus --role architect      # one role (tutor, architect, extractor, ingestion, author)
+target/debug/intersect config model haiku                      # every role
+```
+
+All three accept `--json`. They talk to a running daemon when one answers on the vault socket, so
+an open desktop app and its open sessions pick the change up on their next LLM call. With no daemon
+running they use an in-process one and write `vault/config.toml` atomically. For `config use`,
+`--model` is the new model for every role, not a per-invocation override. `config use` refuses an
+unknown provider, and a provider that cannot start (for example an unset API key). Older vaults get
+the built-in presets (`claude-code`, `opencode-cli`, `codex`, `agy`) merged in automatically.
+
 ### What `claude-code` strips
 
 `CliHarnessClient::build_command_args` runs Claude Code headlessly with:

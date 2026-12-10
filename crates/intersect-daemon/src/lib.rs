@@ -11,6 +11,7 @@ pub mod review;
 pub mod rpc;
 pub mod runtime;
 pub mod session;
+pub(crate) mod settings;
 pub mod transport;
 pub mod watcher;
 

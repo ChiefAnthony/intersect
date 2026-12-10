@@ -131,6 +131,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: VaultAction,
     },
+    /// Show or switch the LLM provider and models without editing config.toml
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// Run the local daemon (Unix socket by default, --stdio, or --mcp)
     Daemon {
         /// Socket path (default: the protocol socket for the vault)
@@ -150,6 +155,34 @@ pub enum Commands {
     Ui {
         #[command(subcommand)]
         action: UiAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ModelRole {
+    Tutor,
+    Architect,
+    Extractor,
+    Ingestion,
+    Author,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// Show the default provider, the model per role, and which providers can run
+    Show,
+    /// Make a provider the default. With --model, every role switches to that model.
+    Use {
+        /// Provider id from config.toml (see `intersect config show`)
+        provider: String,
+    },
+    /// Set the model for every role, or for one role with --role
+    Model {
+        /// Model id, for example `sonnet`
+        model: String,
+        /// Change only this role
+        #[arg(long, value_enum)]
+        role: Option<ModelRole>,
     },
 }
 

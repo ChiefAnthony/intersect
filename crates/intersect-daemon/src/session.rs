@@ -4,10 +4,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{Duration, Utc};
-use intersect_agents::{AgentError, LlmProvider};
+use intersect_agents::{AgentError, LlmProvider, ProviderRegistry, SwappableProvider};
 use intersect_domain::{
     ActiveWorkspaceView, BeliefRecord, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
@@ -17,7 +17,8 @@ use intersect_domain::{
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
 use intersect_memory::{
-    SqliteIndex, VaultConfig, VaultError, VaultStore, VaultWatcher, WatcherHandle, new_capture_id,
+    RoleModels, SettingsError, SettingsUpdate, SqliteIndex, VaultConfig, VaultError, VaultStore,
+    VaultWatcher, WatcherHandle, new_capture_id,
 };
 use intersect_protocol::{
     AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionResult,
@@ -28,8 +29,8 @@ use intersect_protocol::{
     ListSourcesResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
     OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult,
     ResumeSessionParams, RpcError, SessionAccepted, SessionKind, SessionStatusParams,
-    SessionSummary, SourceSummary, StartReviewParams, StartTrackParams, TopicFrontierSummary,
-    TopicSummary, ViewUpdatedParams,
+    SessionSummary, SettingsResult, SourceSummary, StartReviewParams, StartTrackParams,
+    TopicFrontierSummary, TopicSummary, UpdateSettingsParams, ViewUpdatedParams,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -41,6 +42,7 @@ use crate::ingestion::{IngestionError, SourceIngestionWorker};
 use crate::lock::{VaultDaemonLock, VaultLockError};
 use crate::review::ReviewRuntime;
 use crate::runtime::{RuntimeError, SessionRuntime, StartTrackInput, derive_allow_code_exercises};
+use crate::settings::{settings_result, settings_update};
 
 /// How many notifications a slow subscriber may fall behind before it starts losing frames.
 const BROADCAST_CAPACITY: usize = 256;
@@ -59,6 +61,9 @@ pub enum DaemonError {
 pub struct DaemonOptions {
     pub vault_path: PathBuf,
     pub provider: Arc<dyn LlmProvider>,
+    /// Id of the provider the caller built (a `--provider` override). When unset the daemon
+    /// assumes it is the config's `default_provider`.
+    pub provider_id: Option<String>,
     pub socket_path: PathBuf,
     pub model_override: Option<String>,
     pub start_watcher: bool,
@@ -79,6 +84,7 @@ impl DaemonOptions {
         Self {
             vault_path,
             provider,
+            provider_id: None,
             socket_path,
             model_override: None,
             start_watcher: true,
@@ -120,11 +126,18 @@ impl Daemon {
         if let Some(model) = &options.model_override {
             Core::override_models(&mut config, model);
         }
+        let swappable = Arc::new(SwappableProvider::new(options.provider));
+        let provider: Arc<dyn LlmProvider> = Arc::clone(&swappable) as Arc<dyn LlmProvider>;
+        let active_provider = options
+            .provider_id
+            .clone()
+            .unwrap_or_else(|| config.default_provider.clone());
+        let models = Arc::new(RwLock::new(config.models.clone()));
         let worker_index = SqliteIndex::open_or_rebuild(&vault)?;
         let beliefs = Arc::new(BeliefWorker::spawn(
             vault.clone(),
             worker_index,
-            Arc::clone(&options.provider),
+            Arc::clone(&provider),
             config.models.extractor.clone(),
         ));
         let ingestion = Arc::new(SourceIngestionWorker::spawn(
@@ -148,7 +161,11 @@ impl Daemon {
             inner: Arc::new(DaemonInner {
                 vault,
                 config,
-                provider: options.provider,
+                provider,
+                swappable,
+                models,
+                active_provider: Mutex::new(active_provider),
+                settings_lock: Mutex::new(()),
                 beliefs,
                 ingestion,
                 mock: options.mock,
@@ -210,6 +227,17 @@ impl DaemonHandle {
 
     pub fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
         self.inner.list_topics()
+    }
+
+    pub fn get_settings(&self) -> Result<SettingsResult, RpcError> {
+        self.inner.get_settings()
+    }
+
+    pub fn update_settings(
+        &self,
+        params: UpdateSettingsParams,
+    ) -> Result<SettingsResult, RpcError> {
+        self.inner.update_settings(params)
     }
 
     pub fn get_source_outline(
@@ -652,8 +680,15 @@ fn chapter_topic_id(
 
 struct DaemonInner {
     vault: VaultStore,
+    /// Startup snapshot. Provider and model settings live in `models` / `active_provider`.
     config: VaultConfig,
+    /// The one provider every session and worker shares; `swappable` replaces its client.
     provider: Arc<dyn LlmProvider>,
+    swappable: Arc<SwappableProvider>,
+    /// Live per-role models, read by every open session on its next LLM call.
+    models: Arc<RwLock<RoleModels>>,
+    active_provider: Mutex<String>,
+    settings_lock: Mutex<()>,
     beliefs: Arc<BeliefWorker>,
     ingestion: Arc<SourceIngestionWorker>,
     mock: bool,
@@ -735,6 +770,99 @@ impl DaemonInner {
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             vault: self.vault.root().display().to_string(),
         })
+    }
+
+    fn live_models(&self) -> RoleModels {
+        self.models
+            .read()
+            .map(|models| models.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn live_provider_id(&self) -> String {
+        self.active_provider
+            .lock()
+            .map(|id| id.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn get_settings(&self) -> Result<SettingsResult, RpcError> {
+        // Re-read the file so providers added or edited on disk show up without a restart.
+        let config = self.vault.load_config().map_err(|err| RpcError::Internal {
+            message: err.to_string(),
+        })?;
+        Ok(settings_result(
+            &config,
+            &self.live_provider_id(),
+            &self.live_models(),
+        ))
+    }
+
+    /// Validates, writes `config.toml` atomically, then swaps the shared provider and the live
+    /// models. Open sessions pick both up on their next LLM call; a call already in flight
+    /// finishes on the old client.
+    fn update_settings(&self, params: UpdateSettingsParams) -> Result<SettingsResult, RpcError> {
+        let _serial = self.settings_lock.lock().map_err(|_| RpcError::Internal {
+            message: "settings lock is poisoned".into(),
+        })?;
+        let update = settings_update(params);
+        if update == SettingsUpdate::default() {
+            return self.get_settings();
+        }
+        let plan = self
+            .vault
+            .plan_settings_update(&update)
+            .map_err(|err| match err {
+                SettingsError::UnknownProvider(id) => RpcError::InvalidParams {
+                    message: format!("unknown provider `{id}`"),
+                },
+                SettingsError::Vault(err) => RpcError::Internal {
+                    message: err.to_string(),
+                },
+            })?;
+
+        // Build the replacement before writing, so a provider that cannot start (for example a
+        // missing API key) is refused and leaves both the file and the live daemon untouched.
+        let next_provider = match &update.default_provider {
+            Some(id) if !self.mock && *id != self.live_provider_id() => Some(
+                ProviderRegistry::build_shared_client(&plan.config, Some(id)).map_err(|err| {
+                    RpcError::InvalidParams {
+                        message: format!("provider `{id}` cannot be used: {err}"),
+                    }
+                })?,
+            ),
+            _ => None,
+        };
+
+        self.vault
+            .commit_settings_plan(&plan)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+
+        if let Some(next) = next_provider {
+            self.swappable.swap(next);
+        }
+        if let Some(id) = &update.default_provider
+            && let Ok(mut active) = self.active_provider.lock()
+        {
+            *active = id.clone();
+        }
+        let extractor = {
+            let mut models = self
+                .models
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            models.apply(&update);
+            models.extractor.clone()
+        };
+        self.beliefs.set_model(extractor);
+
+        Ok(settings_result(
+            &plan.config,
+            &self.live_provider_id(),
+            &self.live_models(),
+        ))
     }
 
     fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
@@ -1619,7 +1747,8 @@ impl DaemonInner {
             self.config.clone(),
             Arc::clone(&self.beliefs),
             self.mock,
-        ))
+        )
+        .with_live_models(Arc::clone(&self.models)))
     }
 
     async fn ingest_source(

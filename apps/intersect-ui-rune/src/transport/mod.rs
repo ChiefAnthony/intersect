@@ -4,7 +4,8 @@ pub mod fixture;
 use intersect_domain::{ActiveWorkspaceView, Command, SessionId, SourceId};
 use intersect_protocol::{
     GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListSourcesResult,
-    ListTopicsResult, RequestId, RpcError, SessionAccepted, StartTrackParams,
+    ListTopicsResult, RequestId, RpcError, SessionAccepted, SettingsResult, StartTrackParams,
+    UpdateSettingsParams,
 };
 use thiserror::Error;
 
@@ -99,6 +100,15 @@ pub enum TransportEvent {
     /// The daemon rejected `get_source_outline` (older daemon, unknown or non-sectioned
     /// source). The chapter chooser stays hidden and the whole source still starts.
     SourceOutlineUnavailable(SourceId),
+    /// A `get_settings` result: the provider, the role models and the provider list.
+    SettingsLoaded(SettingsResult),
+    /// An `update_settings` result: the state after the write.
+    SettingsUpdated(SettingsResult),
+    /// The daemon rejected `update_settings`; the panel shows the reason inline.
+    SettingsUpdateFailed(ResponseError),
+    /// The daemon rejected `get_settings` (an older daemon). The Study Desk shows no
+    /// provider line.
+    SettingsUnavailable,
     /// A binding call (`start_track`, `resume_session`, `start_review`, or `attach_session`)
     /// succeeded. The transport has already recorded the session for reconnect.
     SessionBound(SessionAccepted),
@@ -144,6 +154,12 @@ pub trait WorkspaceTransport: Send + Sync {
         unsupported()
     }
     fn get_source_outline(&self, _source_id: SourceId) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn get_settings(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn update_settings(&self, _params: UpdateSettingsParams) -> Result<RequestId, TransportError> {
         unsupported()
     }
     fn start_track(&self, _params: StartTrackParams) -> Result<RequestId, TransportError> {

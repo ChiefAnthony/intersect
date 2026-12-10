@@ -3,6 +3,7 @@
 pub mod app;
 pub mod components;
 pub mod launcher;
+pub mod settings;
 pub mod shortcuts;
 pub mod surfaces;
 pub mod theme;
@@ -26,7 +27,8 @@ mod tests {
     };
     use intersect_protocol::{
         GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListTopicsResult,
-        RequestId, RpcError, SessionAccepted, StartTrackParams,
+        RequestId, RpcError, SessionAccepted, SettingsResult, StartTrackParams,
+        UpdateSettingsParams,
     };
     use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 
@@ -37,7 +39,9 @@ mod tests {
     };
     use crate::surfaces::flaw_spotter::strip_line_number_prefix;
     use crate::surfaces::launcher::{topic_groups, topic_meta};
-    use crate::transport::fixture::{FixtureTransport, fixture_for_scene, launcher_fixture};
+    use crate::transport::fixture::{
+        FixtureTransport, fixture_for_scene, fixture_settings, launcher_fixture,
+    };
     use crate::transport::{
         ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
     };
@@ -53,6 +57,8 @@ mod tests {
         ResumeSession(Option<SessionId>),
         StartReview(bool),
         GetSourceOutline(SourceId),
+        GetSettings,
+        UpdateSettings(UpdateSettingsParams),
         Detach,
     }
 
@@ -131,6 +137,17 @@ mod tests {
 
         fn get_source_outline(&self, source_id: SourceId) -> Result<RequestId, TransportError> {
             self.record(RecordedRequest::GetSourceOutline(source_id))
+        }
+
+        fn get_settings(&self) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::GetSettings)
+        }
+
+        fn update_settings(
+            &self,
+            params: UpdateSettingsParams,
+        ) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::UpdateSettings(params))
         }
 
         fn detach_session(&self) -> Result<RequestId, TransportError> {
@@ -1984,5 +2001,297 @@ mod tests {
             state.skill_snapshot.is_none(),
             "scenes start without a remembered skill map"
         );
+    }
+    // ---- Provider and model settings -------------------------------------------------------
+
+    fn settings_state() -> (UiAppState, Arc<RecordingTransport>) {
+        let (mut state, recorder) = launcher_state();
+        state.apply_transport_event(TransportEvent::SettingsLoaded(fixture_settings()));
+        let _ = recorder.take_requests();
+        (state, recorder)
+    }
+
+    fn with_provider(result: &SettingsResult, provider: &str, model: &str) -> SettingsResult {
+        let mut next = result.clone();
+        next.default_provider = provider.to_owned();
+        next.models.tutor = model.to_owned();
+        next
+    }
+
+    #[test]
+    fn settings_line_shows_the_provider_and_tutor_model() {
+        let (state, _) = settings_state();
+        assert_eq!(
+            state.settings.summary().as_deref(),
+            Some("claude-code · sonnet")
+        );
+        let (bare, _) = launcher_state();
+        assert_eq!(
+            bare.settings.summary(),
+            None,
+            "no line until the daemon answers"
+        );
+    }
+
+    #[test]
+    fn opening_the_settings_panel_drafts_the_current_state() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        assert!(state.settings.open);
+        assert_eq!(state.settings.provider.as_deref(), Some("claude-code"));
+        assert_eq!(state.settings.model.text, "sonnet");
+        assert!(!state.settings.can_apply(), "nothing changed yet");
+        assert!(
+            recorder.take_requests().is_empty(),
+            "settings are already known"
+        );
+        state.close_settings();
+        assert!(!state.settings.open);
+    }
+
+    #[test]
+    fn opening_before_the_daemon_answered_asks_for_the_settings() {
+        let (mut state, recorder) = launcher_state();
+        state.open_settings();
+        assert_eq!(recorder.take_requests(), vec![RecordedRequest::GetSettings]);
+        state.apply_transport_event(TransportEvent::SettingsLoaded(fixture_settings()));
+        assert_eq!(state.settings.provider.as_deref(), Some("claude-code"));
+        assert_eq!(state.settings.model.text, "sonnet");
+    }
+
+    #[test]
+    fn picking_a_provider_moves_a_preset_model_and_keeps_typed_text() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.pick_settings_provider("opencode-cli");
+        assert_eq!(state.settings.provider.as_deref(), Some("opencode-cli"));
+        assert_eq!(
+            state.settings.model.text,
+            "opencode/deepseek-v4.1-flash-free"
+        );
+        assert!(state.settings.can_apply());
+
+        state.settings.model = TextEdit::new("my-own-model");
+        state.pick_settings_provider("claude-code");
+        assert_eq!(state.settings.model.text, "my-own-model");
+    }
+
+    #[test]
+    fn unavailable_providers_cannot_be_picked() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.pick_settings_provider("anthropic");
+        state.pick_settings_provider("codex");
+        state.pick_settings_provider("no-such-provider");
+        assert_eq!(state.settings.provider.as_deref(), Some("claude-code"));
+    }
+
+    #[test]
+    fn picking_a_suggested_model_fills_the_field() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        assert_eq!(
+            state.settings.suggestions(),
+            ["sonnet", "opus", "haiku", "fable"]
+        );
+        state.pick_settings_model("opus");
+        assert_eq!(state.settings.model.text, "opus");
+        assert!(state.settings.can_apply());
+    }
+
+    #[test]
+    fn apply_sends_only_what_changed_and_shows_the_returned_state() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        state.pick_settings_provider("opencode-cli");
+        state.apply_settings();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::UpdateSettings(UpdateSettingsParams {
+                default_provider: Some("opencode-cli".to_owned()),
+                model: Some("opencode/deepseek-v4.1-flash-free".to_owned()),
+                models: None,
+            })]
+        );
+        assert!(state.settings.applying);
+        assert!(
+            !state.settings.can_apply(),
+            "no double apply while in flight"
+        );
+
+        let returned = with_provider(
+            &fixture_settings(),
+            "opencode-cli",
+            "opencode/deepseek-v4.1-flash-free",
+        );
+        state.apply_transport_event(TransportEvent::SettingsUpdated(returned));
+        assert!(!state.settings.applying);
+        assert!(state.settings.applied);
+        assert_eq!(state.settings.error, None);
+        assert_eq!(
+            state.settings.summary().as_deref(),
+            Some("opencode-cli · opencode/deepseek-v4.1-flash-free")
+        );
+        assert!(
+            state.settings.open,
+            "the panel stays open on the returned state"
+        );
+        assert!(!state.settings.can_apply());
+    }
+
+    #[test]
+    fn a_model_only_change_leaves_the_provider_out_of_the_request() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        state.pick_settings_model("opus");
+        state.apply_settings();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::UpdateSettings(UpdateSettingsParams {
+                default_provider: None,
+                model: Some("opus".to_owned()),
+                models: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn apply_error_shows_inline_and_keeps_the_draft() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.pick_settings_model("opus");
+        state.apply_settings();
+        state.apply_transport_event(TransportEvent::SettingsUpdateFailed(ResponseError::Typed(
+            RpcError::InvalidParams {
+                message: "unknown provider `x`".to_owned(),
+            },
+        )));
+        assert!(!state.settings.applying);
+        assert!(!state.settings.applied);
+        assert_eq!(
+            state.settings.error.as_deref(),
+            Some("unknown provider `x`")
+        );
+        assert_eq!(
+            state.settings.model.text, "opus",
+            "the draft survives the error"
+        );
+        assert!(state.settings.can_apply(), "the learner can retry");
+        assert_eq!(
+            state.settings.summary().as_deref(),
+            Some("claude-code · sonnet"),
+            "the shown state is still what the daemon reported"
+        );
+        state.pick_settings_model("haiku");
+        assert_eq!(state.settings.error, None, "editing clears the old error");
+    }
+
+    #[test]
+    fn an_older_daemon_hides_the_settings_line() {
+        let (mut state, _) = settings_state();
+        state.apply_transport_event(TransportEvent::SettingsUnavailable);
+        assert_eq!(state.settings.summary(), None);
+    }
+
+    #[test]
+    fn apply_waits_for_the_daemon_connection() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        state.pick_settings_model("opus");
+        state.connection = ConnectionStatus::Disconnected {
+            reason: "gone".to_owned(),
+        };
+        state.apply_settings();
+        assert!(recorder.take_requests().is_empty());
+        assert!(!state.settings.applying);
+    }
+
+    #[test]
+    fn cmd_comma_toggles_the_settings_panel_and_cmd_enter_applies() {
+        let (mut state, recorder) = settings_state();
+        let comma = KeyEvent {
+            key: Key::Command(','),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let cmd_enter = KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        let mut tx = Tx::default();
+        assert_eq!(
+            route_key_event(&state, &comma),
+            Some(ShortcutAction::ToggleSettings)
+        );
+        assert!(handle_key_event(&mut state, &comma, &mut tx));
+        assert!(state.settings.open);
+
+        // The open panel owns the keyboard: no launcher navigation behind it.
+        let down = KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        };
+        assert_eq!(route_key_event(&state, &down), None);
+        assert_eq!(
+            route_key_event(&state, &cmd_enter),
+            Some(ShortcutAction::ApplySettings)
+        );
+
+        state.pick_settings_model("opus");
+        assert!(handle_key_event(&mut state, &cmd_enter, &mut tx));
+        assert_eq!(recorder.take_requests().len(), 1);
+
+        assert!(handle_key_event(&mut state, &comma, &mut tx));
+        assert!(!state.settings.open);
+    }
+
+    #[test]
+    fn the_fixture_serves_canned_settings_and_applies_an_update() {
+        let state = UiAppState::new(Arc::new(FixtureTransport::new("launcher")));
+        assert_eq!(state.settings.current, Some(fixture_settings()));
+
+        let transport = FixtureTransport::new("launcher");
+        transport
+            .update_settings(UpdateSettingsParams {
+                default_provider: Some("opencode-cli".to_owned()),
+                model: Some("m".to_owned()),
+                models: None,
+            })
+            .expect("fixture update");
+        let mut updated = None;
+        while let Some(event) = transport.try_recv() {
+            if let TransportEvent::SettingsUpdated(result) = event {
+                updated = Some(result);
+            }
+        }
+        let updated = updated.expect("settings update event");
+        assert_eq!(updated.default_provider, "opencode-cli");
+        assert_eq!(updated.models.tutor, "m");
+
+        transport
+            .update_settings(UpdateSettingsParams {
+                default_provider: Some("codex".to_owned()),
+                ..UpdateSettingsParams::default()
+            })
+            .expect("fixture update");
+        let failed = std::iter::from_fn(|| transport.try_recv())
+            .any(|event| matches!(event, TransportEvent::SettingsUpdateFailed(_)));
+        assert!(failed, "an unavailable provider is rejected");
+    }
+
+    #[test]
+    fn scenes_start_with_the_settings_panel_closed() {
+        let mut state = UiAppState::new(Arc::new(FixtureTransport::new("launcher")));
+        state.set_scene("launcher");
+        state.open_settings();
+        assert!(state.settings.open);
+        state.set_scene("launcher");
+        assert!(!state.settings.open);
+        assert!(state.settings.current.is_some());
     }
 }

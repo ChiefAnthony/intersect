@@ -176,6 +176,8 @@ pub enum ShortcutAction {
     TogglePause,
     ToggleShortcutHelp,
     ToggleSidebar,
+    ToggleSettings,
+    ApplySettings,
     LauncherNext,
     LauncherPrev,
     ReturnToLauncher,
@@ -185,6 +187,18 @@ pub enum ShortcutAction {
 pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutAction> {
     if ev.is_command('/') {
         return Some(ShortcutAction::ToggleShortcutHelp);
+    }
+
+    if ev.is_command(',') && !ev.mods.shift {
+        return Some(ShortcutAction::ToggleSettings);
+    }
+
+    // The settings panel is modal: it owns the keyboard until it closes.
+    if state.settings.open {
+        if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift {
+            return Some(ShortcutAction::ApplySettings);
+        }
+        return None;
     }
 
     if ev.is_command('\\') && !ev.mods.shift {
@@ -303,6 +317,8 @@ pub fn handle_key_event(state: &mut UiAppState, ev: &KeyEvent, _tx: &mut Tx) -> 
             state.show_shortcut_help = !state.show_shortcut_help;
         }
         ShortcutAction::ToggleSidebar => state.toggle_sidebar(),
+        ShortcutAction::ToggleSettings => state.toggle_settings(),
+        ShortcutAction::ApplySettings => state.apply_settings(),
         ShortcutAction::LauncherNext => state.launcher_focus_next(),
         ShortcutAction::LauncherPrev => state.launcher_focus_prev(),
         ShortcutAction::ReturnToLauncher => state.return_to_launcher(),
@@ -320,6 +336,7 @@ pub const OTHER_SHORTCUTS: &[(&str, &str)] = &[
     ("Cmd + /", "Show or hide shortcuts"),
     ("Cmd + L", "Back to the study desk"),
     ("Cmd + \\", "Show or hide the sidebar"),
+    ("Cmd + ,", "Provider and model"),
 ];
 
 /// One line of the cheat sheet's primary-action section, generated from the table.
