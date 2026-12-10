@@ -1,10 +1,10 @@
 pub mod daemon_rpc;
 pub mod fixture;
 
-use intersect_domain::{ActiveWorkspaceView, Command, SessionId};
+use intersect_domain::{ActiveWorkspaceView, Command, SessionId, SourceId};
 use intersect_protocol::{
-    ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult, RequestId,
-    RpcError, SessionAccepted, StartTrackParams,
+    GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListSourcesResult,
+    ListTopicsResult, RequestId, RpcError, SessionAccepted, StartTrackParams,
 };
 use thiserror::Error;
 
@@ -94,6 +94,11 @@ pub enum TransportEvent {
     CapturesListed(ListCapturesResult),
     TopicsListed(ListTopicsResult),
     SourcesListed(ListSourcesResult),
+    /// A source outline arrived; its sections drive the new-track chapter chooser.
+    SourceOutlineLoaded(GetSourceOutlineResult),
+    /// The daemon rejected `get_source_outline` (older daemon, unknown or non-sectioned
+    /// source). The chapter chooser stays hidden and the whole source still starts.
+    SourceOutlineUnavailable(SourceId),
     /// A binding call (`start_track`, `resume_session`, `start_review`, or `attach_session`)
     /// succeeded. The transport has already recorded the session for reconnect.
     SessionBound(SessionAccepted),
@@ -136,6 +141,9 @@ pub trait WorkspaceTransport: Send + Sync {
         unsupported()
     }
     fn list_sources(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn get_source_outline(&self, _source_id: SourceId) -> Result<RequestId, TransportError> {
         unsupported()
     }
     fn start_track(&self, _params: StartTrackParams) -> Result<RequestId, TransportError> {
