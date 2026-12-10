@@ -5,10 +5,10 @@ use intersect_domain::{
     ActiveWorkspaceView, AssessmentVerdict, CheckKind, Command, DebriefSummary,
     DifficultyDirection, DomainError, DomainEvent, EVENT_SCHEMA_VERSION, Effect, EventEnvelope,
     EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface,
-    SessionStage, SkillDag, SkillMapEdge, SkillMapNode, Subskill, SubskillId, TopicId, TrackPhase,
-    TurnMode, TurnNumber, TutorTurnOutput, UserSubmission, VaultMutation, VerdictKind,
-    WorkspaceHeader, validate_excerpt_artifact_structure, validate_flaw_artifact,
-    validate_sandbox_artifact,
+    SessionStage, SkillDag, SkillMapEdge, SkillMapNode, SourceId, SourceScope, Subskill,
+    SubskillId, TopicId, TrackPhase, TurnMode, TurnNumber, TutorTurnOutput, UserSubmission,
+    VaultMutation, VerdictKind, WorkspaceHeader, validate_excerpt_artifact_structure,
+    validate_flaw_artifact, validate_sandbox_artifact,
 };
 use thiserror::Error;
 
@@ -292,6 +292,16 @@ fn prompt_view(header: WorkspaceHeader, text: String, hint_locked: bool) -> Acti
     }
 }
 
+/// Attaches every scoped source so excerpt cadence and source checks see the full target set.
+fn merge_scoped_source_ids(mut source_ids: Vec<SourceId>, scopes: &[SourceScope]) -> Vec<SourceId> {
+    for scope in scopes {
+        if !source_ids.contains(&scope.source_id) {
+            source_ids.push(scope.source_id.clone());
+        }
+    }
+    source_ids
+}
+
 pub fn reduce(
     current: Option<&SessionState>,
     dag: &SkillDag,
@@ -307,11 +317,18 @@ pub fn reduce(
             ambiguous_intent,
             scheduler,
             source_ids,
+            topic_id: explicit_topic_id,
+            source_scopes,
+            parent_topic,
         }) => {
             if current.is_some() {
                 return Err(EngineError::SessionAlreadyStarted);
             }
-            let topic_id = TopicId::from_title(&topic_prompt)?;
+            let topic_id = match explicit_topic_id {
+                Some(topic_id) => topic_id,
+                None => TopicId::from_title(&topic_prompt)?,
+            };
+            let source_ids = merge_scoped_source_ids(source_ids, &source_scopes);
             let phase = if ambiguous_intent {
                 TrackPhase::IntentGuard
             } else {
@@ -367,6 +384,8 @@ pub fn reduce(
                     ambiguous_intent,
                     scheduler,
                     source_ids: source_ids.clone(),
+                    source_scopes: source_scopes.clone(),
+                    parent_topic: parent_topic.clone(),
                     view: view.clone(),
                 },
             }];
@@ -379,6 +398,8 @@ pub fn reduce(
                     topic_prompt,
                     target_level,
                     source_ids,
+                    source_scopes,
+                    parent_topic,
                 });
             }
             Ok(ReduceOutput {
@@ -458,6 +479,8 @@ fn reduce_active(
                     topic_prompt: state.topic_title.clone(),
                     target_level: state.target_level,
                     source_ids: state.source_ids.clone(),
+                    source_scopes: state.source_scopes.clone(),
+                    parent_topic: state.parent_topic.clone(),
                 });
             }
         }

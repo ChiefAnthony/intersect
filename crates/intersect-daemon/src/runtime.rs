@@ -9,8 +9,8 @@ use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DifficultyBias,
     DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MasteryLevel, RuntimeEvent,
     SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SkillDag, SourceId,
-    SubskillId, TopicId, TrackPhase, UserSubmission, validate_excerpt_artifact_structure,
-    validate_flaw_artifact, validate_sandbox_artifact,
+    SourceScope, SubskillId, TopicId, TrackPhase, UserSubmission,
+    validate_excerpt_artifact_structure, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use intersect_engine::{
     EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, SessionState, reduce,
@@ -24,6 +24,17 @@ use crate::core::{Core, IntoSharedProvider, TutorInvocation, ViewObserver};
 
 /// Hard stop for one effect cascade, so a reducer bug cannot spin forever.
 const MAX_EFFECT_STEPS: usize = 32;
+
+/// Everything the daemon must hand the engine to start a study track.
+pub(crate) struct StartTrackInput {
+    pub topic_prompt: String,
+    pub topic_id: Option<TopicId>,
+    pub target_level: Option<MasteryLevel>,
+    pub ambiguous_intent: bool,
+    pub source_ids: Vec<SourceId>,
+    pub source_scopes: Vec<SourceScope>,
+    pub parent_topic: Option<TopicId>,
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -66,10 +77,15 @@ impl SessionRuntime {
         let core = Core::open(vault, provider.into_shared(), config)?;
         let (mut rt, effects) = Self::start_track_pending(
             core,
-            topic_prompt,
-            target_level,
-            ambiguous_intent,
-            Vec::new(),
+            StartTrackInput {
+                topic_prompt,
+                topic_id: None,
+                target_level,
+                ambiguous_intent,
+                source_ids: Vec::new(),
+                source_scopes: Vec::new(),
+                parent_topic: None,
+            },
         )?;
         rt.drain_effects(effects).await?;
         Ok(rt)
@@ -79,11 +95,17 @@ impl SessionRuntime {
     /// returned effects, so a daemon actor can return early and drain them in its task.
     pub(crate) fn start_track_pending(
         core: Core,
-        topic_prompt: String,
-        target_level: Option<MasteryLevel>,
-        ambiguous_intent: bool,
-        source_ids: Vec<SourceId>,
+        input: StartTrackInput,
     ) -> Result<(Self, Vec<Effect>), RuntimeError> {
+        let StartTrackInput {
+            topic_prompt,
+            topic_id,
+            target_level,
+            ambiguous_intent,
+            source_ids,
+            source_scopes,
+            parent_topic,
+        } = input;
         let session_id = SessionId::new(format!(
             "sess-{}",
             &Uuid::new_v4().simple().to_string()[..8]
@@ -107,6 +129,9 @@ impl SessionRuntime {
                 ambiguous_intent,
                 scheduler,
                 source_ids,
+                topic_id,
+                source_scopes,
+                parent_topic,
             }),
             Utc::now(),
         )?;
@@ -316,6 +341,8 @@ impl SessionRuntime {
                 topic_prompt: self.state.topic_title.clone(),
                 target_level: self.state.target_level,
                 source_ids: self.state.source_ids.clone(),
+                source_scopes: self.state.source_scopes.clone(),
+                parent_topic: self.state.parent_topic.clone(),
             }],
             TrackPhase::Diagnostic | TrackPhase::FinalAssessment if owes_tutor => {
                 vec![tutor_effect(&self.state, None, 0)]
@@ -444,6 +471,7 @@ impl SessionRuntime {
                     topic_prompt,
                     target_level,
                     source_ids,
+                    ..
                 } => {
                     let source_chunks = if source_ids.is_empty() {
                         Vec::new()
@@ -543,6 +571,7 @@ impl SessionRuntime {
                     subskill_id,
                     source_ids,
                     difficulty,
+                    ..
                 } => {
                     if let Some(rest) = self
                         .author_excerpt_interrogation(&subskill_id, &source_ids, difficulty)

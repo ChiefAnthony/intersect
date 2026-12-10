@@ -309,6 +309,9 @@ impl Harness {
                 ambiguous_intent: false,
                 scheduler,
                 source_ids: Vec::new(),
+                topic_id: None,
+                source_scopes: Vec::new(),
+                parent_topic: None,
             }),
             t0(),
         )
@@ -464,6 +467,9 @@ fn start_track_pins_the_scheduler_in_session_started() {
             ambiguous_intent: false,
             scheduler: custom.clone(),
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         t0(),
     )

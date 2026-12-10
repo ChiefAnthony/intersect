@@ -868,6 +868,7 @@ fn schedule_excerpt_interrogation(cx: &mut TurnCx<'_>, focus: &SubskillId) -> bo
         cx.effects.push(Effect::AuthorExcerptInterrogation {
             subskill_id: focus.clone(),
             source_ids: cx.state.source_ids.clone(),
+            source_scopes: cx.state.source_scopes.clone(),
             difficulty: cx.state.difficulty,
         });
         true

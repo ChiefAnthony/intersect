@@ -183,6 +183,9 @@ fn bootstrap_deep_study(target: MasteryLevel) -> (SessionState, SkillDag, Vec<Ev
             ambiguous_intent: false,
             scheduler: Default::default(),
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )
@@ -353,6 +356,9 @@ fn intent_guard_handles_quick_answer_exit_and_mastery_track_entry() {
             ambiguous_intent: true,
             scheduler: Default::default(),
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )
@@ -948,6 +954,9 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
             ambiguous_intent: false,
             scheduler: Default::default(),
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )
@@ -1742,6 +1751,9 @@ fn curriculum_topic_id_is_owned_by_engine_not_llm() {
             ambiguous_intent: false,
             scheduler: Default::default(),
             source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
         }),
         now,
     )
