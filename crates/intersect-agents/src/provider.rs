@@ -875,6 +875,9 @@ impl MockLlmProvider {
         let phase = Self::extract_marker(&req.dynamic_prompt, "PHASE=").unwrap_or("deep_study");
         let mode = Self::extract_marker(&req.dynamic_prompt, "MODE=").unwrap_or("normal");
         let subskill = Self::extract_marker(&req.dynamic_prompt, "SUBSKILL=").unwrap_or("core");
+        let diagnostic_target = Self::extract_marker(&req.dynamic_prompt, "NEXT_SUBSKILL=")
+            .filter(|_| phase == "diagnostic")
+            .unwrap_or(subskill);
         let has_answer = req.dynamic_prompt.contains("HAS_SUBMISSION=true");
         let answer_text = Self::extract_marker(&req.dynamic_prompt, "FINAL_ANSWER=").unwrap_or("");
         let scaffolds_used: u8 = Self::extract_marker(&req.dynamic_prompt, "SCAFFOLDS_USED=")
@@ -935,7 +938,7 @@ impl MockLlmProvider {
         let question = match (phase, mode) {
             ("diagnostic", _) => {
                 format!(
-                    "Diagnostic probe #{turn_idx} on `{subskill}`: predict what breaks first under stress?"
+                    "Diagnostic probe #{turn_idx} on `{diagnostic_target}`: predict what breaks first under stress?"
                 )
             }
             (_, "just_tell_me") => {

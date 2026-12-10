@@ -3,6 +3,10 @@ use intersect_domain::{
 };
 use thiserror::Error;
 
+/// Hard cap on the MicroScaffold foothold. A deterministic character count avoids brittle
+/// sentence and abbreviation heuristics such as `p. 154` or `e.g.`.
+pub const MAX_SCAFFOLD_CHARS: usize = 700;
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ValidationError {
     #[error("question must not be empty")]
@@ -15,6 +19,12 @@ pub enum ValidationError {
     MultipleQuestions(usize),
     #[error("question appears to contain a multi-part numbered or bulleted question list")]
     MultiPartList,
+    #[error(
+        "question appears to be a two-clause compound question; ask one single thing to answer"
+    )]
+    CompoundQuestion,
+    #[error("scaffold_markdown is {len} chars; the foothold must stay within {max} characters")]
+    ScaffoldTooLong { len: usize, max: usize },
     #[error(
         "scaffold_markdown is forbidden in phase {phase:?} mode {mode:?} (scaffolds_used={scaffolds_used})"
     )]
@@ -112,6 +122,48 @@ fn is_list_item_prefix(line: &str) -> bool {
     false
 }
 
+/// Interrogative words that open a second clause after `and`.
+const INTERROGATIVE_WORDS: &[&str] = &[
+    "what", "how", "which", "when", "why", "who", "whom", "whose", "where", "would",
+];
+
+/// Detects a two-clause compound interrogative: an `and` followed by a second interrogative
+/// that asks for a distinct target with real content (", and how would ..."). Short
+/// single-target tags such as ", and why?" or ", and where?" stay allowed.
+fn has_compound_question(cleaned: &str) -> bool {
+    let normalized = cleaned.replace(',', " , ");
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        if !token.eq_ignore_ascii_case("and") {
+            continue;
+        }
+        let Some(next) = tokens.get(i + 1) else {
+            continue;
+        };
+        let word: String = next
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !INTERROGATIVE_WORDS.contains(&word.as_str()) {
+            continue;
+        }
+        let mut substantive = 0usize;
+        for tail in &tokens[i + 2..] {
+            if tail.contains('?') {
+                break;
+            }
+            if tail.chars().any(|c| c.is_alphanumeric()) {
+                substantive += 1;
+            }
+            if substantive >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn validate_single_question(question: &str) -> Result<(), ValidationError> {
     let trimmed = question.trim();
     if trimmed.is_empty() {
@@ -134,6 +186,10 @@ pub fn validate_single_question(question: &str) -> Result<(), ValidationError> {
         .count();
     if list_prompt_lines >= 2 {
         return Err(ValidationError::MultiPartList);
+    }
+
+    if has_compound_question(&cleaned) {
+        return Err(ValidationError::CompoundQuestion);
     }
 
     Ok(())
@@ -243,6 +299,21 @@ pub fn validate_turn_fields_in_stage(
                     mode: turn_mode,
                     scaffolds_used,
                 });
+            }
+            if has_scaffold && scaffold_allowed {
+                let len = output
+                    .scaffold_markdown
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .count();
+                if len > MAX_SCAFFOLD_CHARS {
+                    return Err(ValidationError::ScaffoldTooLong {
+                        len,
+                        max: MAX_SCAFFOLD_CHARS,
+                    });
+                }
             }
 
             let explanation_allowed =

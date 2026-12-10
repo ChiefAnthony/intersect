@@ -78,3 +78,61 @@ fn rejects_two_real_questions_beside_curly_quotes() {
         Err(ValidationError::MultipleQuestions(2))
     );
 }
+
+#[test]
+fn rejects_real_world_compound_questions_from_review() {
+    assert_eq!(
+        validate_single_question(
+            "Given the leader appends \"x=1\", what do you predict happens to the follower's log, \
+             and how would that outcome change if the leader crashed?"
+        ),
+        Err(ValidationError::CompoundQuestion)
+    );
+    assert_eq!(
+        validate_single_question(
+            "What do you predict the user will see, and what would you change to prevent that \
+             experience?"
+        ),
+        Err(ValidationError::CompoundQuestion)
+    );
+}
+
+#[test]
+fn allows_short_single_target_tags_after_and() {
+    assert_eq!(
+        validate_single_question("What is wrong with this code, and where?"),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_question("Predict what breaks, and why?"),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_question("Which node wins, and why?"),
+        Ok(())
+    );
+    assert_eq!(
+        validate_single_question(
+            "Predict what happens when two leaders accept writes concurrently."
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn rejects_second_interrogative_clause_without_a_comma() {
+    assert_eq!(
+        validate_single_question(
+            "What happens to the follower log and how would a leader crash change it?"
+        ),
+        Err(ValidationError::CompoundQuestion)
+    );
+}
+
+#[test]
+fn allows_a_single_question_whose_first_clause_ends_in_and() {
+    assert_eq!(
+        validate_single_question("Why do a leader and a follower diverge on commit index?"),
+        Ok(())
+    );
+}

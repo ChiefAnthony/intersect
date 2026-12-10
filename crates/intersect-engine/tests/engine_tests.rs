@@ -405,6 +405,49 @@ fn intent_guard_handles_quick_answer_exit_and_mastery_track_entry() {
 }
 
 #[test]
+fn micro_scaffold_foothold_is_capped_at_seven_hundred_chars() {
+    let mut within = TutorTurnOutput {
+        verdict: None,
+        scaffold_markdown: Some("a".repeat(700)),
+        explanation_markdown: None,
+        question: "What breaks first?".into(),
+        surface: prompt_surface("What breaks first?"),
+    };
+    assert!(
+        validate_turn_fields(
+            &mut within,
+            TrackPhase::DeepStudySession,
+            TurnMode::MicroScaffold,
+            0,
+            2,
+            0,
+            false
+        )
+        .is_ok()
+    );
+
+    let mut too_long = TutorTurnOutput {
+        verdict: None,
+        scaffold_markdown: Some("a".repeat(701)),
+        explanation_markdown: None,
+        question: "What breaks first?".into(),
+        surface: prompt_surface("What breaks first?"),
+    };
+    assert_eq!(
+        validate_turn_fields(
+            &mut too_long,
+            TrackPhase::DeepStudySession,
+            TurnMode::MicroScaffold,
+            0,
+            2,
+            0,
+            false
+        ),
+        Err(ValidationError::ScaffoldTooLong { len: 701, max: 700 })
+    );
+}
+
+#[test]
 fn diagnostic_blocks_scaffolds_explanations_and_strips_gap_feedback() {
     let mut output = TutorTurnOutput {
         verdict: Some(AssessmentVerdict {
