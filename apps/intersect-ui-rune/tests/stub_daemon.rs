@@ -13,13 +13,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
-use intersect_domain::{ActiveWorkspaceView, Command, SessionId, SourceId, SourceKind, TopicId};
+use intersect_domain::{
+    ActiveWorkspaceView, Command, SessionId, SourceId, SourceKind, SourceSection, TopicId,
+};
 use intersect_protocol::{
-    AttachSessionParams, DetachSessionResult, DispatchCommandResult, HelloResult,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListCapturesResult, ListSessionsResult,
-    ListSourcesResult, ListTopicsResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError,
-    SessionAccepted, SourceSummary, StartReviewParams, StartTrackParams, ViewUpdatedParams,
-    methods,
+    AttachSessionParams, DetachSessionResult, DispatchCommandResult, GetSourceOutlineParams,
+    GetSourceOutlineResult, HelloResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    ListCapturesResult, ListSessionsResult, ListSourcesResult, ListTopicsResult, PROTOCOL_VERSION,
+    ResumeSessionParams, RpcError, SessionAccepted, SourceSummary, StartReviewParams,
+    StartTrackParams, ViewUpdatedParams, methods,
 };
 use intersect_ui_rune::SurfaceDraft;
 use intersect_ui_rune::UiAppState;
@@ -211,6 +213,40 @@ fn serve(stream: UnixStream, state: Arc<StubState>, stop: Arc<AtomicBool>) {
                     ],
                 };
                 write_line(&mut writer, &JsonRpcResponse::success(request.id, result));
+            }
+            methods::GET_SOURCE_OUTLINE => {
+                let params: GetSourceOutlineParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("get_source_outline params");
+                let at = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+                let source = SourceSummary {
+                    source_id: params.source_id.clone(),
+                    title: "Raft consensus paper".to_owned(),
+                    kind: SourceKind::Pdf,
+                    origin_path: "/notes/raft-consensus.pdf".to_owned(),
+                    chunk_count: 12,
+                    ingested_at: at,
+                    topics: vec![TopicId::new("raft-consensus").unwrap()],
+                };
+                let sections = (0..3)
+                    .map(|index| SourceSection {
+                        source_id: params.source_id.clone(),
+                        section_index: index,
+                        title: format!("Chapter {}", index + 1),
+                        level: 1,
+                        page_start: Some(index * 4 + 1),
+                        page_end: Some(index * 4 + 4),
+                        chunk_start: index * 4,
+                        chunk_end: index * 4 + 3,
+                    })
+                    .collect();
+                write_line(
+                    &mut writer,
+                    &JsonRpcResponse::success(
+                        request.id,
+                        GetSourceOutlineResult { source, sections },
+                    ),
+                );
             }
             methods::START_TRACK => {
                 let params: StartTrackParams =
@@ -617,6 +653,43 @@ fn list_sources_decodes_and_start_track_carries_source_ids() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].source_ids, vec![selected]);
     drop(recorded);
+
+    daemon.stop();
+}
+
+#[test]
+fn get_source_outline_decodes_sections() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("daemon.sock");
+    let session_id = SessionId::new("sess-00000001").expect("valid session id");
+    let mut daemon = StubDaemon::start(path.clone(), session_id, golden_view(), 7);
+    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+        path,
+        command: None,
+    }));
+    wait_connected(&transport);
+
+    let source_id = SourceId::new("raft-consensus-paper").expect("valid source id");
+    transport
+        .get_source_outline(source_id.clone())
+        .expect("get_source_outline request");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut outline = None;
+    while Instant::now() < deadline {
+        if let Some(event) = transport.try_recv() {
+            if let TransportEvent::SourceOutlineLoaded(loaded) = event {
+                outline = Some(loaded);
+                break;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let outline = outline.expect("get_source_outline response");
+    assert_eq!(outline.source.source_id, source_id);
+    assert_eq!(outline.sections.len(), 3);
+    assert_eq!(outline.sections[1].section_index, 1);
+    assert_eq!(outline.sections[1].title, "Chapter 2");
 
     daemon.stop();
 }

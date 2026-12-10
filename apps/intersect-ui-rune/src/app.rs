@@ -1,14 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CodeSpan, Command, ConfidencePct, MasteryLevel,
-    SemanticSurface, SessionId, SessionStage, SkillMapNode, SourceId, SubskillId, TopicId,
-    TrackPhase, UserSubmission,
+    SemanticSurface, SessionId, SessionStage, SkillMapNode, SourceId, SourceScope, SubskillId,
+    TopicId, TrackPhase, UserSubmission,
 };
 use intersect_protocol::{
-    RequestId, RpcError, SessionSummary, SourceSummary, StartTrackParams, TopicSummary,
+    GetSourceOutlineResult, RequestId, RpcError, SessionSummary, SourceSummary, StartTrackParams,
+    TopicSummary,
 };
 use rune::{AppSpec, Cx, El, TextEdit, Tx};
 
@@ -118,12 +119,22 @@ pub struct LauncherState {
     pub topics: Vec<TopicSummary>,
     pub sources: Vec<SourceSummary>,
     pub selected_sources: Vec<SourceId>,
+    /// The topic the learner picked from the list, kept separately from the typed text so a
+    /// title shared by two chapters still starts the exact one that was pressed.
+    pub selected_topic: Option<TopicId>,
     pub topic_input: TextEdit,
     pub target_level: Option<MasteryLevel>,
     pub ambiguous: bool,
     pub focus: usize,
     pub notice: Option<String>,
     pub binding: bool,
+    /// Outlines are cached per source so toggling source chips never repeats the RPC.
+    pub outline_cache: HashMap<SourceId, GetSourceOutlineResult>,
+    pub outline_pending: Option<SourceId>,
+    pub outline_failed: BTreeSet<SourceId>,
+    /// The sole selected source whose chapter chips are on offer, and the toggled sections.
+    pub chapter_source: Option<SourceId>,
+    pub selected_chapters: BTreeSet<u32>,
     /// Set while a row activation is trying `attach_session`; a `NotFound` falls back to
     /// `resume_session`, because the daemon only restores a closed session through resume.
     attach_fallback: Option<SessionId>,
@@ -133,13 +144,35 @@ pub struct LauncherState {
 
 impl LauncherState {
     pub fn from_fixture(fixture: LauncherFixture) -> Self {
+        let chapter_source = if fixture.selected_sources.len() == 1 {
+            fixture.selected_sources.first().cloned()
+        } else {
+            None
+        };
         Self {
             sessions: fixture.sessions,
             captures: fixture.captures,
             topics: fixture.topics,
             sources: fixture.sources,
+            selected_sources: fixture.selected_sources,
+            selected_topic: None,
+            topic_input: TextEdit::default(),
+            target_level: None,
+            ambiguous: false,
+            focus: 0,
             notice: fixture.notice,
-            ..Self::default()
+            binding: false,
+            outline_cache: fixture
+                .outlines
+                .into_iter()
+                .map(|outline| (outline.source.source_id.clone(), outline))
+                .collect(),
+            outline_pending: None,
+            outline_failed: BTreeSet::new(),
+            chapter_source,
+            selected_chapters: fixture.selected_chapters,
+            attach_fallback: None,
+            resume_after_bind: false,
         }
     }
 
@@ -153,6 +186,55 @@ impl LauncherState {
             self.selected_sources.remove(index);
         } else {
             self.selected_sources.push(id);
+        }
+    }
+
+    /// Keep the chapter chooser tied to exactly one selected source. Returns the source whose
+    /// outline still has to be fetched, if any.
+    pub fn sync_chapter_source(&mut self) -> Option<SourceId> {
+        if self.selected_sources.len() != 1 {
+            self.chapter_source = None;
+            self.selected_chapters.clear();
+            return None;
+        }
+        let id = self.selected_sources[0].clone();
+        if self.chapter_source.as_ref() != Some(&id) {
+            self.chapter_source = Some(id.clone());
+            self.selected_chapters.clear();
+        }
+        let known = self.outline_cache.contains_key(&id)
+            || self.outline_pending.as_ref() == Some(&id)
+            || self.outline_failed.contains(&id);
+        (!known).then_some(id)
+    }
+
+    /// The outline for the sole selected source, once its sections are known.
+    pub fn selected_outline(&self) -> Option<&GetSourceOutlineResult> {
+        if self.selected_sources.len() != 1 {
+            return None;
+        }
+        let id = &self.selected_sources[0];
+        (self.chapter_source.as_ref() == Some(id))
+            .then(|| self.outline_cache.get(id))
+            .flatten()
+    }
+
+    /// The topic id to send, but only while the input still names that topic.
+    pub fn selected_topic_id(&self) -> Option<TopicId> {
+        let selected = self.selected_topic.as_ref()?;
+        let topic = self
+            .topics
+            .iter()
+            .find(|topic| &topic.topic_id == selected)?;
+        (self.topic_input.text.trim() == topic.title).then(|| selected.clone())
+    }
+
+    pub fn toggle_chapter(&mut self, section_index: u32) {
+        if self.chapter_source.is_none() {
+            return;
+        }
+        if !self.selected_chapters.insert(section_index) {
+            self.selected_chapters.remove(&section_index);
         }
     }
 
@@ -457,6 +539,38 @@ impl UiAppState {
     /// Toggle one ingested source in the new-track form.
     pub fn toggle_launcher_source(&mut self, id: SourceId) {
         self.launcher.toggle_source(id);
+        self.request_launcher_outline();
+    }
+
+    /// Ask the daemon for the sole selected source's outline once, and cache the answer.
+    fn request_launcher_outline(&mut self) {
+        let Some(id) = self.launcher.sync_chapter_source() else {
+            return;
+        };
+        self.launcher.outline_pending = Some(id.clone());
+        if self.transport.get_source_outline(id.clone()).is_err() {
+            self.launcher.outline_pending = None;
+            self.launcher.outline_failed.insert(id);
+        }
+    }
+
+    /// Toggle one chapter chip of the sole selected source.
+    pub fn toggle_launcher_chapter(&mut self, section_index: u32) {
+        self.launcher.toggle_chapter(section_index);
+    }
+
+    /// Start the exact topic the learner pressed. Two chapters may share a title, so the id
+    /// travels separately from the display text.
+    pub fn start_track_from_topic(&mut self, index: usize) {
+        let Some(topic) = self.launcher.topics.get(index) else {
+            return;
+        };
+        if topic.is_book_container {
+            return;
+        }
+        self.launcher.selected_topic = Some(topic.topic_id.clone());
+        self.launcher.topic_input = TextEdit::new(topic.title.clone());
+        self.start_track_from_form();
     }
 
     pub fn start_track_from_form(&mut self) {
@@ -468,14 +582,29 @@ impl UiAppState {
             self.launcher.notice = Some("Enter a topic to start a mastery track.".to_owned());
             return;
         }
+        let source_ids = self.launcher.selected_sources.clone();
+        let source_scopes = match (&self.launcher.chapter_source, source_ids.as_slice()) {
+            (Some(chapter_source), [only])
+                if chapter_source == only && !self.launcher.selected_chapters.is_empty() =>
+            {
+                vec![SourceScope {
+                    source_id: only.clone(),
+                    source_content_hash: String::new(),
+                    section_indices: self.launcher.selected_chapters.iter().copied().collect(),
+                    page_start: None,
+                    page_end: None,
+                }]
+            }
+            _ => Vec::new(),
+        };
         let params = StartTrackParams {
             topic: Some(topic),
             capture_id: None,
             target_level: self.launcher.target_level,
             ambiguous: self.launcher.ambiguous,
-            source_ids: self.launcher.selected_sources.clone(),
-            topic_id: None,
-            source_scopes: Vec::new(),
+            source_ids,
+            topic_id: self.launcher.selected_topic_id(),
+            source_scopes,
             parent_topic: None,
         };
         self.clear_row_activation();
@@ -761,13 +890,31 @@ impl UiAppState {
                         .iter()
                         .any(|s| &s.source_id == selected)
                 });
+                self.request_launcher_outline();
+            }
+            TransportEvent::SourceOutlineLoaded(outline) => {
+                let id = outline.source.source_id.clone();
+                if self.launcher.outline_pending.as_ref() == Some(&id) {
+                    self.launcher.outline_pending = None;
+                }
+                self.launcher.outline_cache.insert(id, outline);
+            }
+            TransportEvent::SourceOutlineUnavailable(source_id) => {
+                if self.launcher.outline_pending.as_ref() == Some(&source_id) {
+                    self.launcher.outline_pending = None;
+                }
+                self.launcher.outline_failed.insert(source_id);
             }
             TransportEvent::SessionBound(accepted) => {
                 self.bound_session = Some(accepted.session_id);
                 self.launcher.binding = false;
                 self.launcher.notice = None;
                 self.launcher.topic_input = TextEdit::default();
+                self.launcher.selected_topic = None;
                 self.launcher.selected_sources.clear();
+                self.launcher.selected_chapters.clear();
+                self.launcher.chapter_source = None;
+                self.launcher.outline_pending = None;
                 let resume = std::mem::take(&mut self.launcher.resume_after_bind);
                 self.clear_row_activation();
                 if resume {
@@ -1371,6 +1518,9 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("reconnecting", |s| s.scene_reconnecting()),
             ("launcher", |s| s.set_scene("launcher")),
             ("launcher_empty", |s| s.set_scene("launcher_empty")),
+            ("launcher_many_chapters", |s| {
+                s.set_scene("launcher_many_chapters")
+            }),
             ("launcher_connecting", |s| {
                 s.set_scene("launcher_connecting");
                 s.connection = ConnectionStatus::Connecting;

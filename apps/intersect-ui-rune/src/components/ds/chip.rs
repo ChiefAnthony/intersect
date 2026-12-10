@@ -24,6 +24,7 @@ pub struct Chip {
     on: bool,
     kind: Kind,
     disabled: bool,
+    max_width: Option<f32>,
     press: Press,
 }
 
@@ -34,6 +35,7 @@ impl Chip {
             on: false,
             kind: Kind::Pressed,
             disabled: false,
+            max_width: None,
             press: Press::default(),
         }
     }
@@ -52,6 +54,12 @@ impl Chip {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Bound the pill's width; a longer label truncates with an ellipsis.
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = Some(width);
         self
     }
 
@@ -76,13 +84,18 @@ impl Chip {
             .fill(fill)
             .border(layout::BORDER_WIDTH, theme::line_strong())
             .hover_fill(theme::fill_subtle())
-            .press_fill(theme::fill_selected())
-            .child(
-                text(self.label)
-                    .font(theme::ui_small_style(k))
-                    .color(ink)
-                    .a11y_hidden(),
-            );
+            .press_fill(theme::fill_selected());
+        if let Some(width) = self.max_width {
+            e = e.max_w(width);
+        }
+        let mut label = text(self.label)
+            .font(theme::ui_small_style(k))
+            .color(ink)
+            .a11y_hidden();
+        if self.max_width.is_some() {
+            label = label.truncate();
+        }
+        e = e.child(label);
         e = match self.kind {
             Kind::Pressed => e.checked(self.on),
             Kind::Expanded => e.expanded(self.on),
