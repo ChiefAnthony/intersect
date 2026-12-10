@@ -151,23 +151,45 @@ pub fn render_surface(view: &ActiveWorkspaceView, pending_captures: &[CaptureIte
             "\n[Excerpt Interrogation]\nSource: {source_id} — {citation}\n\n{}\n\nAnchor: {highlighted_anchor}\n\n[Prompt]\n{question}\n",
             highlight_anchor(excerpt_markdown, highlighted_anchor)
         ),
+        SemanticSurface::TeachBackSurface {
+            target_concept,
+            evaluation_criteria,
+        } => {
+            let mut out = format!("\n[Teach Back] {target_concept}\n");
+            if !evaluation_criteria.is_empty() {
+                out.push_str("\nExplain it so a peer could apply it, covering:\n");
+                for criterion in evaluation_criteria {
+                    out.push_str(&format!("  * {criterion}\n"));
+                }
+            }
+            out
+        }
         SemanticSurface::SessionDebriefSurface {
             debrief,
             track_completed,
         } => render_debrief(debrief, *track_completed, pending_captures),
-        other => format!(
-            "\n{}\n",
-            serde_json::to_string_pretty(other).unwrap_or_default()
-        ),
     }
 }
 
 pub fn render_view(view: &ActiveWorkspaceView, pending_captures: &[CaptureItem]) -> String {
     format!(
-        "{}{}",
+        "{}{}{}",
         render_header(view),
+        render_feedback(view),
         render_surface(view, pending_captures)
     )
+}
+
+/// The verdict and gap line, printed before the surface it belongs to.
+fn render_feedback(view: &ActiveWorkspaceView) -> String {
+    view.last_feedback
+        .as_ref()
+        .map_or_else(String::new, |feedback| {
+            format!(
+                "\n[Feedback: {:?}] {}\n",
+                feedback.verdict, feedback.summary
+            )
+        })
 }
 
 pub fn render_sources(result: &ListSourcesResult) -> String {

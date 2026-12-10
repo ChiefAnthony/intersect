@@ -113,6 +113,7 @@ fn view() -> ActiveWorkspaceView {
             timer_seconds: None,
             hint_locked: false,
         },
+        last_feedback: None,
     }
 }
 
@@ -533,6 +534,7 @@ fn golden_fixtures_round_trip() {
     let sandbox_view = ActiveWorkspaceView {
         header: view().header,
         surface: sandbox_surface.clone(),
+        last_feedback: None,
     };
     check(
         "open_surface.request.ndjson",

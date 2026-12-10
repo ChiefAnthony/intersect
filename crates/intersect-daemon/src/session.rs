@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use chrono::{Duration, Utc};
 use intersect_agents::{AgentError, LlmProvider};
 use intersect_domain::{
-    ActiveWorkspaceView, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
+    ActiveWorkspaceView, BeliefRecord, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
-    SkillDag, SourceId, SourceRecord, SourceScope, SourceSection, Topic, TopicId, slugify,
+    SkillDag, SourceId, SourceRecord, SourceScope, SourceSection, SubskillId, Topic, TopicId,
+    slugify,
 };
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
@@ -486,7 +487,7 @@ pub struct SessionSubscription {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
-    View(ViewUpdatedParams),
+    View(Box<ViewUpdatedParams>),
     Status(SessionStatusParams),
 }
 
@@ -653,7 +654,35 @@ struct DaemonInner {
     socket_path: PathBuf,
 }
 
+/// Propositions of the beliefs currently recorded as active misconceptions for `subskill`.
+fn active_misconceptions_for(beliefs: &[BeliefRecord], subskill: &SubskillId) -> Vec<String> {
+    beliefs
+        .iter()
+        .filter(|belief| {
+            belief.status == BeliefStatus::ActiveMisconception
+                && belief.subskills.contains(subskill)
+        })
+        .map(|belief| belief.proposition.clone())
+        .collect()
+}
+
+/// Fills a Skill Map view's nodes from the vault's current beliefs. Other surfaces are left
+/// untouched, so this only refreshes what the client can already see.
+fn enrich_skill_map_misconceptions(vault: &VaultStore, view: &mut ActiveWorkspaceView) {
+    let SemanticSurface::SkillMapSurface { nodes, .. } = &mut view.surface else {
+        return;
+    };
+    let beliefs = vault.load_beliefs().unwrap_or_default();
+    for node in nodes {
+        node.active_misconceptions = active_misconceptions_for(&beliefs, &node.id);
+    }
+}
+
 impl DaemonInner {
+    fn enrich_skill_map_misconceptions(&self, view: &mut ActiveWorkspaceView) {
+        enrich_skill_map_misconceptions(&self.vault, view);
+    }
+
     async fn shutdown(&self) -> bool {
         let handles: Vec<Arc<SessionHandle>> = self
             .sessions
@@ -972,14 +1001,7 @@ impl DaemonInner {
                 if due {
                     due_count += 1;
                 }
-                let active_misconceptions = beliefs
-                    .iter()
-                    .filter(|b| {
-                        b.status == BeliefStatus::ActiveMisconception
-                            && b.subskills.contains(&sub.id)
-                    })
-                    .map(|b| b.proposition.clone())
-                    .collect();
+                let active_misconceptions = active_misconceptions_for(&beliefs, &sub.id);
                 subskills.push(FrontierSubskillSummary {
                     id: sub.id.clone(),
                     title: sub.title.clone(),
@@ -1167,12 +1189,13 @@ impl DaemonInner {
 
     fn inspect(&self, session_id: &SessionId) -> Result<InspectWorkspaceResult, RpcError> {
         let handle = self.session(session_id)?;
-        let (view, view_seq, busy) = {
+        let (mut view, view_seq, busy) = {
             let shared = handle.shared.lock().map_err(|_| RpcError::Internal {
                 message: "session snapshot is poisoned".into(),
             })?;
             (shared.view.clone(), shared.view_seq, shared.busy)
         };
+        self.enrich_skill_map_misconceptions(&mut view);
         Ok(InspectWorkspaceResult {
             session_id: session_id.clone(),
             kind: handle.kind,
@@ -1192,12 +1215,13 @@ impl DaemonInner {
         // Subscribe before reading the snapshot: the client can ignore frames whose view_seq
         // does not exceed the snapshot it received.
         let receiver = handle.broadcast.subscribe();
-        let (view, view_seq, busy) = {
+        let (mut view, view_seq, busy) = {
             let shared = handle.shared.lock().map_err(|_| RpcError::Internal {
                 message: "session snapshot is poisoned".into(),
             })?;
             (shared.view.clone(), shared.view_seq, shared.busy)
         };
+        self.enrich_skill_map_misconceptions(&mut view);
         Ok(SessionSubscription {
             session_id: session_id.clone(),
             view: ViewUpdatedParams {
@@ -1471,8 +1495,10 @@ impl DaemonInner {
     ) -> Result<Arc<SessionHandle>, RpcError> {
         let session_id = runtime.session_id().clone();
         let topic = runtime.topic();
+        let mut initial_view = runtime.active_view().clone();
+        self.enrich_skill_map_misconceptions(&mut initial_view);
         let shared = Arc::new(Mutex::new(SharedState {
-            view: runtime.active_view().clone(),
+            view: initial_view,
             view_seq: runtime.last_seq(),
             busy: true,
             last_activity_at: Utc::now(),
@@ -1500,7 +1526,7 @@ impl DaemonInner {
             }
             sessions.insert(session_id, Arc::clone(&handle));
         }
-        runtime.set_view_observer(make_observer(Arc::clone(&handle)));
+        runtime.set_view_observer(make_observer(Arc::clone(&handle), self.vault.clone()));
         // Bracket the cascade before the actor task can finish it.
         handle.set_busy(true);
         let task = spawn_actor(runtime, initial, Arc::clone(&handle), rx);
@@ -1662,13 +1688,15 @@ impl SessionHandle {
     }
 }
 
-fn make_observer(handle: Arc<SessionHandle>) -> ViewObserver {
+fn make_observer(handle: Arc<SessionHandle>, vault: VaultStore) -> ViewObserver {
     Arc::new(move |view: &ActiveWorkspaceView, view_seq: u64| {
+        let mut view = view.clone();
+        enrich_skill_map_misconceptions(&vault, &mut view);
         let params = {
             let Ok(mut shared) = handle.shared.lock() else {
                 return;
             };
-            if shared.view == *view {
+            if shared.view == view {
                 return;
             }
             let header_only =
@@ -1679,11 +1707,11 @@ fn make_observer(handle: Arc<SessionHandle>) -> ViewObserver {
             ViewUpdatedParams {
                 session_id: handle.id.clone(),
                 view_seq,
-                view: view.clone(),
+                view,
                 header_only,
             }
         };
-        let _ = handle.broadcast.send(SessionEvent::View(params));
+        let _ = handle.broadcast.send(SessionEvent::View(Box::new(params)));
     })
 }
 

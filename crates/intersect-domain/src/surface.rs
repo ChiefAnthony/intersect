@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{SourceId, SubskillId, TopicId};
-use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode};
+use crate::session::{DifficultyBias, SessionStage, TrackPhase, TurnMode, VerdictKind};
 use crate::skill::{ConfidencePct, MasteryLevel};
 use crate::source::SourceChunk;
 
@@ -16,10 +16,20 @@ pub struct WorkspaceHeader {
     pub paused: bool,
 }
 
+/// The verdict and gap line shown after an assessed answer. Omitted from views that carry no
+/// assessment, so M1-M7 logs and protocol fixtures stay byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnFeedback {
+    pub verdict: VerdictKind,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveWorkspaceView {
     pub header: WorkspaceHeader,
     pub surface: SemanticSurface,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_feedback: Option<TurnFeedback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
