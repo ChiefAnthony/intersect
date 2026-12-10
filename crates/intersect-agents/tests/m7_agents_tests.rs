@@ -349,6 +349,74 @@ async fn empty_closed_source_curriculum_fails_before_the_provider() {
     assert!(recorded.lock().unwrap().is_empty(), "provider was called");
 }
 
+#[tokio::test]
+async fn grounded_curriculum_rejects_anchors_for_chunks_the_prompt_never_rendered() {
+    let chunks: Vec<SourceChunk> = (0..12)
+        .map(|index| {
+            chunk(
+                "raft-notes",
+                index,
+                &format!("big.md:{index}"),
+                &"alpha ".repeat(240),
+            )
+        })
+        .collect();
+    let (_, prompt, rendered) =
+        intersect_agents::prompt::assemble_architect_prompt_with_rendered_sources(
+            &topic(),
+            "Raft Consensus",
+            MasteryLevel::INDEPENDENT,
+            &chunks,
+            None,
+        );
+    let rendered_indexes: Vec<u32> = rendered.iter().map(|chunk| chunk.chunk_index).collect();
+    assert!(rendered_indexes.contains(&0));
+    assert!(
+        !rendered_indexes.contains(&11),
+        "chunk 11 must not fit the prompt budget"
+    );
+    assert!(!prompt.contains("citation=big.md:11"));
+
+    let (mock, _) = recorder();
+    let architect = CurriculumArchitect::new(&mock, "mock-architect");
+    mock.push_response(curriculum_json(json!([subskill_json(
+        "raft-elections",
+        Some(anchor("raft-notes", 11))
+    )])));
+    let err = architect
+        .map_curriculum_with_sources(
+            &topic(),
+            "Raft Consensus",
+            MasteryLevel::INDEPENDENT,
+            &chunks,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::Parse(_)), "{err}");
+    assert!(
+        err.to_string().contains("anchors missing chunk 11"),
+        "{err}"
+    );
+
+    mock.push_response(curriculum_json(json!([subskill_json(
+        "raft-elections",
+        Some(anchor("raft-notes", 0))
+    )])));
+    let mapped = architect
+        .map_curriculum_with_sources(
+            &topic(),
+            "Raft Consensus",
+            MasteryLevel::INDEPENDENT,
+            &chunks,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(mapped.subskills[0].resolved_anchors[0].chunk_index, 0);
+    assert_eq!(mapped.subskills[0].resolved_anchors[0].citation, "big.md:0");
+}
+
 fn subskill_json(id: &str, anchors: Option<Value>) -> Value {
     let mut value = json!({
         "id": id,
