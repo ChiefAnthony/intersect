@@ -568,6 +568,17 @@ impl VaultStore {
             table.insert("models".into(), entry);
         }
 
+        let mut efforts = merged.efforts.clone();
+        efforts.apply(update);
+        if efforts != merged.efforts {
+            if efforts.is_unset() {
+                table.remove("efforts");
+            } else {
+                let entry = toml::Value::try_from(&efforts).map_err(VaultError::TomlSer)?;
+                table.insert("efforts".into(), entry);
+            }
+        }
+
         let rendered = toml::to_string_pretty(&table).map_err(VaultError::TomlSer)?;
         let mut config: VaultConfig =
             toml::from_str(&rendered).map_err(|e| VaultError::Toml { path, source: e })?;

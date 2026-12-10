@@ -2,11 +2,12 @@
 //! scrim and put one glass card in the middle.
 
 use intersect_domain::Command;
-use rune::{El, col, row, spacer, text};
+use rune::{El, col, el, row, spacer, text};
 use rune_kit::{Kit, TextInput};
 
 use super::ds::{self, Chip, DangerButton, PrimaryButton, QuietButton, Severity, focusable};
 use crate::app::UiAppState;
+use crate::settings::Job;
 use crate::shortcuts;
 use crate::theme::{self, layout};
 
@@ -180,8 +181,8 @@ pub fn shortcut_help_overlay(state: &UiAppState, k: &Kit) -> El {
 
 /// The settings card is a little wider than the pause and shortcut cards: provider rows carry
 /// the reason a provider is unavailable.
-const SETTINGS_CARD_WIDTH: f32 = 520.0;
-const PROVIDER_ROW_HEIGHT: f32 = 40.0;
+const SETTINGS_CARD_WIDTH: f32 = 560.0;
+const PROVIDER_ROW_HEIGHT: f32 = 32.0;
 
 /// One provider as a quiet row: its id, then "In use" for the daemon's default or, for an
 /// unavailable one, the reason. Unavailable rows are muted and do nothing when pressed.
@@ -317,30 +318,205 @@ fn maintenance_section(state: &UiAppState, k: &Kit) -> El {
     block
 }
 
-/// The provider and model panel, opened from the Study Desk's status line or by `Cmd+,`.
-/// Everything shown is the daemon's last answer plus the unapplied draft.
-pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
+/// One job: its title, what it does, its model (typed or picked from the provider's
+/// suggestions) and, when the provider takes one, its reasoning effort. The tutor is drawn as
+/// the strong model: a raised card with a badge. The other three are quiet helpers.
+fn job_card(state: &UiAppState, job: Job, k: &Kit) -> El {
     let settings = &state.settings;
-    let mut content = col().w_full().gap(layout::SPACE_4).child(
-        col()
+    let strong = job == Job::Tutor;
+    let slug = job.slug();
+    let index = job.index();
+    let model = settings.draft_model(job).trim().to_owned();
+
+    let mut title = row().w_full().gap(layout::SPACE_2).center_y().child(
+        text(job.title())
+            .font(if strong {
+                theme::ui_medium_style(k)
+            } else {
+                theme::ui_style(k)
+            })
+            .color(if strong {
+                theme::ink_strong()
+            } else {
+                theme::ink()
+            })
+            .a11y_hidden(),
+    );
+    if strong {
+        title = title.child(
+            text("Strong model")
+                .font(theme::micro_style(k))
+                .color(theme::on_accent())
+                .px(layout::SPACE_2)
+                .py(1.0)
+                .fill(theme::accent_color())
+                .radius(layout::RADIUS_FULL)
+                .key("settings-tutor-badge"),
+        );
+    } else {
+        title = title.child(
+            text("Helper")
+                .font(theme::micro_style(k))
+                .color(theme::ink_muted())
+                .key(format!("settings-helper-badge-{slug}")),
+        );
+    }
+
+    let mut card = col()
+        .key(format!("settings-job-{slug}"))
+        .w_full()
+        .gap(layout::SPACE_2)
+        .px(layout::SPACE_3)
+        .py(layout::SPACE_3)
+        .radius(layout::RADIUS_SM)
+        .child(title)
+        .child(
+            text(job.blurb())
+                .w_full()
+                .wrap()
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_secondary()),
+        )
+        .child(
+            TextInput::new(&settings.jobs[index].model)
+                .placeholder("Provider default")
+                .label(format!("{} model", job.title()))
+                .width(None)
+                .on_edit(move |state: &mut UiAppState| &mut state.settings.jobs[index].model)
+                .on_submit(|state: &mut UiAppState, _tx| state.apply_settings())
+                .build(k)
+                .key(format!("settings-model-input-{slug}")),
+        );
+    card = if strong {
+        card.fill(theme::fill_selected())
+            .border(layout::BORDER_WIDTH, theme::line_strong())
+    } else {
+        card.border(layout::BORDER_WIDTH, theme::line())
+    };
+
+    if !settings.suggestions().is_empty() {
+        let mut chips = row()
+            .key(format!("settings-suggestions-{slug}"))
             .w_full()
             .gap(layout::SPACE_2)
+            .flex_wrap();
+        for suggestion in settings.suggestions() {
+            let value = suggestion.clone();
+            chips = chips.child(
+                Chip::new(suggestion.clone())
+                    .pressed(model == *suggestion)
+                    .on_press(move |s: &mut UiAppState| s.pick_settings_model(job, &value))
+                    .build(k),
+            );
+        }
+        card = card.child(chips);
+    }
+
+    let levels = settings.effort_levels();
+    if !levels.is_empty() {
+        let effort = settings.draft_effort(job).to_owned();
+        let mut chips = row()
+            .key(format!("settings-efforts-{slug}"))
+            .w_full()
+            .gap(layout::SPACE_2)
+            .center_y()
+            .flex_wrap()
             .child(
-                text("Provider and model")
-                    .font(theme::lesson_title_style(k))
-                    .color(theme::ink_strong()),
+                text("Effort")
+                    .font(theme::label_style(k))
+                    .color(theme::ink_muted()),
             )
             .child(
-                text("Changes apply without a restart.")
-                    .w_full()
-                    .wrap()
-                    .font(theme::lesson_hint_style(k))
-                    .color(theme::ink_secondary()),
-            ),
-    );
+                Chip::new("Default")
+                    .pressed(effort.is_empty())
+                    .on_press(move |s: &mut UiAppState| s.pick_settings_effort(job, ""))
+                    .build(k),
+            );
+        for level in levels {
+            let value = level.clone();
+            chips = chips.child(
+                Chip::new(level.clone())
+                    .pressed(effort == *level)
+                    .on_press(move |s: &mut UiAppState| s.pick_settings_effort(job, &value))
+                    .build(k),
+            );
+        }
+        card = card.child(chips);
+    }
+    card
+}
+
+/// The four jobs: the strong tutor first, then the helpers it can hand work to.
+fn jobs_section(state: &UiAppState, k: &Kit) -> El {
+    let mut header = row()
+        .w_full()
+        .gap(layout::SPACE_2)
+        .center_y()
+        .px(layout::SPACE_3)
+        .child(
+            text("Models and effort, per job")
+                .font(theme::label_style(k))
+                .color(theme::ink_muted()),
+        )
+        .child(spacer());
+    if state.settings.can_use_recommended() {
+        header = header.child(
+            QuietButton::new("Use recommended")
+                .on_press(|s: &mut UiAppState| s.use_recommended_settings())
+                .build(k)
+                .key("btn-settings-recommended"),
+        );
+    }
+    let mut section = col()
+        .key("settings-jobs")
+        .w_full()
+        .gap(layout::SPACE_2)
+        .child(header)
+        .child(
+            text("The tutor is the strong model. The other jobs are helpers and can run on cheaper ones.")
+                .w_full()
+                .wrap()
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_secondary())
+                .px(layout::SPACE_3),
+        );
+    for job in Job::ALL {
+        section = section.child(job_card(state, job, k));
+    }
+    section
+}
+
+/// The provider and model panel, opened from the Study Desk's status line or by `Cmd+,`.
+/// Everything shown is the daemon's last answer plus the unapplied draft. The body scrolls;
+/// the title, the notices and the Apply and Close buttons stay in view.
+pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
+    let settings = &state.settings;
+    let header = col()
+        .w_full()
+        .gap(layout::SPACE_2)
+        .child(
+            text("Provider and models")
+                .font(theme::lesson_title_style(k))
+                .color(theme::ink_strong()),
+        )
+        .child(
+            text("Changes apply without a restart.")
+                .w_full()
+                .wrap()
+                .font(theme::lesson_hint_style(k))
+                .color(theme::ink_secondary()),
+        );
+
+    let mut body = col()
+        .key("settings-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(layout::SPACE_4)
+        .scroll(rune::ScrollSpec::default());
 
     if settings.current.is_none() {
-        content = content.child(
+        body = body.child(
             ds::notice_busy("Waiting for the daemon to report its settings…", k)
                 .key("settings-loading"),
         );
@@ -355,48 +531,19 @@ pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
         for provider in settings.providers() {
             list = list.child(provider_row(state, provider, k));
         }
-        content = content.child(list);
-
-        let mut model = col()
-            .key("settings-model")
-            .w_full()
-            .gap(layout::SPACE_2)
-            .child(
-                text("Model, for every role")
-                    .font(theme::label_style(k))
-                    .color(theme::ink_muted()),
-            )
-            .child(
-                TextInput::new(&settings.model)
-                    .placeholder("Model name")
-                    .label("Model")
-                    .width(None)
-                    .on_edit(|state: &mut UiAppState| &mut state.settings.model)
-                    .on_submit(|state: &mut UiAppState, _tx| state.apply_settings())
-                    .build(k)
-                    .key("settings-model-input"),
-            );
-        if !settings.suggestions().is_empty() {
-            let mut chips = row()
-                .key("settings-suggestions")
-                .w_full()
-                .gap(layout::SPACE_2)
-                .flex_wrap();
-            for suggestion in settings.suggestions() {
-                let value = suggestion.clone();
-                chips = chips.child(
-                    Chip::new(suggestion.clone())
-                        .pressed(settings.model.text.trim() == suggestion)
-                        .on_press(move |s: &mut UiAppState| s.pick_settings_model(&value))
-                        .build(k),
-                );
-            }
-            model = model.child(chips);
-        }
-        content = content.child(model);
+        body = body.child(list).child(jobs_section(state, k));
     }
+    body = body
+        .child(maintenance_section(state, k))
+        .child(el().key("settings-body-end").w_full().h(layout::SPACE_2));
 
-    content = content.child(maintenance_section(state, k));
+    let mut content = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(layout::SPACE_4)
+        .child(header)
+        .child(body);
 
     if let Some(error) = &settings.error {
         content = content.child(ds::notice(Severity::Danger, error, "", k).key("settings-error"));
@@ -440,13 +587,11 @@ pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
             ),
     );
 
-    scrim("settings-overlay", "Provider and model")
+    scrim("settings-overlay", "Provider and models")
+        .pt(layout::SPACE_6)
+        .pb(layout::SPACE_6)
         .on_escape(|s: &mut UiAppState, _| s.close_settings())
-        .child(overlay_card_width(
-            "settings-card",
-            SETTINGS_CARD_WIDTH,
-            content,
-        ))
+        .child(overlay_card_width("settings-card", SETTINGS_CARD_WIDTH, content).h_full())
 }
 
 // ---- Delete and start over (additive, grouped) ----

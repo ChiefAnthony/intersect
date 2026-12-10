@@ -3,7 +3,8 @@
 //! hands the daemon's answer back to the view.
 
 use intersect_protocol::{
-    BackfillEmbeddingsResult, ProviderInfo, RebuildVaultResult, RpcError, SettingsResult,
+    BackfillEmbeddingsResult, PartialRoleEfforts, PartialRoleModels, ProviderInfo,
+    RebuildVaultResult, RoleEffortsWire, RoleModelsWire, RpcError, SettingsResult,
     UpdateSettingsParams,
 };
 use rune::TextEdit;
@@ -19,6 +20,83 @@ pub struct MaintenanceState {
     pub error: Option<String>,
 }
 
+/// One job the daemon hands to a model. The tutor is the strong model; the other three are
+/// helpers that can run on cheaper ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Tutor,
+    Planner,
+    Writer,
+    NoteTaker,
+}
+
+impl Job {
+    pub const ALL: [Job; 4] = [Job::Tutor, Job::Planner, Job::Writer, Job::NoteTaker];
+
+    pub fn index(self) -> usize {
+        match self {
+            Job::Tutor => 0,
+            Job::Planner => 1,
+            Job::Writer => 2,
+            Job::NoteTaker => 3,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Job::Tutor => "Tutor",
+            Job::Planner => "Course planner",
+            Job::Writer => "Exercise writer",
+            Job::NoteTaker => "Note-taker",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Job::Tutor => "Asks the questions and judges your answers",
+            Job::Planner => "Maps a topic into a course of skills",
+            Job::Writer => "Writes the exercises you practise on",
+            Job::NoteTaker => "Tracks what you understand after each answer",
+        }
+    }
+
+    /// A stable key fragment for the job's controls.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Job::Tutor => "tutor",
+            Job::Planner => "planner",
+            Job::Writer => "writer",
+            Job::NoteTaker => "notes",
+        }
+    }
+
+    fn model_in(self, models: &RoleModelsWire) -> &str {
+        match self {
+            Job::Tutor => &models.tutor,
+            Job::Planner => &models.architect,
+            Job::Writer => &models.author,
+            Job::NoteTaker => &models.extractor,
+        }
+    }
+
+    fn effort_in(self, efforts: &RoleEffortsWire) -> &str {
+        match self {
+            Job::Tutor => &efforts.tutor,
+            Job::Planner => &efforts.architect,
+            Job::Writer => &efforts.author,
+            Job::NoteTaker => &efforts.extractor,
+        }
+    }
+}
+
+/// What the panel holds for one job, not yet applied.
+#[derive(Debug, Clone, Default)]
+pub struct JobDraft {
+    pub model: TextEdit,
+    /// `""` is the provider's default.
+    pub effort: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SettingsState {
     /// The last state the daemon reported; `None` until it answers or when it has no settings.
@@ -26,8 +104,8 @@ pub struct SettingsState {
     pub open: bool,
     /// The provider picked in the panel, not yet applied.
     pub provider: Option<String>,
-    /// The model typed or picked in the panel, not yet applied.
-    pub model: TextEdit,
+    /// One draft per job, in [`Job::ALL`] order.
+    pub jobs: [JobDraft; 4],
     pub applying: bool,
     pub error: Option<String>,
     /// The last apply succeeded and the draft still matches what the daemon returned.
@@ -36,12 +114,23 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
-    /// "claude-code · sonnet": the provider and the tutor's model.
+    /// "claude-code · opus + helpers": the provider and the tutor's model, with "+ helpers"
+    /// when any other job runs on something else.
     pub fn summary(&self) -> Option<String> {
         let current = self.current.as_ref()?;
+        let tutor = Job::Tutor.model_in(&current.models);
+        let helpers_differ = Job::ALL
+            .iter()
+            .any(|job| job.model_in(&current.models) != tutor);
+        let tutor = if tutor.is_empty() {
+            "provider default"
+        } else {
+            tutor
+        };
         Some(format!(
-            "{} · {}",
-            current.default_provider, current.models.tutor
+            "{} · {tutor}{}",
+            current.default_provider,
+            if helpers_differ { " + helpers" } else { "" }
         ))
     }
 
@@ -55,23 +144,73 @@ impl SettingsState {
         self.providers().iter().find(|provider| provider.id == id)
     }
 
-    /// The picked provider's suggested models.
-    pub fn suggestions(&self) -> &[String] {
+    fn draft_provider(&self) -> Option<&ProviderInfo> {
         self.provider
             .as_deref()
             .and_then(|id| self.provider_info(id))
+    }
+
+    /// The picked provider's suggested models.
+    pub fn suggestions(&self) -> &[String] {
+        self.draft_provider()
             .map_or(&[], |provider| provider.suggested_models.as_slice())
+    }
+
+    /// The effort levels the picked provider takes; empty hides the effort choice.
+    pub fn effort_levels(&self) -> &[String] {
+        self.draft_provider()
+            .map_or(&[], |provider| provider.effort_levels.as_slice())
+    }
+
+    /// Whether the picked provider has a split worth applying.
+    pub fn can_use_recommended(&self) -> bool {
+        self.draft_provider().is_some_and(|provider| {
+            provider.recommended_models.is_some() || provider.recommended_efforts.is_some()
+        })
+    }
+
+    pub fn draft_model(&self, job: Job) -> &str {
+        &self.jobs[job.index()].model.text
+    }
+
+    pub fn draft_effort(&self, job: Job) -> &str {
+        &self.jobs[job.index()].effort
+    }
+
+    /// Put free text in a job's model field, as typing does.
+    pub fn type_model(&mut self, job: Job, text: &str) {
+        self.jobs[job.index()].model = TextEdit::new(text);
+    }
+
+    fn current_model(&self, job: Job) -> &str {
+        self.current
+            .as_ref()
+            .map_or("", |current| job.model_in(&current.models))
+    }
+
+    fn current_effort(&self, job: Job) -> &str {
+        self.current
+            .as_ref()
+            .map_or("", |current| job.effort_in(&current.efforts))
     }
 
     /// Put the draft back on what the daemon reported.
     fn sync_draft(&mut self) {
-        if let Some(current) = &self.current {
-            self.provider = Some(current.default_provider.clone());
-            self.model = TextEdit::new(current.models.tutor.clone());
+        let Some(current) = &self.current else {
+            return;
+        };
+        self.provider = Some(current.default_provider.clone());
+        for job in Job::ALL {
+            self.jobs[job.index()] = JobDraft {
+                model: TextEdit::new(job.model_in(&current.models)),
+                effort: job.effort_in(&current.efforts).to_owned(),
+            };
         }
     }
 
-    /// What Apply would send, or `None` when there is nothing to change.
+    /// What Apply would send, or `None` when there is nothing to change. Only the jobs that
+    /// changed are named, always through `models` and `efforts`. A provider switch names every
+    /// job, so the daemon never has to guess what the learner meant for the new provider.
     pub fn pending_update(&self) -> Option<UpdateSettingsParams> {
         let current = self.current.as_ref()?;
         let provider = self.provider.as_ref()?;
@@ -81,16 +220,48 @@ impl SettingsState {
         if !usable {
             return None;
         }
-        let model = self.model.text.trim();
         let provider_changed = provider != &current.default_provider;
-        let model_changed = !model.is_empty() && model != current.models.tutor;
-        if !provider_changed && !model_changed {
+        let takes_effort = !self.effort_levels().is_empty();
+
+        let mut models = PartialRoleModels::default();
+        let mut efforts = PartialRoleEfforts::default();
+        let (mut models_changed, mut efforts_changed) = (false, false);
+        for job in Job::ALL {
+            let model = self.draft_model(job).trim();
+            if provider_changed || model != self.current_model(job) {
+                models_changed |= model != self.current_model(job);
+                let slot = match job {
+                    Job::Tutor => &mut models.tutor,
+                    Job::Planner => &mut models.architect,
+                    Job::Writer => &mut models.author,
+                    Job::NoteTaker => &mut models.extractor,
+                };
+                *slot = Some(model.to_owned());
+            }
+            let effort = if takes_effort {
+                self.draft_effort(job)
+            } else {
+                ""
+            };
+            if provider_changed || effort != self.current_effort(job) {
+                efforts_changed |= effort != self.current_effort(job);
+                let slot = match job {
+                    Job::Tutor => &mut efforts.tutor,
+                    Job::Planner => &mut efforts.architect,
+                    Job::Writer => &mut efforts.author,
+                    Job::NoteTaker => &mut efforts.extractor,
+                };
+                *slot = Some(effort.to_owned());
+            }
+        }
+        if !provider_changed && !models_changed && !efforts_changed {
             return None;
         }
         Some(UpdateSettingsParams {
             default_provider: provider_changed.then(|| provider.clone()),
-            model: (!model.is_empty()).then(|| model.to_owned()),
-            models: None,
+            model: None,
+            models: (provider_changed || models_changed).then_some(models),
+            efforts: (provider_changed || efforts_changed).then_some(efforts),
         })
     }
 
@@ -98,15 +269,24 @@ impl SettingsState {
         !self.applying && self.pending_update().is_some()
     }
 
-    /// A model field still holding a preset (or nothing) is not the learner's own text, so a
-    /// provider switch may replace it.
-    fn model_is_untouched(&self) -> bool {
-        let text = self.model.text.trim();
+    /// A model field still holding a preset, what the daemon last reported, or nothing is not
+    /// the learner's own text, so a provider switch may replace it.
+    fn model_is_untouched(&self, job: Job) -> bool {
+        let text = self.draft_model(job).trim();
         text.is_empty()
-            || self
-                .providers()
-                .iter()
-                .any(|provider| provider.suggested_models.iter().any(|model| model == text))
+            || text == self.current_model(job)
+            || self.providers().iter().any(|provider| {
+                provider.suggested_models.iter().any(|model| model == text)
+                    || provider
+                        .recommended_models
+                        .as_ref()
+                        .is_some_and(|split| job.model_in(split) == text)
+            })
+    }
+
+    fn effort_is_untouched(&self, job: Job) -> bool {
+        let effort = self.draft_effort(job);
+        effort.is_empty() || effort == self.current_effort(job)
     }
 }
 
@@ -135,7 +315,7 @@ impl UiAppState {
     }
 
     pub fn open_settings(&mut self) {
-        if self.protocol_mismatch.is_some() {
+        if self.protocol_mismatch.is_some() || self.removal.confirm.is_some() {
             return;
         }
         self.settings.open = true;
@@ -236,8 +416,10 @@ impl UiAppState {
         maintenance.error = Some(error_text(error));
     }
 
-    /// Pick an available provider. A model field that still holds a preset moves to the new
-    /// provider's first suggestion; typed text stays.
+    /// Pick an available provider. Each job's model and effort move to what the provider
+    /// recommends (or the provider default when it recommends nothing); text the learner
+    /// typed stays, and an effort the provider does not take is dropped. Picking the provider
+    /// the daemon is already using brings untouched jobs back to what it reported.
     pub fn pick_settings_provider(&mut self, id: &str) {
         let settings = &mut self.settings;
         if settings.applying
@@ -247,27 +429,99 @@ impl UiAppState {
         {
             return;
         }
-        let first = settings
-            .provider_info(id)
-            .and_then(|provider| provider.suggested_models.first().cloned());
-        if settings.provider.as_deref() != Some(id)
-            && let Some(first) = first
-            && settings.model_is_untouched()
-        {
-            settings.model = TextEdit::new(first);
+        if settings.provider.as_deref() != Some(id) {
+            let in_use = settings
+                .current
+                .as_ref()
+                .is_some_and(|current| current.default_provider == id);
+            let info = settings.provider_info(id).cloned();
+            let split = info
+                .as_ref()
+                .and_then(|info| info.recommended_models.clone());
+            let efforts = info
+                .as_ref()
+                .and_then(|info| info.recommended_efforts.clone());
+            let levels = info
+                .as_ref()
+                .map(|info| info.effort_levels.clone())
+                .unwrap_or_default();
+            for job in Job::ALL {
+                let model_untouched = settings.model_is_untouched(job);
+                let effort_untouched = settings.effort_is_untouched(job);
+                let (model, effort) = if in_use {
+                    (
+                        settings.current_model(job).to_owned(),
+                        settings.current_effort(job).to_owned(),
+                    )
+                } else {
+                    (
+                        split
+                            .as_ref()
+                            .map(|split| job.model_in(split).to_owned())
+                            .unwrap_or_default(),
+                        efforts
+                            .as_ref()
+                            .map(|efforts| job.effort_in(efforts).to_owned())
+                            .unwrap_or_default(),
+                    )
+                };
+                let draft = &mut settings.jobs[job.index()];
+                if model_untouched {
+                    draft.model = TextEdit::new(model);
+                }
+                if effort_untouched {
+                    draft.effort = effort;
+                } else if !levels.contains(&draft.effort) {
+                    draft.effort.clear();
+                }
+            }
         }
         settings.provider = Some(id.to_owned());
         settings.error = None;
         settings.applied = false;
     }
 
-    pub fn pick_settings_model(&mut self, model: &str) {
+    /// Choose a model for one job from the provider's suggestions.
+    pub fn pick_settings_model(&mut self, job: Job, model: &str) {
         if self.settings.applying {
             return;
         }
-        self.settings.model = TextEdit::new(model);
+        self.settings.type_model(job, model);
         self.settings.error = None;
         self.settings.applied = false;
+    }
+
+    /// Choose an effort for one job: one of the provider's levels, or `""` for its default.
+    pub fn pick_settings_effort(&mut self, job: Job, effort: &str) {
+        if self.settings.applying
+            || (!effort.is_empty() && !self.settings.effort_levels().iter().any(|l| l == effort))
+        {
+            return;
+        }
+        self.settings.jobs[job.index()].effort = effort.to_owned();
+        self.settings.error = None;
+        self.settings.applied = false;
+    }
+
+    /// Fill every job from the picked provider's recommended split.
+    pub fn use_recommended_settings(&mut self) {
+        let settings = &mut self.settings;
+        if settings.applying {
+            return;
+        }
+        let Some(info) = settings.draft_provider().cloned() else {
+            return;
+        };
+        for job in Job::ALL {
+            if let Some(split) = &info.recommended_models {
+                settings.jobs[job.index()].model = TextEdit::new(job.model_in(split));
+            }
+            if let Some(efforts) = &info.recommended_efforts {
+                settings.jobs[job.index()].effort = job.effort_in(efforts).to_owned();
+            }
+        }
+        settings.error = None;
+        settings.applied = false;
     }
 
     /// Send the draft to the daemon; the panel shows whatever comes back.

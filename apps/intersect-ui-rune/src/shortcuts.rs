@@ -189,7 +189,9 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
         return Some(ShortcutAction::ToggleShortcutHelp);
     }
 
-    if ev.is_command(',') && !ev.mods.shift {
+    // The settings panel never opens over the delete and start-over card, and the card never
+    // opens over the panel, so Esc and Cmd+Enter always act on the one overlay that is open.
+    if ev.is_command(',') && !ev.mods.shift && state.removal.confirm.is_none() {
         return Some(ShortcutAction::ToggleSettings);
     }
 

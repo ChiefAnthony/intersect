@@ -16,7 +16,7 @@ use intersect_domain::{
     hash_embed,
 };
 use intersect_exec::{EvaluatorRegistry, ExecutionLimits};
-use intersect_memory::{RoleModels, SqliteIndex, VaultConfig, VaultStore};
+use intersect_memory::{RoleEfforts, RoleModels, SqliteIndex, VaultConfig, VaultStore};
 
 use crate::beliefs::{BeliefJob, BeliefWorker, DRAIN_TIMEOUT};
 use crate::runtime::RuntimeError;
@@ -186,6 +186,7 @@ pub(crate) struct Core {
     /// Daemon-owned per-role models. When set, [`Self::models`] reads these instead of
     /// `config.models`, so a settings change reaches an open session on its next LLM call.
     live_models: Option<Arc<RwLock<RoleModels>>>,
+    live_efforts: Option<Arc<RwLock<RoleEfforts>>>,
 }
 
 impl Core {
@@ -203,6 +204,7 @@ impl Core {
             worker_index,
             Arc::clone(&provider),
             config.models.extractor.clone(),
+            config.efforts.extractor.clone(),
         ));
         Ok(Self::from_shared(
             vault, index, provider, config, beliefs, false,
@@ -227,12 +229,29 @@ impl Core {
             evaluators: Arc::new(EvaluatorRegistry::default_local()),
             mock,
             live_models: None,
+            live_efforts: None,
         }
     }
 
     pub(crate) fn with_live_models(mut self, models: Arc<RwLock<RoleModels>>) -> Self {
         self.live_models = Some(models);
         self
+    }
+
+    pub(crate) fn with_live_efforts(mut self, efforts: Arc<RwLock<RoleEfforts>>) -> Self {
+        self.live_efforts = Some(efforts);
+        self
+    }
+
+    /// The per-role reasoning efforts to use for the next LLM call.
+    pub(crate) fn efforts(&self) -> RoleEfforts {
+        match &self.live_efforts {
+            Some(live) => live
+                .read()
+                .map(|efforts| efforts.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().clone()),
+            None => self.config.efforts.clone(),
+        }
     }
 
     /// The per-role models to use for the next LLM call.
@@ -677,6 +696,7 @@ impl Core {
     {
         let provider = Arc::clone(&self.provider);
         let model = self.models().tutor;
+        let effort = self.efforts().tutor;
         let vault = self.vault.clone();
         let answered_question = active_question.unwrap_or_default().to_owned();
 
@@ -701,6 +721,7 @@ impl Core {
                 .map(|topic| topic.study_language)
                 .unwrap_or_default();
             let generated = LiveSocraticTutor::new(provider.as_ref(), &model)
+                .with_effort(&effort)
                 .with_study_language(study_language)
                 .next_turn(
                     &dag,
