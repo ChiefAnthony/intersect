@@ -322,8 +322,16 @@ handle `Busy`, `StaleView`, and `NotAttached` by `data.kind`; use `session_statu
 
 ## 10. Changes since freeze
 
-No request, result, notification, or error shape has changed since the freeze. The following
-CLI invocation contract is additive for Handoff 2 and does not alter the wire schema.
+No existing request, result, notification, or error shape has changed since the freeze.
+
+### Additive M5 RPC methods (MCP bridge and external surface opening)
+
+Four additive methods support `intersect daemon --mcp` and external workflows while keeping protocol version `1` and all existing clients compatible:
+
+1. **`get_knowledge_frontier`** (`GetKnowledgeFrontierParams` -> `GetKnowledgeFrontierResult`). Accepts an optional `topic_id` and returns per-topic frontier subskills, mastery levels, FSRS retrievability, due counts, and active misconceptions.
+2. **`log_misconception`** (`LogMisconceptionParams` -> `LogMisconceptionResult`). Accepts `subskill_id`, `proposition`, and `reasoning_pattern`, writing a deterministic `BeliefRecord` with `BeliefStatus::ActiveMisconception` atomically to the vault and SQLite index.
+3. **`create_capture`** (`CreateCaptureParams` -> `CreateCaptureResult`). Accepts `concept` and an optional `source: SourceRef`, writing a pending `CaptureItem` to `vault/captures/<id>.md` and the SQLite index.
+4. **`open_surface`** (`OpenSurfaceParams` -> `OpenSurfaceResult`). Accepts an optional `session_id` (defaulting to the sole open session), a `SemanticSurface`, and optional engine-held `sandbox_artifact` or `flaw_artifact` payloads. The response and resulting `view_updated` broadcast carry only the projected `ActiveWorkspaceView` and never leak hidden `test_code`, `reference_solution`, `flaw_spans`, or `answer_explanation`.
 
 ### `intersect daemon` CLI contract (Handoff 2)
 

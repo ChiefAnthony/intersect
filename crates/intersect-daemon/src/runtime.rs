@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -7,7 +8,8 @@ use intersect_agents::{AgentError, CurriculumArchitect, ExerciseAuthor};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DifficultyBias,
     DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MasteryLevel, RuntimeEvent,
-    SchedulerConfig, SessionId, SkillDag, SubskillId, TopicId, TrackPhase, validate_flaw_artifact,
+    SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SkillDag, SubskillId,
+    TopicId, TrackPhase, UserSubmission, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use intersect_engine::{
     EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, SessionState, reduce,
@@ -279,6 +281,26 @@ impl SessionRuntime {
         if self.state.paused || self.state.phase == TrackPhase::Completed {
             return Vec::new();
         }
+        if self.state.awaiting_sandbox_check {
+            if let (
+                Some(artifact),
+                Some(UserSubmission::SandboxExercise {
+                    submitted_artifact,
+                    submit_final,
+                    ..
+                }),
+            ) = (
+                self.state.pending_sandbox_exercise.clone(),
+                self.state.pending_submission.as_ref(),
+            ) {
+                return vec![Effect::RunSandboxCheck {
+                    artifact,
+                    submitted_artifact: submitted_artifact.clone(),
+                    submit_final: *submit_final,
+                }];
+            }
+            return Vec::new();
+        }
         let owes_tutor = self.state.awaiting_tutor_turn || self.state.pending_submission.is_some();
         match self.state.phase {
             TrackPhase::CurriculumMapping => vec![Effect::GenerateCurriculum {
@@ -324,6 +346,29 @@ impl SessionRuntime {
             Utc::now(),
         )?;
         self.commit_step(out.state, &out.events, &out.effects)?;
+        Ok(out.effects)
+    }
+
+    /// Opens an external semantic surface (e.g. from MCP `open_surface`) on this study session.
+    pub(crate) fn open_surface_pending(
+        &mut self,
+        surface: intersect_domain::SemanticSurface,
+        sandbox_artifact: Option<SandboxExerciseArtifact>,
+        flaw_artifact: Option<FlawSpotterArtifact>,
+    ) -> Result<Vec<Effect>, RuntimeError> {
+        let dag = self.core.vault.load_dag()?;
+        let out = reduce(
+            Some(&self.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::ExternalSurfaceRequested {
+                surface: Box::new(surface),
+                sandbox_artifact: sandbox_artifact.map(Box::new),
+                flaw_artifact: flaw_artifact.map(Box::new),
+            }),
+            Utc::now(),
+        )?;
+        self.commit_step(out.state, &out.events, &out.effects)?;
+        self.core.note_view_question(&self.state.active_view);
         Ok(out.effects)
     }
 
@@ -451,6 +496,29 @@ impl SessionRuntime {
                         queue.extend(rest);
                     }
                 }
+                Effect::AuthorSandboxExercise {
+                    subskill_id,
+                    difficulty,
+                } => {
+                    // Best effort: if authoring or reference-solution verification fails, keep the
+                    // tutor question already on screen.
+                    if let Some(rest) = self
+                        .author_sandbox_exercise(&subskill_id, difficulty)
+                        .await?
+                    {
+                        queue.extend(rest);
+                    }
+                }
+                Effect::RunSandboxCheck {
+                    artifact,
+                    submitted_artifact,
+                    submit_final,
+                } => {
+                    let rest = self
+                        .run_sandbox_check(artifact, submitted_artifact, submit_final)
+                        .await?;
+                    queue.extend(rest);
+                }
                 invoke @ Effect::InvokeTutorAgent { .. } => {
                     let Ok(inv) = TutorInvocation::from_effect(invoke) else {
                         continue;
@@ -475,6 +543,7 @@ impl SessionRuntime {
                 &state.exchange_window,
                 state.pending_submission.as_ref(),
                 state.pending_flaw_key.as_ref(),
+                state.pending_sandbox_result.as_ref(),
                 &state.active_view,
                 |dag, input| reduce(Some(state), dag, input, Utc::now()),
             )
@@ -542,6 +611,123 @@ impl SessionRuntime {
                 Ok(None)
             }
         }
+    }
+
+    /// Authors, reference-verifies, and presents a `SandboxExerciseArtifact`. Best-effort:
+    /// returns `None` when authoring or self-verification fails.
+    async fn author_sandbox_exercise(
+        &mut self,
+        subskill_id: &SubskillId,
+        difficulty: DifficultyBias,
+    ) -> Result<Option<Vec<Effect>>, RuntimeError> {
+        let dag = self.core.vault.load_dag()?;
+        let evaluators = Arc::clone(&self.core.evaluators);
+        let limits = self.core.execution_limits();
+        let provider = Arc::clone(&self.core.provider);
+        let model = self.core.config.models.author.clone();
+
+        let mut last_error: Option<String> = None;
+        let mut authored: Option<SandboxExerciseArtifact> = None;
+        for _ in 0..=MAX_VALIDATION_RETRIES {
+            let author = ExerciseAuthor::new(provider.as_ref(), &model);
+            match author
+                .author_sandbox_exercise_with_feedback(
+                    &dag,
+                    subskill_id,
+                    difficulty,
+                    last_error.as_deref(),
+                )
+                .await
+            {
+                Ok(artifact) => {
+                    if let Err(reason) = validate_sandbox_artifact(&artifact) {
+                        last_error = Some(reason);
+                        continue;
+                    }
+                    match evaluators
+                        .evaluate(&artifact, &artifact.reference_solution, &limits)
+                        .await
+                    {
+                        Ok(run) if run.passed => {
+                            authored = Some(artifact);
+                            break;
+                        }
+                        Ok(run) => {
+                            last_error = Some(format!(
+                                "reference_solution failed test_code: {}",
+                                run.summary
+                            ));
+                        }
+                        Err(err) => {
+                            last_error = Some(format!("reference_solution check errored: {err}"));
+                        }
+                    }
+                }
+                Err(AgentError::Parse(reason)) => last_error = Some(reason),
+                Err(err) => {
+                    last_error = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+
+        let Some(artifact) = authored else {
+            let reason = last_error.unwrap_or_default();
+            eprintln!("intersect: SandboxExercise authoring for {subskill_id} failed: {reason}");
+            return Ok(None);
+        };
+        let prompt = artifact.exercise_prompt.clone();
+        match reduce(
+            Some(&self.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::SandboxExerciseAuthored { artifact }),
+            Utc::now(),
+        ) {
+            Ok(out) => {
+                let rest = self.commit_output(out, "")?;
+                self.core.note_question(&prompt);
+                Ok(Some(rest))
+            }
+            Err(err) => {
+                eprintln!("intersect: SandboxExercise artifact for {subskill_id} rejected: {err}");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn run_sandbox_check(
+        &mut self,
+        artifact: SandboxExerciseArtifact,
+        submitted_artifact: String,
+        submit_final: bool,
+    ) -> Result<Vec<Effect>, RuntimeError> {
+        let evaluators = Arc::clone(&self.core.evaluators);
+        let limits = self.core.execution_limits();
+        let result = match evaluators
+            .evaluate(&artifact, &submitted_artifact, &limits)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => SandboxRunResult {
+                passed: false,
+                exit_code: Some(1),
+                timed_out: false,
+                stdout: String::new(),
+                stderr: err.to_string(),
+                summary: format!("FAIL: evaluator error: {err}"),
+            },
+        };
+        let dag = self.core.vault.load_dag()?;
+        let out = reduce(
+            Some(&self.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::SandboxCheckCompleted {
+                result,
+                submit_final,
+            }),
+            Utc::now(),
+        )?;
+        self.commit_output(out, "")
     }
 }
 

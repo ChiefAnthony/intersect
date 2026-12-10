@@ -18,7 +18,7 @@ Use this checklist to resume work cleanly in a new session. Read [roadmap.md](ro
    INTERSECT_BIN=$PWD/../../target/debug/intersect \
      cargo run -- --vault /tmp/intersect-demo --daemon-socket /tmp/intersect-demo.sock
    ```
-3. Pick up at **Milestone 5** below. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M2 plan and its settled decisions live in [m2-plan.md](m2-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
+3. Pick up at **Milestone 6** below. Keep every existing test green, including the golden fixtures in `crates/intersect-memory/tests/fixtures/` and the FIRe simulation in `crates/intersect-engine/tests/simulation_tests.rs`. The M2 and M5 plans live in [m2-plan.md](m2-plan.md) and [m5-plan.md](m5-plan.md); the M3 and M4 contracts live in [daemon-protocol.md](daemon-protocol.md) and [ui-rune-notes.md](ui-rune-notes.md).
 
 ---
 
@@ -91,14 +91,20 @@ Not yet proven, carried forward:
 
 ---
 
-## Milestone 5: Sandboxed evaluators and MCP handoff
+## Milestone 5: Sandboxed evaluators and MCP handoff (DONE)
 
-- [ ] New crate `crates/intersect-exec` with `Evaluator` and `IsolationBackend` traits.
-- [ ] OS process-level `IsolationBackend` (ephemeral temp dir, wall-clock timeout, memory/CPU rlimits, cleared env, macOS `sandbox-exec` network-deny; container/WASM pluggable).
-- [ ] Built-in evaluators: Rust (`rustc`/`cargo test`), Python (`pytest`/script), SQL (in-memory SQLite verifier), and symbolic/numeric math verifier.
-- [ ] Daemon hook executing `intersect-exec` before calling Live Tutor on `SandboxExerciseSurface`, feeding deterministic stdout/stderr/diffs into evaluation context; wire `SandboxExerciseSurface` into CLI and Rune UI.
-- [ ] `intersect-daemon --mcp` exposing `get_knowledge_frontier`, `log_misconception`, `queue_study_item`, and `open_surface`.
-- [ ] Verification: end-to-end test runs failing then passing coding/SQL exercise verified on real output, and triggers capture + misconception logging from an external MCP client.
+Implemented without modifying any file inside `apps/intersect-ui-rune/`. The full plan and review revisions live in [m5-plan.md](m5-plan.md).
+
+- [x] New crate `crates/intersect-exec` with `Evaluator`, `IsolationBackend`, `ExecutionLimits`, and `EvaluatorRegistry`.
+- [x] OS process-level `ProcessIsolation` (ephemeral temp dir, wall-clock timeout with process-group kill, POSIX rlimits, bounded stdout/stderr, cleared env, macOS `sandbox-exec` denying network, external writes, and reads under `denied_read_paths` including the vault root).
+- [x] Built-in evaluators: Rust (offline single-file `rustc --test`), Python (`python3 -I -B` runner covering `unittest.TestCase` and `def test_*` functions), SQL (in-memory `rusqlite` hardened with `SQLITE_DBCONFIG_DEFENSIVE`, `SQLITE_LIMIT_ATTACHED = 0`, `SQLITE_LIMIT_LENGTH`, `PRAGMA max_page_count`, strict authorizer allow-list denying `Attach`/`Detach`/`Pragma`/`Vacuum`, `progress_handler` step budget, `InterruptHandle` deadline, and row/byte caps), and pure-Rust symbolic/numeric math verifier.
+- [x] Daemon pre-tutor execution hook (`Effect::RunSandboxCheck` and `Effect::AuthorSandboxExercise`) with reference-solution self-verification during authoring, non-final `Run Tests` (`submit_final: false`) clearing `pending_submission` without advancing mastery/FSRS/turn counters, final `Submit Final` injecting `SANDBOX_RESULT` into the tutor dynamic tail only (preserving static prompt prefix) and hard-gating `CheckKind::SandboxVerified` verdicts in Rust, plus CLI rendering and interactive `sandbox_step`.
+- [x] Additive daemon RPC methods (`get_knowledge_frontier`, `log_misconception`, `create_capture`, `open_surface`) and `intersect daemon --mcp` stdio server bridged to the vault daemon (coexisting with live desktop windows via `DaemonClient` and routing `log_misconception` through the single-writer `BeliefWorker`).
+- [x] Verification: `crates/intersect-exec/tests/exec_tests.rs` proves failing then passing SQL, math, Python, and Rust exercises plus adversarial `ATTACH`, `VACUUM INTO`, `zeroblob(64 MiB)`, infinite CTE, timeout kill, and output truncation; `crates/intersect-engine/tests/sandbox_tests.rs` proves multi-run non-final replay and hard-gated verdicts; `crates/intersect-daemon/tests/{sandbox_runtime_tests,mcp_tests}.rs` and `crates/intersect-cli/tests/m5_e2e_tests.rs` prove real execution output feeding the tutor, no hidden test leakage on the wire, and MCP capture, idempotent misconception logging, frontier queries, and live `open_surface` broadcast.
+
+Not yet proven, carried forward:
+- Live LLM provider authoring of `SandboxExerciseArtifact` was exercised only against `MockLlmProvider`, not a live remote model.
+- Unmodified Rune UI keeps the learner's edited code on `Run Tests` (via echoed `starter_artifact`), but still shows the dismissible "unsent answer" banner and resets the confidence slider to 50% until the optional post-merge UI follow-up in [m5-plan.md](m5-plan.md) lands.
 
 ---
 

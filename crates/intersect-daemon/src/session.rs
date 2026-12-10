@@ -6,20 +6,27 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use intersect_agents::LlmProvider;
-use intersect_domain::{ActiveWorkspaceView, Command, Effect, SessionId, TopicId};
-use intersect_engine::review_queue;
+use intersect_domain::{
+    ActiveWorkspaceView, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
+    FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
+    TopicId,
+};
+use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
 use intersect_memory::{
-    SqliteIndex, VaultConfig, VaultError, VaultStore, VaultWatcher, WatcherHandle,
+    SqliteIndex, VaultConfig, VaultError, VaultStore, VaultWatcher, WatcherHandle, new_capture_id,
 };
 use intersect_protocol::{
-    AttachSessionParams, DetachSessionResult, DispatchCommandParams, DispatchCommandResult,
-    HelloParams, HelloResult, InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult,
-    ListSessionsResult, ListTopicsResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError,
-    SessionAccepted, SessionKind, SessionStatusParams, SessionSummary, StartReviewParams,
-    StartTrackParams, TopicSummary, ViewUpdatedParams,
+    AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionResult,
+    DispatchCommandParams, DispatchCommandResult, FrontierSubskillSummary,
+    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, HelloParams, HelloResult,
+    InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult, ListSessionsResult,
+    ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams,
+    OpenSurfaceResult, PROTOCOL_VERSION, ResumeSessionParams, RpcError, SessionAccepted,
+    SessionKind, SessionStatusParams, SessionSummary, StartReviewParams, StartTrackParams,
+    TopicFrontierSummary, TopicSummary, ViewUpdatedParams,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -204,6 +211,34 @@ impl DaemonHandle {
 
     pub fn inspect(&self, session_id: &SessionId) -> Result<InspectWorkspaceResult, RpcError> {
         self.inner.inspect(session_id)
+    }
+
+    pub fn get_knowledge_frontier(
+        &self,
+        params: GetKnowledgeFrontierParams,
+    ) -> Result<GetKnowledgeFrontierResult, RpcError> {
+        self.inner.get_knowledge_frontier(params)
+    }
+
+    pub async fn log_misconception(
+        &self,
+        params: LogMisconceptionParams,
+    ) -> Result<LogMisconceptionResult, RpcError> {
+        self.inner.log_misconception(params).await
+    }
+
+    pub fn create_capture(
+        &self,
+        params: CreateCaptureParams,
+    ) -> Result<CreateCaptureResult, RpcError> {
+        self.inner.create_capture(params)
+    }
+
+    pub async fn open_surface(
+        &self,
+        params: OpenSurfaceParams,
+    ) -> Result<OpenSurfaceResult, RpcError> {
+        self.inner.open_surface(params).await
     }
 
     /// The one belief worker shared by every session. Exposed for diagnostics and tests.
@@ -493,6 +528,205 @@ impl DaemonInner {
                 message: err.to_string(),
             })?;
         Ok(ListCapturesResult { captures })
+    }
+
+    fn get_knowledge_frontier(
+        &self,
+        params: GetKnowledgeFrontierParams,
+    ) -> Result<GetKnowledgeFrontierResult, RpcError> {
+        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
+            message: err.to_string(),
+        })?;
+        let beliefs = self.vault.load_beliefs().unwrap_or_default();
+        let now = Utc::now();
+        let cfg = SchedulerConfig {
+            desired_retention: self.config.desired_retention,
+            ..SchedulerConfig::default()
+        };
+
+        let topic_ids: Vec<TopicId> = match params.topic_id {
+            Some(ref id) => {
+                if !dag.topics.contains_key(id) {
+                    return Err(RpcError::NotFound {
+                        what: format!("topic {id}"),
+                    });
+                }
+                vec![id.clone()]
+            }
+            None => dag.topics.keys().cloned().collect(),
+        };
+
+        let mut topics = Vec::with_capacity(topic_ids.len());
+        for tid in topic_ids {
+            let Some(topic) = dag.topics.get(&tid) else {
+                continue;
+            };
+            let frontier = dag.knowledge_frontier(&tid);
+            let mut due_count = 0usize;
+            let mut subskills = Vec::new();
+            for sub in dag.topic_subskills(&tid) {
+                let due = is_due(sub, now, &cfg);
+                if due {
+                    due_count += 1;
+                }
+                let active_misconceptions = beliefs
+                    .iter()
+                    .filter(|b| {
+                        b.status == BeliefStatus::ActiveMisconception
+                            && b.subskills.contains(&sub.id)
+                    })
+                    .map(|b| b.proposition.clone())
+                    .collect();
+                subskills.push(FrontierSubskillSummary {
+                    id: sub.id.clone(),
+                    title: sub.title.clone(),
+                    mastery_level: sub.mastery_level,
+                    target_level: sub.target_level,
+                    retrievability: retrievability(&sub.fsrs, now),
+                    on_frontier: frontier.contains(&sub.id),
+                    is_due: due,
+                    active_misconceptions,
+                });
+            }
+            topics.push(TopicFrontierSummary {
+                topic_id: tid,
+                title: topic.title.clone(),
+                target_level: topic.target_level,
+                due_count,
+                frontier,
+                subskills,
+            });
+        }
+        Ok(GetKnowledgeFrontierResult { topics })
+    }
+
+    async fn log_misconception(
+        &self,
+        params: LogMisconceptionParams,
+    ) -> Result<LogMisconceptionResult, RpcError> {
+        let proposition = params.proposition.trim().to_owned();
+        if proposition.is_empty() {
+            return Err(RpcError::InvalidParams {
+                message: "proposition must not be empty".into(),
+            });
+        }
+        let reasoning_pattern = params.reasoning_pattern.trim().to_owned();
+        if reasoning_pattern.is_empty() {
+            return Err(RpcError::InvalidParams {
+                message: "reasoning_pattern must not be empty".into(),
+            });
+        }
+        let belief = self
+            .beliefs
+            .record_belief(
+                params.subskill_id,
+                proposition,
+                reasoning_pattern,
+                BeliefStatus::ActiveMisconception,
+            )
+            .await
+            .map_err(|message| RpcError::Internal { message })?;
+        Ok(LogMisconceptionResult { belief })
+    }
+
+    fn create_capture(&self, params: CreateCaptureParams) -> Result<CreateCaptureResult, RpcError> {
+        let concept = params.concept.trim().to_owned();
+        if concept.is_empty() {
+            return Err(RpcError::InvalidParams {
+                message: "concept must not be empty".into(),
+            });
+        }
+        let now = Utc::now();
+        let mut id = new_capture_id(&concept, now);
+        let mut bump = 0;
+        while self.vault.capture_path(&id).exists() {
+            bump += 1;
+            id = new_capture_id(&concept, now + Duration::seconds(bump));
+        }
+        let capture = CaptureItem {
+            id,
+            concept,
+            source: params.source,
+            captured_at: now,
+            status: CaptureStatus::Pending,
+        };
+        self.vault
+            .save_capture(&capture)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        let mut index =
+            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        index
+            .upsert_capture(&capture)
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        Ok(CreateCaptureResult { capture })
+    }
+
+    async fn open_surface(&self, params: OpenSurfaceParams) -> Result<OpenSurfaceResult, RpcError> {
+        let handle = match params.session_id {
+            Some(ref session_id) => self.session(session_id)?,
+            None => {
+                let study_handles: Vec<Arc<SessionHandle>> = self
+                    .sessions
+                    .lock()
+                    .map_err(|_| RpcError::Internal {
+                        message: "session table is poisoned".into(),
+                    })?
+                    .values()
+                    .filter(|h| h.kind == SessionKind::Study)
+                    .cloned()
+                    .collect();
+                match study_handles.len() {
+                    0 => {
+                        return Err(RpcError::NotFound {
+                            what: "open study session".into(),
+                        });
+                    }
+                    1 => study_handles.into_iter().next().unwrap(),
+                    n => {
+                        return Err(RpcError::InvalidParams {
+                            message: format!(
+                                "{n} study sessions are open; specify `session_id` explicitly"
+                            ),
+                        });
+                    }
+                }
+            }
+        };
+
+        if !handle.try_begin() {
+            return Err(RpcError::Busy);
+        }
+        let (reply, done) = oneshot::channel();
+        if handle
+            .tx
+            .send(ActorCommand::OpenSurface {
+                surface: Box::new(params.surface),
+                sandbox_artifact: params.sandbox_artifact.map(Box::new),
+                flaw_artifact: params.flaw_artifact.map(Box::new),
+                reply,
+            })
+            .is_err()
+        {
+            handle.set_busy(false);
+            return Err(RpcError::Internal {
+                message: "session actor is gone".into(),
+            });
+        }
+        match done.await {
+            Ok(result) => result,
+            Err(_) => {
+                handle.set_busy(false);
+                Err(RpcError::Internal {
+                    message: "session actor dropped open_surface".into(),
+                })
+            }
+        }
     }
 
     fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
@@ -868,6 +1102,12 @@ enum ActorCommand {
         command: Box<Command>,
         reply: oneshot::Sender<Result<DispatchCommandResult, RpcError>>,
     },
+    OpenSurface {
+        surface: Box<SemanticSurface>,
+        sandbox_artifact: Option<Box<SandboxExerciseArtifact>>,
+        flaw_artifact: Option<Box<FlawSpotterArtifact>>,
+        reply: oneshot::Sender<Result<OpenSurfaceResult, RpcError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -923,6 +1163,23 @@ impl ActiveRuntime {
         match self {
             Self::Study(runtime) => runtime.as_mut().dispatch_pending(command),
             Self::Review(runtime) => runtime.as_mut().dispatch_pending(command),
+        }
+    }
+
+    fn open_surface_pending(
+        &mut self,
+        surface: SemanticSurface,
+        sandbox_artifact: Option<SandboxExerciseArtifact>,
+        flaw_artifact: Option<FlawSpotterArtifact>,
+    ) -> Result<Vec<Effect>, RpcError> {
+        match self {
+            Self::Study(runtime) => runtime
+                .as_mut()
+                .open_surface_pending(surface, sandbox_artifact, flaw_artifact)
+                .map_err(map_dispatch_error),
+            Self::Review(_) => Err(RpcError::Engine {
+                message: "open_surface is only supported on study sessions".into(),
+            }),
         }
     }
 
@@ -987,6 +1244,37 @@ fn spawn_actor(
                         }
                         Err(err) => {
                             let _ = reply.send(Err(map_dispatch_error(err)));
+                        }
+                    }
+                    handle.set_busy(false);
+                }
+                ActorCommand::OpenSurface {
+                    surface,
+                    sandbox_artifact,
+                    flaw_artifact,
+                    reply,
+                } => {
+                    match runtime.open_surface_pending(
+                        *surface,
+                        sandbox_artifact.map(|b| *b),
+                        flaw_artifact.map(|b| *b),
+                    ) {
+                        Ok(effects) => {
+                            let result = OpenSurfaceResult {
+                                session_id: handle.id.clone(),
+                                view_seq: handle.view_seq(),
+                                view: runtime.active_view().clone(),
+                            };
+                            let _ = reply.send(Ok(result));
+                            if let Err(err) = runtime.drain_effects(effects).await {
+                                eprintln!(
+                                    "intersect daemon: session {} open_surface cascade failed: {err}",
+                                    handle.id
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
                         }
                     }
                     handle.set_busy(false);

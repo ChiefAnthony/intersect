@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":15,"result":{"capture":{"id":"cap-00000001","concept":"log compaction","source":{"path":"notes/raft.md","line":12},"captured_at":"2026-12-08T12:00:00Z","status":{"state":"pending"}}}}

@@ -14,6 +14,11 @@ use crate::state::{PacerState, SessionState};
 
 /// Assessed FrontierClimb turns required between two FlawSpotter exercises.
 pub const FLAW_SPOTTER_MIN_TURNS: u8 = 4;
+/// Assessed FrontierClimb turns required between two SandboxExercise turns.
+pub const SANDBOX_EXERCISE_MIN_TURNS: u8 = 6;
+/// Minimum normal turns after a FlawSpotter before scheduling a SandboxExercise, preventing
+/// back-to-back authored surfaces.
+pub const AUTHORED_SURFACE_COOLDOWN: u8 = 2;
 /// Most due ancestors folded into a synthesis item next to the worked frontier skill.
 pub const MAX_SYNTHESIS_ANCESTORS: usize = 2;
 /// Most frontier skills a block works on.
@@ -248,6 +253,18 @@ pub fn surprise_candidate(
 /// A FlawSpotter is scheduled once the focus reached Guided and enough turns have passed.
 pub fn flaw_spotter_due(focus_level: MasteryLevel, turns_since_flaw_spotter: u8) -> bool {
     focus_level >= MasteryLevel::GUIDED && turns_since_flaw_spotter >= FLAW_SPOTTER_MIN_TURNS
+}
+
+/// A SandboxExercise is scheduled once the focus reached Guided, enough turns have passed,
+/// and the learner has had normal Socratic turns since the last FlawSpotter.
+pub fn sandbox_exercise_due(
+    focus_level: MasteryLevel,
+    turns_since_sandbox: u8,
+    turns_since_flaw_spotter: u8,
+) -> bool {
+    focus_level >= MasteryLevel::GUIDED
+        && turns_since_sandbox >= SANDBOX_EXERCISE_MIN_TURNS
+        && turns_since_flaw_spotter >= AUTHORED_SURFACE_COOLDOWN
 }
 
 /// Whether any selected line range touches any flaw range (inclusive on both ends).

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":15,"method":"create_capture","params":{"concept":"log compaction","source":{"path":"notes/raft.md","line":12}}}

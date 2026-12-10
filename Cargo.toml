@@ -5,6 +5,7 @@ members = [
     "crates/intersect-engine",
     "crates/intersect-memory",
     "crates/intersect-agents",
+    "crates/intersect-exec",
     "crates/intersect-protocol",
     "crates/intersect-daemon",
     "crates/intersect-cli",
@@ -19,10 +20,11 @@ license = "MIT"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 fs4 = "0.13"
+libc = "0.2"
 notify = "8"
 proptest = "1.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.35", features = ["bundled", "vtab", "functions"] }
+rusqlite = { version = "0.35", features = ["bundled", "vtab", "functions", "hooks", "limits"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 serde_yaml_ng = "0.10"
