@@ -3,16 +3,24 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use intersect_cli::capture::parse_source;
 use intersect_cli::input::{
-    Cli, Commands, DebriefChoice, SandboxAction, VaultAction, parse_debrief_choice,
-    parse_sandbox_action, parse_spans,
+    BookCommand, Cli, Commands, DebriefChoice, SandboxAction, SourcesCommand, VaultAction,
+    parse_debrief_choice, parse_page_range, parse_sandbox_action, parse_spans,
+    resolve_chapter_selectors,
 };
-use intersect_cli::render::{render_header, render_view};
+use intersect_cli::render::{
+    render_header, render_plan_book, render_source_outline, render_sources, render_topics,
+    render_view,
+};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, CodeSpan, Command, DebriefSummary,
-    DifficultyBias, SemanticSurface, SessionStage, SourceId, SourceKind, SourceRecord, SubskillId,
-    TestSpec, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
+    DifficultyBias, MasteryLevel, SemanticSurface, SessionStage, SourceId, SourceKind,
+    SourceRecord, SourceSection, SubskillId, TestSpec, TopicId, TrackPhase, TurnMode,
+    UserSubmission, WorkspaceHeader,
 };
 use intersect_memory::{SqliteIndex, VaultStore};
+use intersect_protocol::{
+    GetSourceOutlineResult, ListSourcesResult, PlanBookResult, SourceSummary, TopicSummary,
+};
 
 fn span(a: u32, b: u32) -> CodeSpan {
     CodeSpan {
@@ -320,6 +328,374 @@ fn cli_parses_ingest_start_sources_and_rebuild_embedder() {
             action: VaultAction::Rebuild { embedder },
         } => assert!(embedder.is_none()),
         other => panic!("expected vault rebuild, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_parses_sources_book_plan_and_scoped_start() {
+    let cli = Cli::try_parse_from(["intersect", "sources"]).unwrap();
+    assert!(matches!(cli.command, Commands::Sources { action: None }));
+
+    let cli = Cli::try_parse_from(["intersect", "sources", "list"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Commands::Sources {
+            action: Some(SourcesCommand::List)
+        }
+    ));
+
+    let cli = Cli::try_parse_from(["intersect", "sources", "outline", "raft-book"]).unwrap();
+    match cli.command {
+        Commands::Sources {
+            action: Some(SourcesCommand::Outline { source_id }),
+        } => assert_eq!(source_id, "raft-book"),
+        other => panic!("expected sources outline, got {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "intersect",
+        "book",
+        "plan",
+        "raft-book",
+        "--title",
+        "Raft Book",
+        "--target-level",
+        "3",
+        "--chapter",
+        "1",
+        "--chapter",
+        "Consensus",
+    ])
+    .unwrap();
+    match cli.command {
+        Commands::Book {
+            action:
+                BookCommand::Plan {
+                    source_id,
+                    title,
+                    target_level,
+                    chapter,
+                },
+        } => {
+            assert_eq!(source_id, "raft-book");
+            assert_eq!(title.as_deref(), Some("Raft Book"));
+            assert_eq!(target_level, Some(3));
+            assert_eq!(chapter, vec!["1".to_owned(), "Consensus".to_owned()]);
+        }
+        other => panic!("expected book plan, got {other:?}"),
+    }
+
+    let cli =
+        Cli::try_parse_from(["intersect", "start", "--topic-id", "raft-book-ch01-intro"]).unwrap();
+    match cli.command {
+        Commands::Start {
+            topic,
+            topic_id,
+            chapter,
+            pages,
+            ..
+        } => {
+            assert!(topic.is_none());
+            assert_eq!(topic_id.as_deref(), Some("raft-book-ch01-intro"));
+            assert!(chapter.is_empty());
+            assert!(pages.is_none());
+        }
+        other => panic!("expected start, got {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "intersect",
+        "start",
+        "Ch 2",
+        "--source",
+        "book",
+        "--chapter",
+        "2",
+        "--pages",
+        "15-22",
+    ])
+    .unwrap();
+    match cli.command {
+        Commands::Start {
+            topic,
+            sources,
+            chapter,
+            pages,
+            ..
+        } => {
+            assert_eq!(topic.as_deref(), Some("Ch 2"));
+            assert_eq!(sources, vec!["book".to_owned()]);
+            assert_eq!(chapter, vec!["2".to_owned()]);
+            assert_eq!(pages.as_deref(), Some("15-22"));
+        }
+        other => panic!("expected scoped start, got {other:?}"),
+    }
+
+    assert!(Cli::try_parse_from(["intersect", "start"]).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "intersect",
+            "book",
+            "plan",
+            "raft-book",
+            "--target-level",
+            "0"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn page_ranges_accept_ranges_and_single_pages() {
+    assert_eq!(parse_page_range("12-25").unwrap(), (12, 25));
+    assert_eq!(parse_page_range("12").unwrap(), (12, 12));
+    assert_eq!(parse_page_range(" 7 - 9 ").unwrap(), (7, 9));
+    for bad in [
+        "", "  ", "0", "0-5", "20-10", "a", "1-a", "1.5", "-3", "12-",
+    ] {
+        assert!(
+            parse_page_range(bad).is_err(),
+            "`{bad}` should not parse as a page range"
+        );
+    }
+    assert!(parse_page_range("20-10").unwrap_err().contains("backwards"));
+}
+
+fn section(
+    index: u32,
+    title: &str,
+    level: u8,
+    pages: (u32, u32),
+    chunks: (u32, u32),
+) -> SourceSection {
+    SourceSection {
+        source_id: SourceId::new("raft-book").unwrap(),
+        section_index: index,
+        title: title.into(),
+        level,
+        page_start: Some(pages.0),
+        page_end: Some(pages.1),
+        chunk_start: chunks.0,
+        chunk_end: chunks.1,
+    }
+}
+
+fn chapter_sections() -> Vec<SourceSection> {
+    vec![
+        section(10, "Foundations", 1, (1, 10), (0, 4)),
+        section(20, "Consensus", 2, (11, 20), (5, 9)),
+        section(30, "Consensus and Replication", 2, (21, 30), (10, 14)),
+        section(40, "Replication", 2, (31, 40), (15, 19)),
+    ]
+}
+
+#[test]
+fn chapter_selectors_resolve_numbers_exact_titles_and_unique_substrings() {
+    let sections = chapter_sections();
+    let resolve = |selectors: &[&str]| {
+        resolve_chapter_selectors(
+            &selectors.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &sections,
+        )
+    };
+
+    assert_eq!(resolve(&["2"]).unwrap(), vec![20]);
+    assert_eq!(resolve(&["consensus"]).unwrap(), vec![20]);
+    assert_eq!(resolve(&["REPLICATION"]).unwrap(), vec![40]);
+    assert_eq!(resolve(&["found"]).unwrap(), vec![10]);
+    assert_eq!(resolve(&["1", "foundations", "2"]).unwrap(), vec![10, 20]);
+}
+
+#[test]
+fn chapter_selectors_report_ambiguous_unknown_and_out_of_range() {
+    let sections = chapter_sections();
+    let resolve =
+        |selector: &str| resolve_chapter_selectors(&[selector.to_owned()], &sections).unwrap_err();
+
+    let ambiguous = resolve("cons");
+    assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+    assert!(ambiguous.contains("2. Consensus"), "{ambiguous}");
+    assert!(
+        ambiguous.contains("3. Consensus and Replication"),
+        "{ambiguous}"
+    );
+
+    let unknown = resolve("zebra");
+    assert!(unknown.contains("no chapter matches"), "{unknown}");
+    assert!(unknown.contains("Foundations"), "{unknown}");
+
+    assert!(resolve("9").contains("out of range"));
+    assert!(resolve("0").contains("out of range"));
+    assert!(resolve_chapter_selectors(&[], &sections).is_err());
+}
+
+fn source_summary(id: &str, title: &str) -> SourceSummary {
+    SourceSummary {
+        source_id: SourceId::new(id).unwrap(),
+        title: title.into(),
+        kind: SourceKind::Pdf,
+        origin_path: "/tmp/raft.pdf".into(),
+        chunk_count: 42,
+        ingested_at: chrono::Utc::now(),
+        topics: Vec::new(),
+    }
+}
+
+fn topic_summary(id: &str, title: &str, subskill_count: usize) -> TopicSummary {
+    TopicSummary {
+        topic_id: TopicId::new(id).unwrap(),
+        title: title.into(),
+        target_level: MasteryLevel::new(4).unwrap(),
+        subskill_count,
+        parent_topic: None,
+        sources: Vec::new(),
+        is_book_container: false,
+    }
+}
+
+fn child_topic(id: &str, title: &str, parent: &str, subskill_count: usize) -> TopicSummary {
+    TopicSummary {
+        parent_topic: Some(TopicId::new(parent).unwrap()),
+        ..topic_summary(id, title, subskill_count)
+    }
+}
+
+#[test]
+fn source_outline_renders_numbers_pages_levels_and_chunk_counts() {
+    let outline = GetSourceOutlineResult {
+        source: source_summary("raft-book", "Raft Book"),
+        sections: vec![
+            section(10, "Part I: Elections", 0, (1, 12), (0, 7)),
+            section(20, "Chapter 1: Consensus", 1, (13, 25), (8, 19)),
+        ],
+    };
+    let text = render_source_outline(&outline);
+    for needle in [
+        "Raft Book (raft-book)",
+        "Pdf, 42 chunks",
+        "1. Part I: Elections",
+        "p. 1–12",
+        "8 chunks",
+        "2. Chapter 1: Consensus",
+        "p. 13–25",
+        "12 chunks",
+    ] {
+        assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
+    }
+    let part_line = text.lines().find(|line| line.contains("Part I")).unwrap();
+    let chapter_line = text
+        .lines()
+        .find(|line| line.contains("Chapter 1"))
+        .unwrap();
+    let part_indent = part_line.len() - part_line.trim_start().len();
+    let chapter_indent = chapter_line.len() - chapter_line.trim_start().len();
+    assert!(
+        chapter_indent > part_indent,
+        "level 2 should indent deeper:\n{text}"
+    );
+
+    let one_based = render_source_outline(&GetSourceOutlineResult {
+        source: source_summary("raft-book", "Raft Book"),
+        sections: vec![
+            section(10, "Part I: Elections", 1, (1, 12), (0, 7)),
+            section(20, "Chapter 1: Consensus", 2, (13, 25), (8, 19)),
+        ],
+    });
+    let part_line = one_based
+        .lines()
+        .find(|line| line.contains("Part I"))
+        .unwrap();
+    let chapter_line = one_based
+        .lines()
+        .find(|line| line.contains("Chapter 1"))
+        .unwrap();
+    assert!(
+        chapter_line.len() - chapter_line.trim_start().len()
+            > part_line.len() - part_line.trim_start().len(),
+        "1-based levels should also nest relative to the outline base:\n{one_based}"
+    );
+
+    let empty = render_source_outline(&GetSourceOutlineResult {
+        source: source_summary("raft-book", "Raft Book"),
+        sections: Vec::new(),
+    });
+    assert!(empty.contains("No chapter outline"));
+}
+
+#[test]
+fn plan_book_renders_parent_and_child_topic_ids() {
+    let plan = PlanBookResult {
+        parent_topic: TopicSummary {
+            is_book_container: true,
+            ..topic_summary("raft-book", "Raft Book", 0)
+        },
+        chapter_topics: vec![
+            topic_summary("raft-book-ch01-consensus", "Chapter 1: Consensus", 0),
+            topic_summary("raft-book-ch02-replication", "Chapter 2: Replication", 0),
+        ],
+    };
+    let text = render_plan_book(&plan);
+    for needle in [
+        "Planned book: Raft Book (raft-book)",
+        "Independent (L4)",
+        "1. Chapter 1: Consensus  (topic: raft-book-ch01-consensus)",
+        "2. Chapter 2: Replication  (topic: raft-book-ch02-replication)",
+        "intersect start --topic-id <topic-id>",
+    ] {
+        assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
+    }
+}
+
+#[test]
+fn topic_list_groups_chapters_under_books_and_marks_unmapped_chapters() {
+    let book = TopicSummary {
+        is_book_container: true,
+        ..topic_summary("raft-book", "Raft Book", 0)
+    };
+    let started = child_topic(
+        "raft-book-ch01-consensus",
+        "Chapter 1: Consensus",
+        "raft-book",
+        5,
+    );
+    let planned = child_topic(
+        "raft-book-ch02-replication",
+        "Chapter 2: Replication",
+        "raft-book",
+        0,
+    );
+    let standalone = topic_summary("sql", "SQL", 3);
+    let text = render_topics(&[standalone, book, planned, started]);
+
+    for needle in [
+        "Raft Book (raft-book)  [book, 2 chapters]",
+        "5 skills",
+        "Not started",
+        "3 skills",
+        "Chapter 1: Consensus (raft-book-ch01-consensus)",
+        "Chapter 2: Replication (raft-book-ch02-replication)",
+    ] {
+        assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
+    }
+    assert!(
+        !text.contains("0 skills"),
+        "unmapped chapters and containers must not say `0 skills`:\n{text}"
+    );
+    let book_position = text.find("Raft Book (raft-book)").unwrap();
+    let chapter_position = text.find("Chapter 1: Consensus").unwrap();
+    assert!(
+        book_position < chapter_position,
+        "the container should precede its chapters:\n{text}"
+    );
+}
+
+#[test]
+fn source_list_renders_ids_titles_and_chunk_counts() {
+    let text = render_sources(&ListSourcesResult {
+        sources: vec![source_summary("raft-book", "Raft Book")],
+    });
+    for needle in ["raft-book", "Raft Book", "42 chunks"] {
+        assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
     }
 }
 
