@@ -191,6 +191,7 @@ fn session_started_without_scheduler_deserializes_to_default() {
             desired_retention: 0.8,
             ..SchedulerConfig::default()
         },
+        source_ids: Vec::new(),
         view: view(),
     })
     .unwrap();
