@@ -6,6 +6,7 @@ pub mod core;
 pub mod driver;
 pub mod ingestion;
 pub mod lock;
+pub mod maintenance;
 pub mod mcp;
 pub mod review;
 pub mod rpc;

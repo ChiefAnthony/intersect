@@ -14,6 +14,7 @@ use intersect_protocol::{
 use rune::{AppSpec, Cx, El, TextEdit, Tx};
 
 use crate::components;
+use crate::library::LibraryState;
 use crate::settings::SettingsState;
 use crate::shortcuts::{self, PrimaryCommand};
 use crate::surfaces;
@@ -289,6 +290,8 @@ pub struct UiAppState {
     pub launcher: LauncherState,
     /// The provider and model line on the Study Desk and its panel.
     pub settings: SettingsState,
+    /// Adding sources, planning books and quick capture on the Study Desk.
+    pub library: LibraryState,
     pub bound_session: Option<SessionId>,
     pub connection: ConnectionStatus,
     pub last_error: Option<String>,
@@ -330,6 +333,7 @@ impl UiAppState {
             protocol_mismatch: None,
             launcher: LauncherState::default(),
             settings: SettingsState::default(),
+            library: LibraryState::default(),
             bound_session: None,
             connection,
             last_error: None,
@@ -390,6 +394,7 @@ impl UiAppState {
             self.draft = SurfaceDraft::None;
             self.unsent_answer = None;
             self.launcher = LauncherState::from_fixture(fixture);
+            self.library = LibraryState::default();
             self.settings = SettingsState::default();
             self.settings_loaded(fixture_settings());
             return;
@@ -891,6 +896,15 @@ impl UiAppState {
             TransportEvent::SettingsUpdated(result) => self.settings_updated(result),
             TransportEvent::SettingsUpdateFailed(error) => self.settings_update_failed(&error),
             TransportEvent::SettingsUnavailable => self.settings.current = None,
+            TransportEvent::SourceIngested(result) => self.source_ingested(result),
+            TransportEvent::SourceIngestFailed(error) => self.source_ingest_failed(&error),
+            TransportEvent::BookPlanned(result) => self.book_planned(result),
+            TransportEvent::BookPlanFailed(error) => self.book_plan_failed(&error),
+            TransportEvent::CaptureCreated(result) => self.capture_created(result),
+            TransportEvent::CaptureFailed(error) => self.capture_failed(&error),
+            TransportEvent::VaultRebuilt(result) => self.vault_rebuilt(result),
+            TransportEvent::EmbeddingsBackfilled(result) => self.embeddings_backfilled(result),
+            TransportEvent::MaintenanceFailed { error, .. } => self.maintenance_failed(&error),
             TransportEvent::SessionBound(accepted) => {
                 self.bound_session = Some(accepted.session_id);
                 self.launcher.binding = false;
@@ -1504,6 +1518,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("launcher_many_chapters", |s| {
                 s.set_scene("launcher_many_chapters")
             }),
+            ("launcher_long_list", |s| s.set_scene("launcher_long_list")),
             ("launcher_connecting", |s| {
                 s.set_scene("launcher_connecting");
                 s.connection = ConnectionStatus::Connecting;
@@ -1514,6 +1529,20 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("launcher_settings", |s| {
                 s.set_scene("launcher");
                 s.open_settings();
+            }),
+            ("launcher_add_source", |s| {
+                s.set_scene("launcher_add_source");
+            }),
+            ("launcher_settings_maintenance", |s| {
+                s.set_scene("launcher_settings_maintenance");
+                s.open_settings();
+                s.vault_rebuilt(intersect_protocol::RebuildVaultResult {
+                    topics: 2,
+                    subskills: 10,
+                    dag_edges: 9,
+                    sources: 2,
+                    vectors: 0,
+                });
             }),
             ("launcher_settings_error", |s| {
                 s.set_scene("launcher");

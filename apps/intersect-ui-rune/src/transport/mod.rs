@@ -3,9 +3,10 @@ pub mod fixture;
 
 use intersect_domain::{ActiveWorkspaceView, Command, SessionId, SourceId};
 use intersect_protocol::{
-    GetSourceOutlineResult, ListCapturesResult, ListSessionsResult, ListSourcesResult,
-    ListTopicsResult, RequestId, RpcError, SessionAccepted, SettingsResult, StartTrackParams,
-    UpdateSettingsParams,
+    BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult, GetSourceOutlineResult,
+    IngestSourceParams, IngestSourceResult, ListCapturesResult, ListSessionsResult,
+    ListSourcesResult, ListTopicsResult, PlanBookParams, PlanBookResult, RebuildVaultResult,
+    RequestId, RpcError, SessionAccepted, SettingsResult, StartTrackParams, UpdateSettingsParams,
 };
 use thiserror::Error;
 
@@ -68,6 +69,13 @@ pub enum ResponseError {
     Message(String),
 }
 
+/// The two vault maintenance actions, so a failure says which one was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceAction {
+    RebuildIndex,
+    BackfillEmbeddings,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransportEvent {
     /// New workspace projection arrived from the daemon.
@@ -109,6 +117,20 @@ pub enum TransportEvent {
     /// The daemon rejected `get_settings` (an older daemon). The Study Desk shows no
     /// provider line.
     SettingsUnavailable,
+    /// `ingest_source` finished: the source, its chunk count and any skipped folder entries.
+    SourceIngested(IngestSourceResult),
+    SourceIngestFailed(ResponseError),
+    /// `plan_book` finished: the book container and its chapter topics.
+    BookPlanned(PlanBookResult),
+    BookPlanFailed(ResponseError),
+    CaptureCreated(CreateCaptureResult),
+    CaptureFailed(ResponseError),
+    VaultRebuilt(RebuildVaultResult),
+    EmbeddingsBackfilled(BackfillEmbeddingsResult),
+    MaintenanceFailed {
+        action: MaintenanceAction,
+        error: ResponseError,
+    },
     /// A binding call (`start_track`, `resume_session`, `start_review`, or `attach_session`)
     /// succeeded. The transport has already recorded the session for reconnect.
     SessionBound(SessionAccepted),
@@ -160,6 +182,22 @@ pub trait WorkspaceTransport: Send + Sync {
         unsupported()
     }
     fn update_settings(&self, _params: UpdateSettingsParams) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn ingest_source(&self, _params: IngestSourceParams) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn plan_book(&self, _params: PlanBookParams) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn create_capture(&self, _params: CreateCaptureParams) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn rebuild_vault(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    /// Embed every source chunk that has no vector, with the configured embedder.
+    fn backfill_embeddings(&self) -> Result<RequestId, TransportError> {
         unsupported()
     }
     fn start_track(&self, _params: StartTrackParams) -> Result<RequestId, TransportError> {

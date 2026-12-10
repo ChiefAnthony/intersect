@@ -146,6 +146,7 @@ fn plan_book_params_defaults_and_result_round_trip() {
     assert_eq!(minimal.title, None);
     assert_eq!(minimal.target_level, None);
     assert!(minimal.section_indices.is_empty());
+    assert_eq!(minimal.study_language, None);
     let rendered = serde_json::to_string(&minimal).unwrap();
     assert_eq!(rendered, r#"{"source_id":"src-raft"}"#);
 
@@ -154,6 +155,7 @@ fn plan_book_params_defaults_and_result_round_trip() {
         title: Some("Raft".into()),
         target_level: Some(MasteryLevel::INDEPENDENT),
         section_indices: vec![0, 1, 2],
+        study_language: Some("sv".into()),
     };
     let json = serde_json::to_string(&params).unwrap();
     assert_eq!(

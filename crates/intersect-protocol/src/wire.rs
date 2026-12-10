@@ -343,6 +343,9 @@ pub struct SourceSummary {
     pub topics: Vec<TopicId>,
 }
 
+/// The `embedder` value that means "the vault's configured embedder, else offline hashing".
+pub const AUTO_EMBEDDER: &str = "auto";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestSourceParams {
     pub path: String,
@@ -393,6 +396,10 @@ pub struct PlanBookParams {
     pub target_level: Option<MasteryLevel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub section_indices: Vec<u32>,
+    /// `en` or `sv`: the language this book's topics are studied in. Omitted keeps the
+    /// vault's `study_language` setting, then the language detected at ingest.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub study_language: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,4 +505,39 @@ pub struct UpdateSettingsParams {
     /// Per-role overrides, applied after `model`.
     #[serde(default = "none", skip_serializing_if = "Option::is_none")]
     pub models: Option<PartialRoleModels>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Additive vault maintenance methods
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebuildVaultParams {}
+
+/// What `rebuild_vault` found after rebuilding the SQLite index from the vault's files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebuildVaultResult {
+    pub topics: usize,
+    pub subskills: usize,
+    pub dag_edges: usize,
+    pub sources: usize,
+    /// Source-chunk vectors in the index afterwards. A rebuild drops them;
+    /// `backfill_embeddings` restores them.
+    pub vectors: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillEmbeddingsParams {
+    /// Embedding provider override; the vault's `[embeddings]` config (default `hash`)
+    /// applies when omitted.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub embedder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillEmbeddingsResult {
+    /// Chunks that had no vector and received one.
+    pub backfilled: usize,
+    /// Vectors in the index afterwards.
+    pub vectors: usize,
 }

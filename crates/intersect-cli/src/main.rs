@@ -6,9 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use clap::Parser;
-use intersect_agents::{
-    EmbedderRegistry, LlmProvider, MockLlmProvider, ProviderRegistry, UnavailableProvider,
-};
+use intersect_agents::{LlmProvider, MockLlmProvider, ProviderRegistry, UnavailableProvider};
 use intersect_cli::capture::{create_capture, parse_source};
 use intersect_cli::client::{DaemonClient, SpawnOptions};
 use intersect_cli::input::{
@@ -21,6 +19,7 @@ use intersect_cli::render::{
     render_view,
 };
 #[cfg(unix)]
+use intersect_daemon::maintenance;
 use intersect_daemon::serve_unix;
 use intersect_daemon::{Daemon, DaemonOptions, serve_mcp_stdio, serve_stdio};
 use intersect_domain::{
@@ -1151,51 +1150,24 @@ async fn run() -> Result<(), BoxError> {
         } => {
             let vault = VaultStore::open(&vault_path)?;
             let mut idx = SqliteIndex::open_or_rebuild(&vault)?;
-            idx.rebuild_from_vault(&vault)?;
-
-            let missing = idx.chunks_missing_embeddings()?;
-            let mut backfilled = 0usize;
-            if !missing.is_empty() {
-                let embedding_config = vault.load_config()?;
-                let embedder =
-                    EmbedderRegistry::resolve(&embedding_config, config.mock, embedder.as_deref())?;
-                let texts: Vec<&str> = missing
-                    .iter()
-                    .map(|(_, chunk)| chunk.content.as_str())
-                    .collect();
-                let vectors = embedder.embed_batch(&texts).await?;
-                if vectors.len() != missing.len() {
-                    return Err(format!(
-                        "embedder returned {} vectors for {} missing chunks",
-                        vectors.len(),
-                        missing.len()
-                    )
-                    .into());
-                }
-                let dims = vectors.first().map(Vec::len).unwrap_or(0);
-                if dims == 0 {
-                    return Err("embedder returned empty vectors".into());
-                }
-                let pairs: Vec<(i64, Vec<f32>)> = missing
-                    .iter()
-                    .zip(vectors)
-                    .map(|((chunk_id, _), vector)| (*chunk_id, vector))
-                    .collect();
-                idx.upsert_chunk_embeddings(embedder.model_id(), dims, &pairs)?;
-                backfilled = pairs.len();
-            }
-
-            let dag = vault.load_dag()?;
-            let sources = idx.source_count()?;
-            let vectors = idx.source_vector_count()?;
+            let rebuilt = maintenance::rebuild_index(&vault, &mut idx)?;
+            let backfilled = maintenance::backfill_embeddings(
+                &vault,
+                &mut idx,
+                config.mock,
+                embedder.as_deref(),
+            )
+            .await?;
+            let (sources, vectors) = (rebuilt.sources, backfilled.vectors);
+            let backfilled = backfilled.backfilled;
             if config.json {
                 println!(
                     "{}",
                     serde_json::to_string(&json!({
                         "status": "rebuilt",
-                        "topics": dag.topics.len(),
-                        "subskills": dag.subskills.len(),
-                        "dag_edges": idx.dag_edge_count()?,
+                        "topics": rebuilt.topics,
+                        "subskills": rebuilt.subskills,
+                        "dag_edges": rebuilt.dag_edges,
                         "sources": sources,
                         "vectors": vectors,
                         "backfilled": backfilled,
@@ -1205,9 +1177,9 @@ async fn run() -> Result<(), BoxError> {
                 println!(
                     "Rebuilt {} ({} topics, {} subskills, {} DAG edges).",
                     idx.path().display(),
-                    dag.topics.len(),
-                    dag.subskills.len(),
-                    idx.dag_edge_count()?
+                    rebuilt.topics,
+                    rebuilt.subskills,
+                    rebuilt.dag_edges
                 );
                 println!("Sources: {sources} | Vectors: {vectors} (backfilled {backfilled}).");
             }
@@ -1333,6 +1305,7 @@ async fn run() -> Result<(), BoxError> {
                     title,
                     target_level,
                     chapter,
+                    language,
                 },
         } => {
             let source_id = SourceId::new(source_id)?;
@@ -1350,6 +1323,7 @@ async fn run() -> Result<(), BoxError> {
                     title,
                     target_level,
                     section_indices,
+                    study_language: language,
                 })
                 .await?;
             if config.json {
