@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, DifficultyBias, FinalExamPlan, FlawSpotterArtifact,
-    MappedCurriculum, MasteryLevel, SandboxExerciseArtifact, SkillDag, SubskillId, TopicId,
-    TurnExchange, TutorTurnOutput,
+    MappedCurriculum, MasteryLevel, SandboxExerciseArtifact, SkillDag, SourceChunk, SubskillId,
+    TopicId, TurnExchange, TutorTurnOutput,
 };
 
 use crate::prompt::{
@@ -14,6 +14,87 @@ use crate::prompt::{
     assemble_sandbox_author_prompt_with_feedback, assemble_tutor_prompt,
 };
 use crate::provider::{AgentError, CompletionRequest, LlmProvider};
+
+/// Renders a chunk for the excerpt artifact. Code chunks get a fenced block tagged by
+/// extension; Markdown and PDF chunks are already readable as-is.
+pub fn format_chunk_excerpt_markdown(chunk: &SourceChunk) -> String {
+    let content = chunk.content.trim_end();
+    let Some(extension) = chunk
+        .file_path
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).extension())
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return content.to_owned();
+    };
+    if !is_code_extension(&extension) {
+        return content.to_owned();
+    }
+    format!("```{}\n{content}\n```", code_language(&extension))
+}
+
+fn is_code_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "rs" | "py"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hxx"
+            | "cs"
+            | "rb"
+            | "php"
+            | "swift"
+            | "scala"
+            | "lua"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "json"
+            | "ex"
+            | "exs"
+            | "hs"
+            | "ml"
+            | "clj"
+            | "zig"
+    )
+}
+
+fn code_language(extension: &str) -> &str {
+    match extension {
+        "rs" => "rust",
+        "py" => "python",
+        "ts" => "typescript",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "jsx",
+        "kt" | "kts" => "kotlin",
+        "cs" => "csharp",
+        "cc" | "cpp" | "cxx" | "hpp" | "hxx" => "cpp",
+        "c" | "h" => "c",
+        "sh" | "bash" | "zsh" => "bash",
+        "yml" => "yaml",
+        other => other,
+    }
+}
 
 pub fn strip_json_fence(raw: &str) -> &str {
     let trimmed = raw.trim();

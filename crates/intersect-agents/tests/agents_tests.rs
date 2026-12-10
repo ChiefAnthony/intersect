@@ -158,6 +158,7 @@ async fn mock_architect_and_tutor_produce_valid_domain_payloads() {
                 synthesis_targets: &[],
                 flaw_key: None,
                 sandbox_result: None,
+                excerpt_context: None,
             },
         )
         .await
