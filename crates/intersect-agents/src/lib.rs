@@ -1,7 +1,12 @@
+pub mod embedder;
 pub mod prompt;
 pub mod provider;
 pub mod roles;
 
+pub use embedder::{
+    EMBEDDING_BATCH_SIZE, Embedder, EmbedderRegistry, HashEmbedder, OpenAiCompatibleEmbedder,
+    batch_texts,
+};
 pub use prompt::{
     TutorPromptParams, assemble_architect_prompt, assemble_author_prompt,
     assemble_extractor_prompt, assemble_final_exam_prompt,
