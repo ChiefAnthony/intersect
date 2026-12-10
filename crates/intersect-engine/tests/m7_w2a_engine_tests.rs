@@ -42,6 +42,7 @@ fn start_track(
         target_level: MasteryLevel::INDEPENDENT,
         reveal_threshold: 2,
         ambiguous_intent,
+        allow_code_exercises: true,
         scheduler: SchedulerConfig::default(),
         source_ids,
         topic_id,

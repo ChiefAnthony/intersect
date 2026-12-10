@@ -1156,6 +1156,7 @@ impl DeepSim {
                 target_level: MasteryLevel::INDEPENDENT,
                 reveal_threshold: 2,
                 ambiguous_intent: false,
+                allow_code_exercises: true,
                 scheduler,
                 source_ids: Vec::new(),
                 topic_id: None,
@@ -1333,6 +1334,17 @@ impl DeepSim {
             self.run(EngineInput::Runtime(RuntimeEvent::ArtifactAuthored {
                 artifact: artifact(),
             }));
+            return true;
+        }
+        if self.last.effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::AuthorSandboxExercise { .. } | Effect::AuthorExcerptInterrogation { .. }
+            )
+        }) {
+            // This simulation only materializes FlawSpotter cards; ask the tutor so the
+            // committed "Preparing an exercise..." transition is cleanly replaced.
+            self.opener();
             return true;
         }
         let asked = self.tutor_asked();
