@@ -39,6 +39,8 @@ pub mod layout {
     pub const LEGACY_BODY_HEIGHT: f32 = 640.0;
     pub const CONTENT_WIDTH: f32 = 720.0;
     pub const CARD_WIDTH: f32 = 760.0;
+    /// Width of the pause and shortcut-sheet cards.
+    pub const OVERLAY_WIDTH: f32 = 440.0;
     /// The confidence slider's width where it shares a row with other controls; in the
     /// answer card it takes the card's inner width instead.
     pub const CONFIDENCE_WIDTH: f32 = 320.0;
