@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use intersect_domain::SessionId;
 use intersect_protocol::{
-    AttachSessionParams, BackfillEmbeddingsParams, CreateCaptureParams, DetachSessionParams,
+    AttachSessionParams, BackfillEmbeddingsParams, CreateCaptureParams, DeleteCaptureParams,
+    DeleteSessionParams, DeleteSourceParams, DeleteTopicParams, DetachSessionParams,
     DispatchCommandParams, GetKnowledgeFrontierParams, GetSettingsParams, GetSourceOutlineParams,
     HelloParams, INVALID_REQUEST, IngestSourceParams, InspectWorkspaceParams, JsonRpcError,
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListParams, LogMisconceptionParams,
-    METHOD_NOT_FOUND, OpenSurfaceParams, PARSE_ERROR, PlanBookParams, RebuildVaultParams,
-    ResumeSessionParams, RpcError, StartReviewParams, StartTrackParams, UpdateSettingsParams,
-    methods,
+    METHOD_NOT_FOUND, OpenSurfaceParams, PARSE_ERROR, PlanBookParams, PreviewRemovalParams,
+    RebuildVaultParams, ResetTopicParams, ResumeSessionParams, RpcError, StartReviewParams,
+    StartTrackParams, UpdateSettingsParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -86,6 +87,7 @@ impl Hydration {
             SessionEvent::Status(status) => {
                 status.view_seq > self.view_seq || status.busy != self.busy
             }
+            SessionEvent::Closed(_) => true,
         }
     }
 }
@@ -453,6 +455,66 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
                 BindingChange::None,
             )
         }
+        methods::PREVIEW_REMOVAL => {
+            let params = match parse_required::<PreviewRemovalParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().preview_removal(params),
+                BindingChange::None,
+            )
+        }
+        methods::DELETE_TOPIC => {
+            let params = match parse_required::<DeleteTopicParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().delete_topic(params).await,
+                BindingChange::None,
+            )
+        }
+        methods::RESET_TOPIC => {
+            let params = match parse_required::<ResetTopicParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().reset_topic(params).await,
+                BindingChange::None,
+            )
+        }
+        methods::DELETE_SESSION => {
+            let params = match parse_required::<DeleteSessionParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().delete_session(params).await,
+                BindingChange::None,
+            )
+        }
+        methods::DELETE_SOURCE => {
+            let params = match parse_required::<DeleteSourceParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().delete_source(params).await,
+                BindingChange::None,
+            )
+        }
+        methods::DELETE_CAPTURE => {
+            let params = match parse_required::<DeleteCaptureParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().delete_capture(params).await,
+                BindingChange::None,
+            )
+        }
         methods::OPEN_SURFACE => {
             let params = match parse_required::<OpenSurfaceParams>(params) {
                 Ok(params) => params,
@@ -602,6 +664,11 @@ fn spawn_forwarder(
                         SessionEvent::Status(params) => {
                             let notification =
                                 JsonRpcNotification::new(methods::SESSION_STATUS, params);
+                            serde_json::to_string(&notification)
+                        }
+                        SessionEvent::Closed(params) => {
+                            let notification =
+                                JsonRpcNotification::new(methods::SESSION_CLOSED, params);
                             serde_json::to_string(&notification)
                         }
                     };

@@ -5,7 +5,7 @@ use intersect_domain::Command;
 use rune::{El, col, el, row, spacer, text};
 use rune_kit::{Kit, TextInput};
 
-use super::ds::{self, Chip, PrimaryButton, QuietButton, Severity, focusable};
+use super::ds::{self, Chip, DangerButton, PrimaryButton, QuietButton, Severity, focusable};
 use crate::app::UiAppState;
 use crate::settings::Job;
 use crate::shortcuts;
@@ -592,6 +592,129 @@ pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
         .pb(layout::SPACE_6)
         .on_escape(|s: &mut UiAppState, _| s.close_settings())
         .child(overlay_card_width("settings-card", SETTINGS_CARD_WIDTH, content).h_full())
+}
+
+// ---- Delete and start over (additive, grouped) ----
+
+/// The confirm card for a delete or start-over: what it names, what the daemon says it
+/// changes, and one danger button named for the action. Cancel has the focus.
+pub fn removal_overlay(state: &UiAppState, k: &Kit) -> Option<El> {
+    let confirm = state.removal.confirm.as_ref()?;
+    let item = &confirm.item;
+    let start_over = confirm.action == crate::removal::RemovalAction::StartOver;
+
+    let mut words = col().w_full().gap(layout::SPACE_2);
+    if confirm.preview.is_none() && confirm.error.is_none() {
+        words =
+            words.child(ds::notice_busy("Counting what this changes…", k).key("removal-counting"));
+    }
+    for line in confirm.lines() {
+        words = words.child(
+            text(line)
+                .w_full()
+                .wrap()
+                .font(theme::lesson_hint_style(k))
+                .color(theme::ink_secondary()),
+        );
+    }
+    if confirm.preview.is_some() {
+        let kept = if matches!(item, crate::removal::RemovalItem::Topic { .. })
+            || matches!(item, crate::removal::RemovalItem::Source { .. })
+        {
+            "Your original files are not touched. "
+        } else {
+            ""
+        };
+        let recover = if start_over {
+            "Anything cleared is copied to the vault's trash folder first, so it can be restored."
+        } else {
+            "Removed files are moved to the vault's trash folder, so they can be restored."
+        };
+        words = words.child(
+            text(format!("{kept}{recover}"))
+                .w_full()
+                .wrap()
+                .font(theme::lesson_hint_style(k))
+                .color(theme::ink_muted())
+                .key("removal-recovery"),
+        );
+    }
+
+    let mut content = col()
+        .w_full()
+        .gap(layout::SPACE_4)
+        .child(
+            text(item.card_title(confirm.action))
+                .w_full()
+                .wrap()
+                .font(theme::lesson_title_style(k))
+                .color(theme::ink_strong())
+                .key("removal-title"),
+        )
+        .child(words);
+
+    if confirm.offers_sources() {
+        let removable = confirm
+            .preview
+            .as_ref()
+            .map_or(0, |preview| preview.removable_sources);
+        content = content.child(
+            rune_kit::Checkbox::new(confirm.also_sources)
+                .label("Also remove the source material")
+                .description(if removable == 1 {
+                    "1 source is only used here. Your original file stays where it is.".to_owned()
+                } else {
+                    format!(
+                        "{removable} sources are only used here. Your original files stay where they are."
+                    )
+                })
+                .on_toggle(|s: &mut UiAppState| s.toggle_removal_sources())
+                .build(k)
+                .key("removal-sources-checkbox"),
+        );
+    }
+
+    if let Some(error) = &confirm.error {
+        content = content.child(ds::notice(Severity::Danger, error, "", k).key("removal-error"));
+    }
+
+    let action_label = match (confirm.running, confirm.preview.is_some(), start_over) {
+        (true, true, true) => "Starting over…".to_owned(),
+        (true, true, false) => "Deleting…".to_owned(),
+        _ => item.button_label(confirm.action),
+    };
+    content = content.child(
+        row()
+            .w_full()
+            .gap(layout::SPACE_2)
+            .center_y()
+            .child(
+                text("Esc to cancel")
+                    .font(theme::label_style(k))
+                    .color(theme::ink_muted()),
+            )
+            .child(spacer())
+            .child(
+                QuietButton::new("Cancel")
+                    .on_press(|s: &mut UiAppState| s.cancel_removal())
+                    .build(k)
+                    .autofocus()
+                    .key("btn-removal-cancel"),
+            )
+            .child(
+                DangerButton::new(action_label)
+                    .disabled(!confirm.can_confirm())
+                    .on_press(|s: &mut UiAppState| s.confirm_removal())
+                    .build(k)
+                    .key("btn-removal-confirm"),
+            ),
+    );
+
+    Some(
+        scrim("removal-overlay", &item.card_title(confirm.action))
+            .modal(false, |s: &mut UiAppState| s.cancel_removal())
+            .child(overlay_card("removal-card", content)),
+    )
 }
 
 #[cfg(test)]

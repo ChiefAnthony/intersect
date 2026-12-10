@@ -11,8 +11,9 @@ use intersect_protocol::{
     DispatchCommandParams, GetSettingsParams, GetSourceOutlineParams, GetSourceOutlineResult,
     HelloParams, HelloResult, IngestSourceParams, IngestSourceResult, InspectWorkspaceParams,
     InspectWorkspaceResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    ListParams, PROTOCOL_VERSION, PlanBookParams, PlanBookResult, RebuildVaultParams,
-    RebuildVaultResult, RequestId, ResumeSessionParams, RpcError, SessionAccepted,
+    ListParams, PROTOCOL_VERSION, PlanBookParams, PlanBookResult, PreviewRemovalParams,
+    RebuildVaultParams, RebuildVaultResult, RemovalPreview, RemovalResult, RemovalTarget,
+    RequestId, ResumeSessionParams, RpcError, SessionAccepted, SessionClosedParams,
     SessionStatusParams, SettingsResult, StartReviewParams, StartTrackParams, UpdateSettingsParams,
     ViewUpdatedParams, methods,
 };
@@ -70,6 +71,8 @@ enum PendingKind {
     RebuildVault,
     BackfillEmbeddings,
     Detach,
+    PreviewRemoval,
+    Remove,
     ReconnectAttach,
     ReconnectResume,
     ReconnectAttachRetry,
@@ -109,6 +112,7 @@ enum WireFrame {
     Response(JsonRpcResponse<serde_json::Value>),
     ViewUpdated(JsonRpcNotification<ViewUpdatedParams>),
     SessionStatus(JsonRpcNotification<SessionStatusParams>),
+    SessionClosed(JsonRpcNotification<SessionClosedParams>),
     Notification(JsonRpcNotification<serde_json::Value>),
 }
 
@@ -324,6 +328,51 @@ impl WorkspaceTransport for DaemonRpcTransport {
         )
     }
 
+    fn preview_removal(&self, target: RemovalTarget) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::PREVIEW_REMOVAL,
+            PreviewRemovalParams { target },
+            PendingKind::PreviewRemoval,
+        )
+    }
+
+    fn remove(&self, target: RemovalTarget) -> Result<RequestId, TransportError> {
+        let kind = PendingKind::Remove;
+        match target {
+            RemovalTarget::Topic {
+                topic_id,
+                delete_sources,
+            } => self.send_request(
+                methods::DELETE_TOPIC,
+                intersect_protocol::DeleteTopicParams {
+                    topic_id,
+                    delete_sources,
+                },
+                kind,
+            ),
+            RemovalTarget::ResetTopic { topic_id } => self.send_request(
+                methods::RESET_TOPIC,
+                intersect_protocol::ResetTopicParams { topic_id },
+                kind,
+            ),
+            RemovalTarget::Session { session_id } => self.send_request(
+                methods::DELETE_SESSION,
+                intersect_protocol::DeleteSessionParams { session_id },
+                kind,
+            ),
+            RemovalTarget::Source { source_id } => self.send_request(
+                methods::DELETE_SOURCE,
+                intersect_protocol::DeleteSourceParams { source_id },
+                kind,
+            ),
+            RemovalTarget::Capture { capture_id } => self.send_request(
+                methods::DELETE_CAPTURE,
+                intersect_protocol::DeleteCaptureParams { capture_id },
+                kind,
+            ),
+        }
+    }
+
     fn start_track(&self, params: StartTrackParams) -> Result<RequestId, TransportError> {
         self.send_request(methods::START_TRACK, params, PendingKind::StartTrack)
     }
@@ -446,6 +495,12 @@ fn decode_frame(line: &str) -> Result<Option<WireFrame>, String> {
                     .map(Some)
                     .map_err(|e| format!("invalid session_status frame: {e}"))
             }
+            methods::SESSION_CLOSED => {
+                serde_json::from_value::<JsonRpcNotification<SessionClosedParams>>(value)
+                    .map(WireFrame::SessionClosed)
+                    .map(Some)
+                    .map_err(|e| format!("invalid session_closed frame: {e}"))
+            }
             _ => serde_json::from_value::<JsonRpcNotification<serde_json::Value>>(value)
                 .map(WireFrame::Notification)
                 .map(Some)
@@ -481,6 +536,10 @@ fn transport_event(frame: WireFrame, io: &IoState) -> (Option<TransportEvent>, O
                 busy: notification.params.busy,
                 view_seq: notification.params.view_seq,
             }),
+            None,
+        ),
+        WireFrame::SessionClosed(notification) => (
+            Some(TransportEvent::SessionClosed(notification.params)),
             None,
         ),
         WireFrame::Response(response) => response_event(response, io),
@@ -619,6 +678,10 @@ fn response_event(
             }
             PendingKind::IngestSource => (Some(TransportEvent::SourceIngestFailed(error)), None),
             PendingKind::PlanBook => (Some(TransportEvent::BookPlanFailed(error)), None),
+            PendingKind::PreviewRemoval => {
+                (Some(TransportEvent::RemovalPreviewFailed(error)), None)
+            }
+            PendingKind::Remove => (Some(TransportEvent::RemovalFailed(error)), None),
             PendingKind::CreateCapture => (Some(TransportEvent::CaptureFailed(error)), None),
             PendingKind::RebuildVault => (
                 Some(TransportEvent::MaintenanceFailed {
@@ -737,6 +800,14 @@ fn response_event(
         ),
         PendingKind::CreateCapture => (
             map_result::<CreateCaptureResult>(result, TransportEvent::CaptureCreated),
+            None,
+        ),
+        PendingKind::PreviewRemoval => (
+            map_result::<RemovalPreview>(result, TransportEvent::RemovalPreviewed),
+            None,
+        ),
+        PendingKind::Remove => (
+            map_result::<RemovalResult>(result, TransportEvent::RemovalDone),
             None,
         ),
         PendingKind::RebuildVault => (

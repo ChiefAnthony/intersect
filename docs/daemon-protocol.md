@@ -425,3 +425,54 @@ Two implementation notes that use the existing wire contract:
 - `intersect review` with nothing due renders the protocol's `NothingDue` error as the
   historical "Nothing is due for review right now." debrief instead of opening an empty session.
 
+
+### Additive removal and reset methods
+
+Protocol version stays 1. Every new field is `#[serde(default)]`; an older client simply never
+calls these methods.
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `preview_removal` | `{ target }` | `RemovalPreview` |
+| `delete_topic` | `{ topic_id, delete_sources? }` | `RemovalResult` |
+| `reset_topic` | `{ topic_id }` | `RemovalResult` |
+| `delete_session` | `{ session_id }` | `RemovalResult` |
+| `delete_source` | `{ source_id }` | `RemovalResult` |
+| `delete_capture` | `{ capture_id }` | `RemovalResult` |
+
+`target` is tagged by `kind`: `topic` (`topic_id`, `delete_sources`), `reset_topic`
+(`topic_id`), `session` (`session_id`), `source` (`source_id`), `capture` (`capture_id`).
+`RemovalPreview` carries `operation`, `target`, `title`, `is_book`, `chapters`, `skills`,
+`shared_skills_kept`, `sessions`, `beliefs`, `sources`, `removable_sources` and `blocked_by`.
+Preview and execution share one planner, so the counts a confirm card shows are the counts
+that execute. `RemovalResult` is `{ preview, trash_path }`.
+
+- **Delete** (`delete_topic`) removes the topic, its sessions, skills no other remaining topic
+  uses and beliefs left with no skill. A book removes all its chapters; a chapter leaves the
+  book and its siblings. A skill shared with another track survives with this topic stripped
+  from it. `delete_sources: true` also removes sources no remaining topic uses.
+- **Start over** (`reset_topic`) keeps the topic, its sources, scopes, language and skill map.
+  It removes the topic's sessions, sets `placement_completed` to false, returns skills only
+  this topic owns to new (mastery, FSRS state and evidence) and drops beliefs about them. Each
+  skill's `notes_markdown` stays: it is the planner's scope for the skill and feeds the tutor
+  prompt and passage retrieval, and start over does not re-run the planner.
+  Shared skills keep their progress. On a book it applies to every chapter. The next
+  `start_track` begins with the diagnostic and makes no architect call.
+- `delete_source` is refused with an `Engine` error naming the tracks that still use the
+  source. Learner files outside the vault (`origin_path`) are never touched by any method.
+- **Recoverable.** Nothing is unlinked. Deleted files move, and edited files are first copied,
+  to `<vault>/.trash/<UTC timestamp>-<id>/` with their vault-relative paths plus a
+  `manifest.json` (operation, target, files). `trash_path` is that folder. Nothing in the
+  vault (DAG load, index rebuild, reconcile, watcher) reads `.trash`.
+- **Open sessions.** If a session the operation removes (or an open review holding a removed
+  or reset skill) is in the middle of a model call, the method fails with an `Engine` error
+  ("in the middle of a model call"). An idle one is closed, its lock released, and attached
+  clients get the notification below. Late belief-extraction results for closed sessions or
+  removed skills are dropped.
+- **Crash safety.** The vault write lock is held; edits are applied before moves and the
+  session event log moves last, so a crash leaves a vault that opens and a rerun finishes.
+
+New notification, id-less: `session_closed` with `{ session_id, reason }`, sent to clients
+bound to a session the daemon closed because of a removal. A client viewing it returns to its
+session list. `intersect delete topic|session|source|capture <id>` and
+`intersect reset <topic-id>` call these methods (preview, then `--yes` or an interactive y/N).

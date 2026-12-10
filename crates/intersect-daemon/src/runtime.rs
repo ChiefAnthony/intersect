@@ -7,10 +7,11 @@ use chrono::Utc;
 use intersect_agents::{AgentError, CurriculumArchitect, ExerciseAuthor, GroundingPolicy};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DifficultyBias,
-    DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MasteryLevel, RuntimeEvent,
-    SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SkillDag, SourceId,
-    SourceKind, SourceScope, StudyLanguage, SubskillId, TopicId, TrackPhase, UserSubmission,
-    validate_excerpt_artifact_structure, validate_flaw_artifact, validate_sandbox_artifact,
+    DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MappedCurriculum, MasteryLevel,
+    ProposedSubskill, RuntimeEvent, SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig,
+    SessionId, SkillDag, SourceId, SourceKind, SourceScope, StudyLanguage, SubskillId, TopicId,
+    TrackPhase, UserSubmission, validate_excerpt_artifact_structure, validate_flaw_artifact,
+    validate_sandbox_artifact,
 };
 use intersect_engine::{
     EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, SessionState, reduce,
@@ -34,6 +35,37 @@ fn study_language_for_subskill(dag: &SkillDag, subskill_id: &SubskillId) -> Stud
         .and_then(|topic_id| dag.topics.get(topic_id))
         .map(|topic| topic.study_language)
         .unwrap_or_default()
+}
+
+/// The skill map a track already has, when it can be diagnosed as it stands. A track the
+/// learner started over keeps its skills, so the next start needs no architect call; one whose
+/// skill count is outside the architect's own 4 to 10 bound is mapped afresh.
+fn existing_curriculum(dag: &SkillDag, topic_id: &TopicId) -> Option<MappedCurriculum> {
+    let topic = dag.topics.get(topic_id)?;
+    let skills = dag.topic_subskills(topic_id);
+    if !(4..=10).contains(&skills.len()) {
+        return None;
+    }
+    Some(MappedCurriculum {
+        topic_id: topic_id.clone(),
+        title: topic.title.clone(),
+        subskills: skills
+            .iter()
+            .map(|skill| ProposedSubskill {
+                id: skill.id.clone(),
+                title: skill.title.clone(),
+                prerequisites: skill.prerequisites.clone(),
+                prerequisite_weights: skill.prerequisite_weights.clone(),
+                initial_notes: String::new(),
+                source_anchors: Vec::new(),
+                resolved_anchors: skill.source_anchors.clone(),
+            })
+            .collect(),
+        overview_markdown: topic.overview_markdown.clone(),
+        sources: topic.sources.clone(),
+        source_scopes: topic.source_scopes.clone(),
+        parent_topic: topic.parent_topic.clone(),
+    })
 }
 
 /// Everything the daemon must hand the engine to start a study track.
@@ -519,6 +551,20 @@ impl SessionRuntime {
                     parent_topic,
                 } => {
                     let dag = self.core.vault.load_dag()?;
+                    if self.core.vault.skill_map_kept(&topic_id)
+                        && let Some(curriculum) = existing_curriculum(&dag, &topic_id)
+                    {
+                        self.core.vault.clear_skill_map_kept(&topic_id)?;
+                        let out = reduce(
+                            Some(&self.state),
+                            &dag,
+                            EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
+                            Utc::now(),
+                        )?;
+                        let rest = self.commit_output(out, "")?;
+                        queue.extend(rest);
+                        continue;
+                    }
                     let scopes = self.core.effective_source_scopes(
                         &dag,
                         Some(&topic_id),

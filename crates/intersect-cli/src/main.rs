@@ -10,13 +10,13 @@ use intersect_agents::{LlmProvider, MockLlmProvider, ProviderRegistry, Unavailab
 use intersect_cli::capture::{create_capture, parse_source};
 use intersect_cli::client::{DaemonClient, SpawnOptions};
 use intersect_cli::input::{
-    BookCommand, Cli, Commands, ConfigAction, DebriefChoice, ModelRole, SandboxAction,
-    SourcesCommand, UiAction, VaultAction, parse_debrief_choice, parse_page_range,
+    BookCommand, Cli, Commands, ConfigAction, DebriefChoice, DeleteTarget, ModelRole,
+    SandboxAction, SourcesCommand, UiAction, VaultAction, parse_debrief_choice, parse_page_range,
     parse_sandbox_action, parse_spans, resolve_chapter_selectors,
 };
 use intersect_cli::render::{
-    render_plan_book, render_settings, render_source_outline, render_sources, render_topics,
-    render_view,
+    render_plan_book, render_removal_preview, render_removal_result, render_settings,
+    render_source_outline, render_sources, render_topics, render_view,
 };
 #[cfg(unix)]
 use intersect_daemon::maintenance;
@@ -30,8 +30,8 @@ use intersect_domain::{
 use intersect_memory::{SqliteIndex, VaultStore, VaultWatcher};
 use intersect_protocol::{
     IngestSourceParams, InspectWorkspaceParams, PartialRoleEfforts, PartialRoleModels,
-    PlanBookParams, ResumeSessionParams, SessionKind, StartReviewParams, StartTrackParams,
-    UpdateSettingsParams, default_socket_path,
+    PlanBookParams, RemovalTarget, ResumeSessionParams, SessionKind, StartReviewParams,
+    StartTrackParams, UpdateSettingsParams, default_socket_path,
 };
 use serde_json::json;
 
@@ -153,6 +153,52 @@ async fn settings_client(
         )
         .await?,
     )
+}
+
+/// Whether to go ahead: `--yes`, or a yes at the prompt when a person is typing. Piped input
+/// never counts as agreement.
+fn confirmed(yes: bool, json: bool) -> Result<bool, BoxError> {
+    use std::io::IsTerminal;
+    if yes {
+        return Ok(true);
+    }
+    if json || !io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    print!("Go ahead? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Shows what would change, then runs the removal through the daemon (or an in-process one
+/// when none is running), so the CLI and the desktop app share one implementation.
+async fn run_removal(
+    config: &ClientConfig,
+    vault_path: &Path,
+    target: RemovalTarget,
+    yes: bool,
+) -> Result<(), BoxError> {
+    let mut client = client_for(config, vault_path).await?;
+    let preview = client.preview_removal(&target).await?;
+    if config.json {
+        println!("{}", serde_json::to_string(&preview)?);
+    } else {
+        print!("{}", render_removal_preview(&preview));
+    }
+    if !confirmed(yes, config.json)? {
+        client.shutdown().await?;
+        return Err("Nothing was changed. Run it again with --yes to go ahead.".into());
+    }
+    let result = client.remove(&target).await?;
+    if config.json {
+        println!("{}", serde_json::to_string(&result)?);
+    } else {
+        print!("{}", render_removal_result(&result));
+    }
+    client.shutdown().await?;
+    Ok(())
 }
 
 /// An effort for one role, or for every role that has one. `default` (or empty) clears it.
@@ -1373,6 +1419,46 @@ async fn run() -> Result<(), BoxError> {
                 client.shutdown().await?;
             }
         },
+        Commands::Delete { target } => {
+            let (target, yes) = match target {
+                DeleteTarget::Topic {
+                    topic_id,
+                    sources,
+                    yes,
+                } => (
+                    RemovalTarget::Topic {
+                        topic_id: TopicId::new(topic_id)?,
+                        delete_sources: sources,
+                    },
+                    yes,
+                ),
+                DeleteTarget::Session { session_id, yes } => (
+                    RemovalTarget::Session {
+                        session_id: SessionId::new(session_id)?,
+                    },
+                    yes,
+                ),
+                DeleteTarget::Source { source_id, yes } => (
+                    RemovalTarget::Source {
+                        source_id: SourceId::new(source_id)?,
+                    },
+                    yes,
+                ),
+                DeleteTarget::Capture { capture_id, yes } => (
+                    RemovalTarget::Capture {
+                        capture_id: CaptureId::new(capture_id)?,
+                    },
+                    yes,
+                ),
+            };
+            run_removal(&config, &vault_path, target, yes).await?;
+        }
+        Commands::Reset { topic_id, yes } => {
+            let target = RemovalTarget::ResetTopic {
+                topic_id: TopicId::new(topic_id)?,
+            };
+            run_removal(&config, &vault_path, target, yes).await?;
+        }
         Commands::Book {
             action:
                 BookCommand::Plan {

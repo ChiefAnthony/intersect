@@ -15,6 +15,7 @@ use rune::{AppSpec, Cx, El, TextEdit, Tx};
 
 use crate::components;
 use crate::library::LibraryState;
+use crate::removal::RemovalState;
 use crate::settings::SettingsState;
 use crate::shortcuts::{self, PrimaryCommand};
 use crate::surfaces;
@@ -292,6 +293,8 @@ pub struct UiAppState {
     pub settings: SettingsState,
     /// Adding sources, planning books and quick capture on the Study Desk.
     pub library: LibraryState,
+    /// The open "…" row menu and the delete or start-over confirm card.
+    pub removal: RemovalState,
     pub bound_session: Option<SessionId>,
     pub connection: ConnectionStatus,
     pub last_error: Option<String>,
@@ -334,6 +337,7 @@ impl UiAppState {
             launcher: LauncherState::default(),
             settings: SettingsState::default(),
             library: LibraryState::default(),
+            removal: RemovalState::default(),
             bound_session: None,
             connection,
             last_error: None,
@@ -378,6 +382,7 @@ impl UiAppState {
         self.settings.open = false;
         self.settings.error = None;
         self.settings.applied = false;
+        self.removal = RemovalState::default();
         self.sidebar_open = true;
         self.difficulty_controls = false;
         self.scratchpad_open = false;
@@ -700,7 +705,7 @@ impl UiAppState {
         }
     }
 
-    fn refresh_launcher(&mut self) {
+    pub(crate) fn refresh_launcher(&mut self) {
         if !self.transport_ready() {
             return;
         }
@@ -711,7 +716,7 @@ impl UiAppState {
         let _ = self.transport.get_settings();
     }
 
-    fn show_launcher(&mut self) {
+    pub(crate) fn show_launcher(&mut self) {
         self.keep_draft_as_note();
         self.active_view = None;
         self.last_view_seq = None;
@@ -905,6 +910,11 @@ impl UiAppState {
             TransportEvent::VaultRebuilt(result) => self.vault_rebuilt(result),
             TransportEvent::EmbeddingsBackfilled(result) => self.embeddings_backfilled(result),
             TransportEvent::MaintenanceFailed { error, .. } => self.maintenance_failed(&error),
+            TransportEvent::RemovalPreviewed(preview) => self.removal_previewed(preview),
+            TransportEvent::RemovalPreviewFailed(error) => self.removal_preview_failed(&error),
+            TransportEvent::RemovalDone(result) => self.removal_done(result),
+            TransportEvent::RemovalFailed(error) => self.removal_failed(&error),
+            TransportEvent::SessionClosed(params) => self.session_closed(params),
             TransportEvent::SessionBound(accepted) => {
                 self.bound_session = Some(accepted.session_id);
                 self.launcher.binding = false;
@@ -1553,6 +1563,65 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                     sources: 2,
                     vectors: 0,
                 });
+            }),
+            ("launcher_removal", |s| s.set_scene("launcher_removal")),
+            ("launcher_removal_menu", |s| {
+                s.set_scene("launcher_removal");
+                if let Some(item) = s.scene_topic_item("Fault models and failure detectors") {
+                    s.open_row_menu(item);
+                }
+            }),
+            ("launcher_removal_session_menu", |s| {
+                s.set_scene("launcher_removal");
+                if let Some(summary) = s.launcher.sessions.first() {
+                    let title = s
+                        .launcher
+                        .topics
+                        .iter()
+                        .find(|topic| Some(&topic.topic_id) == summary.topic.as_ref())
+                        .map_or_else(String::new, |topic| topic.title.clone());
+                    let item = crate::removal::RemovalItem::Session {
+                        session_id: summary.session_id.clone(),
+                        title,
+                    };
+                    s.open_row_menu(item);
+                }
+            }),
+            ("launcher_removal_delete_book", |s| {
+                s.set_scene("launcher_removal");
+                if let Some(item) = s.scene_topic_item("Distributed systems") {
+                    s.scene_removal_confirm(
+                        "launcher_removal",
+                        item,
+                        crate::removal::RemovalAction::Delete,
+                        None,
+                    );
+                }
+            }),
+            ("launcher_removal_start_over", |s| {
+                s.set_scene("launcher_removal");
+                if let Some(item) = s.scene_topic_item("Raft Consensus") {
+                    s.scene_removal_confirm(
+                        "launcher_removal",
+                        item,
+                        crate::removal::RemovalAction::StartOver,
+                        None,
+                    );
+                }
+            }),
+            ("launcher_removal_error", |s| {
+                s.set_scene("launcher_removal");
+                if let Some(item) = s.scene_topic_item("Raft Consensus") {
+                    s.scene_removal_confirm(
+                        "launcher_removal",
+                        item,
+                        crate::removal::RemovalAction::Delete,
+                        Some(
+                            "A study session for this is in the middle of a model call. \
+                             Try again when it finishes.",
+                        ),
+                    );
+                }
             }),
             ("launcher_settings_error", |s| {
                 s.set_scene("launcher");

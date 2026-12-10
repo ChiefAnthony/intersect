@@ -5,6 +5,7 @@
 //! stderr and never reach the learner. A crash loses queued jobs; verdict misconceptions stay in
 //! the event log (decision 8).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,6 +54,18 @@ pub struct BeliefWorker {
     /// The extractor's `(model, effort)`, read before every job so a settings change reaches
     /// the next extraction.
     target: Arc<Mutex<(String, String)>>,
+    /// Sessions a delete or start-over closed. Their results, queued or still in flight, are
+    /// dropped instead of recreating beliefs for skills that were removed or reset.
+    revoked: Arc<Mutex<BTreeSet<SessionId>>>,
+}
+
+/// Session ids are unique and never reused, so the set only ever grows by the few sessions a
+/// learner deletes.
+fn is_revoked(revoked: &Mutex<BTreeSet<SessionId>>, session_id: &SessionId) -> bool {
+    revoked
+        .lock()
+        .map(|set| set.contains(session_id))
+        .unwrap_or(false)
 }
 
 impl BeliefWorker {
@@ -69,18 +82,30 @@ impl BeliefWorker {
         let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
         let target = Arc::new(Mutex::new((model, effort)));
         let worker_target = Arc::clone(&target);
+        let revoked = Arc::new(Mutex::new(BTreeSet::new()));
+        let worker_revoked = Arc::clone(&revoked);
         let task = tokio::spawn(async move {
             let mut index = index;
             while let Some(msg) = rx.recv().await {
                 match msg {
                     Msg::Job(job) => {
+                        if is_revoked(&worker_revoked, &job.session_id) {
+                            continue;
+                        }
                         let (model, effort) = worker_target
                             .lock()
                             .map(|target| target.clone())
                             .unwrap_or_default();
-                        if let Err(err) =
-                            process(&vault, &mut index, provider.as_ref(), &model, &effort, &job)
-                                .await
+                        if let Err(err) = process(
+                            &vault,
+                            &mut index,
+                            provider.as_ref(),
+                            &model,
+                            &effort,
+                            &job,
+                            &worker_revoked,
+                        )
+                        .await
                         {
                             eprintln!(
                                 "intersect: belief extraction for {} (turn {}) failed: {err}",
@@ -118,6 +143,15 @@ impl BeliefWorker {
             tx: Mutex::new(Some(tx)),
             task: Mutex::new(Some(task)),
             target,
+            revoked,
+        }
+    }
+
+    /// Drops every queued and in-flight result from `sessions`. Called before a delete or
+    /// start-over removes the skills those results are about.
+    pub fn revoke_sessions(&self, sessions: impl IntoIterator<Item = SessionId>) {
+        if let Ok(mut set) = self.revoked.lock() {
+            set.extend(sessions);
         }
     }
 
@@ -220,7 +254,12 @@ async fn process(
     model: &str,
     effort: &str,
     job: &BeliefJob,
+    revoked: &Mutex<BTreeSet<SessionId>>,
 ) -> Result<(), WorkerError> {
+    // A skill deleted since the job was queued has nothing left to hold a belief about.
+    if !vault.subskill_path(&job.subskill_id).exists() {
+        return Ok(());
+    }
     let existing: Vec<BeliefRecord> = vault
         .load_beliefs()?
         .into_iter()
@@ -251,6 +290,10 @@ async fn process(
         )
         .await?;
 
+    // The model call can outlast a delete or start-over: re-check before writing anything.
+    if is_revoked(revoked, &job.session_id) || !vault.subskill_path(&job.subskill_id).exists() {
+        return Ok(());
+    }
     let now = Utc::now();
     for proposed in extraction.beliefs {
         let id = belief_id_for(&job.subskill_id, &proposed.proposition);

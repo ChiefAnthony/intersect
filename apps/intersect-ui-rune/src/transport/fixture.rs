@@ -13,9 +13,10 @@ use intersect_protocol::{
     BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult, GetSourceOutlineResult,
     IngestSourceParams, IngestSourceResult, ListCapturesResult, ListSessionsResult,
     ListSourcesResult, ListTopicsResult, PlanBookParams, PlanBookResult, ProviderInfo,
-    ProviderKind, RebuildVaultResult, RequestId, RoleEffortsWire, RoleModelsWire, RpcError,
-    SessionAccepted, SessionKind, SessionSummary, SettingsResult, SourceSummary, StartTrackParams,
-    TopicSummary, UpdateSettingsParams,
+    ProviderKind, RebuildVaultResult, RemovalOperation, RemovalPreview, RemovalResult,
+    RemovalTarget, RequestId, RoleEffortsWire, RoleModelsWire, RpcError, SessionAccepted,
+    SessionKind, SessionSummary, SettingsResult, SourceSummary, StartTrackParams, TopicSummary,
+    UpdateSettingsParams,
 };
 
 use super::{ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport};
@@ -460,6 +461,19 @@ impl WorkspaceTransport for FixtureTransport {
             wake();
         }
         Ok(id)
+    }
+
+    fn preview_removal(&self, target: RemovalTarget) -> Result<RequestId, TransportError> {
+        self.answer(
+            |inner| match fixture_removal_plan(&inner.launcher, &target) {
+                Ok(plan) => TransportEvent::RemovalPreviewed(plan.preview),
+                Err(error) => TransportEvent::RemovalPreviewFailed(ResponseError::Typed(error)),
+            },
+        )
+    }
+
+    fn remove(&self, target: RemovalTarget) -> Result<RequestId, TransportError> {
+        self.answer(|inner| fixture_remove(&mut inner.launcher, &target))
     }
 
     fn try_recv(&self) -> Option<TransportEvent> {
@@ -1455,6 +1469,7 @@ pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
         "launcher_empty" => Some(LauncherFixture::default()),
         "launcher_connecting" => Some(LauncherFixture::default()),
         "launcher_many_chapters" => Some(launcher_many_chapters()),
+        scene if scene.starts_with("launcher_removal") => Some(launcher_removal()),
         "launcher_long_list" => Some(launcher_long_list()),
         "launcher_nothing_due" => {
             let mut fixture = populated();
@@ -1832,5 +1847,275 @@ fn fixture_plan_book(inner: &mut FixtureInner, params: PlanBookParams) -> Transp
     TransportEvent::BookPlanned(PlanBookResult {
         parent_topic: parent,
         chapter_topics: chapters,
+    })
+}
+
+// ---- Delete and start over -------------------------------------------------------------------
+
+/// The fixture desk for the delete and start-over scenes: a three-chapter book with its source,
+/// a stand-alone track with its paper, an open session and two captured concepts.
+fn launcher_removal() -> LauncherFixture {
+    let mut fixture = launcher_many_chapters();
+    if let Some(populated) = launcher_fixture("launcher") {
+        fixture.sessions = populated.sessions;
+        fixture.captures = populated.captures;
+    }
+    fixture.selected_sources.clear();
+    fixture.outlines.clear();
+    fixture.selected_chapters.clear();
+    fixture
+}
+
+/// What a removal would change on the canned desk named `scene`, for the snapshot scenes that
+/// open a confirm card without a transport round trip.
+pub fn fixture_removal_preview(scene: &str, target: &RemovalTarget) -> Option<RemovalPreview> {
+    let launcher = launcher_fixture(scene)?;
+    fixture_removal_plan(&launcher, target)
+        .ok()
+        .map(|plan| plan.preview)
+}
+
+struct FixtureRemovalPlan {
+    preview: RemovalPreview,
+    topics: BTreeSet<TopicId>,
+    /// Sources removed along with the topics (only when asked to).
+    sources: BTreeSet<SourceId>,
+}
+
+/// Counts what a removal changes from the canned desk, the way the daemon counts it from the
+/// vault, so the fixture desk lets the same confirm flow run offline.
+fn fixture_removal_plan(
+    launcher: &LauncherFixture,
+    target: &RemovalTarget,
+) -> Result<FixtureRemovalPlan, RpcError> {
+    let not_found = |what: &str| RpcError::NotFound {
+        what: what.to_owned(),
+    };
+    let blank = |operation, target: String, title: String| RemovalPreview {
+        operation,
+        target,
+        title,
+        is_book: false,
+        chapters: 0,
+        skills: 0,
+        shared_skills_kept: 0,
+        sessions: 0,
+        beliefs: 0,
+        sources: 0,
+        removable_sources: 0,
+        blocked_by: Vec::new(),
+    };
+    match target {
+        RemovalTarget::Topic {
+            topic_id,
+            delete_sources,
+        } => topic_plan(launcher, topic_id, *delete_sources, false),
+        RemovalTarget::ResetTopic { topic_id } => topic_plan(launcher, topic_id, false, true),
+        RemovalTarget::Session { session_id } => {
+            let session = launcher
+                .sessions
+                .iter()
+                .find(|session| &session.session_id == session_id)
+                .ok_or_else(|| not_found(&format!("session {session_id}")))?;
+            let title = session
+                .topic
+                .as_ref()
+                .and_then(|id| launcher.topics.iter().find(|topic| &topic.topic_id == id))
+                .map_or_else(|| "Session".to_owned(), |topic| topic.title.clone());
+            let mut preview = blank(
+                RemovalOperation::DeleteSession,
+                session_id.to_string(),
+                title,
+            );
+            preview.sessions = 1;
+            Ok(FixtureRemovalPlan {
+                preview,
+                topics: BTreeSet::new(),
+                sources: BTreeSet::new(),
+            })
+        }
+        RemovalTarget::Source { source_id } => {
+            let source = launcher
+                .sources
+                .iter()
+                .find(|source| &source.source_id == source_id)
+                .ok_or_else(|| not_found(&format!("source {source_id}")))?;
+            let mut preview = blank(
+                RemovalOperation::DeleteSource,
+                source_id.to_string(),
+                source.title.clone(),
+            );
+            preview.sources = 1;
+            preview.blocked_by = launcher
+                .topics
+                .iter()
+                .filter(|topic| source.topics.contains(&topic.topic_id))
+                .map(|topic| intersect_protocol::TopicRef {
+                    topic_id: topic.topic_id.clone(),
+                    title: topic.title.clone(),
+                })
+                .collect();
+            Ok(FixtureRemovalPlan {
+                preview,
+                topics: BTreeSet::new(),
+                sources: BTreeSet::from([source_id.clone()]),
+            })
+        }
+        RemovalTarget::Capture { capture_id } => {
+            let capture = launcher
+                .captures
+                .iter()
+                .find(|capture| &capture.id == capture_id)
+                .ok_or_else(|| not_found(&format!("capture {capture_id}")))?;
+            Ok(FixtureRemovalPlan {
+                preview: blank(
+                    RemovalOperation::DeleteCapture,
+                    capture_id.to_string(),
+                    capture.concept.clone(),
+                ),
+                topics: BTreeSet::new(),
+                sources: BTreeSet::new(),
+            })
+        }
+    }
+}
+
+fn topic_plan(
+    launcher: &LauncherFixture,
+    topic_id: &TopicId,
+    delete_sources: bool,
+    reset: bool,
+) -> Result<FixtureRemovalPlan, RpcError> {
+    let root = launcher
+        .topics
+        .iter()
+        .find(|topic| &topic.topic_id == topic_id)
+        .ok_or_else(|| RpcError::NotFound {
+            what: format!("topic {topic_id}"),
+        })?;
+    let mut topics = BTreeSet::from([topic_id.clone()]);
+    for topic in &launcher.topics {
+        if topic.parent_topic.as_ref() == Some(topic_id) {
+            topics.insert(topic.topic_id.clone());
+        }
+    }
+    let affected = || {
+        launcher
+            .topics
+            .iter()
+            .filter(|topic| topics.contains(&topic.topic_id))
+    };
+    let removable: BTreeSet<SourceId> = launcher
+        .sources
+        .iter()
+        .filter(|source| {
+            !source.topics.is_empty() && source.topics.iter().all(|id| topics.contains(id))
+        })
+        .map(|source| source.source_id.clone())
+        .collect();
+    let preview = RemovalPreview {
+        operation: if reset {
+            RemovalOperation::ResetTopic
+        } else {
+            RemovalOperation::DeleteTopic
+        },
+        target: topic_id.to_string(),
+        title: root.title.clone(),
+        is_book: root.is_book_container,
+        chapters: if root.is_book_container {
+            topics.len() - 1
+        } else {
+            0
+        },
+        skills: affected().map(|topic| topic.subskill_count).sum(),
+        shared_skills_kept: 0,
+        sessions: launcher
+            .sessions
+            .iter()
+            .filter(|session| {
+                session
+                    .topic
+                    .as_ref()
+                    .is_some_and(|topic| topics.contains(topic))
+            })
+            .count(),
+        beliefs: 0,
+        sources: if delete_sources && !reset {
+            removable.len()
+        } else {
+            0
+        },
+        removable_sources: if reset { 0 } else { removable.len() },
+        blocked_by: Vec::new(),
+    };
+    Ok(FixtureRemovalPlan {
+        preview,
+        topics,
+        sources: if delete_sources && !reset {
+            removable
+        } else {
+            BTreeSet::new()
+        },
+    })
+}
+
+/// Applies a removal to the canned desk and answers like the daemon: the counts, and a trash
+/// folder the files would have gone to.
+fn fixture_remove(launcher: &mut LauncherFixture, target: &RemovalTarget) -> TransportEvent {
+    let plan = match fixture_removal_plan(launcher, target) {
+        Ok(plan) => plan,
+        Err(error) => return TransportEvent::RemovalFailed(ResponseError::Typed(error)),
+    };
+    if !plan.preview.blocked_by.is_empty() {
+        return TransportEvent::RemovalFailed(ResponseError::Typed(RpcError::Engine {
+            message: "This source is still used by a track. Delete or start those over first."
+                .to_owned(),
+        }));
+    }
+    match target {
+        RemovalTarget::Topic { .. } => {
+            launcher
+                .topics
+                .retain(|topic| !plan.topics.contains(&topic.topic_id));
+            launcher.sessions.retain(|session| {
+                !session
+                    .topic
+                    .as_ref()
+                    .is_some_and(|topic| plan.topics.contains(topic))
+            });
+            launcher
+                .sources
+                .retain(|source| !plan.sources.contains(&source.source_id));
+            for source in &mut launcher.sources {
+                source.topics.retain(|topic| !plan.topics.contains(topic));
+            }
+        }
+        RemovalTarget::ResetTopic { .. } => {
+            launcher.sessions.retain(|session| {
+                !session
+                    .topic
+                    .as_ref()
+                    .is_some_and(|topic| plan.topics.contains(topic))
+            });
+        }
+        RemovalTarget::Session { session_id } => {
+            launcher
+                .sessions
+                .retain(|session| &session.session_id != session_id);
+        }
+        RemovalTarget::Source { source_id } => {
+            launcher
+                .sources
+                .retain(|source| &source.source_id != source_id);
+        }
+        RemovalTarget::Capture { capture_id } => {
+            launcher
+                .captures
+                .retain(|capture| &capture.id != capture_id);
+        }
+    }
+    TransportEvent::RemovalDone(RemovalResult {
+        trash_path: format!("~/Vault/.trash/20261208T120000Z-{}", plan.preview.target),
+        preview: plan.preview,
     })
 }

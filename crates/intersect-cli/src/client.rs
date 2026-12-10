@@ -20,9 +20,10 @@ use intersect_protocol::{
     IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcRequest,
     ListCapturesResult, ListParams, ListSessionsResult, ListSourcesResult, ListTopicsResult,
     LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult,
-    PROTOCOL_VERSION, PlanBookParams, PlanBookResult, ResumeSessionParams, RpcError,
-    SessionAccepted, SessionStatusParams, SettingsResult, StartReviewParams, StartTrackParams,
-    UpdateSettingsParams, ViewUpdatedParams, methods,
+    PROTOCOL_VERSION, PlanBookParams, PlanBookResult, PreviewRemovalParams, RemovalPreview,
+    RemovalResult, RemovalTarget, ResumeSessionParams, RpcError, SessionAccepted,
+    SessionStatusParams, SettingsResult, StartReviewParams, StartTrackParams, UpdateSettingsParams,
+    ViewUpdatedParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -263,6 +264,74 @@ impl DaemonClient {
         params: PlanBookParams,
     ) -> Result<PlanBookResult, ClientError> {
         self.request(methods::PLAN_BOOK, params).await
+    }
+
+    pub async fn preview_removal(
+        &mut self,
+        target: &RemovalTarget,
+    ) -> Result<RemovalPreview, ClientError> {
+        self.request(
+            methods::PREVIEW_REMOVAL,
+            PreviewRemovalParams {
+                target: target.clone(),
+            },
+        )
+        .await
+    }
+
+    /// Deletes or starts over whatever `target` names, through the matching daemon method.
+    pub async fn remove(&mut self, target: &RemovalTarget) -> Result<RemovalResult, ClientError> {
+        match target {
+            RemovalTarget::Topic {
+                topic_id,
+                delete_sources,
+            } => {
+                self.request(
+                    methods::DELETE_TOPIC,
+                    intersect_protocol::DeleteTopicParams {
+                        topic_id: topic_id.clone(),
+                        delete_sources: *delete_sources,
+                    },
+                )
+                .await
+            }
+            RemovalTarget::ResetTopic { topic_id } => {
+                self.request(
+                    methods::RESET_TOPIC,
+                    intersect_protocol::ResetTopicParams {
+                        topic_id: topic_id.clone(),
+                    },
+                )
+                .await
+            }
+            RemovalTarget::Session { session_id } => {
+                self.request(
+                    methods::DELETE_SESSION,
+                    intersect_protocol::DeleteSessionParams {
+                        session_id: session_id.clone(),
+                    },
+                )
+                .await
+            }
+            RemovalTarget::Source { source_id } => {
+                self.request(
+                    methods::DELETE_SOURCE,
+                    intersect_protocol::DeleteSourceParams {
+                        source_id: source_id.clone(),
+                    },
+                )
+                .await
+            }
+            RemovalTarget::Capture { capture_id } => {
+                self.request(
+                    methods::DELETE_CAPTURE,
+                    intersect_protocol::DeleteCaptureParams {
+                        capture_id: capture_id.clone(),
+                    },
+                )
+                .await
+            }
+        }
     }
 
     pub async fn resume_session(

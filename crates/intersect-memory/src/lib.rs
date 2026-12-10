@@ -18,7 +18,8 @@ pub use config::{
 };
 pub use index::{FtsHit, IndexError, MemoryError, SqliteIndex};
 pub use vault::{
-    ConflictKind, ReconcileConflict, ReconcileReport, SessionLock, SettingsError, SettingsPlan,
-    VaultError, VaultStore, belief_id_for, new_capture_id, source_id_for,
+    ConflictKind, ReconcileConflict, ReconcileReport, RemovalOperation, RemovalOutcome,
+    RemovalPreview, RemovalTarget, SessionLock, SettingsError, SettingsPlan, TopicRef, VaultError,
+    VaultStore, belief_id_for, new_capture_id, source_id_for,
 };
 pub use watcher::{SyncOutcome, VaultWatcher, WatcherHandle, sync_path};
