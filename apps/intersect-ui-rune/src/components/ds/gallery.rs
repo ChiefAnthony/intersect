@@ -226,6 +226,8 @@ pub fn gallery(k: &Kit) -> El {
         .w_full()
         .h_full()
         .padding(layout::SPACE_6)
+        // Start below the chrome row, where the window draws its traffic lights.
+        .pt(layout::CHROME_ROW_TOP + layout::CHROME_ROW_HEIGHT + layout::SPACE_4)
         .gap(layout::SPACE_6)
         .fill(theme::surface())
         .child(

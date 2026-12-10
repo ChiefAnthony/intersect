@@ -313,12 +313,12 @@ pub fn handle_key_event(state: &mut UiAppState, ev: &KeyEvent, _tx: &mut Tx) -> 
 
 /// Quick-access chord hints for the non-table shortcuts shown above the primary-action table.
 pub const OTHER_SHORTCUTS: &[(&str, &str)] = &[
-    ("Cmd + M", "Toggle Skill Map / Return to Study"),
-    ("Cmd + ] / Cmd + [", "Adjust difficulty Harder / Easier"),
-    ("Cmd + Shift + T", "Just Tell Me (when unlocked)"),
-    ("Cmd + Shift + P", "Pause / Resume session"),
-    ("Cmd + /", "Toggle this shortcut reference"),
-    ("Cmd + L", "Back to the Study Desk"),
+    ("Cmd + M", "Skill map, or back to the session"),
+    ("Cmd + ] / Cmd + [", "Harder or easier"),
+    ("Cmd + Shift + T", "Just tell me (when unlocked)"),
+    ("Cmd + Shift + P", "Pause or resume"),
+    ("Cmd + /", "Show or hide shortcuts"),
+    ("Cmd + L", "Back to the study desk"),
     ("Cmd + \\", "Show or hide the sidebar"),
 ];
 

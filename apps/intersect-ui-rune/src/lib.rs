@@ -1494,4 +1494,32 @@ mod tests {
             "the large map projects active misconceptions"
         );
     }
+
+    #[test]
+    fn sidebar_keeps_the_last_skill_map_for_the_same_topic() {
+        let (mut state, _) = state_with_view("skill_map");
+        let snapshot = state
+            .skill_snapshot
+            .as_ref()
+            .expect("skill map is remembered");
+        assert!(!snapshot.nodes.is_empty());
+        let topic = snapshot.topic_id.clone();
+
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("prompt_reason"),
+            is_header_only: false,
+            view_seq: 2,
+        });
+        assert_eq!(
+            state.skill_snapshot.as_ref().map(|s| s.topic_id.clone()),
+            Some(topic),
+            "leaving the skill map keeps its snapshot"
+        );
+
+        state.set_scene("prompt_reason");
+        assert!(
+            state.skill_snapshot.is_none(),
+            "scenes start without a remembered skill map"
+        );
+    }
 }

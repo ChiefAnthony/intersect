@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CodeSpan, Command, ConfidencePct, MasteryLevel,
-    SemanticSurface, SessionId, SessionStage, SubskillId, TrackPhase, UserSubmission,
+    SemanticSurface, SessionId, SessionStage, SkillMapNode, SubskillId, TopicId, TrackPhase,
+    UserSubmission,
 };
 use intersect_protocol::{RequestId, RpcError, SessionSummary, StartTrackParams, TopicSummary};
 use rune::{AppSpec, Cx, El, TextEdit, Tx};
@@ -177,6 +178,13 @@ pub enum LauncherRow {
     Capture(usize),
 }
 
+/// The last Skill Map the daemon sent, kept so the sidebar can show the session's progress
+/// ring and skill list on every screen, not only while the Skill Map is open.
+pub struct SkillSnapshot {
+    pub topic_id: Option<TopicId>,
+    pub nodes: Vec<SkillMapNode>,
+}
+
 pub struct UiAppState {
     pub active_view: Option<ActiveWorkspaceView>,
     pub view_revision: u64,
@@ -203,6 +211,8 @@ pub struct UiAppState {
     pub hint_open: bool,
     /// Renders the design-system gallery instead of a surface (the `ds_gallery` scene).
     pub ds_gallery: bool,
+    /// The last Skill Map seen; the sidebar uses it while its topic is the active one.
+    pub skill_snapshot: Option<SkillSnapshot>,
     pub transport: Arc<dyn WorkspaceTransport>,
     last_clock: Option<f64>,
 }
@@ -230,6 +240,7 @@ impl UiAppState {
             scratchpad_open: false,
             hint_open: false,
             ds_gallery: false,
+            skill_snapshot: None,
             transport,
             last_clock: None,
         };
@@ -263,6 +274,7 @@ impl UiAppState {
         self.scratchpad_open = false;
         self.hint_open = false;
         self.ds_gallery = false;
+        self.skill_snapshot = None;
         self.draft = SurfaceDraft::None;
         self.last_view_seq = None;
         if let Some(fixture) = launcher_fixture(name) {
@@ -605,6 +617,14 @@ impl UiAppState {
                 self.last_error = None;
                 let same_view = self.last_view_seq == Some(view_seq);
                 self.last_view_seq = Some(view_seq);
+                if !is_header_only
+                    && let SemanticSurface::SkillMapSurface { nodes, .. } = &view.surface
+                {
+                    self.skill_snapshot = Some(SkillSnapshot {
+                        topic_id: view.header.topic_id.clone(),
+                        nodes: nodes.clone(),
+                    });
+                }
                 if is_header_only {
                     if let Some(existing) = &mut self.active_view {
                         existing.header = view.header;

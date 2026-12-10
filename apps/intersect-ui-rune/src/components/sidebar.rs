@@ -107,7 +107,7 @@ fn link_row(
 fn study_desk_link(state: &UiAppState, k: &Kit) -> El {
     let disabled = state.launcher.binding;
     let e = link_row(
-        "Study Desk",
+        "Study desk",
         Some(shortcut_glyphs("cmd+l")),
         Some(&glyphs::CHEVRON_LEFT),
         k,
@@ -158,23 +158,31 @@ fn topic_name(state: &UiAppState) -> String {
         .unwrap_or_else(|| title_case_slug(topic.as_str()))
 }
 
-/// Skills at target out of all skills, and the rows for the sidebar list. Only the Skill Map
-/// projection carries skills; every other surface has none, so this is `None` there.
+/// Skills at target out of all skills, and the rows for the sidebar list. The open Skill Map
+/// supplies them; elsewhere the last Skill Map seen for the same topic does, with only the
+/// stealth-safe `visible_focus` selected. `None` before any Skill Map has arrived.
 fn skill_data(state: &UiAppState, k: &Kit) -> Option<(usize, usize, Vec<El>)> {
     let view = state.active_view.as_ref()?;
-    let SemanticSurface::SkillMapSurface {
-        nodes,
-        proposed_focus,
-        ..
-    } = &view.surface
-    else {
-        return None;
+    let (nodes, focus) = match &view.surface {
+        SemanticSurface::SkillMapSurface {
+            nodes,
+            proposed_focus,
+            ..
+        } => (
+            nodes,
+            view.header
+                .visible_focus
+                .as_ref()
+                .or(proposed_focus.as_ref()),
+        ),
+        _ => {
+            let snapshot = state.skill_snapshot.as_ref()?;
+            if snapshot.topic_id != view.header.topic_id {
+                return None;
+            }
+            (&snapshot.nodes, view.header.visible_focus.as_ref())
+        }
     };
-    let focus = view
-        .header
-        .visible_focus
-        .as_ref()
-        .or(proposed_focus.as_ref());
     let done = nodes
         .iter()
         .filter(|n| n.mastery_level.as_u8() >= n.target_level.as_u8())
