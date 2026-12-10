@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use intersect_domain::{
-    ActiveWorkspaceView, Command, SemanticSurface, SessionId, SourceId, TrackPhase,
+    ActiveWorkspaceView, Command, SemanticSurface, SessionId, SourceId, TopicId, TrackPhase,
 };
 use intersect_ui_rune::SurfaceDraft;
 use intersect_ui_rune::UiAppState;
@@ -593,7 +593,7 @@ fn run_external_dispatch(
     );
 }
 
-fn ingest_fixture_repo(bin: &Path, vault: &Path, socket: &Path, repo: &Path) -> SourceId {
+fn ingest_path(bin: &Path, vault: &Path, socket: &Path, path: &Path) -> SourceId {
     let output = ProcessCommand::new(bin)
         .args([
             "--daemon-socket",
@@ -603,7 +603,7 @@ fn ingest_fixture_repo(bin: &Path, vault: &Path, socket: &Path, repo: &Path) -> 
             "--mock",
             "--json",
             "ingest",
-            repo.to_str().expect("utf-8 repo path"),
+            path.to_str().expect("utf-8 ingest path"),
             "--embedder",
             "hash",
         ])
@@ -621,6 +621,29 @@ fn ingest_fixture_repo(bin: &Path, vault: &Path, socket: &Path, repo: &Path) -> 
             .expect("source_id in ingest result"),
     )
     .expect("valid source id")
+}
+
+fn plan_book(bin: &Path, vault: &Path, socket: &Path, source_id: &SourceId) -> serde_json::Value {
+    let output = ProcessCommand::new(bin)
+        .args([
+            "--daemon-socket",
+            socket.to_str().expect("utf-8 socket path"),
+            "--vault",
+            vault.to_str().expect("utf-8 vault path"),
+            "--mock",
+            "--json",
+            "book",
+            "plan",
+            source_id.as_str(),
+        ])
+        .output()
+        .expect("run intersect book plan");
+    assert!(
+        output.status.success(),
+        "intersect book plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("book plan JSON")
 }
 
 fn normalize_whitespace(text: &str) -> String {
@@ -656,7 +679,7 @@ fn live_daemon_ingests_sources_and_presents_a_verified_excerpt_surface() {
     .expect("rust source");
 
     let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
-    let source_id = ingest_fixture_repo(&bin, &vault, &socket, &repo);
+    let source_id = ingest_path(&bin, &vault, &socket, &repo);
 
     let mut ui = Harness::connect(&socket);
     ui.wait_for("the daemon connection", |s| {
@@ -806,6 +829,153 @@ fn live_daemon_ingests_sources_and_presents_a_verified_excerpt_surface() {
             SemanticSurface::ExcerptInterrogationSurface { .. }
         ),
         "the graded excerpt must advance to the next surface"
+    );
+
+    daemon.stop();
+}
+
+#[test]
+#[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
+fn live_book_outline_plan_and_chapter_launch_through_study_desk() {
+    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+        panic!(
+            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+        )
+    });
+    let bin = PathBuf::from(bin);
+    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
+
+    let tmp = TempDir::new().expect("temp vault");
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    let socket = tmp.path().join("daemon.sock");
+    let book_path = tmp.path().join("distributed-systems.md");
+    std::fs::write(
+        &book_path,
+        "# Chapter 1: Foundations\n\nConsensus begins with a shared problem statement.\n\n\
+         # Chapter 2: Consensus\n\nLeaders replicate a log to a quorum.\n\n\
+         # Chapter 3: Recovery\n\nSnapshots and replay restore a failed replica.\n",
+    )
+    .expect("book markdown");
+
+    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+    let source_id = ingest_path(&bin, &vault, &socket, &book_path);
+    let plan = plan_book(&bin, &vault, &socket, &source_id);
+    let book_id = TopicId::new(
+        plan["parent_topic"]["topic_id"]
+            .as_str()
+            .expect("planned book id"),
+    )
+    .expect("valid book id");
+    let chapter_ids: Vec<TopicId> = plan["chapter_topics"]
+        .as_array()
+        .expect("planned chapters")
+        .iter()
+        .map(|chapter| {
+            TopicId::new(chapter["topic_id"].as_str().expect("planned chapter id"))
+                .expect("valid chapter id")
+        })
+        .collect();
+    assert_eq!(chapter_ids.len(), 3);
+    assert_eq!(
+        plan["parent_topic"]["is_book_container"],
+        serde_json::json!(true)
+    );
+
+    let mut ui = Harness::connect(&socket);
+    ui.wait_for("the daemon connection", |s| {
+        s.connection == ConnectionStatus::Connected
+    });
+    ui.wait_for("the planned book on the desk", |s| {
+        s.launcher
+            .topics
+            .iter()
+            .any(|topic| topic.topic_id == book_id)
+            && s.launcher
+                .sources
+                .iter()
+                .any(|source| source.source_id == source_id)
+    });
+
+    let book = ui
+        .state
+        .launcher
+        .topics
+        .iter()
+        .find(|topic| topic.topic_id == book_id)
+        .expect("book container in list_topics");
+    assert!(
+        book.is_book_container,
+        "the planned parent must be a container"
+    );
+    assert_eq!(book.subskill_count, 0);
+    let children: Vec<&intersect_protocol::TopicSummary> = ui
+        .state
+        .launcher
+        .topics
+        .iter()
+        .filter(|topic| topic.parent_topic.as_ref() == Some(&book_id))
+        .collect();
+    assert_eq!(children.len(), 3, "three planned chapters");
+    for child in &children {
+        assert_eq!(child.subskill_count, 0, "planned chapters start unmapped");
+        assert!(!child.is_book_container);
+    }
+
+    ui.state.toggle_launcher_source(source_id.clone());
+    ui.wait_for("the live source outline", |s| {
+        s.launcher.selected_outline().is_some()
+    });
+    let sections = ui
+        .state
+        .launcher
+        .selected_outline()
+        .expect("selected outline")
+        .sections
+        .clone();
+    assert_eq!(sections.len(), 3, "{sections:?}");
+    assert_eq!(sections[0].title, "Chapter 1: Foundations");
+    assert_eq!(sections[1].title, "Chapter 2: Consensus");
+    assert_eq!(sections[2].title, "Chapter 3: Recovery");
+
+    ui.state.toggle_launcher_chapter(sections[1].section_index);
+    assert!(
+        ui.state
+            .launcher
+            .selected_chapters
+            .contains(&sections[1].section_index)
+    );
+    ui.state.toggle_launcher_chapter(sections[1].section_index);
+    assert!(ui.state.launcher.selected_chapters.is_empty());
+
+    let chapter_index = ui
+        .state
+        .launcher
+        .topics
+        .iter()
+        .position(|topic| topic.topic_id == chapter_ids[0])
+        .expect("the planned chapter row");
+    ui.state.start_track_from_topic(chapter_index);
+    ui.wait_for("the planned chapter session", |s| {
+        s.bound_session.is_some()
+            && s.active_view
+                .as_ref()
+                .and_then(|view| view.header.topic_id.as_ref())
+                == Some(&chapter_ids[0])
+    });
+    assert_eq!(
+        ui.view().header.topic_id,
+        Some(chapter_ids[0].clone()),
+        "the launched session must keep the exact planned topic id"
+    );
+    assert!(
+        ui.state.last_error.is_none(),
+        "chapter launch left an error: {:?}",
+        ui.state.last_error
+    );
+    assert!(
+        !surface_kind(ui.view()).is_empty(),
+        "the launched surface must render"
     );
 
     daemon.stop();
