@@ -777,6 +777,10 @@ impl DaemonInner {
             .vault
             .load_source(&params.source_id)
             .map_err(|err| map_source_error(err, &params.source_id))?;
+        let study_language = self
+            .config
+            .study_language
+            .unwrap_or(source.detected_language);
         let mut index =
             SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
                 message: err.to_string(),
@@ -893,6 +897,7 @@ impl DaemonInner {
                 sources: vec![source.id.clone()],
                 source_scopes: vec![scope],
                 placement_completed: existing.is_some_and(|topic| topic.placement_completed),
+                study_language,
             };
             chapter_topics.push(topic);
         }
@@ -911,6 +916,7 @@ impl DaemonInner {
             sources: vec![source.id.clone()],
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language,
         };
 
         // One write lock: preserve concurrently mapped subskills and update the source atomically.

@@ -49,6 +49,7 @@ fn dag() -> SkillDag {
             sources: vec![],
             source_scopes: vec![],
             placement_completed: false,
+            study_language: Default::default(),
         },
     );
     dag.subskills.insert(

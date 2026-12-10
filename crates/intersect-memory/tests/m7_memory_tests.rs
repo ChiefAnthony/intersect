@@ -452,6 +452,7 @@ fn record_for(chunked: &ChunkedSource, path: &Path) -> SourceRecord {
         chunk_count: chunked.chunks.len(),
         topics: Vec::new(),
         summary_markdown: chunked.outline_markdown.clone(),
+        detected_language: Default::default(),
     }
 }
 
@@ -1044,6 +1045,7 @@ fn frontmatter_round_trips_anchors_and_scopes() {
         overview_markdown: "# Topic A\n".into(),
         source_scopes: vec![source_scope("book-hash")],
         placement_completed: false,
+        study_language: Default::default(),
     };
     vault.save_topic(&topic).unwrap();
     assert_eq!(vault.load_topic(&topic.id).unwrap(), topic);
@@ -1155,6 +1157,7 @@ fn remap_replaces_drifted_anchor_and_scope_revisions() {
             overview_markdown: String::new(),
             source_scopes: vec![stale_scope.clone(), current_scope.clone()],
             placement_completed: false,
+            study_language: Default::default(),
         })
         .unwrap();
     let stale_anchor_zero = anchor(0, "stale-revision");

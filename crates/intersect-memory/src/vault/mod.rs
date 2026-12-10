@@ -11,7 +11,7 @@ use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, DebriefSummary, DomainError,
     DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, EvidenceRecord, FsrsState,
     MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, SourceChunkRef,
-    SourceId, SourceScope, Subskill, SubskillId, Topic, TopicId, VaultMutation,
+    SourceId, SourceScope, StudyLanguage, Subskill, SubskillId, Topic, TopicId, VaultMutation,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -189,6 +189,8 @@ struct TopicFrontmatter {
     source_scopes: Vec<SourceScope>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     placement_completed: bool,
+    #[serde(default, skip_serializing_if = "StudyLanguage::is_english")]
+    study_language: StudyLanguage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -809,6 +811,7 @@ impl VaultStore {
             overview_markdown: body.to_owned(),
             source_scopes: fm.source_scopes,
             placement_completed: fm.placement_completed,
+            study_language: fm.study_language,
         })
     }
 
@@ -826,6 +829,7 @@ impl VaultStore {
                 .collect(),
             source_scopes: topic.source_scopes.clone(),
             placement_completed: topic.placement_completed,
+            study_language: topic.study_language,
         };
         let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
             path: self.topic_path(&topic.id),
@@ -977,6 +981,7 @@ impl VaultStore {
                 },
                 source_scopes: curriculum.source_scopes.clone(),
                 placement_completed: false,
+                study_language: StudyLanguage::English,
             }
         };
         self.save_topic(&topic)?;

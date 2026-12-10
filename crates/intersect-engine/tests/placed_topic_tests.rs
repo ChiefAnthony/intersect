@@ -37,6 +37,7 @@ fn dag(placement_completed: bool, mastery: MasteryLevel, fsrs: FsrsState) -> Ski
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed,
+            study_language: Default::default(),
         },
     );
     for slug in ["reliability", "scalability"] {

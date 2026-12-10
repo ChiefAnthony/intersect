@@ -1,6 +1,7 @@
 pub mod belief;
 pub mod capture;
 pub mod ids;
+pub mod language;
 pub mod protocol;
 pub mod session;
 pub mod skill;
@@ -13,6 +14,7 @@ pub use ids::{
     BeliefId, CaptureId, DomainError, EventSeq, SessionId, SourceId, SubskillId, TopicId,
     TurnNumber, slugify,
 };
+pub use language::StudyLanguage;
 pub use protocol::{
     Command, DifficultyDirection, DomainEvent, EVENT_SCHEMA_VERSION, Effect, EventEnvelope,
     FinalExamItem, FinalExamPlan, MappedCurriculum, ProposedSubskill, RuntimeEvent, VaultMutation,

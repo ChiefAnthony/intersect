@@ -130,6 +130,7 @@ fn computes_knowledge_frontier_with_shared_multi_topic_subskills() {
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         },
     );
     dag.topics.insert(
@@ -147,6 +148,7 @@ fn computes_knowledge_frontier_with_shared_multi_topic_subskills() {
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         },
     );
 
@@ -334,4 +336,44 @@ fn plan_book_chapters_promotes_chapters_beneath_part_containers() {
     assert_eq!(planned[1].section_indices, vec![4, 5]);
     assert_eq!(planned[1].page_start, Some(21));
     assert_eq!(planned[1].page_end, Some(45));
+}
+
+#[test]
+fn swedish_book_headings_plan_only_real_chapters() {
+    let source = intersect_domain::SourceId::new("svensk-matematik").unwrap();
+    let sections = vec![
+        make_section(&source, 0, 1, "Förord", 1, 2),
+        make_section(&source, 1, 1, "Innehållsförteckning", 3, 5),
+        make_section(&source, 2, 1, "Kapitel 1. Ekvationer", 6, 20),
+        make_section(&source, 3, 2, "1.1 Variabler", 7, 12),
+        make_section(&source, 4, 2, "1.2 Lösningar", 13, 20),
+        make_section(&source, 5, 1, "Kapitel 2. Funktioner", 21, 35),
+        make_section(&source, 6, 2, "2.1 Linjära funktioner", 22, 35),
+        make_section(&source, 7, 1, "Facit", 36, 45),
+        make_section(&source, 8, 1, "Register", 46, 50),
+    ];
+
+    let planned = intersect_domain::plan_book_chapters(&sections, &[]);
+    assert_eq!(planned.len(), 2, "got {:?}", planned);
+    assert_eq!(planned[0].root_section.title, "Kapitel 1. Ekvationer");
+    assert_eq!(planned[0].ordinal, 1);
+    assert_eq!(planned[0].section_indices, vec![2, 3, 4]);
+    assert_eq!(planned[1].root_section.title, "Kapitel 2. Funktioner");
+    assert_eq!(planned[1].ordinal, 2);
+    assert_eq!(planned[1].section_indices, vec![5, 6]);
+}
+
+#[test]
+fn slugify_transliterates_latin_diacritics_without_holes() {
+    let cases = [
+        ("Förändringsfaktor", "forandringsfaktor"),
+        ("Kapitel 1. Ekvationer", "kapitel-1-ekvationer"),
+        ("Café über Straße", "cafe-uber-strasse"),
+        ("Ångström & Öre", "angstrom-ore"),
+    ];
+    for (input, expected) in cases {
+        let slug = intersect_domain::slugify(input).unwrap();
+        assert_eq!(slug, expected, "input: {input}");
+        assert!(!slug.contains("-r-"), "diacritic left a hole in {slug}");
+    }
 }

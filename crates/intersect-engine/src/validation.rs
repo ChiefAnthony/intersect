@@ -1,5 +1,6 @@
 use intersect_domain::{
-    AssessmentVerdict, SessionStage, SkillDag, SubskillId, TrackPhase, TurnMode, TutorTurnOutput,
+    AssessmentVerdict, SessionStage, SkillDag, StudyLanguage, SubskillId, TrackPhase, TurnMode,
+    TutorTurnOutput,
 };
 use thiserror::Error;
 
@@ -226,7 +227,69 @@ fn has_compound_question(cleaned: &str) -> bool {
     false
 }
 
+/// Swedish question words that can open the first clause.
+const SV_INTERROGATIVE_WORDS: &[&str] = &[
+    "vad", "varför", "hur", "vilken", "vilket", "vilka", "vem", "var", "när",
+];
+
+/// Interrogatives that open a coordinated second clause. The brief calls these out explicitly.
+const SV_SECOND_QUESTION_WORDS: &[&str] = &["vad", "varför", "hur"];
+
+const SV_COMPOUND_COORDINATORS: &[&str] = &["och", "samt"];
+
+fn has_compound_question_for(cleaned: &str, language: StudyLanguage) -> bool {
+    match language {
+        StudyLanguage::English => has_compound_question(cleaned),
+        StudyLanguage::Swedish => has_swedish_compound_question(cleaned),
+    }
+}
+
+/// Detects `..., och vad/varför/hur ...?` and `... samt vad/varför/hur ...?` when the coordinated
+/// clause carries at least one substantive word before the closing `?`. Short tags like
+/// `..., och varför?` stay allowed, matching the English rule.
+fn has_swedish_compound_question(cleaned: &str) -> bool {
+    let normalized = cleaned.replace(',', " , ").replace(';', " ; ");
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let mut saw_question_head = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let lower = alpha_word(token);
+        if SV_INTERROGATIVE_WORDS.contains(&lower.as_str()) {
+            saw_question_head = true;
+            continue;
+        }
+        if !saw_question_head || !SV_COMPOUND_COORDINATORS.contains(&lower.as_str()) || i == 0 {
+            continue;
+        }
+        let Some(next) = tokens.get(i + 1) else {
+            continue;
+        };
+        if !SV_SECOND_QUESTION_WORDS.contains(&alpha_word(next).as_str()) {
+            continue;
+        }
+        let mut substantive = 0usize;
+        for tail in &tokens[i + 2..] {
+            if tail.contains('?') {
+                break;
+            }
+            if tail.chars().any(|c| c.is_alphanumeric()) {
+                substantive += 1;
+            }
+            if substantive >= 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn validate_single_question(question: &str) -> Result<(), ValidationError> {
+    validate_single_question_with_language(question, StudyLanguage::English)
+}
+
+pub fn validate_single_question_with_language(
+    question: &str,
+    language: StudyLanguage,
+) -> Result<(), ValidationError> {
     let trimmed = question.trim();
     if trimmed.is_empty() {
         return Err(ValidationError::EmptyQuestion);
@@ -250,7 +313,7 @@ pub fn validate_single_question(question: &str) -> Result<(), ValidationError> {
         return Err(ValidationError::MultiPartList);
     }
 
-    if has_compound_question(&cleaned) {
+    if has_compound_question_for(cleaned.as_str(), language) {
         return Err(ValidationError::CompoundQuestion);
     }
 
@@ -291,6 +354,32 @@ pub fn validate_turn_fields_in_stage(
     reveal_threshold: u8,
     scaffolds_used: u8,
     submission_pending: bool,
+) -> Result<(), ValidationError> {
+    validate_turn_fields_in_stage_with_language(
+        output,
+        phase,
+        stage,
+        turn_mode,
+        failed_attempts,
+        reveal_threshold,
+        scaffolds_used,
+        submission_pending,
+        StudyLanguage::English,
+    )
+}
+
+/// Same allow-list, with the compound-question gate evaluated in the topic's study language.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_turn_fields_in_stage_with_language(
+    output: &mut TutorTurnOutput,
+    phase: TrackPhase,
+    stage: SessionStage,
+    turn_mode: TurnMode,
+    failed_attempts: u8,
+    reveal_threshold: u8,
+    scaffolds_used: u8,
+    submission_pending: bool,
+    language: StudyLanguage,
 ) -> Result<(), ValidationError> {
     let has_scaffold = output
         .scaffold_markdown
@@ -429,7 +518,7 @@ pub fn validate_turn_fields_in_stage(
         TrackPhase::Diagnostic | TrackPhase::DeepStudySession | TrackPhase::FinalAssessment
     ) || (phase == TrackPhase::Review && !submission_pending)
     {
-        validate_single_question(&output.question)?;
+        validate_single_question_with_language(&output.question, language)?;
     }
 
     Ok(())

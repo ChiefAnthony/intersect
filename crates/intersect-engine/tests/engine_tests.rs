@@ -111,6 +111,7 @@ fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDa
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for p in &curr.subskills {

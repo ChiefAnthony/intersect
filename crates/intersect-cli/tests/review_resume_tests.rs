@@ -49,6 +49,7 @@ fn seed_vault(path: &Path, reviewed_at: chrono::DateTime<Utc>) {
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         })
         .unwrap();
 

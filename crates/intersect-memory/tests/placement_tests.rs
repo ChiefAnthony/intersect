@@ -19,6 +19,7 @@ fn topic(id: &TopicId, placement_completed: bool) -> Topic {
         sources: Vec::new(),
         source_scopes: Vec::new(),
         placement_completed,
+        study_language: Default::default(),
     }
 }
 

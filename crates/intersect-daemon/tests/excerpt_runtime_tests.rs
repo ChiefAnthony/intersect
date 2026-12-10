@@ -128,6 +128,7 @@ fn seed_dag_with(vault: &VaultStore, mastery: MasteryLevel, placed: bool) {
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: placed,
+            study_language: Default::default(),
         })
         .unwrap();
     for (index, id) in ids.iter().enumerate() {

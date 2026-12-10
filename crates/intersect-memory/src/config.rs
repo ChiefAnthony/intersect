@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use intersect_domain::MasteryLevel;
+use intersect_domain::{MasteryLevel, StudyLanguage};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +92,10 @@ pub struct VaultConfig {
     pub embeddings: EmbeddingConfig,
     #[serde(default, skip_serializing_if = "SourceConfig::is_default")]
     pub sources: SourceConfig,
+    /// Explicit study language for every new topic. When unset, ingest detection decides and
+    /// English is the final fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_language: Option<StudyLanguage>,
 }
 
 impl Default for VaultConfig {
@@ -190,6 +194,7 @@ impl Default for VaultConfig {
             models: RoleModels::default(),
             embeddings: EmbeddingConfig::default(),
             sources: SourceConfig::default(),
+            study_language: None,
         }
     }
 }
@@ -275,5 +280,28 @@ author = ""
             let reparsed: VaultConfig = toml::from_str(&rendered).unwrap();
             assert_eq!(reparsed.sources.pdf_extractor, expected);
         }
+    }
+
+    #[test]
+    fn explicit_study_language_round_trips_and_is_omitted_by_default() {
+        assert!(
+            !toml::to_string_pretty(&VaultConfig::default())
+                .unwrap()
+                .contains("study_language")
+        );
+
+        let config: VaultConfig = toml::from_str(
+            "default_target_level = 4\ndesired_retention = 0.9\nreveal_threshold = 2\n\
+             default_provider = \"opencode-cli\"\nstudy_language = \"sv\"\n\n[providers]\n\n\
+             [models]\ntutor = \"\"\narchitect = \"\"\nextractor = \"\"\ningestion = \"\"\n\
+             author = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.study_language, Some(StudyLanguage::Swedish));
+
+        let rendered = toml::to_string_pretty(&config).unwrap();
+        assert!(rendered.contains("study_language = \"sv\""));
+        let reparsed: VaultConfig = toml::from_str(&rendered).unwrap();
+        assert_eq!(reparsed.study_language, Some(StudyLanguage::Swedish));
     }
 }

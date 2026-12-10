@@ -457,6 +457,7 @@ fn mastery_dag(level: MasteryLevel) -> SkillDag {
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for (id, title, prereqs) in [

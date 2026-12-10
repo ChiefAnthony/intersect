@@ -67,6 +67,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             sources: Vec::new(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for id in &ids {

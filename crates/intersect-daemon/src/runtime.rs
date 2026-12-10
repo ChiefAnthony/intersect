@@ -9,12 +9,12 @@ use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DifficultyBias,
     DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MasteryLevel, RuntimeEvent,
     SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SkillDag, SourceId,
-    SourceKind, SourceScope, SubskillId, TopicId, TrackPhase, UserSubmission,
+    SourceKind, SourceScope, StudyLanguage, SubskillId, TopicId, TrackPhase, UserSubmission,
     validate_excerpt_artifact_structure, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use intersect_engine::{
     EngineError, EngineInput, MAX_VALIDATION_RETRIES, ReduceOutput, SessionState, reduce,
-    tutor_effect, validate_single_question,
+    tutor_effect, validate_single_question_with_language,
 };
 use intersect_memory::{VaultError, VaultStore};
 use thiserror::Error;
@@ -24,6 +24,17 @@ use crate::core::{Core, IntoSharedProvider, TutorInvocation, ViewObserver};
 
 /// Hard stop for one effect cascade, so a reducer bug cannot spin forever.
 const MAX_EFFECT_STEPS: usize = 32;
+
+/// Language of the topic that owns `subskill_id`. Falls back to English when the DAG does not
+/// link the subskill to a topic yet.
+fn study_language_for_subskill(dag: &SkillDag, subskill_id: &SubskillId) -> StudyLanguage {
+    dag.subskills
+        .get(subskill_id)
+        .and_then(|sub| sub.topics.first())
+        .and_then(|topic_id| dag.topics.get(topic_id))
+        .map(|topic| topic.study_language)
+        .unwrap_or_default()
+}
 
 /// Everything the daemon must hand the engine to start a study track.
 pub(crate) struct StartTrackInput {
@@ -520,10 +531,26 @@ impl SessionRuntime {
                             linked_sources.push(scope.source_id.clone());
                         }
                     }
+                    let study_language = self
+                        .core
+                        .config
+                        .study_language
+                        .or_else(|| dag.topics.get(&topic_id).map(|topic| topic.study_language))
+                        .or_else(|| {
+                            linked_sources.iter().find_map(|source_id| {
+                                self.core
+                                    .vault
+                                    .load_source(source_id)
+                                    .ok()
+                                    .map(|source| source.detected_language)
+                            })
+                        })
+                        .unwrap_or_default();
                     let architect = CurriculumArchitect::new(
                         self.core.provider.as_ref(),
                         &self.core.config.models.architect,
-                    );
+                    )
+                    .with_study_language(study_language);
                     let state = &self.state;
                     let architect = &architect;
                     let dag = &dag;
@@ -576,6 +603,11 @@ impl SessionRuntime {
                         .await?
                     };
                     let rest = self.commit_output(out, "")?;
+                    if let Ok(mut topic) = self.core.vault.load_topic(&topic_id) {
+                        topic.study_language = study_language;
+                        self.core.vault.save_topic(&topic)?;
+                        self.core.index.upsert_topic(&topic)?;
+                    }
                     for source_id in &linked_sources {
                         self.core.vault.link_source_topic(source_id, &topic_id)?;
                         let record = self.core.vault.load_source(source_id)?;
@@ -595,10 +627,26 @@ impl SessionRuntime {
                         &self.state.source_scopes,
                     )?;
                     let query = format!("{} {}", self.state.topic_title, topic_id);
+                    let study_language = self
+                        .core
+                        .config
+                        .study_language
+                        .or_else(|| dag.topics.get(&topic_id).map(|topic| topic.study_language))
+                        .or_else(|| {
+                            self.state.source_ids.iter().find_map(|source_id| {
+                                self.core
+                                    .vault
+                                    .load_source(source_id)
+                                    .ok()
+                                    .map(|source| source.detected_language)
+                            })
+                        })
+                        .unwrap_or_default();
                     let architect = CurriculumArchitect::new(
                         self.core.provider.as_ref(),
                         &self.core.config.models.architect,
-                    );
+                    )
+                    .with_study_language(study_language);
                     let state = &self.state;
                     let architect = &architect;
                     let dag = &dag;
@@ -853,7 +901,8 @@ impl SessionRuntime {
             None => GroundingPolicy::Unsourced,
         };
         let author =
-            ExerciseAuthor::new(self.core.provider.as_ref(), &self.core.config.models.author);
+            ExerciseAuthor::new(self.core.provider.as_ref(), &self.core.config.models.author)
+                .with_study_language(study_language_for_subskill(&dag, subskill_id));
         let mut last_error: Option<String> = None;
         let mut authored: Option<FlawSpotterArtifact> = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
@@ -951,7 +1000,8 @@ impl SessionRuntime {
         let mut last_error: Option<String> = None;
         let mut authored: Option<SandboxExerciseArtifact> = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
-            let author = ExerciseAuthor::new(provider.as_ref(), &model);
+            let author = ExerciseAuthor::new(provider.as_ref(), &model)
+                .with_study_language(study_language_for_subskill(&dag, subskill_id));
             match author
                 .author_sandbox_exercise_with_grounding_and_feedback(
                     &dag,
@@ -1058,7 +1108,8 @@ impl SessionRuntime {
         let mut last_error: Option<String> = None;
         let mut authored = None;
         for _ in 0..=MAX_VALIDATION_RETRIES {
-            let author = ExerciseAuthor::new(provider.as_ref(), &model);
+            let author = ExerciseAuthor::new(provider.as_ref(), &model)
+                .with_study_language(study_language_for_subskill(&dag, subskill_id));
             match author
                 .author_excerpt_interrogation_with_feedback(
                     &topic_id,
@@ -1074,7 +1125,10 @@ impl SessionRuntime {
                         last_error = Some(reason);
                         continue;
                     }
-                    if let Err(reason) = validate_single_question(&artifact.question) {
+                    if let Err(reason) = validate_single_question_with_language(
+                        &artifact.question,
+                        study_language_for_subskill(&dag, subskill_id),
+                    ) {
                         last_error = Some(reason.to_string());
                         continue;
                     }

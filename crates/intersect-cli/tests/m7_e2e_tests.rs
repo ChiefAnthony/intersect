@@ -774,6 +774,7 @@ fn save_grounded_topic(
                 page_end: None,
             }],
             placement_completed: false,
+            study_language: Default::default(),
         })
         .unwrap();
 }
@@ -800,6 +801,7 @@ async fn missing_origin_and_hash_drift_fail_closed_e2e() {
             chunk_count: 0,
             topics: Vec::new(),
             summary_markdown: String::new(),
+            detected_language: Default::default(),
         })
         .unwrap();
     save_grounded_topic(

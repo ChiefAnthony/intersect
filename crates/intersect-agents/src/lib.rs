@@ -8,14 +8,15 @@ pub use embedder::{
     batch_texts,
 };
 pub use prompt::{
-    CLOSED_SOURCE_RULE, GroundingPolicy, TutorPromptParams, assemble_architect_prompt,
-    assemble_architect_prompt_with_sources, assemble_author_prompt,
+    CLOSED_SOURCE_RULE, GroundingPolicy, LANGUAGE_RULE, TutorPromptParams,
+    assemble_architect_prompt, assemble_architect_prompt_with_sources, assemble_author_prompt,
     assemble_author_prompt_with_feedback, assemble_author_prompt_with_grounding,
     assemble_author_prompt_with_grounding_and_feedback,
     assemble_excerpt_author_prompt_with_feedback, assemble_extractor_prompt,
     assemble_final_exam_prompt, assemble_final_exam_prompt_with_grounding,
     assemble_sandbox_author_prompt_with_feedback, assemble_sandbox_author_prompt_with_grounding,
     assemble_sandbox_author_prompt_with_grounding_and_feedback, assemble_tutor_prompt,
+    assemble_tutor_prompt_with_language,
 };
 pub use provider::{
     AgentError, AnthropicClient, CliHarnessClient, CompletionRequest, CompletionResponse,

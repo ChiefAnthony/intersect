@@ -108,6 +108,7 @@ fn setup_full(
             sources: source_ids.clone(),
             source_scopes: Vec::new(),
             placement_completed: false,
+            study_language: Default::default(),
         },
     );
     for id in &ids {

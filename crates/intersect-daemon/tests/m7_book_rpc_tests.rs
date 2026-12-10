@@ -1,12 +1,12 @@
 //! M7 Wave 2b: source outline, book planning, and session-start inheritance over JSON-RPC.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use intersect_agents::MockLlmProvider;
+use intersect_agents::{CompletionRequest, MockLlmProvider};
 use intersect_daemon::{Daemon, DaemonHandle, DaemonOptions, spawn_duplex_connection};
-use intersect_domain::{DomainEvent, SessionId, SourceId, SubskillId, TopicId};
+use intersect_domain::{DomainEvent, SessionId, SourceId, StudyLanguage, SubskillId, TopicId};
 use intersect_memory::{SqliteIndex, VaultStore};
 use intersect_protocol::methods;
 use serde_json::{Value, json};
@@ -28,6 +28,31 @@ async fn start(tmp: &TempDir) -> (Daemon, RpcClient) {
     let daemon = Daemon::start(options(tmp)).await.unwrap();
     let client = connect(&daemon.handle()).await;
     (daemon, client)
+}
+
+fn options_with_recorder(
+    tmp: &TempDir,
+    recorded: Arc<Mutex<Vec<CompletionRequest>>>,
+) -> DaemonOptions {
+    let mut options = DaemonOptions::new(
+        tmp.path(),
+        Arc::new(MockLlmProvider::with_recorder(recorded)),
+    );
+    options.socket_path = tmp.path().join("intersect.sock");
+    options.start_watcher = false;
+    options.mock = true;
+    options
+}
+
+async fn start_with_recorder(
+    tmp: &TempDir,
+) -> (Daemon, RpcClient, Arc<Mutex<Vec<CompletionRequest>>>) {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::start(options_with_recorder(tmp, Arc::clone(&recorded)))
+        .await
+        .unwrap();
+    let client = connect(&daemon.handle()).await;
+    (daemon, client, recorded)
 }
 
 struct RpcClient {
@@ -708,6 +733,114 @@ async fn plan_book_filters_front_back_matter_and_folds_nested_sections() {
         .map(|c| c["topic_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids_after, ids_before);
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn swedish_book_plans_two_chapters_and_tutors_in_swedish() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client, recorded) = start_with_recorder(&dir).await;
+
+    let book = dir.path().join("svensk-matematik.md");
+    std::fs::write(
+        &book,
+        "# Förord\n\nDet här är en bok om matematik. Vi har en ekvation och vi kan lösa den med en \
+         metod som är enkel. Om vi inte förstår den, så måste vi öva mer.\n\n\
+         # Innehållsförteckning\n\nKapitel 1 och kapitel 2.\n\n\
+         # Kapitel 1. Förändringsfaktor\n\nEn förändringsfaktor är ett tal som vi kan multiplicera \
+         med och vi kan räkna ut den från två värden.\n\n\
+         ## 1.1 Procent\n\nProcent betyder hundradel och vi kan skriva den som en kvot.\n\n\
+         # Kapitel 2. Sannolikhet\n\nSannolikhet är ett mått på hur ofta något inträffar och vi kan \
+         beräkna den med en modell.\n\n\
+         # Facit\n\nHär finns svar till övningarna och vi kan kontrollera dem.\n",
+    )
+    .unwrap();
+
+    let source_id = ingest_source(&mut client, &book, "Svensk Matematik").await;
+    let source = open_vault(&daemon)
+        .load_source(&SourceId::new(source_id.clone()).unwrap())
+        .unwrap();
+    assert_eq!(
+        source.detected_language,
+        StudyLanguage::Swedish,
+        "ingest must detect Swedish from the source text"
+    );
+
+    let plan = client
+        .call_ok(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_id, "title": "Svensk Matematik" }),
+        )
+        .await;
+    let chapters = plan["chapter_topics"].as_array().unwrap();
+    assert_eq!(chapters.len(), 2, "got {chapters:?}");
+    assert_eq!(chapters[0]["title"], json!("Kapitel 1. Förändringsfaktor"));
+    assert_eq!(chapters[1]["title"], json!("Kapitel 2. Sannolikhet"));
+
+    let first_id = chapters[0]["topic_id"].as_str().unwrap();
+    assert_eq!(
+        first_id, "svensk-matematik-ch01-kapitel-1-forandringsfaktor",
+        "diacritics must transliterate instead of leaving hole characters"
+    );
+    assert!(!first_id.contains("-r-"), "diacritic hole in {first_id}");
+
+    let vault = open_vault(&daemon);
+    let chapter = vault.load_topic(&TopicId::new(first_id).unwrap()).unwrap();
+    assert_eq!(chapter.study_language, StudyLanguage::Swedish);
+
+    // Re-planning must keep every chapter id stable through section ownership.
+    let replan = client
+        .call_ok(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_id, "title": "Svensk Matematik" }),
+        )
+        .await;
+    let ids_before: Vec<&str> = chapters
+        .iter()
+        .map(|chapter| chapter["topic_id"].as_str().unwrap())
+        .collect();
+    let ids_after: Vec<&str> = replan["chapter_topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| chapter["topic_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids_after, ids_before);
+
+    client
+        .call_ok(
+            methods::START_TRACK,
+            json!({
+                "topic_id": first_id,
+                "topic": null,
+                "source_ids": [],
+                "ambiguous": false,
+            }),
+        )
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let tutor_prompt = loop {
+        if let Some(prompt) = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request.dynamic_prompt.contains("ROLE=tutor"))
+            .map(|request| request.dynamic_prompt.clone())
+        {
+            break prompt;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no tutor prompt was recorded within the timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        tutor_prompt.contains("LANGUAGE=Swedish"),
+        "tutor prompt did not carry the study language:\n{tutor_prompt}"
+    );
 
     assert!(daemon.shutdown().await);
 }

@@ -27,7 +27,7 @@ use crate::mastery::demote_subskill;
 use crate::reducer::{EngineError, EngineInput, MAX_VALIDATION_RETRIES};
 use crate::scheduling::{FsrsUpdate, nominate_weak_prereq, rating_for, schedule_outcome};
 use crate::validation::{
-    ValidationError, validate_suspected_prereq, validate_turn_fields_in_stage,
+    ValidationError, validate_suspected_prereq, validate_turn_fields_in_stage_with_language,
 };
 
 pub const QUICK_REVIEW_CAP: usize = 5;
@@ -715,7 +715,7 @@ fn handle_tutor_turn(
         .cloned()
         .ok_or_else(|| EngineError::Replay("review has no active subskill".into()))?;
 
-    validate_turn_fields_in_stage(
+    validate_turn_fields_in_stage_with_language(
         &mut output,
         TrackPhase::Review,
         SessionStage::ColdRecall,
@@ -724,6 +724,10 @@ fn handle_tutor_turn(
         REVIEW_REVEAL_THRESHOLD,
         0,
         state.pending_submission.is_some(),
+        topic_of(dag, &active)
+            .and_then(|topic_id| dag.topics.get(&topic_id))
+            .map(|topic| topic.study_language)
+            .unwrap_or_default(),
     )?;
 
     let Some(submission) = state.pending_submission.clone() else {

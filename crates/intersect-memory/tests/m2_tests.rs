@@ -486,6 +486,7 @@ fn sync_path_handles_each_kind_deletes_and_ignores_unrelated_files() {
         sources: Vec::new(),
         source_scopes: Vec::new(),
         placement_completed: false,
+        study_language: Default::default(),
     };
     vault.save_topic(&topic).unwrap();
     let p = vault.topic_path(&topic.id);
