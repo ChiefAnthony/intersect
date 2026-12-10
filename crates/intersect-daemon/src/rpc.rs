@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use intersect_domain::SessionId;
 use intersect_protocol::{
-    AttachSessionParams, DetachSessionParams, DispatchCommandParams, HelloParams, INVALID_REQUEST,
-    InspectWorkspaceParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    ListParams, METHOD_NOT_FOUND, PARSE_ERROR, ResumeSessionParams, RpcError, StartReviewParams,
-    StartTrackParams, methods,
+    AttachSessionParams, CreateCaptureParams, DetachSessionParams, DispatchCommandParams,
+    GetKnowledgeFrontierParams, HelloParams, INVALID_REQUEST, InspectWorkspaceParams, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListParams, LogMisconceptionParams,
+    METHOD_NOT_FOUND, OpenSurfaceParams, PARSE_ERROR, ResumeSessionParams, RpcError,
+    StartReviewParams, StartTrackParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -351,6 +352,46 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
                 return failure(error);
             }
             success(connection.detach_session(), BindingChange::Detached)
+        }
+        methods::GET_KNOWLEDGE_FRONTIER => {
+            let params = match parse_params_or_empty::<GetKnowledgeFrontierParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().get_knowledge_frontier(params),
+                BindingChange::None,
+            )
+        }
+        methods::LOG_MISCONCEPTION => {
+            let params = match parse_required::<LogMisconceptionParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().log_misconception(params).await,
+                BindingChange::None,
+            )
+        }
+        methods::CREATE_CAPTURE => {
+            let params = match parse_required::<CreateCaptureParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().create_capture(params),
+                BindingChange::None,
+            )
+        }
+        methods::OPEN_SURFACE => {
+            let params = match parse_required::<OpenSurfaceParams>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success(
+                connection.daemon_handle().open_surface(params).await,
+                BindingChange::None,
+            )
         }
         _ => MethodOutcome {
             result: Err(MethodError::Standard(JsonRpcError {

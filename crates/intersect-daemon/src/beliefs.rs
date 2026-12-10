@@ -35,6 +35,13 @@ pub struct BeliefJob {
 
 enum Msg {
     Job(BeliefJob),
+    UpsertDirect {
+        subskill_id: SubskillId,
+        proposition: String,
+        reasoning_pattern: String,
+        status: BeliefStatus,
+        reply: oneshot::Sender<Result<BeliefRecord, String>>,
+    },
     /// Acknowledged once every job queued before it has finished.
     Flush(oneshot::Sender<()>),
 }
@@ -74,6 +81,24 @@ impl BeliefWorker {
                                 job.turn.as_u32()
                             );
                         }
+                    }
+                    Msg::UpsertDirect {
+                        subskill_id,
+                        proposition,
+                        reasoning_pattern,
+                        status,
+                        reply,
+                    } => {
+                        let res = upsert_direct(
+                            &vault,
+                            &mut index,
+                            &subskill_id,
+                            proposition,
+                            reasoning_pattern,
+                            status,
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = reply.send(res);
                     }
                     Msg::Flush(ack) => {
                         let _ = ack.send(());
@@ -117,6 +142,34 @@ impl BeliefWorker {
         if tx.send(Msg::Flush(ack)).is_ok() {
             let _ = done.await;
         }
+    }
+
+    /// Writes a belief directly through the single-writer worker so external callers (such as
+    /// MCP `log_misconception`) never race background extractions.
+    pub async fn record_belief(
+        &self,
+        subskill_id: SubskillId,
+        proposition: String,
+        reasoning_pattern: String,
+        status: BeliefStatus,
+    ) -> Result<BeliefRecord, String> {
+        let tx = self
+            .tx
+            .lock()
+            .ok()
+            .and_then(|tx| tx.clone())
+            .ok_or_else(|| "belief worker is shut down".to_owned())?;
+        let (reply, done) = oneshot::channel();
+        tx.send(Msg::UpsertDirect {
+            subskill_id,
+            proposition,
+            reasoning_pattern,
+            status,
+            reply,
+        })
+        .map_err(|_| "belief worker is gone".to_owned())?;
+        done.await
+            .map_err(|_| "belief worker dropped reply".to_owned())?
     }
 
     /// Closes the queue and waits up to `timeout` for the worker to finish. Returns false when
@@ -196,4 +249,35 @@ async fn process(
         index.upsert_belief(&record)?;
     }
     Ok(())
+}
+
+fn upsert_direct(
+    vault: &VaultStore,
+    index: &mut SqliteIndex,
+    subskill_id: &SubskillId,
+    proposition: String,
+    reasoning_pattern: String,
+    status: BeliefStatus,
+) -> Result<BeliefRecord, WorkerError> {
+    let existing = vault.load_beliefs().unwrap_or_default();
+    let id = belief_id_for(subskill_id, &proposition);
+    let mut subskills = existing
+        .iter()
+        .find(|b| b.id == id)
+        .map(|b| b.subskills.clone())
+        .unwrap_or_default();
+    if !subskills.contains(subskill_id) {
+        subskills.push(subskill_id.clone());
+    }
+    let record = BeliefRecord {
+        id,
+        subskills,
+        proposition,
+        reasoning_pattern,
+        status,
+        updated_at: Utc::now(),
+    };
+    vault.upsert_belief(&record)?;
+    index.upsert_belief(&record)?;
+    Ok(record)
 }

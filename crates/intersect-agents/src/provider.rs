@@ -619,7 +619,8 @@ impl MockLlmProvider {
             return Some(mock_flaw_artifact_json());
         }
         if Self::has_role(prompt, "sandbox_author") {
-            return Some(mock_sandbox_artifact_json());
+            let sub = Self::extract_marker(prompt, "SUBSKILL=").unwrap_or("core");
+            return Some(mock_sandbox_artifact_for(sub));
         }
         None
     }
@@ -848,10 +849,14 @@ pub fn mock_flaw_artifact_json() -> String {
 
 /// The deterministic SQL sandbox exercise returned for `ROLE=sandbox_author`.
 pub fn mock_sandbox_artifact_json() -> String {
+    mock_sandbox_artifact_for("core")
+}
+
+fn mock_sandbox_artifact_for(subskill: &str) -> String {
     json!({
         "language": "sql",
         "starter_artifact": "SELECT 0;",
-        "exercise_prompt": "Write a SQL query that counts rows in `votes` where `granted = 1`.",
+        "exercise_prompt": format!("For `{subskill}`, write a SQL query that counts rows in `votes` where `granted = 1`."),
         "test_specs": [
             {
                 "name": "counts_granted_votes",

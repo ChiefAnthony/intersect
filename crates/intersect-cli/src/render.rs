@@ -88,6 +88,26 @@ pub fn render_surface(view: &ActiveWorkspaceView, pending_captures: &[CaptureIte
         } => format!(
             "\n[Spot the Flaw: {language_or_domain}]\n{numbered_artifact}\n\n[Prompt]\n{prompt_question}\n"
         ),
+        SemanticSurface::SandboxExerciseSurface {
+            starter_artifact,
+            language,
+            exercise_prompt,
+            test_specs,
+            last_runner_output,
+        } => {
+            let mut out = format!("\n[Sandbox Exercise: {language}]\n{exercise_prompt}\n");
+            if !test_specs.is_empty() {
+                out.push_str("\n[Test Specifications]\n");
+                for spec in test_specs {
+                    out.push_str(&format!("  * {}: {}\n", spec.name, spec.description));
+                }
+            }
+            out.push_str(&format!("\n[Starter / Draft]\n{starter_artifact}\n"));
+            if let Some(runner) = last_runner_output {
+                out.push_str(&format!("\n[Runner Output]\n{runner}\n"));
+            }
+            out
+        }
         SemanticSurface::SkillMapSurface {
             nodes,
             proposed_focus,

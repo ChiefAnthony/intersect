@@ -956,6 +956,50 @@ fn reduce_active(
             }
         }
 
+        EngineInput::Runtime(RuntimeEvent::ExternalSurfaceRequested {
+            surface,
+            sandbox_artifact,
+            flaw_artifact,
+        }) => {
+            if state.paused {
+                return Err(EngineError::SessionPaused);
+            }
+            if state.phase == TrackPhase::Completed {
+                return Err(EngineError::InvalidPhaseForCommand {
+                    command: "open_surface",
+                    phase: state.phase,
+                });
+            }
+            if state.pending_submission.is_some()
+                || state.awaiting_tutor_turn
+                || state.awaiting_sandbox_check
+            {
+                return Err(EngineError::TutorTurnPending {
+                    command: "open_surface",
+                });
+            }
+            let surface = *surface;
+            let sandbox_artifact = sandbox_artifact.map(|b| *b);
+            let flaw_artifact = flaw_artifact.map(|b| *b);
+            if let Some(ref artifact) = sandbox_artifact {
+                validate_sandbox_artifact(artifact).map_err(EngineError::InvalidArtifact)?;
+            }
+            if let Some(ref artifact) = flaw_artifact {
+                validate_flaw_artifact(artifact).map_err(EngineError::InvalidArtifact)?;
+            }
+            let view = ActiveWorkspaceView {
+                header: header_from(state),
+                surface: surface.clone(),
+            };
+            eb.push(DomainEvent::ExternalSurfaceOpened {
+                surface,
+                sandbox_artifact,
+                flaw_artifact,
+                view: view.clone(),
+            });
+            effects.push(Effect::UpdateUiSurface { view });
+        }
+
         EngineInput::Command(Command::ShowProgress) => {
             let proposed = dag.knowledge_frontier(&state.topic_id).into_iter().next();
             let view = build_skill_map_view(

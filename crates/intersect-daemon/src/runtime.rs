@@ -349,6 +349,29 @@ impl SessionRuntime {
         Ok(out.effects)
     }
 
+    /// Opens an external semantic surface (e.g. from MCP `open_surface`) on this study session.
+    pub(crate) fn open_surface_pending(
+        &mut self,
+        surface: intersect_domain::SemanticSurface,
+        sandbox_artifact: Option<SandboxExerciseArtifact>,
+        flaw_artifact: Option<FlawSpotterArtifact>,
+    ) -> Result<Vec<Effect>, RuntimeError> {
+        let dag = self.core.vault.load_dag()?;
+        let out = reduce(
+            Some(&self.state),
+            &dag,
+            EngineInput::Runtime(RuntimeEvent::ExternalSurfaceRequested {
+                surface: Box::new(surface),
+                sandbox_artifact: sandbox_artifact.map(Box::new),
+                flaw_artifact: flaw_artifact.map(Box::new),
+            }),
+            Utc::now(),
+        )?;
+        self.commit_step(out.state, &out.events, &out.effects)?;
+        self.core.note_view_question(&self.state.active_view);
+        Ok(out.effects)
+    }
+
     fn commit_step(
         &mut self,
         next_state: SessionState,

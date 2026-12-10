@@ -10,7 +10,7 @@ use crate::skill::{
 };
 use crate::surface::{
     ActiveWorkspaceView, DebriefSummary, FlawSpotterArtifact, SandboxExerciseArtifact,
-    SandboxRunResult, UserSubmission,
+    SandboxRunResult, SemanticSurface, UserSubmission,
 };
 
 pub const EVENT_SCHEMA_VERSION: u16 = 1;
@@ -244,6 +244,14 @@ pub enum DomainEvent {
         submit_final: bool,
         view: ActiveWorkspaceView,
     },
+    ExternalSurfaceOpened {
+        surface: SemanticSurface,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox_artifact: Option<SandboxExerciseArtifact>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flaw_artifact: Option<FlawSpotterArtifact>,
+        view: ActiveWorkspaceView,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -320,6 +328,11 @@ pub enum RuntimeEvent {
     SandboxCheckCompleted {
         result: SandboxRunResult,
         submit_final: bool,
+    },
+    ExternalSurfaceRequested {
+        surface: Box<SemanticSurface>,
+        sandbox_artifact: Option<Box<SandboxExerciseArtifact>>,
+        flaw_artifact: Option<Box<FlawSpotterArtifact>>,
     },
 }
 

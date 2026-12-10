@@ -56,3 +56,18 @@ pub fn parse_debrief_choice(raw: &str) -> Option<DebriefChoice> {
         _ => None,
     }
 }
+
+/// The submission actions available on a `SandboxExerciseSurface`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxAction {
+    RunTests,
+    SubmitFinal,
+}
+
+pub fn parse_sandbox_action(raw: &str) -> Option<SandboxAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "run" | "r" | "test" | "tests" => Some(SandboxAction::RunTests),
+        "submit" | "s" | "final" => Some(SandboxAction::SubmitFinal),
+        _ => None,
+    }
+}
