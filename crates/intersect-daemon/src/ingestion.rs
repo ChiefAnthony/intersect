@@ -241,7 +241,10 @@ async fn ingest(
         let dims_mismatch = index_dims != dims;
         if (model_mismatch || dims_mismatch) && index.has_vectors_for_other_sources(&source_id)? {
             return Err(IngestionError::Worker(format!(
-                "embedding model/dimensions changed: the index holds {index_model}/{index_dims}                  vectors for other sources, but this ingest resolved {} / {dims}. Re-run                  `intersect vault rebuild --embedder <provider>` to re-index every source                  consistently.",
+                "embedding model/dimensions changed: the index holds {index_model}/{index_dims} \
+                 vectors for other sources, but this ingest resolved {} / {dims}. Re-run \
+                 `intersect vault rebuild --embedder <provider>` to re-index every source \
+                 consistently.",
                 embedder.model_id()
             )));
         }
