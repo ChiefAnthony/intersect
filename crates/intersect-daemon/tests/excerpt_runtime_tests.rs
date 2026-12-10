@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use intersect_agents::{CompletionRequest, LlmProvider, MockLlmProvider};
 use intersect_daemon::{Daemon, DaemonOptions, IngestionError};
 use intersect_domain::{
-    Command, ConfidencePct, MasteryLevel, SemanticSurface, SessionId, SourceId, Subskill,
-    SubskillId, Topic, TopicId, UserSubmission,
+    Command, ConfidencePct, DomainEvent, MasteryLevel, SemanticSurface, SessionId, SourceId,
+    Subskill, SubskillId, Topic, TopicId, UserSubmission,
 };
 use intersect_memory::{
     ProviderConfig, SqliteIndex, VaultConfig, VaultStore, WireProtocol, chunk_source_path,
@@ -848,4 +848,185 @@ async fn shutdown_drains_and_closes_the_ingestion_worker() {
         .await
         .unwrap_err();
     assert!(matches!(err, IngestionError::Closed), "{err}");
+}
+
+/// The `allow_code_exercises` flag persisted on the session's first event.
+fn session_allow_code_exercises(vault: &VaultStore, session_id: &SessionId) -> bool {
+    let events = vault.load_session_events(session_id).unwrap();
+    match &events[0].event {
+        DomainEvent::SessionStarted {
+            allow_code_exercises,
+            ..
+        } => *allow_code_exercises,
+        other => panic!("expected session_started, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn prose_pdf_session_sets_allow_code_false_and_never_presents_code_exercises() {
+    let dir = TempDir::new().unwrap();
+    let vault = VaultStore::open(dir.path()).unwrap();
+    seed_dag(&vault);
+    let provider = Arc::new(MockLlmProvider::new());
+    let daemon = Daemon::start(options(dir.path(), provider, true))
+        .await
+        .unwrap();
+    let connection = daemon.handle().connect();
+    let pdf = pdf_fixture(dir.path());
+    let pdf_id = connection
+        .ingest_source(IngestSourceParams {
+            path: pdf.to_string_lossy().into_owned(),
+            source_id: None,
+            title: Some("Raft paper".into()),
+            embedder: None,
+        })
+        .await
+        .unwrap()
+        .source
+        .source_id;
+
+    let session_id = start_sourced_track(&connection, vec![pdf_id.clone()]).await;
+    assert!(
+        !session_allow_code_exercises(&vault, &session_id),
+        "a PDF-only session must gate code exercises off"
+    );
+    complete_diagnostic(&connection).await;
+
+    let mut saw_excerpt = false;
+    for _ in 0..12 {
+        let current = wait_until(&connection, "idle deep-study turn", |_| true).await;
+        if current.phase == intersect_domain::TrackPhase::Completed {
+            break;
+        }
+        match &current.view.surface {
+            SemanticSurface::ExcerptInterrogationSurface { .. } => {
+                saw_excerpt = true;
+                submit(
+                    &connection,
+                    UserSubmission::ExcerptInterrogation {
+                        reasoning_scratchpad: "majority quorum".into(),
+                        final_answer: "a majority agrees".into(),
+                        confidence_pct: ConfidencePct::new(90).unwrap(),
+                    },
+                )
+                .await;
+            }
+            SemanticSurface::FlawSpotterSurface { .. } => {
+                panic!("a PDF-only book must never present a FlawSpotter")
+            }
+            SemanticSurface::SandboxExerciseSurface { .. } => {
+                panic!("a PDF-only book must never present a SandboxExercise")
+            }
+            SemanticSurface::SessionDebriefSurface { .. } => {
+                connection
+                    .dispatch_command(DispatchCommandParams::Bare(Command::StartNextBlock))
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                submit(
+                    &connection,
+                    UserSubmission::PromptAndReason {
+                        reasoning_scratchpad: "quorum".into(),
+                        final_answer: "a majority agrees".into(),
+                        confidence_pct: ConfidencePct::new(90).unwrap(),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+    assert!(saw_excerpt, "a PDF-only book still presents an excerpt");
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn codebase_session_keeps_code_exercises_and_presents_a_flaw_spotter() {
+    let dir = TempDir::new().unwrap();
+    let vault = VaultStore::open(dir.path()).unwrap();
+    seed_dag(&vault);
+    let provider = Arc::new(MockLlmProvider::new());
+    let daemon = Daemon::start(options(dir.path(), provider, true))
+        .await
+        .unwrap();
+    let connection = daemon.handle().connect();
+    let repo = repo_fixture(dir.path());
+    let repo_id = connection
+        .ingest_source(IngestSourceParams {
+            path: repo.to_string_lossy().into_owned(),
+            source_id: None,
+            title: Some("Raft notes".into()),
+            embedder: None,
+        })
+        .await
+        .unwrap()
+        .source
+        .source_id;
+
+    let session_id = start_sourced_track(&connection, vec![repo_id.clone()]).await;
+    assert!(
+        session_allow_code_exercises(&vault, &session_id),
+        "a codebase-backed session must keep code exercises on"
+    );
+    complete_diagnostic(&connection).await;
+
+    let mut saw_flaw = false;
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        let current = wait_until(&connection, "idle deep-study turn", |_| true).await;
+        if current.phase == intersect_domain::TrackPhase::Completed {
+            break;
+        }
+        seen.push(format!("{:?}", current.view.surface));
+        match &current.view.surface {
+            SemanticSurface::FlawSpotterSurface { .. } => {
+                saw_flaw = true;
+                submit(
+                    &connection,
+                    UserSubmission::FlawSpotter {
+                        selected_spans: vec![intersect_domain::CodeSpan {
+                            start_line: 3,
+                            end_line: 3,
+                        }],
+                        explanation: "inclusive range is off by one".into(),
+                        confidence_pct: ConfidencePct::new(85).unwrap(),
+                    },
+                )
+                .await;
+            }
+            SemanticSurface::ExcerptInterrogationSurface { .. } => {
+                submit(
+                    &connection,
+                    UserSubmission::ExcerptInterrogation {
+                        reasoning_scratchpad: "majority quorum".into(),
+                        final_answer: "a majority agrees".into(),
+                        confidence_pct: ConfidencePct::new(90).unwrap(),
+                    },
+                )
+                .await;
+            }
+            SemanticSurface::SessionDebriefSurface { .. } => {
+                connection
+                    .dispatch_command(DispatchCommandParams::Bare(Command::StartNextBlock))
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                submit(
+                    &connection,
+                    UserSubmission::PromptAndReason {
+                        reasoning_scratchpad: "not sure".into(),
+                        final_answer: "vague".into(),
+                        confidence_pct: ConfidencePct::new(60).unwrap(),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+    assert!(
+        saw_flaw,
+        "a codebase session still schedules a FlawSpotter; saw {seen:#?}"
+    );
+    assert!(daemon.shutdown().await);
 }

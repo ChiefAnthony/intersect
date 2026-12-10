@@ -98,6 +98,7 @@ fn setup_frontier_session() -> (SkillDag, SessionState, Vec<EventEnvelope>) {
             target_level: MasteryLevel::INDEPENDENT,
             reveal_threshold: 2,
             ambiguous_intent: false,
+            allow_code_exercises: true,
             scheduler: SchedulerConfig::default(),
             source_ids: Vec::new(),
             topic_id: None,

@@ -9,7 +9,7 @@ use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DifficultyBias,
     DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MasteryLevel, RuntimeEvent,
     SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SkillDag, SourceId,
-    SourceScope, SubskillId, TopicId, TrackPhase, UserSubmission,
+    SourceKind, SourceScope, SubskillId, TopicId, TrackPhase, UserSubmission,
     validate_excerpt_artifact_structure, validate_flaw_artifact, validate_sandbox_artifact,
 };
 use intersect_engine::{
@@ -31,6 +31,7 @@ pub(crate) struct StartTrackInput {
     pub topic_id: Option<TopicId>,
     pub target_level: Option<MasteryLevel>,
     pub ambiguous_intent: bool,
+    pub allow_code_exercises: bool,
     pub source_ids: Vec<SourceId>,
     pub source_scopes: Vec<SourceScope>,
     pub parent_topic: Option<TopicId>,
@@ -54,6 +55,23 @@ pub enum RuntimeError {
     NoSessionsFound,
     #[error("effect loop exceeded maximum steps")]
     EffectLoopLimit,
+}
+
+/// Code exercises are allowed unless every attached source is a prose book. An unsourced
+/// session keeps them: the engine invents its own code scenarios.
+pub(crate) fn derive_allow_code_exercises(
+    vault: &VaultStore,
+    source_ids: &[SourceId],
+) -> Result<bool, RuntimeError> {
+    for id in source_ids {
+        if !matches!(
+            vault.load_source(id)?.kind,
+            SourceKind::Pdf | SourceKind::Markdown
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(source_ids.is_empty())
 }
 
 pub struct SessionRuntime {
@@ -84,6 +102,7 @@ impl SessionRuntime {
                 topic_id: None,
                 target_level,
                 ambiguous_intent,
+                allow_code_exercises: true,
                 source_ids: Vec::new(),
                 source_scopes: Vec::new(),
                 parent_topic: None,
@@ -104,6 +123,7 @@ impl SessionRuntime {
             topic_id,
             target_level,
             ambiguous_intent,
+            allow_code_exercises,
             source_ids,
             source_scopes,
             parent_topic,
@@ -129,6 +149,7 @@ impl SessionRuntime {
                 target_level: target,
                 reveal_threshold: core.config.reveal_threshold,
                 ambiguous_intent,
+                allow_code_exercises,
                 scheduler,
                 source_ids,
                 topic_id,
@@ -619,23 +640,25 @@ impl SessionRuntime {
                     subskill_id,
                     difficulty,
                 } => {
-                    // Best effort: when authoring keeps failing the learner keeps the tutor
-                    // question the turn already committed.
+                    // The committed view says "Preparing an exercise...". If authoring fails, a
+                    // fresh tutor opener replaces it so the session never stalls on a transition.
                     if let Some(rest) = self.author_artifact(&subskill_id, difficulty).await? {
                         queue.extend(rest);
+                    } else {
+                        queue.push_back(tutor_effect(&self.state, None, 0));
                     }
                 }
                 Effect::AuthorSandboxExercise {
                     subskill_id,
                     difficulty,
                 } => {
-                    // Best effort: if authoring or reference-solution verification fails, keep the
-                    // tutor question already on screen.
                     if let Some(rest) = self
                         .author_sandbox_exercise(&subskill_id, difficulty)
                         .await?
                     {
                         queue.extend(rest);
+                    } else {
+                        queue.push_back(tutor_effect(&self.state, None, 0));
                     }
                 }
                 Effect::AuthorExcerptInterrogation {
@@ -654,6 +677,8 @@ impl SessionRuntime {
                         .await?
                     {
                         queue.extend(rest);
+                    } else {
+                        queue.push_back(tutor_effect(&self.state, None, 0));
                     }
                 }
                 Effect::RunSandboxCheck {
