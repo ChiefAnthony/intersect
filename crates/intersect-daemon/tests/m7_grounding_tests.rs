@@ -747,3 +747,187 @@ async fn flaw_spotter_and_sandbox_authoring_receive_grounding() {
         "Sandbox authoring was not grounded"
     );
 }
+
+fn seed_notes_folder(
+    vault: &VaultStore,
+    dir: &Path,
+    files: &[(&str, String)],
+) -> (SourceId, ChunkedSource, PathBuf) {
+    let root = dir.join("notes");
+    fs::create_dir_all(&root).unwrap();
+    for (name, body) in files {
+        fs::write(root.join(name), body).unwrap();
+    }
+    let canonical = fs::canonicalize(&root).unwrap();
+    let source_id = source_id_for(&canonical).unwrap();
+    let chunked =
+        chunk_source_path_with_mode(&source_id, &canonical, PdfExtractorMode::Auto).unwrap();
+    let record = SourceRecord {
+        id: source_id.clone(),
+        title: chunked.title.clone(),
+        kind: chunked.kind,
+        origin_path: canonical.to_string_lossy().into_owned(),
+        content_hash: chunked.content_hash.clone(),
+        ingested_at: Utc::now(),
+        chunk_count: chunked.chunks.len(),
+        topics: Vec::new(),
+        summary_markdown: chunked.outline_markdown.clone(),
+    };
+    vault.save_source(&record).unwrap();
+    (source_id, chunked, canonical)
+}
+
+const NON_RAFT_TOPICS: &[&str] = &[
+    "sourdough starter",
+    "container gardening",
+    "bicycle maintenance",
+    "jazz piano voicings",
+    "watercolor washes",
+    "hand knitting",
+    "coffee brewing",
+    "woodworking joints",
+    "film photography",
+    "chess openings",
+    "bread scoring",
+    "indoor houseplants",
+    "running form",
+    "guitar chords",
+    "monthly budgeting",
+    "sleep hygiene",
+    "vegetable fermentation",
+    "paper origami",
+    "wheel pottery",
+    "birdwatching",
+    "mushroom foraging",
+    "brush calligraphy",
+    "tea tasting",
+    "tide tables",
+    "yoga breathing",
+    "chess endgames",
+    "compost turning",
+];
+
+fn raft_note(index: u32) -> String {
+    let mut body = format!("# Raft note {index}\n");
+    for aspect in [
+        "leader election",
+        "log replication",
+        "terms and voting",
+        "commit index",
+        "membership changes",
+        "snapshotting",
+    ] {
+        body.push_str(&format!(
+            "\n## Raft {aspect}\n\nRaft keeps {aspect} deterministic. A Raft leader appends entries \
+             to its log, replicates them to a majority, and commits only after a quorum acknowledges \
+             the term. Followers reject stale Raft terms, and elections use randomized timeouts so a \
+             Raft cluster converges without splitting the log.\n"
+        ));
+    }
+    body
+}
+
+/// Headers of the chunks rendered into a `SOURCE_EXCERPTS:` block, in prompt order.
+fn source_excerpt_headers(prompt: &str) -> Vec<String> {
+    let mut headers = Vec::new();
+    let mut in_block = false;
+    for line in prompt.lines() {
+        let trimmed = line.trim();
+        if trimmed == "SOURCE_EXCERPTS:" {
+            in_block = true;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if trimmed.starts_with("CLOSED_SOURCE_RULE:") || trimmed.starts_with("Ground the 4-10") {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("[chunk_index=") {
+            headers.push(rest.to_owned());
+        }
+    }
+    headers
+}
+
+#[tokio::test]
+async fn whole_source_curriculum_ranks_excerpts_by_topic_not_filename_order() {
+    let dir = TempDir::new().unwrap();
+    let vault = VaultStore::open(dir.path()).unwrap();
+    vault.save_config(&hash_config()).unwrap();
+
+    let mut files: Vec<(String, String)> = Vec::new();
+    for (index, topic) in NON_RAFT_TOPICS.iter().enumerate() {
+        files.push((
+            format!("note-{index:02}.md"),
+            format!(
+                "# {topic}\n\nThis note covers {topic}. Practice it slowly and record what changes.\n"
+            ),
+        ));
+    }
+    for index in 1..=3 {
+        files.push((format!("z-raft-{index}.md"), raft_note(index)));
+    }
+    let file_refs: Vec<(&str, String)> = files
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.clone()))
+        .collect();
+    let (source_id, chunked, _) = seed_notes_folder(&vault, dir.path(), &file_refs);
+
+    let raft_chunks = chunked
+        .chunks
+        .iter()
+        .filter(|chunk| {
+            chunk
+                .file_path
+                .as_deref()
+                .is_some_and(|file| file.starts_with("z-raft"))
+        })
+        .count();
+    assert!(
+        raft_chunks >= 18,
+        "raft notes should produce enough chunks to fill the excerpt budget, got {raft_chunks}"
+    );
+    assert!(
+        chunked.chunks.len() > 16,
+        "the folder must exceed the architect excerpt budget"
+    );
+
+    let topic_id = TopicId::new("raft").unwrap();
+    save_topic(
+        &vault,
+        &topic_id,
+        "Raft",
+        vec![source_id.clone()],
+        vec![scope(&source_id, &chunked.content_hash, None, None)],
+        Vec::new(),
+    );
+
+    let provider = Arc::new(SpyProvider::new());
+    let _rt = SessionRuntime::start_track_with_model(
+        vault,
+        Arc::clone(&provider),
+        "Raft".into(),
+        Some(MasteryLevel::INDEPENDENT),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let architect = provider
+        .prompts_for_role("architect")
+        .pop()
+        .expect("architect prompt");
+    let headers = source_excerpt_headers(&architect);
+    assert_eq!(headers.len(), 16, "architect should render 16 excerpts");
+    let raft_excerpts = headers
+        .iter()
+        .filter(|header| header.contains("z-raft"))
+        .count();
+    assert!(
+        raft_excerpts >= 12,
+        "expected most curriculum excerpts to be about Raft, got {raft_excerpts}/{}: {headers:?}",
+        headers.len()
+    );
+}
