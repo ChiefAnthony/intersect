@@ -747,14 +747,19 @@ impl SessionRuntime {
         Ok(rest)
     }
 
-    /// The full target set for one tutor turn: the lead skill, every synthesis target, and the
-    /// active final-exam item's targets, deduplicated in first-seen order.
+    /// The full target set for one tutor turn: the lead skill, any next diagnostic target, every
+    /// synthesis target, and the active final-exam item's targets, deduplicated in first-seen order.
     fn tutor_targets(inv: &TutorInvocation, state: &SessionState) -> Vec<SubskillId> {
         let mut targets: Vec<SubskillId> = Vec::new();
         if let Some(subskill_id) = &inv.subskill_id
             && !targets.contains(subskill_id)
         {
             targets.push(subskill_id.clone());
+        }
+        if let Some(next_subskill) = &inv.next_subskill
+            && !targets.contains(next_subskill)
+        {
+            targets.push(next_subskill.clone());
         }
         for target in &inv.synthesis_targets {
             if !targets.contains(target) {
