@@ -1,9 +1,15 @@
+pub mod embedder;
 pub mod prompt;
 pub mod provider;
 pub mod roles;
 
+pub use embedder::{
+    EMBEDDING_BATCH_SIZE, Embedder, EmbedderRegistry, HashEmbedder, OpenAiCompatibleEmbedder,
+    batch_texts,
+};
 pub use prompt::{
-    TutorPromptParams, assemble_architect_prompt, assemble_author_prompt,
+    TutorPromptParams, assemble_architect_prompt, assemble_architect_prompt_with_sources,
+    assemble_author_prompt, assemble_excerpt_author_prompt_with_feedback,
     assemble_extractor_prompt, assemble_final_exam_prompt,
     assemble_sandbox_author_prompt_with_feedback, assemble_tutor_prompt,
 };
@@ -14,7 +20,7 @@ pub use provider::{
 };
 pub use roles::{
     BeliefExtraction, CurriculumArchitect, ExerciseAuthor, ExtractedBelief, LiveSocraticTutor,
-    MemoryBeliefExtractor, strip_json_fence,
+    MemoryBeliefExtractor, format_chunk_excerpt_markdown, strip_json_fence,
 };
 // The artifact validators live in the domain so the engine can use them without agents.
 pub use intersect_domain::{validate_flaw_artifact, validate_sandbox_artifact};
