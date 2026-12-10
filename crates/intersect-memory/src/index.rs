@@ -432,7 +432,12 @@ fn push_scope_filter(
         ));
         sql.push_str(&format!("sc.source_id = ?{}", values.len()));
         if !scope.section_indices.is_empty() {
-            sql.push_str(" AND sc.section_index IN (");
+            sql.push_str(
+                " AND EXISTS (
+                     SELECT 1 FROM source_sections ss
+                     WHERE ss.source_id = sc.source_id
+                       AND ss.section_index IN (",
+            );
             for (index, section_index) in scope.section_indices.iter().enumerate() {
                 if index > 0 {
                     sql.push(',');
@@ -440,7 +445,11 @@ fn push_scope_filter(
                 values.push(rusqlite::types::Value::Integer(i64::from(*section_index)));
                 sql.push_str(&format!("?{}", values.len()));
             }
-            sql.push(')');
+            sql.push_str(
+                ")
+                       AND sc.chunk_index BETWEEN ss.chunk_start AND ss.chunk_end
+                 )",
+            );
         }
         if let Some(page_start) = scope.page_start {
             values.push(rusqlite::types::Value::Integer(i64::from(page_start)));
@@ -1177,7 +1186,7 @@ impl SqliteIndex {
         limit: usize,
     ) -> Result<Vec<SourceChunk>, IndexError> {
         self.verify_source_scopes(scopes)?;
-        if limit == 0 {
+        if scopes.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let mut sql = format!("SELECT {SOURCE_CHUNK_COLUMNS} FROM source_chunks sc WHERE 1 = 1");
@@ -1236,7 +1245,7 @@ impl SqliteIndex {
         limit: usize,
     ) -> Result<Vec<SourceChunk>, IndexError> {
         self.verify_source_scopes(scopes)?;
-        if limit == 0 || !table_exists(&self.conn, "source_chunk_vecs") {
+        if scopes.is_empty() || limit == 0 || !table_exists(&self.conn, "source_chunk_vecs") {
             return Ok(Vec::new());
         }
         let k = limit.saturating_mul(32).max(64);
@@ -1274,7 +1283,7 @@ impl SqliteIndex {
         limit: usize,
     ) -> Result<Vec<SourceChunk>, IndexError> {
         self.verify_source_scopes(scopes)?;
-        if limit == 0 {
+        if scopes.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let mut sql = format!(
