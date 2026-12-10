@@ -161,7 +161,7 @@ pub fn view_teach_back(
         .gap(layout::SPACE_2);
     for criterion in evaluation_criteria {
         criteria = criteria.child(bullet(
-            inline_markdown(criterion, theme::lesson_body_style(k), theme::ink_body()),
+            inline_markdown(criterion, theme::lesson_body_style(k), theme::ink_body(), k),
             k,
         ));
     }

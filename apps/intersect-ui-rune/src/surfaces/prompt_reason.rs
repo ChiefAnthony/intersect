@@ -137,6 +137,7 @@ fn prompt_prose(markdown: &str, k: &Kit) -> El {
             question,
             theme::lesson_question_style(k),
             theme::ink_strong(),
+            k,
         ));
     }
     prose
@@ -269,6 +270,7 @@ pub fn view_prompt_reason(
                 scaffold,
                 theme::lesson_hint_style(k),
                 theme::ink_secondary(),
+                k,
             )));
         }
         body = body.child(hint);

@@ -1,17 +1,16 @@
 use std::ops::Range;
 
 use intersect_domain::SourceId;
-use rune::{Cx, El, Span, col, el, rich, row, text};
+use rune::{Cx, El, col, el, row, text};
 use rune_kit::{Kit, TextArea};
 
 use super::teach_back::{CardParts, answer_card, loading, section_label, status_items};
 use crate::app::{SurfaceDraft, UiAppState};
-use crate::components::markdown_view::{inline_markdown, markdown_title, markdown_view};
+use crate::components::markdown_view::{
+    inline_markdown, markdown_title, markdown_view_highlighting,
+};
 use crate::components::shell::SurfaceLayout;
 use crate::theme::{self, layout};
-
-/// Horizontal room a highlight or inline-code background takes beyond the glyphs.
-const BG_PAD: f32 = layout::SPACE_1 / 2.0;
 
 #[allow(clippy::too_many_arguments)]
 pub fn view_excerpt_interrogation(
@@ -88,6 +87,7 @@ pub fn view_excerpt_interrogation(
             &joined,
             theme::lesson_question_style(k),
             theme::ink_strong(),
+            k,
         ));
     }
     body = body.child(question_col);
@@ -177,135 +177,67 @@ pub fn view_excerpt_interrogation(
 }
 
 /// The excerpt as lesson text with the anchor highlighted in place (`fill_subtle` behind
-/// `ink_strong`). The anchor is looked for in each plain paragraph; when it is not found in
-/// one, it is shown highlighted on its own line ahead of the excerpt so it is never lost.
+/// `ink_strong`). When the anchor is not found in the excerpt it is shown highlighted on its
+/// own line ahead of the excerpt so it is never lost.
 fn excerpt_with_anchor(excerpt: &str, anchor: &str, k: &Kit) -> El {
+    let anchor = anchor.trim();
+    let found = find_anchor(excerpt, anchor);
+    let missing = found.is_none();
     let mut root = col().w_full().gap(layout::SPACE_4);
-    let mut placed = false;
-    let mut blocks = Vec::new();
-    for block in split_blocks(excerpt) {
-        let plain_paragraph = !block.starts_with(['#', '-', '*', '`']);
-        let highlighted = (!placed && plain_paragraph)
-            .then(|| {
-                let joined = block.lines().map(str::trim).collect::<Vec<_>>().join(" ");
-                highlight_paragraph(&joined, anchor, k)
-            })
-            .flatten();
-        match highlighted {
-            Some(el) => {
-                placed = true;
-                blocks.push(el);
-            }
-            None => blocks.push(markdown_view(&block, k)),
-        }
+    if missing && !anchor.is_empty() {
+        root = root.child(markdown_view_highlighting(anchor, Some(0..anchor.len()), k));
     }
-    if !placed && !anchor.trim().is_empty() {
-        let anchor_line = highlight_paragraph(anchor.trim(), anchor, k).unwrap_or_else(|| {
-            inline_markdown(anchor, theme::lesson_body_style(k), theme::ink_body())
-        });
-        root = root.child(anchor_line);
-    }
-    for block in blocks {
-        root = root.child(block);
-    }
-    root
+    root.child(markdown_view_highlighting(excerpt, found, k))
 }
 
-/// Markdown split at blank lines outside code fences.
-fn split_blocks(md: &str) -> Vec<String> {
-    let mut blocks = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    let mut in_fence = false;
-    for line in md.lines() {
-        if line.trim().starts_with("```") {
-            in_fence = !in_fence;
-        }
-        if line.trim().is_empty() && !in_fence {
-            if !current.is_empty() {
-                blocks.push(current.join("\n"));
-                current.clear();
+/// Where `anchor` sits in the Markdown `source`, as written. Runs of whitespace in the anchor
+/// match any run in the source, so a line wrapped in the excerpt still matches.
+fn find_anchor(source: &str, anchor: &str) -> Option<Range<usize>> {
+    let mut words = anchor.split_whitespace();
+    let first = words.next()?;
+    let rest: Vec<&str> = words.collect();
+    source.match_indices(first).find_map(|(start, _)| {
+        let mut end = start + first.len();
+        for word in &rest {
+            let tail = &source[end..];
+            let gap = tail.len() - tail.trim_start().len();
+            if gap == 0 || !tail[gap..].starts_with(word) {
+                return None;
             }
-        } else {
-            current.push(line);
+            end += gap + word.len();
         }
-    }
-    if !current.is_empty() {
-        blocks.push(current.join("\n"));
-    }
-    blocks
+        Some(start..end)
+    })
 }
 
-/// Single-backtick code spans: the text without its backticks and the byte ranges that were code.
-fn parse_code(line: &str) -> (String, Vec<Range<usize>>) {
-    let mut plain = String::with_capacity(line.len());
-    let mut code = Vec::new();
-    let mut rest = line;
-    while let Some(open) = rest.find('`') {
-        plain.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        match after.find('`') {
-            Some(close) if close > 0 => {
-                let start = plain.len();
-                plain.push_str(&after[..close]);
-                code.push(start..plain.len());
-                rest = &after[close + 1..];
-            }
-            _ => {
-                plain.push('`');
-                rest = after;
-            }
-        }
-    }
-    plain.push_str(rest);
-    (plain, code)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// `paragraph` as body text with `anchor` highlighted and inline code in code style; `None`
-/// when the anchor is not in the paragraph.
-fn highlight_paragraph(paragraph: &str, anchor: &str, k: &Kit) -> Option<El> {
-    let (plain, code) = parse_code(paragraph);
-    let anchor_plain = parse_code(anchor.trim()).0;
-    if anchor_plain.is_empty() {
-        return None;
+    #[test]
+    fn the_anchor_is_found_as_written_with_its_markup() {
+        let source = "Intro.\n\nKnowing that a `&mut` reference cannot alias lets it reorder.";
+        let range = find_anchor(source, "a `&mut` reference cannot alias").unwrap();
+        assert_eq!(&source[range], "a `&mut` reference cannot alias");
     }
-    let start = plain.find(&anchor_plain)?;
-    let highlight = start..start + anchor_plain.len();
 
-    let mut cuts = vec![0, plain.len(), highlight.start, highlight.end];
-    for range in &code {
-        cuts.push(range.start);
-        cuts.push(range.end);
+    #[test]
+    fn a_wrapped_line_matches_an_anchor_on_one_line() {
+        let source = "one two\nthree  four";
+        let range = find_anchor(source, "two three four").unwrap();
+        assert_eq!(&source[range], "two\nthree  four");
     }
-    cuts.sort_unstable();
-    cuts.dedup();
 
-    let style = theme::lesson_body_style(k);
-    let mut spans = Vec::new();
-    for window in cuts.windows(2) {
-        let (from, to) = (window[0], window[1]);
-        let in_code = code.iter().any(|r| r.start <= from && to <= r.end);
-        let in_highlight = highlight.start <= from && to <= highlight.end;
-        if !in_code && !in_highlight {
-            continue;
-        }
-        let mut span = Span::new(from, to);
-        if in_code {
-            span = span.mono().size(style.size * theme::CODE_INLINE_SCALE);
-        }
-        span = span.color(if in_highlight {
-            theme::ink_strong()
-        } else {
-            theme::ink()
-        });
-        span.bg = Some(theme::fill_subtle());
-        span.bg_pad = BG_PAD;
-        spans.push(span);
+    #[test]
+    fn a_missing_or_empty_anchor_is_not_found() {
+        assert_eq!(find_anchor("alpha beta", "gamma"), None);
+        assert_eq!(find_anchor("alpha beta", "alpha  gamma"), None);
+        assert_eq!(find_anchor("alpha beta", "  "), None);
     }
-    Some(
-        rich(plain, spans)
-            .w_full()
-            .font(style)
-            .color(theme::ink_body())
-            .span_radius(layout::RADIUS_XS),
-    )
+
+    #[test]
+    fn a_later_occurrence_matches_when_the_first_is_a_prefix_only() {
+        let source = "ab cd ab ce";
+        assert_eq!(find_anchor(source, "ab ce"), Some(6..11));
+    }
 }

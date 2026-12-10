@@ -58,6 +58,7 @@ pub fn view_intent_guard(
                     prompt_markdown,
                     theme::lesson_question_style(k),
                     theme::ink_strong(),
+                    k,
                 )),
         )
         .child(
