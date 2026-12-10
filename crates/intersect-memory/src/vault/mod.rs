@@ -10,8 +10,8 @@ use fs4::fs_std::FileExt;
 use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, DebriefSummary, DomainError,
     DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, EvidenceRecord, FsrsState,
-    MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, Subskill, SubskillId,
-    Topic, TopicId, VaultMutation,
+    MappedCurriculum, MasteryLevel, PrerequisiteWeight, SessionId, SkillDag, SourceId, Subskill,
+    SubskillId, Topic, TopicId, VaultMutation,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -57,6 +57,8 @@ pub enum VaultError {
     SubskillNotFound(SubskillId),
     #[error("belief `{0}` not found in vault")]
     BeliefNotFound(BeliefId),
+    #[error("source `{0}` not found in vault")]
+    SourceNotFound(SourceId),
 }
 
 /// A topic/subskill note that could not be parsed and was left out of the loaded DAG.
@@ -179,6 +181,8 @@ struct TopicFrontmatter {
     subskills: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_topic: Option<TopicId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +195,7 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Hand-rolled FNV-1a (64-bit): stable across Rust releases, unlike `DefaultHasher`.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME)
     })
@@ -228,16 +232,29 @@ pub fn new_capture_id(concept: &str, now: DateTime<Utc>) -> CaptureId {
 }
 
 fn parse_wikilink_slug(raw: &str) -> Result<SubskillId, DomainError> {
+    SubskillId::new(wikilink_inner(raw))
+}
+
+/// Strips optional `[[…]]` wikilink syntax and surrounding whitespace.
+pub(crate) fn wikilink_inner(raw: &str) -> &str {
     let trimmed = raw.trim();
-    let inner = trimmed
+    trimmed
         .strip_prefix("[[")
         .and_then(|s| s.strip_suffix("]]"))
-        .unwrap_or(trimmed);
-    SubskillId::new(inner.trim())
+        .unwrap_or(trimmed)
+        .trim()
 }
 
 fn format_wikilink(id: &SubskillId) -> String {
-    format!("[[{}]]", id.as_str())
+    format_id_wikilink(id.as_str())
+}
+
+fn parse_source_wikilink(raw: &str) -> Result<SourceId, DomainError> {
+    SourceId::new(wikilink_inner(raw))
+}
+
+pub(crate) fn format_id_wikilink(id: &str) -> String {
+    format!("[[{id}]]")
 }
 
 fn split_frontmatter<'a>(content: &'a str, path: &Path) -> Result<(&'a str, &'a str), VaultError> {
@@ -757,13 +774,17 @@ impl VaultStore {
         for raw in &fm.subskills {
             subskills.push(parse_wikilink_slug(raw)?);
         }
+        let mut sources = Vec::with_capacity(fm.sources.len());
+        for raw in &fm.sources {
+            sources.push(parse_source_wikilink(raw)?);
+        }
         Ok(Topic {
             id: fm.id,
             title: fm.title,
             target_level: fm.target_level,
             subskills,
             parent_topic: fm.parent_topic,
-            sources: Vec::new(),
+            sources,
             overview_markdown: body.to_owned(),
         })
     }
@@ -775,6 +796,11 @@ impl VaultStore {
             target_level: topic.target_level,
             subskills: topic.subskills.iter().map(format_wikilink).collect(),
             parent_topic: topic.parent_topic.clone(),
+            sources: topic
+                .sources
+                .iter()
+                .map(|source| format_id_wikilink(source.as_str()))
+                .collect(),
         };
         let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
             path: self.topic_path(&topic.id),
@@ -891,6 +917,11 @@ impl VaultStore {
                     existing_topic.subskills.push(s.id.clone());
                 }
             }
+            for source in &curriculum.sources {
+                if !existing_topic.sources.contains(source) {
+                    existing_topic.sources.push(source.clone());
+                }
+            }
             existing_topic
         } else {
             Topic {
@@ -899,7 +930,7 @@ impl VaultStore {
                 target_level,
                 subskills: curriculum.subskills.iter().map(|s| s.id.clone()).collect(),
                 parent_topic: None,
-                sources: Vec::new(),
+                sources: curriculum.sources.clone(),
                 overview_markdown: if curriculum.overview_markdown.is_empty() {
                     format!("# {}\n", curriculum.title)
                 } else {
@@ -1122,3 +1153,6 @@ fn ends_with_newline_or_empty(path: &Path) -> Result<bool, VaultError> {
 mod beliefs;
 mod captures;
 mod reconcile;
+mod sources;
+
+pub use sources::source_id_for;

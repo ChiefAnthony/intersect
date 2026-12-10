@@ -1,17 +1,24 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use intersect_domain::{
     BeliefId, BeliefRecord, CaptureId, CaptureItem, CaptureStatus, EventEnvelope, FsrsState,
-    SessionId, Subskill, SubskillId, Topic, TopicId,
+    HASH_EMBEDDING_DIMS, SessionId, SourceChunk, SourceId, SourceKind, SourceRecord, Subskill,
+    SubskillId, Topic, TopicId, hash_embed,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Row, params, params_from_iter};
 use thiserror::Error;
 
+use crate::chunker::chunk_source_path;
+use crate::config::VaultConfig;
 use crate::vault::{VaultError, VaultStore};
+use crate::vec_ext::{embedding_to_blob, register_vec0};
 
-const INDEX_SCHEMA_VERSION: i64 = 2;
+const INDEX_SCHEMA_VERSION: i64 = 3;
+
+const SOURCE_CHUNK_COLUMNS: &str = "sc.source_id, sc.chunk_index, sc.citation, sc.file_path, \
+     sc.start_line, sc.end_line, sc.page, sc.heading, sc.content, sc.content_hash";
 
 fn due_text(fsrs: &FsrsState) -> Option<String> {
     fsrs.due
@@ -41,6 +48,8 @@ pub enum IndexError {
     Vault(#[from] VaultError),
     #[error("json serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid vector: {0}")]
+    Vector(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +75,201 @@ fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+fn meta_value(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .unwrap_or(false)
+}
+
+/// Recreates the `vec0` table when the embedding model or dimensionality changes.
+fn ensure_vec_table(conn: &Connection, model: &str, dims: usize) -> Result<(), rusqlite::Error> {
+    if dims == 0 {
+        return Ok(());
+    }
+    let unchanged = table_exists(conn, "source_chunk_vecs")
+        && meta_value(conn, "embedding_dims").as_deref() == Some(dims.to_string().as_str())
+        && meta_value(conn, "embedding_model").as_deref() == Some(model);
+    if !unchanged {
+        conn.execute_batch("DROP TABLE IF EXISTS source_chunk_vecs;")?;
+        conn.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE source_chunk_vecs USING vec0(
+                 chunk_id INTEGER PRIMARY KEY,
+                 embedding float[{dims}] distance_metric=cosine
+             );"
+        ))?;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_dims', ?1)",
+        params![dims.to_string()],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?1)",
+        params![model],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn embedding_settings(config: &VaultConfig) -> (String, usize) {
+    let dims = if config.embeddings.dimensions > 0 {
+        config.embeddings.dimensions
+    } else {
+        HASH_EMBEDDING_DIMS
+    };
+    let model = if !config.embeddings.model.is_empty() {
+        config.embeddings.model.clone()
+    } else if !config.embeddings.provider.is_empty() {
+        config.embeddings.provider.clone()
+    } else {
+        "hash".to_owned()
+    };
+    (model, dims)
+}
+
+fn kind_text(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Pdf => "pdf",
+        SourceKind::Markdown => "markdown",
+        SourceKind::Codebase => "codebase",
+        SourceKind::File => "file",
+    }
+}
+
+fn chunk_fts_id(chunk: &SourceChunk) -> String {
+    format!("{}:{}", chunk.source_id.as_str(), chunk.chunk_index)
+}
+
+fn chunk_from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<SourceChunk> {
+    let source_id: String = row.get(offset)?;
+    let source_id = SourceId::new(&source_id).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(SourceChunk {
+        source_id,
+        chunk_index: row.get::<_, i64>(offset + 1)? as u32,
+        citation: row.get(offset + 2)?,
+        file_path: row.get(offset + 3)?,
+        start_line: row
+            .get::<_, Option<i64>>(offset + 4)?
+            .map(|value| value as u32),
+        end_line: row
+            .get::<_, Option<i64>>(offset + 5)?
+            .map(|value| value as u32),
+        page: row
+            .get::<_, Option<i64>>(offset + 6)?
+            .map(|value| value as u32),
+        heading: row.get(offset + 7)?,
+        content: row.get(offset + 8)?,
+        content_hash: row.get(offset + 9)?,
+    })
+}
+
+fn insert_chunk(tx: &rusqlite::Transaction<'_>, chunk: &SourceChunk) -> Result<i64, IndexError> {
+    tx.execute(
+        "INSERT INTO source_chunks
+             (source_id, chunk_index, citation, file_path, start_line, end_line, page, heading,
+              content, content_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            chunk.source_id.as_str(),
+            chunk.chunk_index as i64,
+            chunk.citation,
+            chunk.file_path,
+            chunk.start_line.map(i64::from),
+            chunk.end_line.map(i64::from),
+            chunk.page.map(i64::from),
+            chunk.heading,
+            chunk.content,
+            chunk.content_hash,
+        ],
+    )?;
+    let chunk_id = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source_chunk', ?1, ?2, ?3)",
+        params![chunk_fts_id(chunk), chunk.citation, chunk.content],
+    )?;
+    Ok(chunk_id)
+}
+
+fn write_source(
+    tx: &rusqlite::Transaction<'_>,
+    record: &SourceRecord,
+    chunks: &[SourceChunk],
+    embeddings: Option<(&str, usize, &[Vec<f32>])>,
+) -> Result<(), IndexError> {
+    tx.execute(
+        "DELETE FROM vault_fts WHERE kind = 'source' AND id = ?1",
+        params![record.id.as_str()],
+    )?;
+    tx.execute(
+        "DELETE FROM vault_fts WHERE kind = 'source_chunk' AND id LIKE ?1",
+        params![format!("{}:%", record.id.as_str())],
+    )?;
+    if table_exists(tx, "source_chunk_vecs") {
+        tx.execute(
+            "DELETE FROM source_chunk_vecs
+             WHERE chunk_id IN (SELECT chunk_id FROM source_chunks WHERE source_id = ?1)",
+            params![record.id.as_str()],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM source_chunks WHERE source_id = ?1",
+        params![record.id.as_str()],
+    )?;
+    tx.execute(
+        "DELETE FROM source_topics WHERE source_id = ?1",
+        params![record.id.as_str()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO sources
+             (id, title, kind, origin_path, content_hash, ingested_at, chunk_count,
+              summary_markdown)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            record.id.as_str(),
+            record.title,
+            kind_text(record.kind),
+            record.origin_path,
+            record.content_hash,
+            record.ingested_at.to_rfc3339(),
+            record.chunk_count as i64,
+            record.summary_markdown,
+        ],
+    )?;
+    for topic_id in &record.topics {
+        tx.execute(
+            "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
+            params![record.id.as_str(), topic_id.as_str()],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
+        params![record.id.as_str(), record.title, record.summary_markdown],
+    )?;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let chunk_id = insert_chunk(tx, chunk)?;
+        if let Some((_, _, vectors)) = embeddings {
+            tx.execute(
+                "INSERT OR REPLACE INTO source_chunk_vecs (chunk_id, embedding) VALUES (?1, ?2)",
+                params![chunk_id, embedding_to_blob(&vectors[index])],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub struct SqliteIndex {
     conn: Connection,
     path: PathBuf,
@@ -75,6 +279,7 @@ impl SqliteIndex {
     pub fn open_or_rebuild(vault: &VaultStore) -> Result<Self, IndexError> {
         let path = vault.index_path();
         let conn = Connection::open(&path)?;
+        register_vec0(&conn)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let mut idx = Self { conn, path };
 
@@ -98,6 +303,7 @@ impl SqliteIndex {
     fn discard_files(&mut self) -> Result<(), IndexError> {
         // Swap in an in-memory connection to close the file before deleting it.
         self.conn = Connection::open_in_memory()?;
+        register_vec0(&self.conn)?;
         for suffix in ["", "-wal", "-shm"] {
             let mut file = self.path.clone().into_os_string();
             file.push(suffix);
@@ -113,6 +319,7 @@ impl SqliteIndex {
             }
         }
         self.conn = Connection::open(&self.path)?;
+        register_vec0(&self.conn)?;
         self.conn.busy_timeout(BUSY_TIMEOUT)?;
         Ok(())
     }
@@ -137,6 +344,10 @@ impl SqliteIndex {
         let beliefs = vault.load_beliefs()?;
         let captures = vault.list_captures()?;
         let session_ids = vault.list_session_ids()?;
+        let config = vault.load_config()?;
+        let sources = vault.list_sources()?;
+        let (embedding_model, embedding_dims) = embedding_settings(&config);
+        let use_hash_embeddings = config.embeddings.provider == "hash";
 
         let tx = self.conn.transaction()?;
         tx.execute_batch(
@@ -150,6 +361,10 @@ impl SqliteIndex {
             DROP TABLE IF EXISTS subskills;
             DROP TABLE IF EXISTS topics;
             DROP TABLE IF EXISTS vault_fts;
+            DROP TABLE IF EXISTS source_chunk_vecs;
+            DROP TABLE IF EXISTS source_chunks;
+            DROP TABLE IF EXISTS source_topics;
+            DROP TABLE IF EXISTS sources;
 
             CREATE TABLE meta (
                 key TEXT PRIMARY KEY,
@@ -213,6 +428,36 @@ impl SqliteIndex {
                 title,
                 content
             );
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                origin_path TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                ingested_at TEXT NOT NULL,
+                chunk_count INTEGER NOT NULL,
+                summary_markdown TEXT NOT NULL
+            );
+            CREATE TABLE source_topics (
+                source_id TEXT NOT NULL,
+                topic_id TEXT NOT NULL,
+                PRIMARY KEY (source_id, topic_id)
+            );
+            CREATE TABLE source_chunks (
+                chunk_id INTEGER PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                citation TEXT NOT NULL,
+                file_path TEXT,
+                start_line INTEGER,
+                end_line INTEGER,
+                page INTEGER,
+                heading TEXT,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                UNIQUE (source_id, chunk_index)
+            );
+            CREATE INDEX source_chunks_by_source ON source_chunks (source_id, chunk_index);
             ",
         )?;
 
@@ -220,6 +465,7 @@ impl SqliteIndex {
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![INDEX_SCHEMA_VERSION.to_string()],
         )?;
+        ensure_vec_table(&tx, &embedding_model, embedding_dims)?;
 
         for topic in dag.topics.values() {
             tx.execute(
@@ -237,6 +483,12 @@ impl SqliteIndex {
                 "INSERT INTO vault_fts (kind, id, title, content) VALUES ('topic', ?1, ?2, ?3)",
                 params![topic.id.as_str(), topic.title, topic.overview_markdown],
             )?;
+            for source_id in &topic.sources {
+                tx.execute(
+                    "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
+                    params![source_id.as_str(), topic.id.as_str()],
+                )?;
+            }
         }
 
         for sub in dag.subskills.values() {
@@ -330,8 +582,306 @@ impl SqliteIndex {
             }
         }
 
+        for source in &sources {
+            tx.execute(
+                "INSERT OR REPLACE INTO sources
+                     (id, title, kind, origin_path, content_hash, ingested_at, chunk_count,
+                      summary_markdown)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    source.id.as_str(),
+                    source.title,
+                    kind_text(source.kind),
+                    source.origin_path,
+                    source.content_hash,
+                    source.ingested_at.to_rfc3339(),
+                    source.chunk_count as i64,
+                    source.summary_markdown,
+                ],
+            )?;
+            for topic_id in &source.topics {
+                tx.execute(
+                    "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
+                    params![source.id.as_str(), topic_id.as_str()],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
+                params![source.id.as_str(), source.title, source.summary_markdown],
+            )?;
+            let chunks = match chunk_source_path(&source.id, Path::new(&source.origin_path)) {
+                Ok(chunked) => chunked.chunks,
+                Err(err) => {
+                    eprintln!(
+                        "intersect index: source {} has no readable origin ({}); keeping metadata only",
+                        source.id, err
+                    );
+                    Vec::new()
+                }
+            };
+            for chunk in &chunks {
+                let chunk_id = insert_chunk(&tx, chunk)?;
+                if use_hash_embeddings {
+                    let vector = hash_embed(&chunk.content, embedding_dims);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO source_chunk_vecs (chunk_id, embedding)
+                         VALUES (?1, ?2)",
+                        params![chunk_id, embedding_to_blob(&vector)],
+                    )?;
+                }
+            }
+        }
+
         tx.commit()?;
         Ok(())
+    }
+
+    /// Replaces a source's metadata, chunks, and FTS rows in one transaction.
+    pub fn upsert_source_with_chunks(
+        &mut self,
+        record: &SourceRecord,
+        chunks: &[SourceChunk],
+        embeddings: Option<(&str, usize, &[Vec<f32>])>,
+    ) -> Result<(), IndexError> {
+        if let Some((model, dims, vectors)) = embeddings {
+            if dims == 0 {
+                return Err(IndexError::Vector(
+                    "embedding dimensions must be non-zero".into(),
+                ));
+            }
+            if vectors.len() != chunks.len() {
+                return Err(IndexError::Vector(format!(
+                    "expected {} vectors for {} chunks, got {}",
+                    chunks.len(),
+                    chunks.len(),
+                    vectors.len()
+                )));
+            }
+            for vector in vectors {
+                if vector.len() != dims {
+                    return Err(IndexError::Vector(format!(
+                        "expected {dims}-dimensional vector, got {}",
+                        vector.len()
+                    )));
+                }
+            }
+            ensure_vec_table(&self.conn, model, dims)?;
+        }
+        let tx = self.conn.transaction()?;
+        write_source(&tx, record, chunks, embeddings)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_chunk_embeddings(
+        &mut self,
+        model: &str,
+        dims: usize,
+        pairs: &[(i64, Vec<f32>)],
+    ) -> Result<(), IndexError> {
+        if dims == 0 {
+            return Err(IndexError::Vector(
+                "embedding dimensions must be non-zero".into(),
+            ));
+        }
+        for (_, vector) in pairs {
+            if vector.len() != dims {
+                return Err(IndexError::Vector(format!(
+                    "expected {dims}-dimensional vector, got {}",
+                    vector.len()
+                )));
+            }
+        }
+        ensure_vec_table(&self.conn, model, dims)?;
+        let tx = self.conn.transaction()?;
+        for (chunk_id, vector) in pairs {
+            tx.execute(
+                "INSERT OR REPLACE INTO source_chunk_vecs (chunk_id, embedding) VALUES (?1, ?2)",
+                params![chunk_id, embedding_to_blob(vector)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn chunks_missing_embeddings(&self) -> Result<Vec<(i64, SourceChunk)>, IndexError> {
+        let sql = if table_exists(&self.conn, "source_chunk_vecs") {
+            format!(
+                "SELECT sc.chunk_id, {SOURCE_CHUNK_COLUMNS}
+                 FROM source_chunks sc
+                 LEFT JOIN source_chunk_vecs v ON v.chunk_id = sc.chunk_id
+                 WHERE v.chunk_id IS NULL
+                 ORDER BY sc.source_id, sc.chunk_index"
+            )
+        } else {
+            format!(
+                "SELECT sc.chunk_id, {SOURCE_CHUNK_COLUMNS}
+                 FROM source_chunks sc
+                 ORDER BY sc.source_id, sc.chunk_index"
+            )
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, chunk_from_row(row, 1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_source(&mut self, id: &SourceId) -> Result<(), IndexError> {
+        let has_vectors = table_exists(&self.conn, "source_chunk_vecs");
+        let tx = self.conn.transaction()?;
+        if has_vectors {
+            tx.execute(
+                "DELETE FROM source_chunk_vecs
+                 WHERE chunk_id IN (SELECT chunk_id FROM source_chunks WHERE source_id = ?1)",
+                params![id.as_str()],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM source_chunks WHERE source_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM source_topics WHERE source_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute("DELETE FROM sources WHERE id = ?1", params![id.as_str()])?;
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'source' AND id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM vault_fts WHERE kind = 'source_chunk' AND id LIKE ?1",
+            params![format!("{}:%", id.as_str())],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// KNN over source chunk vectors, optionally restricted to `source_ids`.
+    pub fn search_source_chunks_vec(
+        &self,
+        query_embedding: &[f32],
+        source_ids: &[SourceId],
+        limit: usize,
+    ) -> Result<Vec<(SourceChunk, f64)>, IndexError> {
+        if limit == 0 || !table_exists(&self.conn, "source_chunk_vecs") {
+            return Ok(Vec::new());
+        }
+        let k = if source_ids.is_empty() {
+            limit
+        } else {
+            limit.saturating_mul(8).max(limit)
+        };
+        let mut sql = format!(
+            "WITH knn AS (
+                 SELECT chunk_id, distance FROM source_chunk_vecs
+                 WHERE embedding MATCH ?1 AND k = ?2
+             )
+             SELECT {SOURCE_CHUNK_COLUMNS}, knn.distance
+             FROM knn JOIN source_chunks sc ON sc.chunk_id = knn.chunk_id"
+        );
+        let mut values = vec![
+            rusqlite::types::Value::Blob(embedding_to_blob(query_embedding)),
+            rusqlite::types::Value::Integer(k as i64),
+        ];
+        if !source_ids.is_empty() {
+            sql.push_str(" WHERE sc.source_id IN (");
+            for (index, id) in source_ids.iter().enumerate() {
+                if index > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("?{}", index + 3));
+                values.push(rusqlite::types::Value::Text(id.as_str().to_owned()));
+            }
+            sql.push(')');
+        }
+        values.push(rusqlite::types::Value::Integer(limit as i64));
+        sql.push_str(&format!(
+            " ORDER BY knn.distance ASC LIMIT ?{}",
+            values.len()
+        ));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(values), |row| {
+                Ok((chunk_from_row(row, 0)?, row.get::<_, f64>(10)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn search_source_chunks_fts(
+        &self,
+        query: &str,
+        source_ids: &[SourceId],
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, IndexError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sql = format!(
+            "SELECT {SOURCE_CHUNK_COLUMNS}
+             FROM vault_fts
+             JOIN source_chunks sc
+               ON sc.source_id || ':' || sc.chunk_index = vault_fts.id
+             WHERE vault_fts MATCH ?1 AND vault_fts.kind = 'source_chunk'"
+        );
+        let mut values = vec![rusqlite::types::Value::Text(query.to_owned())];
+        if !source_ids.is_empty() {
+            sql.push_str(" AND sc.source_id IN (");
+            for (index, id) in source_ids.iter().enumerate() {
+                if index > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("?{}", index + 2));
+                values.push(rusqlite::types::Value::Text(id.as_str().to_owned()));
+            }
+            sql.push(')');
+        }
+        values.push(rusqlite::types::Value::Integer(limit as i64));
+        sql.push_str(&format!(" ORDER BY vault_fts.rank LIMIT ?{}", values.len()));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(values), |row| chunk_from_row(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_source_chunks(
+        &self,
+        source_id: &SourceId,
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, IndexError> {
+        let sql = format!(
+            "SELECT {SOURCE_CHUNK_COLUMNS} FROM source_chunks sc
+             WHERE sc.source_id = ?1 ORDER BY sc.chunk_index LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![source_id.as_str(), limit as i64], |row| {
+                chunk_from_row(row, 0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn source_count(&self) -> Result<usize, IndexError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sources", [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    pub fn source_vector_count(&self) -> Result<usize, IndexError> {
+        if !table_exists(&self.conn, "source_chunk_vecs") {
+            return Ok(0);
+        }
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM source_chunk_vecs", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(count as usize)
     }
 
     pub fn search_fts(&self, query: &str) -> Result<Vec<FtsHit>, IndexError> {
@@ -427,6 +977,16 @@ impl SqliteIndex {
             "INSERT INTO vault_fts (kind, id, title, content) VALUES ('topic', ?1, ?2, ?3)",
             params![topic.id.as_str(), topic.title, topic.overview_markdown],
         )?;
+        tx.execute(
+            "DELETE FROM source_topics WHERE topic_id = ?1",
+            params![topic.id.as_str()],
+        )?;
+        for source_id in &topic.sources {
+            tx.execute(
+                "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
+                params![source_id.as_str(), topic.id.as_str()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -592,6 +1152,10 @@ impl SqliteIndex {
         tx.execute("DELETE FROM topics WHERE id = ?1", params![id.as_str()])?;
         tx.execute(
             "DELETE FROM topic_subskills WHERE topic_id = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM source_topics WHERE topic_id = ?1",
             params![id.as_str()],
         )?;
         tx.execute(

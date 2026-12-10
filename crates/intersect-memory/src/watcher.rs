@@ -7,11 +7,12 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use intersect_domain::{BeliefId, CaptureId, SubskillId, TopicId};
+use intersect_domain::{BeliefId, CaptureId, SourceId, SubskillId, TopicId};
 use notify::{EventKind, RecursiveMode, Watcher};
 use thiserror::Error;
 
-use crate::index::{IndexError, SqliteIndex};
+use crate::chunker::{SourceError, chunk_source_path};
+use crate::index::{IndexError, SqliteIndex, embedding_settings};
 use crate::vault::{VaultError, VaultStore};
 
 const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -24,6 +25,8 @@ pub enum WatcherError {
     Vault(#[from] VaultError),
     #[error(transparent)]
     Index(#[from] IndexError),
+    #[error(transparent)]
+    Source(#[from] SourceError),
     #[error("file watcher error: {0}")]
     Notify(#[from] notify::Error),
     #[error("failed to spawn watcher thread: {0}")]
@@ -36,6 +39,7 @@ pub enum SyncKind {
     Topic,
     Belief,
     Capture,
+    Source,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +61,7 @@ impl WatchedDirs {
             (vault.topics_dir(), SyncKind::Topic),
             (vault.beliefs_dir(), SyncKind::Belief),
             (vault.captures_dir(), SyncKind::Capture),
+            (vault.sources_dir(), SyncKind::Source),
         ]
         .into_iter()
         .filter_map(|(dir, kind)| fs::canonicalize(dir).ok().map(|canon| (canon, kind)))
@@ -144,6 +149,33 @@ fn sync_path_with_dirs(
                 index.upsert_capture(&VaultStore::parse_capture_file(path)?)?;
             } else {
                 index.delete_capture(&id)?;
+            }
+        }
+        SyncKind::Source => {
+            let Ok(id) = SourceId::new(&stem) else {
+                return Ok(SyncOutcome::Ignored);
+            };
+            if exists {
+                let record = vault.load_source(&id)?;
+                let chunked = chunk_source_path(&id, Path::new(&record.origin_path))?;
+                let config = vault.load_config()?;
+                let (model, dims) = embedding_settings(&config);
+                let vectors = (config.embeddings.provider == "hash").then(|| {
+                    chunked
+                        .chunks
+                        .iter()
+                        .map(|chunk| intersect_domain::hash_embed(&chunk.content, dims))
+                        .collect::<Vec<_>>()
+                });
+                index.upsert_source_with_chunks(
+                    &record,
+                    &chunked.chunks,
+                    vectors
+                        .as_ref()
+                        .map(|vectors| (model.as_str(), dims, vectors.as_slice())),
+                )?;
+            } else {
+                index.delete_source(&id)?;
             }
         }
     }
