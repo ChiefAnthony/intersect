@@ -1,7 +1,7 @@
 //! The `ds_gallery` scene: every design-system component in every state, for review.
 
 use intersect_domain::MasteryLevel;
-use rune::{El, col, el, row, text};
+use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{Kit, shell};
 
 use super::{
@@ -243,5 +243,62 @@ pub fn gallery(k: &Kit) -> El {
                 .child(controls(k))
                 .child(mastery(k))
                 .child(lesson(k).grow(1.0).min_w(0.0)),
+        )
+}
+
+/// Every Markdown construct the lesson renderer draws.
+const MARKDOWN_GALLERY: &str = r#"# Borrowing and moves
+
+A paragraph with **bold**, *italic*, `inline code`, a [link to the nomicon](https://doc.rust-lang.org/nomicon/) and inline math $e^{i\pi}+1=0$ set on the text baseline.
+
+## Display math
+
+$$\sum_{k=1}^{n} k = \frac{n(n+1)}{2}$$
+
+```math
+\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}
+```
+
+### Lists
+
+- Fields drop in declaration order
+  - Tuple fields drop left to right
+  - A moved value is not dropped twice
+- Temporaries drop at the end of the statement
+
+1. Borrow the value
+2. Use the reference
+3. Let the borrow end
+
+> A shared reference may alias; a mutable one may not, which is what lets the compiler keep values in registers.
+
+| Reference | Aliasing | Mutation |
+| :-------- | :------: | -------: |
+| `&T` | many | no |
+| `&mut T` | one | yes |
+
+```rust
+fn longest<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if a.len() > b.len() { a } else { b }
+}
+```
+"#;
+
+/// The `markdown_gallery` scene: every construct `markdown_view` renders, in a scrolling column.
+pub fn markdown_gallery(k: &Kit) -> El {
+    col()
+        .key("markdown-gallery")
+        .w_full()
+        .h_full()
+        .fill(theme::surface())
+        .scroll(ScrollSpec::default())
+        .px(layout::SPACE_6)
+        // Start below the chrome row, where the window draws its traffic lights.
+        .pt(layout::CHROME_ROW_TOP + layout::CHROME_ROW_HEIGHT + layout::SPACE_4)
+        .pb(layout::SPACE_12)
+        .child(
+            col()
+                .w(layout::CONTENT_WIDTH)
+                .child(markdown_view(MARKDOWN_GALLERY, k)),
         )
 }

@@ -214,6 +214,10 @@ pub struct UiAppState {
     pub prerequisites_open: bool,
     /// Renders the design-system gallery instead of a surface (the `ds_gallery` scene).
     pub ds_gallery: bool,
+    /// Renders the Markdown gallery instead of a surface (the `markdown_gallery` scene).
+    pub markdown_gallery: bool,
+    /// Wakes the view when display math finishes rendering off-thread (`rune_kit::math`).
+    pub math: rune_kit::math::Client,
     /// The last Skill Map seen; the sidebar uses it while its topic is the active one.
     pub skill_snapshot: Option<SkillSnapshot>,
     pub transport: Arc<dyn WorkspaceTransport>,
@@ -244,6 +248,8 @@ impl UiAppState {
             hint_open: false,
             prerequisites_open: false,
             ds_gallery: false,
+            markdown_gallery: false,
+            math: rune_kit::math::Client::default(),
             skill_snapshot: None,
             transport,
             last_clock: None,
@@ -279,6 +285,7 @@ impl UiAppState {
         self.hint_open = false;
         self.prerequisites_open = false;
         self.ds_gallery = false;
+        self.markdown_gallery = false;
         self.skill_snapshot = None;
         self.draft = SurfaceDraft::None;
         self.last_view_seq = None;
@@ -1243,6 +1250,9 @@ pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
     if state.ds_gallery {
         return components::ds::gallery(&k);
     }
+    if state.markdown_gallery {
+        return components::ds::markdown_gallery(&k);
+    }
     let titlebar_inset = cx.titlebar_inset();
     let surface = surfaces::view_surface(state, &k, cx);
     components::shell::workspace(state, surface, &k, titlebar_inset)
@@ -1296,11 +1306,20 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                 s.set_scene("launcher_empty");
                 s.ds_gallery = true;
             }),
+            ("markdown_gallery", |s| {
+                s.set_scene("launcher_empty");
+                s.markdown_gallery = true;
+            }),
         ],
         setup: Some(|s: &mut UiAppState, waker: rune::Waker| {
+            s.math.set_waker(waker.clone());
             s.transport.set_waker(waker);
         }),
-        poll: Some(|s: &mut UiAppState, clock: f64, tx: &mut Tx| s.poll_frame(clock, tx)),
+        poll: Some(|s: &mut UiAppState, clock: f64, tx: &mut Tx| {
+            // Both must run: `changed` also hands the math worker its queued renders.
+            let math_ready = s.math.changed();
+            s.poll_frame(clock, tx) || math_ready
+        }),
         on_key: Some(shortcuts::handle_key_event),
         ..AppSpec::new(
             "Intersect",

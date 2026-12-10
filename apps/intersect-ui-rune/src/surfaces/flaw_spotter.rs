@@ -105,6 +105,7 @@ pub fn view_flaw_spotter(
                 instructions.trim(),
                 theme::lesson_question_style(k),
                 theme::ink_strong(),
+                k,
             )
         });
     }

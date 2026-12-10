@@ -1,78 +1,93 @@
 use std::ops::Range;
 
-use rune::{Color, El, Span, col, rich, row, text};
-use rune_kit::Kit;
+use rune::{El, TextStyle, col};
+use rune_kit::{Highlight, Kit, Markdown, MarkdownStyle};
 
-use super::ds::CodeBlock;
 use crate::theme::{self, layout};
 
-/// Horizontal room the inline-code background takes beyond the glyphs.
-const CODE_BG_PAD: f32 = layout::SPACE_1 / 2.0;
+/// Horizontal room inline code takes between its glyphs and the edge of its chip.
+const CODE_CHIP_PAD: f32 = layout::SPACE_1 / 2.0;
+/// Inset of the list marker column, and its gap to the text.
+const LIST_INDENT: f32 = layout::SPACE_6;
+const LIST_GAP: f32 = layout::SPACE_1;
 
-/// Plain text with the byte ranges (into `text`) that were written in backticks. The
-/// backticks themselves are gone.
-#[derive(Debug, PartialEq, Eq)]
-struct Inline {
-    text: String,
-    code: Vec<Range<usize>>,
+/// The one look for lesson Markdown, from `theme.rs` tokens.
+///
+/// Dark and neutral: links are `ink_strong` with an underline (no blue), strong is
+/// `ink_strong` semibold, emphasis stays in the text colour and goes italic, list markers are
+/// `ink_muted`, code fences match `ds::CodeBlock` (`surface_sunken`, `line()` rim, `RADIUS_MD`,
+/// 14x16 padding, `code_style`, no syntax colours) and inline code is `fill_subtle` chips at `CODE_INLINE_SCALE`.
+/// Every block is `SPACE_4` from the next; quotes carry a 1px `line_strong` rule with
+/// `ink_secondary` text; tables are hairlines (`line()`) with a subtle header and no other fill.
+pub fn markdown_style(k: &Kit) -> MarkdownStyle {
+    let gap = layout::SPACE_4;
+    let code = theme::code_style(k);
+    let heading = theme::heading_style(k);
+    MarkdownStyle::from_kit(k)
+        .text(theme::ink_body())
+        .muted(theme::ink_muted())
+        .body_font(theme::lesson_body_style(k))
+        .heading_font(1, theme::lesson_title_style(k))
+        .heading_font(2, heading)
+        .heading_font(3, heading)
+        .heading_color(theme::ink_strong())
+        .link(theme::ink_strong())
+        .link_underline(theme::ink_secondary())
+        .link_hover(theme::ink_strong())
+        .strong_weight(600.0)
+        .strong_color(theme::ink_strong())
+        .inline_code_bg(theme::fill_subtle())
+        .inline_code_text(theme::ink())
+        .inline_code_font(theme::CODE_INLINE_SCALE, 400.0)
+        .inline_code_pad(CODE_CHIP_PAD)
+        .code_block(theme::surface_sunken(), theme::line())
+        .code_block_padding(layout::SPACE_4, 14.0)
+        .code_block_radius(layout::RADIUS_MD)
+        .code_block_font(code)
+        .code_block_text(theme::ink_body())
+        .syntax_highlight(false)
+        .list(LIST_INDENT, LIST_GAP)
+        .list_markers_outside(true)
+        .quote(
+            theme::line_strong(),
+            layout::BORDER_WIDTH,
+            layout::SPACE_4,
+            theme::ink_secondary(),
+        )
+        .rule(theme::line())
+        .table_outline(None)
+        .table_rules(theme::line())
+        .table_header_fill(theme::fill_subtle())
+        .table_header_text(theme::ink_strong())
+        .table_header_weight(500.0)
+        .table_font(theme::lesson_hint_style(k))
+        .table_cell_padding(layout::SPACE_3, layout::SPACE_2)
+        .paragraph_margin(0.0, gap)
+        .heading_margin(1, 0.0, gap)
+        .heading_margin(2, layout::SPACE_2, gap)
+        .heading_margin(3, layout::SPACE_2, gap)
+        .list_margin(0.0, gap)
+        .quote_margin(0.0, gap)
+        .rule_margin(layout::SPACE_2, layout::SPACE_6)
+        .code_margin(0.0, gap)
+        .table_margin(0.0, gap)
+        .image_margin(0.0, gap)
 }
 
-/// Splits `line` at single-backtick code spans. A backtick with no closing partner (or an
-/// empty pair, ``) stays in the text as written.
-fn parse_inline(line: &str) -> Inline {
-    let mut text = String::with_capacity(line.len());
-    let mut code = Vec::new();
-    let mut rest = line;
-    while let Some(open) = rest.find('`') {
-        text.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        match after.find('`') {
-            Some(close) if close > 0 => {
-                let start = text.len();
-                text.push_str(&after[..close]);
-                code.push(start..text.len());
-                rest = &after[close + 1..];
-            }
-            _ => {
-                text.push('`');
-                rest = after;
-            }
-        }
-    }
-    text.push_str(rest);
-    Inline { text, code }
+/// One line of Markdown (a title, a question, a criterion) in `style` and `color`, wrapping at
+/// its width. Inline code, `**bold**`, `*italic*`, links and `$math$` render; the line is one
+/// paragraph with no block margins, so it sits where plain text would.
+pub fn inline_markdown(source: &str, style: TextStyle, color: rune::Color, k: &Kit) -> El {
+    let look = markdown_style(k)
+        .body_font(style)
+        .text(color)
+        .paragraph_margin(0.0, 0.0);
+    Markdown::new(source).render(&look)
 }
 
-/// Text in `style` and `color`, wrapping at its width, with `` `code` `` shown as `code-inline`:
-/// mono at 0.86em on `fill_subtle()` with `RADIUS_XS` corners, and no literal backticks.
-pub fn inline_markdown(source: &str, style: rune::TextStyle, color: Color) -> El {
-    let Inline { text: plain, code } = parse_inline(source);
-    if code.is_empty() {
-        return text(plain).w_full().wrap().font(style).color(color);
-    }
-    let spans = code
-        .into_iter()
-        .map(|range| {
-            let mut span = Span::new(range.start, range.end)
-                .mono()
-                .size(style.size * theme::CODE_INLINE_SCALE)
-                .color(theme::ink());
-            span.bg = Some(theme::fill_subtle());
-            span.bg_pad = CODE_BG_PAD;
-            span
-        })
-        .collect();
-    rich(plain, spans)
-        .w_full()
-        .font(style)
-        .color(color)
-        .span_radius(layout::RADIUS_XS)
-}
-
-/// Pulls a leading `## ` heading off Markdown: when the first non-blank line is one, returns
-/// its text (raw, so a title may still hold backticks; render it with [`inline_markdown`])
-/// and the remaining Markdown. Otherwise returns `None` and the input unchanged.
-pub fn markdown_title(md: &str) -> (Option<String>, String) {
+/// The first non-blank line of `md` when it starts with one of `prefixes`: that line's heading
+/// text and the byte offset in `md` where the rest begins (past the blank lines after it).
+fn leading_heading<'a>(md: &'a str, prefixes: &[&str]) -> Option<(&'a str, usize)> {
     let mut offset = 0;
     for line in md.split_inclusive('\n') {
         offset += line.len();
@@ -80,165 +95,78 @@ pub fn markdown_title(md: &str) -> (Option<String>, String) {
         if trimmed.is_empty() {
             continue;
         }
-        return match trimmed.strip_prefix("## ").map(str::trim) {
-            Some(title) if !title.is_empty() => (
-                Some(title.to_owned()),
-                md[offset..].trim_start_matches(['\n', '\r']).to_owned(),
-            ),
-            _ => (None, md.to_owned()),
-        };
+        let title = prefixes
+            .iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix))
+            .map(str::trim)
+            .filter(|title| !title.is_empty())?;
+        let rest = md[offset..].trim_start_matches(['\n', '\r']);
+        return Some((title, md.len() - rest.len()));
     }
-    (None, md.to_owned())
+    None
 }
 
-/// Lightweight block Markdown renderer supporting headings (`#`, `##`, `###`),
-/// bullet lists (`- `, `* `), fenced code blocks (```` ``` ````), and paragraphs, with
-/// inline `code` in paragraphs, bullets and headings.
+/// Pulls a leading `## ` heading off Markdown: when the first non-blank line is one, returns
+/// its text (raw, so a title may still hold backticks; render it with [`inline_markdown`])
+/// and the remaining Markdown. Otherwise returns `None` and the input unchanged.
+pub fn markdown_title(md: &str) -> (Option<String>, String) {
+    match leading_heading(md, &["## "]) {
+        Some((title, rest)) => (Some(title.to_owned()), md[rest..].to_owned()),
+        None => (None, md.to_owned()),
+    }
+}
+
+/// Lesson Markdown: headings, paragraphs with bold, italic, links and inline `code`, nested
+/// bullet and numbered lists, block quotes, tables, fenced code (monochrome, like the rest of the
+/// design) and `$math$`
+/// (inline, `$$` display, and `math` fences), in [`markdown_style`]. The text is selectable, so
+/// code can be copied.
 ///
 /// A `#`/`##` heading that opens the document is the lesson title; any other heading is a
 /// section heading. Screens that show the title elsewhere take it off first with
 /// [`markdown_title`].
 pub fn markdown_view(markdown: &str, k: &Kit) -> El {
-    let mut blocks = Blocks::new(k);
-    let mut in_code = false;
-    let mut code_lines: Vec<&str> = Vec::new();
-    let mut para_lines: Vec<&str> = Vec::new();
-    let mut bullets: Vec<&str> = Vec::new();
-
-    for raw_line in markdown.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            if in_code {
-                blocks.code(&mut code_lines);
-                in_code = false;
-            } else {
-                blocks.flush(&mut para_lines, &mut bullets);
-                in_code = true;
-            }
-            continue;
-        }
-        if in_code {
-            code_lines.push(raw_line);
-            continue;
-        }
-        if trimmed.is_empty() {
-            blocks.flush(&mut para_lines, &mut bullets);
-            continue;
-        }
-        if let Some(heading) = trimmed.strip_prefix("### ") {
-            blocks.flush(&mut para_lines, &mut bullets);
-            blocks.heading(heading, false);
-        } else if let Some(heading) = trimmed
-            .strip_prefix("## ")
-            .or_else(|| trimmed.strip_prefix("# "))
-        {
-            blocks.flush(&mut para_lines, &mut bullets);
-            blocks.heading(heading, true);
-        } else if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            if !para_lines.is_empty() {
-                blocks.flush(&mut para_lines, &mut bullets);
-            }
-            bullets.push(item);
-        } else {
-            if !bullets.is_empty() {
-                blocks.flush(&mut para_lines, &mut bullets);
-            }
-            para_lines.push(trimmed);
-        }
-    }
-    if in_code {
-        blocks.code(&mut code_lines);
-    }
-    blocks.flush(&mut para_lines, &mut bullets);
-    blocks.finish()
+    markdown_view_highlighting(markdown, None, k)
 }
 
-/// Accumulates rendered blocks, `SPACE_4` apart.
-struct Blocks<'a> {
-    root: El,
-    count: usize,
-    k: &'a Kit,
-}
-
-impl<'a> Blocks<'a> {
-    fn new(k: &'a Kit) -> Self {
-        Self {
-            root: col().w_full().gap(layout::SPACE_4),
-            count: 0,
-            k,
-        }
-    }
-
-    fn push(&mut self, block: El) {
-        let root = std::mem::replace(&mut self.root, col());
-        self.root = root.child(block);
-        self.count += 1;
-    }
-
-    fn heading(&mut self, heading: &str, may_be_title: bool) {
-        let block = if may_be_title && self.count == 0 {
-            inline_markdown(
-                heading,
-                theme::lesson_title_style(self.k),
-                theme::ink_strong(),
-            )
-        } else {
-            inline_markdown(heading, theme::heading_style(self.k), theme::ink_strong())
-        };
-        self.push(block);
-    }
-
-    fn code(&mut self, code_lines: &mut Vec<&str>) {
-        if code_lines.is_empty() {
-            return;
-        }
-        let code = code_lines.join("\n");
-        code_lines.clear();
-        self.push(CodeBlock::new(code).build(self.k));
-    }
-
-    fn flush(&mut self, para_lines: &mut Vec<&str>, bullets: &mut Vec<&str>) {
-        if !para_lines.is_empty() {
-            let body = para_lines.join(" ");
-            para_lines.clear();
-            self.push(inline_markdown(
-                &body,
-                theme::lesson_body_style(self.k),
-                theme::ink_body(),
-            ));
-        }
-        if !bullets.is_empty() {
-            let mut list = col().w_full().gap(layout::SPACE_1);
-            for item in bullets.drain(..) {
-                list = list.child(
-                    row()
-                        .w_full()
-                        .gap(layout::SPACE_2)
-                        .child(
-                            text("•")
-                                .font(theme::lesson_body_style(self.k))
-                                .color(theme::ink_muted()),
-                        )
-                        .child(
-                            inline_markdown(
-                                item,
-                                theme::lesson_body_style(self.k),
-                                theme::ink_body(),
-                            )
-                            .grow(1.0)
-                            .min_w(0.0),
-                        ),
-                );
+/// [`markdown_view`] with `mark` (a byte range of `markdown`) painted as a quiet highlight:
+/// `fill_subtle` behind `ink_strong` text.
+pub fn markdown_view_highlighting(markdown: &str, mark: Option<Range<usize>>, k: &Kit) -> El {
+    let (title, start) = match leading_heading(markdown, &["## ", "# "]) {
+        Some((title, start)) => (Some(title), start),
+        None => (None, 0),
+    };
+    let marks = mark
+        .filter(|mark| mark.start >= start)
+        .map(|mark| {
+            let look = Highlight::new()
+                .bg(theme::fill_subtle())
+                .fg(theme::ink_strong())
+                .pad(CODE_CHIP_PAD)
+                .radius(layout::RADIUS_XS);
+            (mark.start - start..mark.end - start, look)
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let body = &markdown[start..];
+    let body = (!body.is_empty()).then(|| {
+        Markdown::new(body)
+            .highlights(marks)
+            .selectable(true)
+            .render(&markdown_style(k))
+    });
+    match (title, body) {
+        (Some(title), body) => {
+            let heading =
+                inline_markdown(title, theme::lesson_title_style(k), theme::ink_strong(), k);
+            let root = col().w_full().gap(layout::SPACE_4).child(heading);
+            match body {
+                Some(body) => root.child(body),
+                None => root,
             }
-            self.push(list);
         }
-    }
-
-    fn finish(self) -> El {
-        self.root
+        (None, Some(body)) => body,
+        (None, None) => col().w_full(),
     }
 }
 
@@ -246,75 +174,30 @@ impl<'a> Blocks<'a> {
 mod tests {
     use super::*;
 
-    fn spans(source: &str) -> (String, Vec<String>) {
-        let parsed = parse_inline(source);
-        let code = parsed
-            .code
-            .iter()
-            .map(|range| parsed.text[range.clone()].to_owned())
-            .collect();
-        (parsed.text, code)
-    }
-
     #[test]
-    fn inline_code_loses_its_backticks() {
-        let (plain, code) = spans("Use `&mut` here");
-        assert_eq!(plain, "Use &mut here");
-        assert_eq!(code, ["&mut"]);
-    }
-
-    #[test]
-    fn several_spans_on_one_line() {
-        let (plain, code) = spans("`a` then `b c` and `d`");
-        assert_eq!(plain, "a then b c and d");
-        assert_eq!(code, ["a", "b c", "d"]);
-    }
-
-    #[test]
-    fn spans_at_the_edges_of_the_line() {
-        let (plain, code) = spans("`only`");
-        assert_eq!(plain, "only");
-        assert_eq!(code, ["only"]);
-    }
-
-    #[test]
-    fn an_unmatched_backtick_stays_text() {
-        let (plain, code) = spans("it's a ` lone tick");
-        assert_eq!(plain, "it's a ` lone tick");
-        assert!(code.is_empty());
-    }
-
-    #[test]
-    fn a_later_unmatched_backtick_stays_text() {
-        let (plain, code) = spans("`ok` then `dangling");
-        assert_eq!(plain, "ok then `dangling");
-        assert_eq!(code, ["ok"]);
-    }
-
-    #[test]
-    fn an_empty_pair_stays_text() {
-        let (plain, code) = spans("a `` b");
-        assert_eq!(plain, "a `` b");
-        assert!(code.is_empty());
-    }
-
-    #[test]
-    fn code_ranges_are_byte_offsets_after_multibyte_text() {
-        let parsed = parse_inline("café `x` ✓ `y`");
-        assert_eq!(parsed.text, "café x ✓ y");
-        assert_eq!(&parsed.text[parsed.code[0].clone()], "x");
-        assert_eq!(&parsed.text[parsed.code[1].clone()], "y");
-    }
-
-    #[test]
-    fn text_without_backticks_has_no_spans() {
-        assert_eq!(
-            parse_inline("plain"),
-            Inline {
-                text: "plain".to_owned(),
-                code: Vec::new()
-            }
+    fn the_style_builds_from_the_theme_kit() {
+        let k = theme::kit();
+        let _ = markdown_style(&k);
+        let _ = markdown_view(
+            "# T\n\nBody **bold** $x^2$\n\n```rust\nfn f() {}\n```\n",
+            &k,
         );
+        let _ = inline_markdown(
+            "a `b` *c* **d** $e$",
+            theme::lesson_body_style(&k),
+            theme::ink_body(),
+            &k,
+        );
+    }
+
+    #[test]
+    fn the_view_takes_a_leading_heading_of_either_level_as_its_title() {
+        assert_eq!(
+            leading_heading("# One\nBody", &["## ", "# "]),
+            Some(("One", 5 + 1))
+        );
+        assert_eq!(leading_heading("Intro\n## Later", &["## ", "# "]), None);
+        assert_eq!(leading_heading("### Three", &["## ", "# "]), None);
     }
 
     #[test]

@@ -11,7 +11,7 @@ license = "MIT"
 intersect-domain = { path = "../../crates/intersect-domain" }
 intersect-protocol = { path = "../../crates/intersect-protocol" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2", features = ["markdown", "math"] }
 rune-text = { git = "https://github.com/anomalyco/rune", rev = "db60aabee07a81cf388500394b7ba930c1611ea2" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

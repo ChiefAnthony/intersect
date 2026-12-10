@@ -20,7 +20,7 @@ mod switch_row;
 
 pub use chip::Chip;
 pub use code_block::CodeBlock;
-pub use gallery::gallery;
+pub use gallery::{gallery, markdown_gallery};
 pub use glass_card::glass_card;
 pub use icon_button::IconButton;
 pub use mastery_bar::{level_name, mastery_bar};
