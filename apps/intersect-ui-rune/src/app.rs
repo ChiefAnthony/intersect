@@ -1176,7 +1176,7 @@ fn draft_text(draft: &SurfaceDraft) -> String {
 
 pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
     let k = theme::kit();
-    let header = components::header::workspace_header(state, &k);
+    let header = components::header::workspace_header(state, &k, cx.titlebar_inset());
     let body = surfaces::view_surface(state, &k, cx);
     let status = components::status_bar::status_bar(state, &k);
 

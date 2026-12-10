@@ -46,16 +46,32 @@ fn pill(label: impl Into<String>, bg: rune::Color, fg: rune::Color, k: &Kit) -> 
         .child(text(label).font(theme::caption_style(k)).color(fg))
 }
 
+/// Leading padding that keeps header content clear of the macOS traffic lights, which the
+/// window draws over the content (`titlebar_inset` is 0 where nothing is drawn there).
+fn leading_inset(titlebar_inset: f32) -> f32 {
+    if titlebar_inset > 0.0 {
+        titlebar_inset + theme::layout::TITLEBAR_CLEARANCE
+    } else {
+        HEADER_PADDING_X
+    }
+}
+
+const HEADER_PADDING_X: f32 = 20.0;
+
 /// Persistent top workspace header rendering topic, phase, stage, stealth-safe
 /// `visible_focus` verbatim, difficulty controls, Skill Map toggle, and Pause control.
-pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
+/// It doubles as the window's titlebar: it drags the window and starts past the traffic lights.
+pub fn workspace_header(state: &UiAppState, k: &Kit, titlebar_inset: f32) -> El {
+    let leading = leading_inset(titlebar_inset);
     let Some(view) = &state.active_view else {
         return row()
             .key("workspace-header")
             .w_full()
             .h(theme::layout::HEADER_HEIGHT)
-            .px(20.0)
+            .pl(leading)
+            .pr(HEADER_PADDING_X)
             .center_y()
+            .window_drag()
             .fill(theme::panel_bg())
             .child(
                 text("Intersect")
@@ -212,9 +228,11 @@ pub fn workspace_header(state: &UiAppState, k: &Kit) -> El {
         .key("workspace-header")
         .w_full()
         .h(theme::layout::HEADER_HEIGHT)
-        .px(20.0)
+        .pl(leading)
+        .pr(HEADER_PADDING_X)
         .gap(12.0)
         .center_y()
+        .window_drag()
         .fill(theme::panel_bg())
         .child(left)
         .child(spacer())
