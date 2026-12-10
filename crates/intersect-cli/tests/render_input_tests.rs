@@ -1,13 +1,18 @@
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
 use intersect_cli::capture::parse_source;
 use intersect_cli::input::{
-    DebriefChoice, SandboxAction, parse_debrief_choice, parse_sandbox_action, parse_spans,
+    Cli, Commands, DebriefChoice, SandboxAction, VaultAction, parse_debrief_choice,
+    parse_sandbox_action, parse_spans,
 };
 use intersect_cli::render::{render_header, render_view};
 use intersect_domain::{
     ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, CodeSpan, Command, DebriefSummary,
-    DifficultyBias, SemanticSurface, SessionStage, SubskillId, TestSpec, TopicId, TrackPhase,
-    TurnMode, UserSubmission, WorkspaceHeader,
+    DifficultyBias, SemanticSurface, SessionStage, SourceId, SourceKind, SourceRecord, SubskillId,
+    TestSpec, TopicId, TrackPhase, TurnMode, UserSubmission, WorkspaceHeader,
 };
+use intersect_memory::{SqliteIndex, VaultStore};
 
 fn span(a: u32, b: u32) -> CodeSpan {
     CodeSpan {
@@ -210,4 +215,192 @@ fn sandbox_surface_renders_specs_starter_and_runner_output_and_parses_actions() 
     ] {
         assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
     }
+}
+
+#[test]
+fn excerpt_interrogation_surface_renders_source_citation_highlighted_excerpt_and_question() {
+    let excerpt =
+        "Raft leader election uses randomized timeouts.\nA candidate that times out retries.";
+    let v = view(
+        SessionStage::FrontierClimb,
+        TurnMode::Normal,
+        SemanticSurface::ExcerptInterrogationSurface {
+            source_id: SourceId::new("raft-notes").unwrap(),
+            citation: "notes.md:1-2 (# Elections)".into(),
+            excerpt_markdown: excerpt.into(),
+            highlighted_anchor: "randomized timeouts".into(),
+            question: "Why does randomization prevent split votes?".into(),
+        },
+    );
+    let text = render_view(&v, &[]);
+    for needle in [
+        "[Excerpt Interrogation]",
+        "Source: raft-notes",
+        "notes.md:1-2 (# Elections)",
+        "Raft leader election uses ",
+        "A candidate that times out retries.",
+        "**randomized timeouts**",
+        "Anchor: randomized timeouts",
+        "Why does randomization prevent split votes?",
+    ] {
+        assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
+    }
+    assert!(
+        !text.contains("\"type\": \"excerpt_interrogation_surface\""),
+        "must not fall through to raw JSON:\n{text}"
+    );
+}
+
+#[test]
+fn cli_parses_ingest_start_sources_and_rebuild_embedder() {
+    let cli = Cli::try_parse_from([
+        "intersect",
+        "ingest",
+        "/tmp/doc.pdf",
+        "--id",
+        "my-doc",
+        "--title",
+        "My Doc",
+        "--embedder",
+        "hash",
+    ])
+    .unwrap();
+    match cli.command {
+        Commands::Ingest {
+            path,
+            id,
+            title,
+            embedder,
+        } => {
+            assert_eq!(path, PathBuf::from("/tmp/doc.pdf"));
+            assert_eq!(id.as_deref(), Some("my-doc"));
+            assert_eq!(title.as_deref(), Some("My Doc"));
+            assert_eq!(embedder.as_deref(), Some("hash"));
+        }
+        other => panic!("expected ingest, got {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "intersect",
+        "start",
+        "Raft",
+        "--source",
+        "./repo",
+        "--source",
+        "./raft.pdf",
+        "--embedder",
+        "hash",
+    ])
+    .unwrap();
+    match cli.command {
+        Commands::Start {
+            topic,
+            sources,
+            embedder,
+            ..
+        } => {
+            assert_eq!(topic.as_deref(), Some("Raft"));
+            assert_eq!(sources, vec!["./repo".to_owned(), "./raft.pdf".to_owned()]);
+            assert_eq!(embedder.as_deref(), Some("hash"));
+        }
+        other => panic!("expected start, got {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from(["intersect", "vault", "rebuild", "--embedder", "hash"]).unwrap();
+    match cli.command {
+        Commands::Vault {
+            action: VaultAction::Rebuild { embedder },
+        } => assert_eq!(embedder.as_deref(), Some("hash")),
+        other => panic!("expected vault rebuild, got {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from(["intersect", "vault", "rebuild"]).unwrap();
+    match cli.command {
+        Commands::Vault {
+            action: VaultAction::Rebuild { embedder },
+        } => assert!(embedder.is_none()),
+        other => panic!("expected vault rebuild, got {other:?}"),
+    }
+}
+
+fn run_cli(vault: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_intersect"))
+        .arg("--vault")
+        .arg(vault)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn setup_rebuild_vault(dir: &Path) -> PathBuf {
+    let vault_path = dir.join("vault");
+    let origin = dir.join("raft-notes.md");
+    std::fs::write(
+        &origin,
+        "# Raft\n\nRaft leader election uses randomized timeouts.\n\nA candidate retries on timeout.\n",
+    )
+    .unwrap();
+    let vault = VaultStore::open(&vault_path).unwrap();
+    let record = SourceRecord {
+        id: SourceId::new("raft-notes").unwrap(),
+        title: "Raft Notes".into(),
+        kind: SourceKind::Markdown,
+        origin_path: std::fs::canonicalize(&origin)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        content_hash: "abc123".into(),
+        ingested_at: chrono::Utc::now(),
+        chunk_count: 1,
+        topics: Vec::new(),
+        summary_markdown: "# Raft".into(),
+    };
+    vault.save_source(&record).unwrap();
+    vault_path
+}
+
+fn assert_rebuild_fails_then_backfills(leading: &[&str], rebuild_args: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_path = setup_rebuild_vault(dir.path());
+
+    let failed = run_cli(&vault_path, &["vault", "rebuild"]);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success(),
+        "missing embedder should fail fast"
+    );
+    assert!(
+        stderr.contains("embedding configuration error"),
+        "unexpected failure: {stderr}"
+    );
+
+    let mut args = leading.to_vec();
+    args.extend(["vault", "rebuild"]);
+    args.extend(rebuild_args);
+    let ok = run_cli(&vault_path, &args);
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    let stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(ok.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains("Vectors:") && stdout.contains("backfilled"),
+        "missing restore counts: {stdout}"
+    );
+
+    let vault = VaultStore::open(&vault_path).unwrap();
+    let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
+    assert!(
+        idx.chunks_missing_embeddings().unwrap().is_empty(),
+        "rebuild left chunks without vectors"
+    );
+    assert!(idx.source_vector_count().unwrap() > 0);
+}
+
+#[test]
+fn vault_rebuild_fails_fast_without_embedder_and_backfills_with_hash() {
+    assert_rebuild_fails_then_backfills(&[], &["--embedder", "hash"]);
+}
+
+#[test]
+fn vault_rebuild_backfills_with_mock() {
+    assert_rebuild_fails_then_backfills(&["--mock"], &[]);
 }
