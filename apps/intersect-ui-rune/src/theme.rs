@@ -90,6 +90,13 @@ pub fn register_fonts() -> Vec<String> {
         .collect()
 }
 
+/// Token colours for code: Rune-Kit's muted hues at one lightness a step from the text. Code is
+/// the one place colour carries meaning beyond mastery and warnings, so lesson fences and
+/// `ds::CodeBlock` share this theme.
+pub fn syntax_theme(k: &Kit) -> rune_kit::syntax::SyntaxTheme {
+    rune_kit::syntax::SyntaxTheme::from_kit(k)
+}
+
 /// Rune-Kit tokens seeded from the Intersect palette, so kit controls (buttons, fields,
 /// sliders) share the app's neutral ground and white accent instead of the kit's defaults.
 pub fn kit() -> Kit {

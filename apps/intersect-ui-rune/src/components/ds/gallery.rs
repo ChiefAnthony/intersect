@@ -163,6 +163,7 @@ fn mastery(k: &Kit) -> El {
 
 fn lesson(k: &Kit) -> El {
     let code = CodeBlock::new(SAMPLE_CODE)
+        .language("rust")
         .key_prefix("gallery-line")
         .selected(&[2, 3])
         .build_selectable(k, |_: &mut UiAppState, _line, _shift| {});

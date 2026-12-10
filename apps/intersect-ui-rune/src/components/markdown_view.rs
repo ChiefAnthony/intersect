@@ -16,7 +16,7 @@ const LIST_GAP: f32 = layout::SPACE_1;
 /// Dark and neutral: links are `ink_strong` with an underline (no blue), strong is
 /// `ink_strong` semibold, emphasis stays in the text colour and goes italic, list markers are
 /// `ink_muted`, code fences match `ds::CodeBlock` (`surface_sunken`, `line()` rim, `RADIUS_MD`,
-/// 14x16 padding, `code_style`, no syntax colours) and inline code is `fill_subtle` chips at `CODE_INLINE_SCALE`.
+/// 14x16 padding, `code_style`, syntax colours from `theme::syntax_theme`) and inline code is `fill_subtle` chips at `CODE_INLINE_SCALE`.
 /// Every block is `SPACE_4` from the next; quotes carry a 1px `line_strong` rule with
 /// `ink_secondary` text; tables are hairlines (`line()`) with a subtle header and no other fill.
 pub fn markdown_style(k: &Kit) -> MarkdownStyle {
@@ -45,7 +45,7 @@ pub fn markdown_style(k: &Kit) -> MarkdownStyle {
         .code_block_radius(layout::RADIUS_MD)
         .code_block_font(code)
         .code_block_text(theme::ink_body())
-        .syntax_highlight(false)
+        .syntax_theme(theme::syntax_theme(k))
         .list(LIST_INDENT, LIST_GAP)
         .list_markers_outside(true)
         .quote(
