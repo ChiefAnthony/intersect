@@ -152,6 +152,7 @@ pub fn view_teach_back(
                 "teach-back-confidence",
                 *confidence_pct,
                 disabled,
+                theme::layout::CONFIDENCE_WIDTH,
                 k,
             ))
             .child(spacer())

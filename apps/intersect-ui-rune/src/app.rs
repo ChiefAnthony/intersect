@@ -192,6 +192,8 @@ pub struct UiAppState {
     pub last_error: Option<String>,
     pub validation_error: Option<String>,
     pub show_shortcut_help: bool,
+    /// Renders the design-system gallery instead of a surface (the `ds_gallery` scene).
+    pub ds_gallery: bool,
     pub transport: Arc<dyn WorkspaceTransport>,
     last_clock: Option<f64>,
 }
@@ -214,6 +216,7 @@ impl UiAppState {
             last_error: None,
             validation_error: None,
             show_shortcut_help: false,
+            ds_gallery: false,
             transport,
             last_clock: None,
         };
@@ -242,6 +245,7 @@ impl UiAppState {
         self.validation_error = None;
         self.unsent_answer = None;
         self.show_shortcut_help = false;
+        self.ds_gallery = false;
         self.draft = SurfaceDraft::None;
         self.last_view_seq = None;
         if let Some(fixture) = launcher_fixture(name) {
@@ -1176,6 +1180,9 @@ fn draft_text(draft: &SurfaceDraft) -> String {
 
 pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
     let k = theme::kit();
+    if state.ds_gallery {
+        return components::ds::gallery(&k);
+    }
     let header = components::header::workspace_header(state, &k, cx.titlebar_inset());
     let body = surfaces::view_surface(state, &k, cx);
     let status = components::status_bar::status_bar(state, &k);
@@ -1229,6 +1236,7 @@ pub fn view(state: &UiAppState, cx: &mut Cx<UiAppState>) -> El {
 pub fn app_spec() -> AppSpec<UiAppState> {
     AppSpec::<UiAppState> {
         min_size: Some((860.0, 600.0)),
+        families: theme::FONT_FAMILIES,
         scenes: &[
             ("prompt_reason", |s| s.set_scene("prompt_reason")),
             ("flaw_spotter", |s| s.set_scene("flaw_spotter")),
@@ -1260,6 +1268,10 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             }),
             ("launcher_nothing_due", |s| {
                 s.set_scene("launcher_nothing_due")
+            }),
+            ("ds_gallery", |s| {
+                s.set_scene("launcher_empty");
+                s.ds_gallery = true;
             }),
         ],
         setup: Some(|s: &mut UiAppState, waker: rune::Waker| {
