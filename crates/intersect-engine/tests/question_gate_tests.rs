@@ -136,3 +136,13 @@ fn allows_a_single_question_whose_first_clause_ends_in_and() {
         Ok(())
     );
 }
+
+#[test]
+fn allows_temporal_and_when_setup_clause_before_the_only_question() {
+    assert_eq!(
+        validate_single_question(
+            "Suppose a leader crashes before flushing the WAL and when it recovers its log is empty, what invariant breaks?"
+        ),
+        Ok(())
+    );
+}

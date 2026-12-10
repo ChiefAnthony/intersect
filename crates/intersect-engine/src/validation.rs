@@ -128,13 +128,25 @@ const INTERROGATIVE_WORDS: &[&str] = &[
 ];
 
 /// Detects a two-clause compound interrogative: an `and` followed by a second interrogative
-/// that asks for a distinct target with real content (", and how would ..."). Short
-/// single-target tags such as ", and why?" or ", and where?" stay allowed.
+/// that asks for a distinct target with real content (", and how would ..."), only after an
+/// interrogative clause has already begun (so setup clauses like "Suppose a leader crashes and
+/// when it recovers its log is empty, what breaks?" stay allowed). Short single-target tags such
+/// as ", and why?" or ", and where?" stay allowed.
 fn has_compound_question(cleaned: &str) -> bool {
     let normalized = cleaned.replace(',', " , ");
     let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let mut saw_interrogative = false;
     for (i, token) in tokens.iter().enumerate() {
-        if !token.eq_ignore_ascii_case("and") {
+        let lower: String = token
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if INTERROGATIVE_WORDS.contains(&lower.as_str()) {
+            saw_interrogative = true;
+            continue;
+        }
+        if !saw_interrogative || !token.eq_ignore_ascii_case("and") {
             continue;
         }
         let Some(next) = tokens.get(i + 1) else {
