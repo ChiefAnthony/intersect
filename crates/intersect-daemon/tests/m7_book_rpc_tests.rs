@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use intersect_agents::MockLlmProvider;
 use intersect_daemon::{Daemon, DaemonHandle, DaemonOptions, spawn_duplex_connection};
-use intersect_domain::{DomainEvent, SessionId, SourceId, TopicId};
+use intersect_domain::{DomainEvent, SessionId, SourceId, SubskillId, TopicId};
 use intersect_memory::{SqliteIndex, VaultStore};
 use intersect_protocol::methods;
 use serde_json::{Value, json};
@@ -109,16 +109,31 @@ fn write_book(dir: &Path) -> std::path::PathBuf {
 }
 
 async fn ingest_book(client: &mut RpcClient, path: &Path) -> String {
+    ingest_source(client, path, "Distributed Systems").await
+}
+
+async fn ingest_source(client: &mut RpcClient, path: &Path, title: &str) -> String {
     let result = client
         .call_ok(
             methods::INGEST_SOURCE,
             json!({
                 "path": path.to_string_lossy(),
-                "title": "Distributed Systems",
+                "title": title,
             }),
         )
         .await;
     result["source"]["source_id"].as_str().unwrap().to_owned()
+}
+
+fn write_other_book(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("other-systems.md");
+    std::fs::write(
+        &path,
+        "# Alpha\n\nA first chapter about ordering.\n\n\
+         # Beta\n\nA second chapter about durability.\n",
+    )
+    .unwrap();
+    path
 }
 
 fn open_vault(daemon: &Daemon) -> VaultStore {
@@ -331,6 +346,247 @@ async fn explicit_topic_id_inherits_scopes_and_parent() {
         }
         other => panic!("expected SessionStarted, got {other:?}"),
     }
+
+    assert!(daemon.shutdown().await);
+}
+
+fn add_mapped_subskills(vault: &VaultStore, topic_id: &str, ids: &[&str]) {
+    let topic_id = TopicId::new(topic_id).unwrap();
+    let mut topic = vault.load_topic(&topic_id).unwrap();
+    topic.subskills = ids.iter().map(|id| SubskillId::new(*id).unwrap()).collect();
+    vault.save_topic(&topic).unwrap();
+}
+
+fn chapter_summary<'a>(topics: &'a [Value], topic_id: &str) -> &'a Value {
+    topics
+        .iter()
+        .find(|topic| topic["topic_id"] == json!(topic_id))
+        .unwrap_or_else(|| panic!("{topic_id} in list_topics"))
+}
+
+#[tokio::test]
+async fn subset_replan_preserves_full_outline_ordinals_and_existing_chapters() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_id = ingest_book(&mut client, &write_book(dir.path())).await;
+    let plan = client
+        .call_ok(methods::PLAN_BOOK, json!({ "source_id": source_id }))
+        .await;
+    let ids: Vec<String> = plan["chapter_topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| chapter["topic_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], "distributed-systems-ch01-introduction");
+    assert_eq!(ids[2], "distributed-systems-ch03-introduction");
+
+    add_mapped_subskills(
+        &open_vault(&daemon),
+        "distributed-systems-ch01-introduction",
+        &["chapter-one-skill"],
+    );
+
+    let replanned = client
+        .call_ok(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_id, "section_indices": [2] }),
+        )
+        .await;
+    let replanned_chapters = replanned["chapter_topics"].as_array().unwrap();
+    assert_eq!(replanned_chapters.len(), 1, "{replanned_chapters:?}");
+    assert_eq!(
+        replanned_chapters[0]["topic_id"],
+        json!("distributed-systems-ch03-introduction"),
+        "chapter 3 must reuse its full-outline ordinal id"
+    );
+
+    let vault = open_vault(&daemon);
+    let chapter_one = vault
+        .load_topic(&TopicId::new("distributed-systems-ch01-introduction").unwrap())
+        .unwrap();
+    assert_eq!(chapter_one.source_scopes.len(), 1);
+    assert_eq!(chapter_one.source_scopes[0].section_indices, vec![0]);
+    assert_eq!(
+        chapter_one.subskills,
+        vec![SubskillId::new("chapter-one-skill").unwrap()],
+        "re-planning chapter 3 must not rewrite chapter 1"
+    );
+    let chapter_three = vault
+        .load_topic(&TopicId::new("distributed-systems-ch03-introduction").unwrap())
+        .unwrap();
+    assert_eq!(chapter_three.source_scopes[0].section_indices, vec![2]);
+
+    let topics = client.call_ok(methods::LIST_TOPICS, json!({})).await;
+    let topics = topics["topics"].as_array().unwrap();
+    assert_eq!(
+        chapter_summary(topics, "distributed-systems-ch01-introduction")["subskill_count"],
+        json!(1)
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn plan_book_rejects_same_title_collision_across_different_sources() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_a = ingest_book(&mut client, &write_book(dir.path())).await;
+    let source_b = ingest_source(&mut client, &write_other_book(dir.path()), "Other Systems").await;
+    assert_ne!(source_a, source_b);
+
+    let plan_a = client
+        .call_ok(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_a, "title": "Shared Title" }),
+        )
+        .await;
+    let parent_id = plan_a["parent_topic"]["topic_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(parent_id, "shared-title");
+    let chapter_ids: Vec<String> = plan_a["chapter_topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| chapter["topic_id"].as_str().unwrap().to_owned())
+        .collect();
+
+    let error = client
+        .call_error(
+            methods::PLAN_BOOK,
+            json!({ "source_id": source_b, "title": "Shared Title" }),
+        )
+        .await;
+    assert_eq!(error["data"]["kind"], json!("invalid_params"), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("already belongs to source"), "{message}");
+    assert!(message.contains("different --title"), "{message}");
+
+    let vault = open_vault(&daemon);
+    let parent = vault
+        .load_topic(&TopicId::new(&parent_id).unwrap())
+        .unwrap();
+    assert_eq!(
+        parent.sources,
+        vec![SourceId::new(source_a.clone()).unwrap()]
+    );
+    for chapter_id in &chapter_ids {
+        let chapter = vault
+            .load_topic(&TopicId::new(chapter_id).unwrap())
+            .unwrap();
+        assert_eq!(
+            chapter.sources,
+            vec![SourceId::new(source_a.clone()).unwrap()],
+            "{chapter_id} must stay owned by source A"
+        );
+        assert_eq!(
+            chapter.parent_topic,
+            Some(TopicId::new(&parent_id).unwrap())
+        );
+    }
+
+    let source_b_record = vault
+        .load_source(&SourceId::new(source_b).unwrap())
+        .unwrap();
+    assert!(
+        !source_b_record
+            .topics
+            .contains(&TopicId::new(&parent_id).unwrap()),
+        "the rejected source must not link to source A's book"
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn start_track_rejects_zero_chunk_page_scope_without_creating_session() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_id = ingest_book(&mut client, &write_book(dir.path())).await;
+
+    let error = client
+        .call_error(
+            methods::START_TRACK,
+            json!({
+                "topic": "Raft Consensus",
+                "ambiguous": false,
+                "source_scopes": [{
+                    "source_id": source_id,
+                    "section_indices": [],
+                    "page_start": 50,
+                    "page_end": 60,
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(error["data"]["kind"], json!("invalid_params"), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("contains no indexed chunks"), "{message}");
+
+    let sessions = client.call_ok(methods::LIST_SESSIONS, json!({})).await;
+    assert_eq!(
+        sessions["sessions"].as_array().unwrap().len(),
+        0,
+        "a rejected scope must not leave a dead mapping session behind"
+    );
+
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn plan_book_preserves_mapped_subskills_via_atomic_vault_save() {
+    let dir = TempDir::new().unwrap();
+    let (daemon, mut client) = start(&dir).await;
+    let source_id = ingest_book(&mut client, &write_book(dir.path())).await;
+    client
+        .call_ok(methods::PLAN_BOOK, json!({ "source_id": source_id }))
+        .await;
+
+    let vault = open_vault(&daemon);
+    add_mapped_subskills(
+        &vault,
+        "distributed-systems-ch01-introduction",
+        &["skill-one", "skill-two"],
+    );
+    add_mapped_subskills(&vault, "distributed-systems-ch02-methods", &["skill-three"]);
+
+    let replanned = client
+        .call_ok(methods::PLAN_BOOK, json!({ "source_id": source_id }))
+        .await;
+    assert_eq!(replanned["chapter_topics"].as_array().unwrap().len(), 3);
+
+    let vault = open_vault(&daemon);
+    let chapter_one = vault
+        .load_topic(&TopicId::new("distributed-systems-ch01-introduction").unwrap())
+        .unwrap();
+    assert_eq!(
+        chapter_one.subskills,
+        vec![
+            SubskillId::new("skill-one").unwrap(),
+            SubskillId::new("skill-two").unwrap()
+        ]
+    );
+    let chapter_two = vault
+        .load_topic(&TopicId::new("distributed-systems-ch02-methods").unwrap())
+        .unwrap();
+    assert_eq!(
+        chapter_two.subskills,
+        vec![SubskillId::new("skill-three").unwrap()]
+    );
+
+    let topics = client.call_ok(methods::LIST_TOPICS, json!({})).await;
+    let topics = topics["topics"].as_array().unwrap();
+    assert_eq!(
+        chapter_summary(topics, "distributed-systems-ch01-introduction")["subskill_count"],
+        json!(2)
+    );
+    assert_eq!(
+        chapter_summary(topics, "distributed-systems-ch02-methods")["subskill_count"],
+        json!(1)
+    );
 
     assert!(daemon.shutdown().await);
 }
