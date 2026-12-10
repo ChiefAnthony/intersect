@@ -342,7 +342,7 @@ Milestone 6 adds source ingestion and excerpt interrogation. The following shape
 3. **`SourceSummary`** exposes `source_id`, `title`, `kind` (`pdf`, `markdown`, `codebase`, or `file`), `origin_path`, `chunk_count`, `ingested_at`, and linked `topics`. It never carries raw chunk text, vectors, or the excerpt grading rubric.
 4. **`start_track` with sources.** `StartTrackWithSourcesParams` adds `source_ids: Vec<SourceId>` while flattening the unchanged four-field `StartTrackParams`. The wire JSON keeps the v1 field layout: `{"topic":…,"capture_id":…,"target_level":…,"ambiguous":…}` still deserializes, and an empty `source_ids` is omitted rather than serialized as `[]`.
 
-
+### `intersect daemon` CLI contract (Handoff 2)
 
 1. **Vault flag placement.** `intersect daemon` accepts `--vault <path>` and honors
    `INTERSECT_VAULT`. `--vault` is a global clap argument, so both
