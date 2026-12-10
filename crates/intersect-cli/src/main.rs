@@ -85,6 +85,7 @@ async fn client_for(config: &ClientConfig, vault_path: &Path) -> Result<DaemonCl
             provider,
             config.model.clone(),
             !config.json,
+            config.mock,
         )
         .await?)
     } else {
@@ -890,6 +891,7 @@ async fn run_daemon(
     options.model_override = config.model.clone();
     options.start_watcher = true;
     options.acquire_vault_lock = true;
+    options.mock = config.mock;
 
     if stdio {
         let daemon = Daemon::start(options).await?;

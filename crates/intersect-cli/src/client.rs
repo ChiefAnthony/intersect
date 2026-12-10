@@ -176,6 +176,7 @@ impl DaemonClient {
         provider: std::sync::Arc<dyn intersect_agents::LlmProvider>,
         model_override: Option<String>,
         start_watcher: bool,
+        mock: bool,
     ) -> Result<Self, ClientError> {
         let mut options = DaemonOptions::new(vault_path, provider);
         options.socket_path = socket_path;
@@ -183,6 +184,7 @@ impl DaemonClient {
         options.start_watcher = start_watcher;
         options.acquire_vault_lock = false;
         options.reconcile = !intersect_daemon::daemon_lock_is_held(vault_path);
+        options.mock = mock;
         let daemon = Daemon::start(options).await?;
         let (client, server) = tokio::io::duplex(64 * 1024);
         spawn_duplex_connection(&daemon.handle(), server);
