@@ -1,9 +1,11 @@
 //! Deterministic chunking for PDFs, Markdown trees, codebases, and single files.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Once;
 
 use intersect_domain::{SourceChunk, SourceId, SourceKind, SourceSection};
 use pdf_extract::{Dictionary, Document, Object, ObjectId};
@@ -187,13 +189,18 @@ fn chunk_pdf(
         path: path.to_path_buf(),
         source,
     })?;
-    let document =
+    let mut document =
         Document::load_mem(&bytes).map_err(|e| pdf_err(format!("cannot read document: {e}")))?;
+    if document.is_encrypted()
+        && let Err(e) = document.decrypt("")
+    {
+        return Err(pdf_err(format!("encrypted document cannot be read: {e}")));
+    }
     let expected_pages = document.get_pages().len();
     if expected_pages == 0 {
         return Err(SourceError::NoText(path.to_path_buf()));
     }
-    let pages = extract_pdf_pages(path, &bytes, expected_pages, mode)?;
+    let pages = extract_pdf_pages(path, &document, expected_pages, mode)?;
 
     let filename = path
         .file_name()
@@ -249,7 +256,7 @@ fn chunk_pdf(
 /// Extracts per-page text with the requested PDF extractor mode.
 fn extract_pdf_pages(
     path: &Path,
-    bytes: &[u8],
+    document: &Document,
     expected_pages: usize,
     mode: PdfExtractorMode,
 ) -> Result<Vec<String>, SourceError> {
@@ -257,20 +264,10 @@ fn extract_pdf_pages(
         path: path.to_path_buf(),
         message,
     };
-    let pure_rust = || {
-        let pages = pdf_extract::extract_text_from_mem_by_pages(bytes)
-            .map_err(|e| pdf_err(format!("cannot extract text: {e}")))?;
-        if pages.len() != expected_pages {
-            return Err(pdf_err(format!(
-                "extracted {} of {expected_pages} pages",
-                pages.len()
-            )));
-        }
-        Ok(pages)
-    };
+    let pure_rust = || extract_pdf_pages_pure_rust(document, expected_pages);
 
     match mode {
-        PdfExtractorMode::PureRust => pure_rust(),
+        PdfExtractorMode::PureRust => Ok(pure_rust()),
         PdfExtractorMode::Pdftotext => {
             let pages = run_pdftotext(path)
                 .map_err(|message| pdf_err(format!("pdftotext failed: {message}")))?;
@@ -284,9 +281,99 @@ fn extract_pdf_pages(
         }
         PdfExtractorMode::Auto => match run_pdftotext(path) {
             Ok(pages) if pages.len() == expected_pages => Ok(pages),
-            _ => pure_rust(),
+            _ => Ok(pure_rust()),
         },
     }
+}
+
+thread_local! {
+    static SUPPRESS_PDF_PANIC_LOG: Cell<bool> = const { Cell::new(false) };
+}
+
+fn ensure_pdf_panic_hook() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !SUPPRESS_PDF_PANIC_LOG.with(Cell::get) {
+                default_hook(info);
+            }
+        }));
+    });
+}
+
+struct SuppressPdfPanicLogGuard(bool);
+
+impl SuppressPdfPanicLogGuard {
+    fn enter() -> Self {
+        ensure_pdf_panic_hook();
+        let previous = SUPPRESS_PDF_PANIC_LOG.with(|flag| flag.replace(true));
+        Self(previous)
+    }
+}
+
+impl Drop for SuppressPdfPanicLogGuard {
+    fn drop(&mut self) {
+        SUPPRESS_PDF_PANIC_LOG.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Extracts every physical page 1..=expected_pages from an already-loaded document.
+///
+/// `pdf_extract::output_doc_page` gives better reading-order reconstruction than raw `lopdf`,
+/// but can panic on malformed graphics operators (for example, a zero-operand `CS` operator in
+/// published figures) or return an error on a single page. Isolating each page with
+/// `catch_unwind` and falling back to `Document::extract_text` keeps 1-based page numbers exact
+/// and prevents one bad figure from aborting the rest of a book.
+fn extract_pdf_pages_pure_rust(document: &Document, expected_pages: usize) -> Vec<String> {
+    let page_ids = document.get_pages();
+    let mut pages = Vec::with_capacity(expected_pages);
+    for page_num in 1..=(expected_pages as u32) {
+        let skip_pdf_extract = page_ids
+            .get(&page_num)
+            .is_some_and(|page_id| page_has_empty_colorspace_op(document, *page_id));
+        let page_text = if skip_pdf_extract {
+            extract_page_lopdf_fallback(document, page_num)
+        } else {
+            let extracted = {
+                let _quiet = SuppressPdfPanicLogGuard::enter();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut text = String::new();
+                    let mut out = pdf_extract::PlainTextOutput::new(&mut text);
+                    pdf_extract::output_doc_page(document, &mut out, page_num).map(|()| text)
+                }))
+            };
+            match extracted {
+                Ok(Ok(text)) => text,
+                Ok(Err(_)) | Err(_) => extract_page_lopdf_fallback(document, page_num),
+            }
+        };
+        pages.push(page_text);
+    }
+    pages
+}
+
+/// Detects the zero-operand `CS`/`cs` operator that causes `pdf-extract 0.12.1` to panic on
+/// some published figures, so we take the `lopdf` fallback without panic noise.
+fn page_has_empty_colorspace_op(document: &Document, page_id: ObjectId) -> bool {
+    let Ok(raw) = document.get_page_content(page_id) else {
+        return false;
+    };
+    let Ok(content) = pdf_extract::content::Content::decode(&raw) else {
+        return false;
+    };
+    content
+        .operations
+        .iter()
+        .any(|op| (op.operator == "CS" || op.operator == "cs") && op.operands.is_empty())
+}
+
+fn extract_page_lopdf_fallback(document: &Document, page_num: u32) -> String {
+    let _quiet = SuppressPdfPanicLogGuard::enter();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        document.extract_text(&[page_num]).unwrap_or_default()
+    }))
+    .unwrap_or_default()
 }
 
 /// Runs `pdftotext -layout <path> -` and parses its form-feed separated page output.
@@ -622,6 +709,8 @@ fn pdf_text(document: &Document, value: &Object) -> Option<String> {
     }
 }
 
+/// Decodes a PDF text string supporting UTF-16BE BOM, UTF-8 BOM, valid UTF-8, and ISO 32000-1
+/// Annex D.2 PDFDocEncoding.
 fn decode_pdf_string(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
         let units: Vec<u16> = rest
@@ -630,7 +719,57 @@ fn decode_pdf_string(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_owned();
+    }
+    bytes
+        .iter()
+        .filter_map(|&byte| pdf_doc_encoding_char(byte))
+        .collect()
+}
+
+/// ISO 32000-1 Annex D.2 PDFDocEncoding mapping for bytes outside UTF-8.
+fn pdf_doc_encoding_char(byte: u8) -> Option<char> {
+    match byte {
+        0x00..=0x7f => Some(byte as char),
+        0x80 => Some('\u{2022}'), // bullet
+        0x81 => Some('\u{2020}'), // dagger
+        0x82 => Some('\u{2021}'), // double dagger
+        0x83 => Some('\u{2026}'), // ellipsis
+        0x84 => Some('\u{2014}'), // em dash
+        0x85 => Some('\u{2013}'), // en dash
+        0x86 => Some('\u{0192}'), // florin
+        0x87 => Some('\u{2044}'), // fraction slash
+        0x88 => Some('\u{2039}'), // single left guillemet
+        0x89 => Some('\u{203a}'), // single right guillemet
+        0x8a => Some('\u{2212}'), // minus sign
+        0x8b => Some('\u{2030}'), // per mille
+        0x8c => Some('\u{201e}'), // double low-9 quote
+        0x8d => Some('\u{201c}'), // left double quote
+        0x8e => Some('\u{201d}'), // right double quote
+        0x8f => Some('\u{2018}'), // left single quote
+        0x90 => Some('\u{2019}'), // right single quote
+        0x91 => Some('\u{201a}'), // single low-9 quote
+        0x92 => Some('\u{2122}'), // trademark
+        0x93 => Some('\u{fb01}'), // fi ligature
+        0x94 => Some('\u{fb02}'), // fl ligature
+        0x95 => Some('\u{0141}'), // L slash
+        0x96 => Some('\u{0152}'), // OE
+        0x97 => Some('\u{0160}'), // S caron
+        0x98 => Some('\u{0178}'), // Y diaeresis
+        0x99 => Some('\u{017d}'), // Z caron
+        0x9a => Some('\u{0131}'), // dotless i
+        0x9b => Some('\u{0142}'), // l slash
+        0x9c => Some('\u{0153}'), // oe
+        0x9d => Some('\u{0161}'), // s caron
+        0x9e => Some('\u{017e}'), // z caron
+        0x9f => None,
+        0xa0 => Some('\u{20ac}'), // euro
+        0xa1..=0xff => Some(byte as char),
+    }
 }
 
 /// Closes each outline section at the page before the next section at the same or shallower
