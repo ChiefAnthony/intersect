@@ -1,83 +1,46 @@
-use intersect_domain::MasteryLevel;
-use intersect_protocol::SessionKind;
-use rune::{Align, Cx, El, ScrollSpec, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
+//! The Study Desk: the home page while no session is open. The column holds the topics, the
+//! one next action and the notices; the glass card holds the new-track form; the sidebar's
+//! middle lists what is open (Continue, Review, Captured concepts).
 
-use crate::app::UiAppState;
+use intersect_domain::{MasteryLevel, SessionStage};
+use intersect_protocol::{SessionKind, SessionSummary};
+use rune::{El, col, el, row, spacer, text};
+use rune_kit::{Kit, Switch, TextInput};
+
+use crate::app::{LauncherRow, UiAppState};
+use crate::components::ds::{
+    self, Chip, PrimaryButton, QuietButton, Severity, focusable, level_name,
+};
 use crate::components::shell::SurfaceLayout;
-use crate::components::shell::{phase_label, stage_label};
-use crate::theme;
+use crate::theme::{self, layout};
 use crate::transport::ConnectionStatus;
 
-fn focused_border(focused: bool) -> (f32, rune::Color) {
-    if focused {
-        (2.0, theme::accent_color())
-    } else {
-        (1.0, theme::border_subtle())
+const TOPIC_ROW_HEIGHT: f32 = 56.0;
+const SIDEBAR_ROW_HEIGHT: f32 = 28.0;
+
+/// Rows and buttons act only while the daemon answers and no request is in flight.
+fn launcher_ready(s: &UiAppState) -> bool {
+    s.transport_ready() && !s.launcher.binding && !s.session_busy
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// The stage in sentence case ("Frontier climb").
+fn stage_words(stage: SessionStage) -> &'static str {
+    match stage {
+        SessionStage::ColdRecall => "Cold recall",
+        SessionStage::FrontierClimb => "Frontier climb",
+        SessionStage::CompressedSynthesis => "Synthesis",
+        SessionStage::Debrief => "Debrief",
     }
 }
 
-fn section_title(label: &str, k: &Kit) -> El {
-    text(label)
-        .font(theme::caption_style(k))
-        .color(theme::text_secondary())
-}
-
-fn kind_label(kind: SessionKind) -> &'static str {
-    match kind {
-        SessionKind::Study => "Study",
-        SessionKind::Review => "Review",
-    }
-}
-
-fn badge(label: impl Into<String>, border: rune::Color, k: &Kit) -> El {
-    row()
-        .px(7.0)
-        .py(2.0)
-        .radius(5.0)
-        .fill(theme::code_bg())
-        .border(1.0, border)
-        .child(
-            text(label)
-                .font(theme::caption_style(k))
-                .color(theme::text_secondary()),
-        )
-}
-
-/// Calm connection state shown on the desk while the daemon is not ready.
-fn connection_card(connection: &ConnectionStatus, k: &Kit) -> El {
-    let detail = match connection {
-        ConnectionStatus::Connecting => "Your desk fills in as soon as the study daemon answers.",
-        ConnectionStatus::Disconnected { .. } => {
-            "Your place is kept while the app retries in the background."
-        }
-        _ => "Your place is kept. The desk fills in when the daemon answers.",
-    };
-    col()
-        .key("launcher-connection")
-        .w_full()
-        .padding(10.0)
-        .gap(2.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(theme::elevated_bg())
-        .border(1.0, theme::warning_color())
-        .child(
-            text(connection.label())
-                .font(theme::body_style(k))
-                .color(theme::warning_color()),
-        )
-        .child(
-            text(detail)
-                .font(theme::caption_style(k))
-                .color(theme::text_secondary()),
-        )
-}
-
-fn session_card(s: &UiAppState, k: &Kit, index: usize, ready: bool) -> El {
-    let summary = &s.launcher.sessions[index];
-    let focused = s.launcher.focus == index;
-    let (border_width, border_color) = focused_border(focused);
-    let topic = summary
+/// The topic's display name from the vault's topic list; sessions with no topic are named by
+/// their kind.
+fn session_name(s: &UiAppState, summary: &SessionSummary) -> String {
+    summary
         .topic
         .as_ref()
         .and_then(|id| {
@@ -87,260 +50,189 @@ fn session_card(s: &UiAppState, k: &Kit, index: usize, ready: bool) -> El {
                 .find(|topic| &topic.topic_id == id)
                 .map(|topic| topic.title.clone())
         })
-        .unwrap_or_else(|| "Untitled session".to_owned());
-    let focus = summary
-        .visible_focus
-        .as_ref()
-        .map(|focus| focus.as_str().to_owned())
-        .unwrap_or_else(|| "—".to_owned());
+        .unwrap_or_else(|| match summary.kind {
+            SessionKind::Review => "Mixed review".to_owned(),
+            SessionKind::Study => "Untitled session".to_owned(),
+        })
+}
 
-    let mut badges =
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(badge(kind_label(summary.kind), theme::border_subtle(), k));
-    if summary.paused {
-        badges = badges.child(badge("Paused", theme::warning_color(), k));
+/// What `⌘↵` does on the focused row, as the primary button's label.
+fn primary_label(s: &UiAppState) -> String {
+    match s.launcher.row(s.launcher.focus) {
+        Some(LauncherRow::Session(index)) => {
+            let summary = &s.launcher.sessions[index];
+            let verb = if summary.paused { "Resume" } else { "Continue" };
+            format!("{verb} {}", session_name(s, summary))
+        }
+        Some(LauncherRow::QuickReview) => "Start quick review".to_owned(),
+        Some(LauncherRow::FullReview) => "Start full review".to_owned(),
+        Some(LauncherRow::Capture(_)) => "Start track from capture".to_owned(),
+        Some(LauncherRow::StartTrack) | None => "Start track".to_owned(),
     }
+}
 
-    col()
-        .key(format!("launcher-session-{index}"))
-        .role("button")
-        .label(format!("Open session {topic}"))
-        .focusable(ready)
+fn hint(text_: impl Into<String>, k: &Kit) -> El {
+    text(text_)
         .w_full()
-        .padding(10.0)
-        .gap(4.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(if focused {
-            theme::elevated_bg()
-        } else {
-            theme::panel_bg()
-        })
-        .border(border_width, border_color)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(topic)
-                        .font(theme::heading_style(k))
-                        .color(theme::text_primary()),
-                )
-                .child(badges)
-                .child(spacer())
-                .child(
-                    text(format!(
-                        "{} · {}",
-                        phase_label(summary.phase),
-                        stage_label(summary.stage)
-                    ))
-                    .font(theme::caption_style(k))
-                    .color(theme::text_muted()),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text(format!("Focus: {focus}"))
-                        .font(theme::caption_style(k))
-                        .color(theme::text_secondary()),
-                )
-                .child(spacer())
-                .child(
-                    text(format!(
-                        "Last activity {}",
-                        summary.last_activity_at.format("%Y-%m-%d")
-                    ))
-                    .font(theme::caption_style(k))
-                    .color(theme::text_muted()),
-                ),
-        )
-        .on_press(move |state: &mut UiAppState| {
-            state.launcher.focus = index;
-            state.activate_launcher_row();
-        })
+        .wrap()
+        .font(theme::lesson_hint_style(k))
+        .color(theme::ink_secondary())
 }
 
-fn review_card(
-    s: &UiAppState,
-    k: &Kit,
-    row_index: usize,
-    label: &'static str,
-    subtitle: &'static str,
-    ready: bool,
-) -> El {
-    let focused = s.launcher.focus == row_index;
-    let (border_width, border_color) = focused_border(focused);
-    col()
-        .key(format!("launcher-review-{label}"))
-        .role("button")
-        .label(format!("{label} review"))
-        .focusable(ready)
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(10.0)
-        .gap(2.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(if focused {
-            theme::elevated_bg()
-        } else {
-            theme::panel_bg()
-        })
-        .border(border_width, border_color)
-        .child(
-            text(label)
-                .font(theme::heading_style(k))
-                .color(theme::text_primary()),
+/// The daemon is not ready: a quiet line, a notice when it is lost.
+fn connection_notice(connection: &ConnectionStatus, k: &Kit) -> El {
+    match connection {
+        ConnectionStatus::Connecting => {
+            ds::notice_busy("Connecting to the study daemon…", k).key("launcher-connection")
+        }
+        ConnectionStatus::Disconnected { .. } => ds::notice(
+            Severity::Warning,
+            &connection.label(),
+            "Your place is kept while the app retries in the background.",
+            k,
         )
-        .child(
-            text(subtitle)
-                .w_full()
-                .wrap()
-                .font(theme::caption_style(k))
-                .color(theme::text_secondary()),
+        .key("launcher-connection"),
+        _ => ds::notice(
+            Severity::Warning,
+            &connection.label(),
+            "Your place is kept. The desk fills in when the daemon answers.",
+            k,
         )
-        .on_press(move |state: &mut UiAppState| {
-            state.launcher.focus = row_index;
-            state.activate_launcher_row();
-        })
+        .key("launcher-connection"),
+    }
 }
 
-fn capture_card(s: &UiAppState, k: &Kit, index: usize, ready: bool) -> El {
-    let capture = &s.launcher.captures[index];
-    let row_index = s.launcher.sessions.len() + 3 + index;
-    let focused = s.launcher.focus == row_index;
-    let (border_width, border_color) = focused_border(focused);
-    let source = capture
-        .source
-        .as_ref()
-        .map(|source| match source.line {
-            Some(line) => format!("{}:{line}", source.path),
-            None => source.path.clone(),
-        })
-        .unwrap_or_else(|| "unsourced".to_owned());
-    col()
-        .key(format!("launcher-capture-{index}"))
+/// The meta line under a topic: size, the open session's state, and when it was last studied.
+fn topic_meta(s: &UiAppState, topic: &intersect_protocol::TopicSummary) -> String {
+    let mut items = vec![plural(topic.subskill_count, "skill", "skills")];
+    let latest = s
+        .launcher
+        .sessions
+        .iter()
+        .filter(|summary| summary.topic.as_ref() == Some(&topic.topic_id))
+        .max_by_key(|summary| summary.last_activity_at);
+    if let Some(summary) = latest {
+        items.push(match summary.kind {
+            SessionKind::Review => "Review".to_owned(),
+            SessionKind::Study => stage_words(summary.stage).to_owned(),
+        });
+        if summary.paused {
+            items.push("Paused".to_owned());
+        }
+        items.push(format!(
+            "Last studied {}",
+            summary.last_activity_at.format("%b %-d")
+        ));
+    } else {
+        items.push(format!("Target {}", level_name(topic.target_level)));
+    }
+    items.join(" · ")
+}
+
+/// A topic as a quiet row: name over meta line. Pressing it puts the topic in the new-track
+/// form.
+fn topic_row(s: &UiAppState, index: usize, k: &Kit) -> El {
+    let topic = &s.launcher.topics[index];
+    let selected = s.launcher.topic_input.text.trim() == topic.title;
+    let title = topic.title.clone();
+    let e = row()
+        .key(format!("launcher-topic-{index}"))
         .role("button")
-        .label(format!("Start a track from capture {}", capture.concept))
-        .focusable(ready)
+        .label(format!("Use {} as the topic", topic.title))
         .w_full()
-        .padding(10.0)
-        .gap(3.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(if focused {
-            theme::elevated_bg()
+        .h(TOPIC_ROW_HEIGHT)
+        .px(layout::SPACE_3)
+        .center_y()
+        .radius(layout::RADIUS_SM)
+        .fill(if selected {
+            theme::fill_selected()
         } else {
-            theme::panel_bg()
+            rune::Color::TRANSPARENT
         })
-        .border(border_width, border_color)
+        .hover_fill(if selected {
+            theme::fill_selected()
+        } else {
+            theme::fill_subtle()
+        })
+        .press_fill(theme::fill_selected())
         .child(
-            text(capture.concept.clone())
-                .font(theme::heading_style(k))
-                .color(theme::text_primary()),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
+            col()
+                .grow(1.0)
+                .min_w(0.0)
                 .child(
-                    text(source)
-                        .font(theme::caption_style(k))
-                        .color(theme::text_secondary()),
+                    text(topic.title.clone())
+                        .font(theme::ui_style(k))
+                        .color(theme::ink())
+                        .truncate()
+                        .a11y_hidden(),
                 )
-                .child(spacer())
                 .child(
-                    text(format!(
-                        "Captured {}",
-                        capture.captured_at.format("%Y-%m-%d")
-                    ))
-                    .font(theme::caption_style(k))
-                    .color(theme::text_muted()),
+                    text(topic_meta(s, topic))
+                        .font(theme::ui_small_style(k))
+                        .color(theme::ink_muted())
+                        .truncate()
+                        .a11y_hidden(),
                 ),
-        )
-        .on_press(move |state: &mut UiAppState| {
-            state.launcher.focus = row_index;
-            state.activate_launcher_row();
-        })
+        );
+    focusable(e, true).on_press(move |state: &mut UiAppState| {
+        state.launcher.topic_input = rune::TextEdit::new(title.clone());
+    })
 }
 
-fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
-    let form_row = s.launcher.sessions.len();
-    let form_focused = s.launcher.focus == form_row;
-    let (form_border, form_color) = focused_border(form_focused);
-
-    let mut level_buttons = col().key("launcher-levels").w_full().gap(6.0);
-    let mut level_row = row().w_full().gap(6.0).center_y();
-    level_row = level_row.child(
-        Button::new("Default")
-            .variant(if s.launcher.target_level.is_none() {
-                ButtonVariant::Submit
-            } else {
-                ButtonVariant::GhostMuted
-            })
-            .control_size(ControlSize::Mini)
-            .on_press(|state: &mut UiAppState| state.set_launcher_target_level(None))
-            .build(k),
-    );
+fn level_chips(s: &UiAppState, k: &Kit) -> El {
+    let mut chips = row()
+        .key("launcher-levels")
+        .w_full()
+        .gap(layout::SPACE_2)
+        .center_y()
+        .child(
+            Chip::new("Default")
+                .pressed(s.launcher.target_level.is_none())
+                .on_press(|state: &mut UiAppState| state.set_launcher_target_level(None))
+                .build(k),
+        );
     for level in 1..=5u8 {
-        let Some(mastery) = MasteryLevel::new(level).ok() else {
+        let Ok(mastery) = MasteryLevel::new(level) else {
             continue;
         };
-        level_row = level_row.child(
-            Button::new(mastery.label())
-                .variant(if s.launcher.target_level == Some(mastery) {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::GhostMuted
-                })
-                .control_size(ControlSize::Mini)
+        chips = chips.child(
+            Chip::new(level_name(mastery))
+                .pressed(s.launcher.target_level == Some(mastery))
                 .on_press(move |state: &mut UiAppState| {
                     state.set_launcher_target_level(Some(mastery))
                 })
                 .build(k),
         );
-        if level == 2 {
-            level_buttons = level_buttons.child(level_row);
-            level_row = row().w_full().gap(6.0).center_y();
-        }
     }
-    level_buttons = level_buttons.child(level_row);
+    chips
+}
 
-    let mut topic_chips = row().w_full().gap(6.0).center_y();
-    if !s.launcher.topics.is_empty() {
-        topic_chips = topic_chips.child(
-            text("Vault topics")
-                .font(theme::caption_style(k))
-                .color(theme::text_muted()),
-        );
-        for topic in s.launcher.topics.iter().take(4) {
-            let title = topic.title.clone();
-            topic_chips = topic_chips.child(
-                Button::new(title.clone())
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Mini)
-                    .on_press(move |state: &mut UiAppState| {
-                        state.launcher.topic_input = rune::TextEdit::new(title.clone());
-                    })
-                    .build(k),
-            );
-        }
+/// The new-track form for the glass card. "Start track" is the view's primary button while the
+/// form row is the focused one, a quiet button otherwise.
+fn new_track_card(s: &UiAppState, k: &Kit, ready: bool, primary_here: bool) -> El {
+    let start = if primary_here {
+        PrimaryButton::new("Start track")
+            .shortcut("cmd+enter")
+            .disabled(!ready)
+            .on_press(|state: &mut UiAppState| state.start_track_from_form())
+            .build(k)
+    } else {
+        QuietButton::new("Start track")
+            .disabled(!ready)
+            .on_press(|state: &mut UiAppState| state.start_track_from_form())
+            .build(k)
     }
+    .key("btn-launcher-start-track");
 
     col()
         .key("launcher-new-track")
         .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(theme::layout::CARD_RADIUS)
-        .fill(theme::panel_bg())
-        .border(form_border, form_color)
-        .child(section_title("NEW MASTERY TRACK", k))
+        .gap(layout::SPACE_3)
+        .child(
+            text("New mastery track")
+                .font(theme::label_style(k))
+                .color(theme::ink_muted()),
+        )
         .child(
             TextInput::new(&s.launcher.topic_input)
                 .placeholder("What do you want to master?")
@@ -351,22 +243,22 @@ fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
                 .build(k)
                 .key("launcher-topic"),
         )
-        .child(topic_chips)
         .child(
-            col()
+            row()
                 .w_full()
-                .gap(4.0)
+                .gap(layout::SPACE_3)
+                .center_y()
                 .child(
                     text("Target level")
-                        .font(theme::caption_style(k))
-                        .color(theme::text_secondary()),
+                        .font(theme::label_style(k))
+                        .color(theme::ink_muted()),
                 )
-                .child(level_buttons),
+                .child(level_chips(s, k)),
         )
         .child(
             row()
                 .w_full()
-                .gap(10.0)
+                .gap(layout::SPACE_3)
                 .center_y()
                 .child(
                     Switch::new(s.launcher.ambiguous)
@@ -375,188 +267,266 @@ fn new_track_form(s: &UiAppState, k: &Kit, ready: bool) -> El {
                         .build(k)
                         .key("launcher-ambiguous"),
                 )
+                .child(
+                    text("Ask one disambiguation question before mapping.")
+                        .font(theme::ui_small_style(k))
+                        .color(theme::ink_muted())
+                        .truncate(),
+                )
                 .child(spacer())
-                .child(
-                    Button::new("Start Track")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
-                        .disabled(!ready)
-                        .on_press(|state: &mut UiAppState| state.start_track_from_form())
-                        .build(k)
-                        .key("btn-launcher-start-track"),
-                ),
-        )
-        .child(
-            text("Ask one disambiguation question before mapping.")
-                .w_full()
-                .wrap()
-                .font(theme::caption_style(k))
-                .color(theme::text_muted()),
+                .child(start),
         )
 }
 
-/// The Study Desk's own list for the sidebar's middle while no session is open. `None` until
-/// the Study Desk screen fills it in.
-pub fn sidebar_section(_state: &UiAppState, _k: &Kit) -> Option<El> {
-    None
+// ---- Sidebar ------------------------------------------------------------------------------
+
+fn group_heading(label: &str, k: &Kit) -> El {
+    text(label)
+        .font(theme::label_style(k))
+        .color(theme::ink_muted())
+        .px(layout::SPACE_2)
+        .pb(layout::SPACE_1)
 }
 
-/// The keyboard-first study desk shown whenever no session is bound.
-pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut Cx<UiAppState>) -> SurfaceLayout {
-    let ready = s.transport_ready() && !s.launcher.binding && !s.session_busy;
-
-    let mut content = col()
-        .key("launcher-content")
+/// A short, clickable sidebar row; the focused row takes `fill_selected()`.
+fn sidebar_row(
+    key: String,
+    a11y: String,
+    name: String,
+    trailing: Option<El>,
+    row_index: usize,
+    s: &UiAppState,
+    k: &Kit,
+) -> El {
+    let ready = launcher_ready(s);
+    let focused = s.launcher.focus == row_index;
+    let mut e = row()
+        .key(key)
+        .role("button")
+        .label(a11y)
         .w_full()
-        .max_w(theme::layout::MAX_SURFACE_WIDTH)
-        .self_center()
-        .gap(14.0)
+        .h(SIDEBAR_ROW_HEIGHT)
+        .px(layout::SPACE_2)
+        .gap(layout::SPACE_2)
+        .center_y()
+        .radius(layout::RADIUS_SM)
+        .fill(if focused {
+            theme::fill_selected()
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(if focused {
+            theme::fill_selected()
+        } else {
+            theme::fill_subtle()
+        })
+        .press_fill(theme::fill_selected())
         .child(
-            col()
-                .key("launcher-heading")
-                .w_full()
-                .gap(2.0)
-                .child(
-                    text("Study Desk")
-                        .key("launcher-title")
-                        .font(theme::title_style(k))
-                        .color(theme::text_primary()),
-                )
-                .child(
-                    text(
-                        "Pick up an open session, start a new mastery track, or clear what is due.",
-                    )
-                    .font(theme::body_style(k))
-                    .color(theme::text_secondary()),
-                ),
+            text(name)
+                .font(theme::ui_small_style(k))
+                .color(if focused {
+                    theme::ink_strong()
+                } else {
+                    theme::ink_secondary()
+                })
+                .truncate()
+                .a11y_hidden(),
         );
-
-    if !s.transport_ready() {
-        content = content.child(connection_card(&s.connection, k));
+    if let Some(trailing) = trailing {
+        e = e.child(spacer()).child(trailing);
     }
+    focusable(e, ready).on_press(move |state: &mut UiAppState| {
+        state.launcher.focus = row_index;
+        state.activate_launcher_row();
+    })
+}
 
-    if let Some(notice) = &s.launcher.notice {
-        content = content.child(
-            col()
-                .key("launcher-notice")
-                .w_full()
-                .padding(8.0)
-                .gap(2.0)
-                .radius(theme::layout::CARD_RADIUS)
-                .fill(theme::elevated_bg())
-                .border(1.0, theme::warning_color())
-                .child(
-                    text(notice.clone())
-                        .font(theme::body_style(k))
-                        .color(theme::warning_color()),
-                ),
-        );
-    }
+fn muted_label(label: impl Into<String>, k: &Kit) -> El {
+    text(label)
+        .font(theme::ui_small_style(k))
+        .color(theme::ink_muted())
+        .a11y_hidden()
+}
 
-    if s.launcher.binding || s.session_busy {
-        content = content.child(
-            col()
-                .key("launcher-working")
-                .w_full()
-                .padding(10.0)
-                .gap(2.0)
-                .radius(theme::layout::CARD_RADIUS)
-                .fill(theme::elevated_bg())
-                .border(1.0, theme::accent_color())
-                .child(
-                    text("Starting your session…")
-                        .font(theme::body_style(k))
-                        .color(theme::accent_color()),
-                )
-                .child(
-                    text("The tutor is preparing your session.")
-                        .font(theme::caption_style(k))
-                        .color(theme::text_secondary()),
-                ),
-        );
-    }
+/// A paused session: the warning dot, then the word.
+fn paused_marker(k: &Kit) -> El {
+    row()
+        .gap(layout::SPACE_2)
+        .center_y()
+        .child(
+            el().size(layout::STATUS_DOT, layout::STATUS_DOT)
+                .radius(layout::RADIUS_FULL)
+                .fill(theme::warning_color())
+                .a11y_hidden(),
+        )
+        .child(muted_label("Paused", k))
+}
 
-    // Left column: continue an open session, or start a new mastery track.
-    let mut left = col().key("launcher-left").grow(1.0).min_w(0.0).gap(12.0);
-    left = left.child(section_title("CONTINUE", k));
-    if s.launcher.sessions.is_empty() {
-        left = left.child(
-            text("No open sessions yet. Start a new mastery track here.")
-                .font(theme::body_style(k))
-                .color(theme::text_muted()),
-        );
-    } else {
-        let mut list = col().key("launcher-sessions").w_full().gap(8.0);
-        for index in 0..s.launcher.sessions.len() {
-            list = list.child(session_card(s, k, index, ready));
+/// The Study Desk's own list for the sidebar's middle while no session is open: the open
+/// sessions, the reviews and the captured concepts. Row order follows `LauncherState::row`.
+pub fn sidebar_section(state: &UiAppState, k: &Kit) -> Option<El> {
+    let sessions = state.launcher.sessions.len();
+    let mut section = col().key("launcher-sidebar").w_full().gap(layout::SPACE_4);
+
+    if sessions > 0 {
+        let mut list = col()
+            .key("launcher-sessions")
+            .w_full()
+            .child(group_heading("Continue", k));
+        for (index, summary) in state.launcher.sessions.iter().enumerate() {
+            let name = session_name(state, summary);
+            let trailing = if summary.paused {
+                Some(paused_marker(k))
+            } else {
+                Some(muted_label(
+                    match summary.kind {
+                        SessionKind::Study => "Study",
+                        SessionKind::Review => "Review",
+                    },
+                    k,
+                ))
+            };
+            list = list.child(sidebar_row(
+                format!("launcher-session-{index}"),
+                format!("Open session {name}"),
+                name,
+                trailing,
+                index,
+                state,
+                k,
+            ));
         }
-        left = left.child(list);
+        section = section.child(list);
     }
-    left = left.child(new_track_form(s, k, ready));
 
-    // Right column: due reviews and captured concepts.
-    let mut right = col().key("launcher-right").grow(1.0).min_w(0.0).gap(12.0);
-    right = right.child(section_title("REVIEW", k));
-    right = right.child(
-        row()
+    section = section.child(
+        col()
             .key("launcher-reviews")
             .w_full()
-            .gap(10.0)
-            .items_start()
-            .child(review_card(
-                s,
+            .child(group_heading("Review", k))
+            .child(sidebar_row(
+                "launcher-review-Quick".to_owned(),
+                "Quick review".to_owned(),
+                "Quick".to_owned(),
+                Some(muted_label("Short queue", k)),
+                sessions + 1,
+                state,
                 k,
-                s.launcher.sessions.len() + 1,
-                "Quick",
-                "Clear a short due queue.",
-                ready,
             ))
-            .child(review_card(
-                s,
+            .child(sidebar_row(
+                "launcher-review-Full".to_owned(),
+                "Full review".to_owned(),
+                "Full".to_owned(),
+                Some(muted_label("Everything due", k)),
+                sessions + 2,
+                state,
                 k,
-                s.launcher.sessions.len() + 2,
-                "Full",
-                "Work everything that is due.",
-                ready,
             )),
     );
 
-    right = right.child(section_title("CAPTURED CONCEPTS", k));
-    if s.launcher.captures.is_empty() {
-        right = right.child(
-            text("No captured concepts are waiting.")
-                .font(theme::body_style(k))
-                .color(theme::text_muted()),
-        );
-    } else {
-        let mut capture_list = col().key("launcher-captures").w_full().gap(8.0);
-        for index in 0..s.launcher.captures.len() {
-            capture_list = capture_list.child(capture_card(s, k, index, ready));
-        }
-        right = right.child(capture_list);
-    }
-
-    content = content.child(
-        row()
-            .key("launcher-columns")
+    if !state.launcher.captures.is_empty() {
+        let mut list = col()
+            .key("launcher-captures")
             .w_full()
-            .gap(24.0)
-            .items_start()
-            .child(left)
-            .child(right),
+            .child(group_heading("Captured concepts", k));
+        for (index, capture) in state.launcher.captures.iter().enumerate() {
+            list = list.child(sidebar_row(
+                format!("launcher-capture-{index}"),
+                format!("Start a track from capture {}", capture.concept),
+                capture.concept.clone(),
+                None,
+                sessions + 3 + index,
+                state,
+                k,
+            ));
+        }
+        section = section.child(list);
+    }
+    Some(section)
+}
+
+// ---- Surface ------------------------------------------------------------------------------
+
+fn status_items(s: &UiAppState) -> Vec<String> {
+    let mut items = Vec::new();
+    if !s.launcher.topics.is_empty() {
+        items.push(plural(s.launcher.topics.len(), "topic", "topics"));
+    }
+    if !s.launcher.sessions.is_empty() {
+        items.push(plural(
+            s.launcher.sessions.len(),
+            "open session",
+            "open sessions",
+        ));
+    }
+    if !s.launcher.captures.is_empty() {
+        items.push(format!("{} captured", s.launcher.captures.len()));
+    }
+    items
+}
+
+/// The keyboard-first study desk shown whenever no session is bound.
+pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut rune::Cx<UiAppState>) -> SurfaceLayout {
+    let ready = launcher_ready(s);
+    let form_focused = matches!(
+        s.launcher.row(s.launcher.focus),
+        Some(LauncherRow::StartTrack) | None
     );
 
-    SurfaceLayout::legacy(
-        s,
-        col()
-            .key("launcher-surface")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .padding(24.0)
-            .align(Align::Center)
-            .child(content),
-    )
-    .wide()
+    let mut body = col().key("launcher-content").w_full().gap(layout::SPACE_4);
+
+    if !s.transport_ready() {
+        body = body.child(connection_notice(&s.connection, k));
+    }
+    if s.launcher.binding || s.session_busy {
+        body = body.child(ds::notice_busy("Starting your session…", k).key("launcher-working"));
+    }
+    if let Some(notice) = &s.launcher.notice {
+        body = body.child(hint(notice.clone(), k).key("launcher-notice"));
+    }
+
+    // The one primary button: whatever the focused row does. While the form row is focused,
+    // the form's own "Start track" in the card is the primary instead.
+    if !form_focused {
+        body = body.child(
+            row().w_full().gap(layout::SPACE_3).center_y().child(
+                PrimaryButton::new(primary_label(s))
+                    .shortcut("cmd+enter")
+                    .disabled(!ready)
+                    .on_press(|state: &mut UiAppState| state.activate_launcher_row())
+                    .build(k)
+                    .key("btn-launcher-primary"),
+            ),
+        );
+    }
+
+    if s.launcher.topics.is_empty() {
+        if s.transport_ready() && s.launcher.sessions.is_empty() && s.launcher.captures.is_empty() {
+            body = body.child(hint(
+                "Nothing here yet. Name something you want to master below.",
+                k,
+            ));
+        }
+    } else {
+        let mut list = col().key("launcher-topics").w_full().child(
+            text("Topics")
+                .font(theme::label_style(k))
+                .color(theme::ink_muted())
+                .px(layout::SPACE_3)
+                .pb(layout::SPACE_1),
+        );
+        for index in 0..s.launcher.topics.len() {
+            list = list.child(topic_row(s, index, k));
+        }
+        body = body.child(list);
+    }
+
+    SurfaceLayout {
+        title: Some("Study desk".to_owned()),
+        status: status_items(s),
+        status_right: None,
+        body,
+        card: Some(new_track_card(s, k, ready, form_focused)),
+        wide: false,
+    }
 }
