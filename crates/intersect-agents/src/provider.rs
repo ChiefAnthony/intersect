@@ -348,6 +348,10 @@ impl CliHarnessClient {
                     "--tools".into(),
                     "".into(),
                     "--no-session-persistence".into(),
+                    "--setting-sources".into(),
+                    "".into(),
+                    "--strict-mcp-config".into(),
+                    "--disable-slash-commands".into(),
                     "--system-prompt".into(),
                     req.static_system_prefix.clone(),
                 ];
