@@ -376,6 +376,7 @@ fn write_source_metadata(
     content_hash: &str,
     chunk_count: usize,
     replace_topics: bool,
+    fresh: bool,
 ) -> Result<(), IndexError> {
     let mut stmt = tx.prepare_cached(
         "INSERT OR REPLACE INTO sources
@@ -393,7 +394,7 @@ fn write_source_metadata(
         chunk_count as i64,
         record.summary_markdown,
     ])?;
-    if replace_topics {
+    if replace_topics && !fresh {
         let mut del = tx.prepare_cached("DELETE FROM source_topics WHERE source_id = ?1")?;
         del.execute(params![record.id.as_str()])?;
     }
@@ -403,13 +404,23 @@ fn write_source_metadata(
     for topic_id in &record.topics {
         topic_stmt.execute(params![record.id.as_str(), topic_id.as_str()])?;
     }
-    replace_fts(
-        tx,
-        "source",
-        record.id.as_str(),
-        &record.title,
-        &record.summary_markdown,
-    )
+    if fresh {
+        insert_fts(
+            tx,
+            "source",
+            record.id.as_str(),
+            &record.title,
+            &record.summary_markdown,
+        )
+    } else {
+        replace_fts(
+            tx,
+            "source",
+            record.id.as_str(),
+            &record.title,
+            &record.summary_markdown,
+        )
+    }
 }
 
 fn write_source(
@@ -420,8 +431,15 @@ fn write_source(
     embeddings: Option<(&str, usize, &[Vec<f32>])>,
 ) -> Result<(), IndexError> {
     delete_source_rows(tx, &record.id)?;
-    write_source_metadata(tx, record, &record.content_hash, record.chunk_count, false)?;
-    write_source_sections(tx, &record.id, sections)?;
+    write_source_metadata(
+        tx,
+        record,
+        &record.content_hash,
+        record.chunk_count,
+        false,
+        false,
+    )?;
+    write_source_sections(tx, &record.id, sections, false)?;
     for (index, chunk) in chunks.iter().enumerate() {
         let chunk_id = insert_chunk(tx, chunk)?;
         if let Some((_, _, vectors)) = embeddings {
@@ -465,28 +483,29 @@ fn write_source_sections(
     tx: &rusqlite::Transaction<'_>,
     source_id: &SourceId,
     sections: &[SourceSection],
+    fresh: bool,
 ) -> Result<(), IndexError> {
-    tx.execute(
-        "DELETE FROM source_sections WHERE source_id = ?1",
-        params![source_id.as_str()],
+    if !fresh {
+        let mut del = tx.prepare_cached("DELETE FROM source_sections WHERE source_id = ?1")?;
+        del.execute(params![source_id.as_str()])?;
+    }
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO source_sections
+             (source_id, section_index, title, level, page_start, page_end, chunk_start,
+              chunk_end)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     for section in sections {
-        tx.execute(
-            "INSERT OR REPLACE INTO source_sections
-                 (source_id, section_index, title, level, page_start, page_end, chunk_start,
-                  chunk_end)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                section.source_id.as_str(),
-                section.section_index as i64,
-                section.title,
-                section.level as i64,
-                section.page_start.map(i64::from),
-                section.page_end.map(i64::from),
-                section.chunk_start as i64,
-                section.chunk_end as i64,
-            ],
-        )?;
+        stmt.execute(params![
+            section.source_id.as_str(),
+            section.section_index as i64,
+            section.title,
+            section.level as i64,
+            section.page_start.map(i64::from),
+            section.page_end.map(i64::from),
+            section.chunk_start as i64,
+            section.chunk_end as i64,
+        ])?;
     }
     Ok(())
 }
@@ -517,18 +536,18 @@ fn insert_subskill_source(
     subskill_id: &SubskillId,
     anchor: &SourceChunkRef,
 ) -> Result<(), IndexError> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT OR REPLACE INTO subskill_sources
              (subskill_id, source_id, chunk_index, citation, content_hash)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            subskill_id.as_str(),
-            anchor.source_id.as_str(),
-            anchor.chunk_index as i64,
-            anchor.citation,
-            anchor.content_hash,
-        ],
     )?;
+    stmt.execute(params![
+        subskill_id.as_str(),
+        anchor.source_id.as_str(),
+        anchor.chunk_index as i64,
+        anchor.citation,
+        anchor.content_hash,
+    ])?;
     Ok(())
 }
 
@@ -536,10 +555,8 @@ fn delete_subskill_sources(
     tx: &rusqlite::Transaction<'_>,
     subskill_id: &SubskillId,
 ) -> Result<(), IndexError> {
-    tx.execute(
-        "DELETE FROM subskill_sources WHERE subskill_id = ?1",
-        params![subskill_id.as_str()],
-    )?;
+    let mut stmt = tx.prepare_cached("DELETE FROM subskill_sources WHERE subskill_id = ?1")?;
+    stmt.execute(params![subskill_id.as_str()])?;
     Ok(())
 }
 
@@ -705,14 +722,59 @@ impl SqliteIndex {
 
     pub fn rebuild_from_vault(&mut self, vault: &VaultStore) -> Result<(), IndexError> {
         vault.reconcile_all_sessions()?;
-        let dag = vault.load_dag()?;
-        let beliefs = vault.load_beliefs()?;
+        let dag_load = vault.load_dag_report_arc()?;
+        let dag = &dag_load.dag;
+        let beliefs = vault.load_beliefs_arc()?;
         let captures = vault.list_captures()?;
         let session_ids = vault.list_session_ids()?;
         let config = vault.load_config()?;
         let sources = vault.list_sources()?;
         let (embedding_model, embedding_dims) = embedding_settings(&config);
         let use_hash_embeddings = config.embeddings.provider == "hash";
+
+        let pdf_mode = config.sources.pdf_extractor;
+        let prepare_source = |source: &SourceRecord| {
+            let chunked = match chunk_source_path_with_mode(
+                &source.id,
+                Path::new(&source.origin_path),
+                pdf_mode,
+            ) {
+                Ok(chunked) => Some(chunked),
+                Err(err) => {
+                    eprintln!(
+                        "intersect index: source {} has no readable origin ({}); keeping metadata only",
+                        source.id, err
+                    );
+                    None
+                }
+            };
+            let vectors = if use_hash_embeddings {
+                chunked.as_ref().map(|chunked| {
+                    chunked
+                        .chunks
+                        .iter()
+                        .map(|chunk| hash_embed(&chunk.content, embedding_dims))
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+            (chunked, vectors)
+        };
+        let prepared_sources: Vec<_> = if sources.len() > 1 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = sources
+                    .iter()
+                    .map(|source| scope.spawn(move || prepare_source(source)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("source rebuild worker panicked"))
+                    .collect()
+            })
+        } else {
+            sources.iter().map(prepare_source).collect()
+        };
 
         let tx = self.conn.transaction()?;
         tx.execute_batch(
@@ -781,7 +843,6 @@ impl SqliteIndex {
                 captured_at TEXT NOT NULL,
                 status TEXT NOT NULL
             );
-            CREATE INDEX subskills_fsrs_due ON subskills (fsrs_due);
             CREATE TABLE session_events (
                 session_id TEXT NOT NULL,
                 seq INTEGER NOT NULL,
@@ -802,8 +863,6 @@ impl SqliteIndex {
                 fts_rowid INTEGER NOT NULL,
                 PRIMARY KEY (kind, id)
             );
-            CREATE INDEX topic_subskills_by_subskill ON topic_subskills (subskill_id);
-            CREATE INDEX dag_edges_by_dependent ON dag_edges (dependent_id);
             CREATE TABLE sources (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -819,7 +878,6 @@ impl SqliteIndex {
                 topic_id TEXT NOT NULL,
                 PRIMARY KEY (source_id, topic_id)
             );
-            CREATE INDEX source_topics_by_topic ON source_topics (topic_id);
             CREATE TABLE source_chunks (
                 chunk_id INTEGER PRIMARY KEY,
                 source_id TEXT NOT NULL,
@@ -864,19 +922,19 @@ impl SqliteIndex {
         ensure_vec_table(&tx, &embedding_model, embedding_dims)?;
 
         for topic in dag.topics.values() {
-            Self::write_topic(&tx, topic)?;
+            Self::write_topic_inner(&tx, topic, true)?;
         }
 
         for sub in dag.subskills.values() {
-            Self::write_subskill(&tx, sub)?;
+            Self::write_subskill_inner(&tx, sub, true)?;
         }
 
-        for belief in &beliefs {
-            Self::write_belief(&tx, belief)?;
+        for belief in beliefs.iter() {
+            Self::write_belief_inner(&tx, belief, true)?;
         }
 
         for capture in &captures {
-            Self::write_capture(&tx, capture)?;
+            Self::write_capture_inner(&tx, capture, true)?;
         }
 
         for sid in &session_ids {
@@ -889,21 +947,7 @@ impl SqliteIndex {
             }
         }
 
-        for source in &sources {
-            let chunked = match chunk_source_path_with_mode(
-                &source.id,
-                Path::new(&source.origin_path),
-                config.sources.pdf_extractor,
-            ) {
-                Ok(chunked) => Some(chunked),
-                Err(err) => {
-                    eprintln!(
-                        "intersect index: source {} has no readable origin ({}); keeping metadata only",
-                        source.id, err
-                    );
-                    None
-                }
-            };
+        for (source, (chunked, vectors)) in sources.iter().zip(prepared_sources) {
             let indexed_hash = match &chunked {
                 Some(chunked) if chunked.content_hash != source.content_hash => {
                     eprintln!(
@@ -921,23 +965,31 @@ impl SqliteIndex {
                 .as_ref()
                 .map(|chunked| chunked.chunks.len())
                 .unwrap_or(source.chunk_count);
-            write_source_metadata(&tx, source, &indexed_hash, indexed_chunk_count, false)?;
+            write_source_metadata(&tx, source, &indexed_hash, indexed_chunk_count, false, true)?;
             let Some(chunked) = chunked else {
                 continue;
             };
-            write_source_sections(&tx, &source.id, &chunked.sections)?;
-            for chunk in &chunked.chunks {
+            write_source_sections(&tx, &source.id, &chunked.sections, true)?;
+            for (chunk_idx, chunk) in chunked.chunks.iter().enumerate() {
                 let chunk_id = insert_chunk(&tx, chunk)?;
-                if use_hash_embeddings {
-                    let vector = hash_embed(&chunk.content, embedding_dims);
+                if let Some(vectors) = vectors.as_ref() {
                     let mut vec_stmt = tx.prepare_cached(
                         "INSERT OR REPLACE INTO source_chunk_vecs (chunk_id, embedding)
                          VALUES (?1, ?2)",
                     )?;
-                    vec_stmt.execute(params![chunk_id, embedding_to_blob(&vector)])?;
+                    vec_stmt.execute(params![chunk_id, embedding_to_blob(&vectors[chunk_idx])])?;
                 }
             }
         }
+
+        tx.execute_batch(
+            "
+            CREATE INDEX subskills_fsrs_due ON subskills (fsrs_due);
+            CREATE INDEX topic_subskills_by_subskill ON topic_subskills (subskill_id);
+            CREATE INDEX dag_edges_by_dependent ON dag_edges (dependent_id);
+            CREATE INDEX source_topics_by_topic ON source_topics (topic_id);
+            ",
+        )?;
 
         tx.commit()?;
         Ok(())
@@ -1388,7 +1440,14 @@ impl SqliteIndex {
     /// Updates a source's metadata and topic links without touching its chunks or vectors.
     pub fn upsert_source_record(&mut self, record: &SourceRecord) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
-        write_source_metadata(&tx, record, &record.content_hash, record.chunk_count, true)?;
+        write_source_metadata(
+            &tx,
+            record,
+            &record.content_hash,
+            record.chunk_count,
+            true,
+            false,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1584,33 +1643,51 @@ impl SqliteIndex {
     }
 
     fn write_topic(tx: &rusqlite::Transaction<'_>, topic: &Topic) -> Result<(), IndexError> {
-        tx.execute(
+        Self::write_topic_inner(tx, topic, false)
+    }
+
+    fn write_topic_inner(
+        tx: &rusqlite::Transaction<'_>,
+        topic: &Topic,
+        fresh: bool,
+    ) -> Result<(), IndexError> {
+        let mut stmt = tx.prepare_cached(
             "INSERT OR REPLACE INTO topics (id, title, target_level, parent_topic, overview_markdown)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                topic.id.as_str(),
-                topic.title,
-                topic.target_level.as_u8() as i64,
-                topic.parent_topic.as_ref().map(|t| t.as_str()),
-                topic.overview_markdown,
-            ],
         )?;
-        replace_fts(
-            tx,
-            "topic",
+        stmt.execute(params![
             topic.id.as_str(),
-            &topic.title,
-            &topic.overview_markdown,
-        )?;
-        tx.execute(
-            "DELETE FROM source_topics WHERE topic_id = ?1",
-            params![topic.id.as_str()],
-        )?;
-        for source_id in &topic.sources {
-            tx.execute(
-                "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
-                params![source_id.as_str(), topic.id.as_str()],
+            topic.title,
+            topic.target_level.as_u8() as i64,
+            topic.parent_topic.as_ref().map(|t| t.as_str()),
+            topic.overview_markdown,
+        ])?;
+        if fresh {
+            insert_fts(
+                tx,
+                "topic",
+                topic.id.as_str(),
+                &topic.title,
+                &topic.overview_markdown,
             )?;
+        } else {
+            replace_fts(
+                tx,
+                "topic",
+                topic.id.as_str(),
+                &topic.title,
+                &topic.overview_markdown,
+            )?;
+            let mut del = tx.prepare_cached("DELETE FROM source_topics WHERE topic_id = ?1")?;
+            del.execute(params![topic.id.as_str()])?;
+        }
+        if !topic.sources.is_empty() {
+            let mut src_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
+            )?;
+            for source_id in &topic.sources {
+                src_stmt.execute(params![source_id.as_str(), topic.id.as_str()])?;
+            }
         }
         Ok(())
     }
@@ -1623,56 +1700,81 @@ impl SqliteIndex {
     }
 
     fn write_subskill(tx: &rusqlite::Transaction<'_>, sub: &Subskill) -> Result<(), IndexError> {
-        tx.execute(
+        Self::write_subskill_inner(tx, sub, false)
+    }
+
+    fn write_subskill_inner(
+        tx: &rusqlite::Transaction<'_>,
+        sub: &Subskill,
+        fresh: bool,
+    ) -> Result<(), IndexError> {
+        let mut stmt = tx.prepare_cached(
             "INSERT OR REPLACE INTO subskills (id, title, mastery_level, target_level, fsrs_stability, fsrs_difficulty, fsrs_due, notes_markdown)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                sub.id.as_str(),
-                sub.title,
-                sub.mastery_level.as_u8() as i64,
-                sub.target_level.as_u8() as i64,
-                sub.fsrs.stability,
-                sub.fsrs.difficulty,
-                due_text(&sub.fsrs),
-                sub.notes_markdown,
-            ],
         )?;
-        tx.execute(
-            "DELETE FROM topic_subskills WHERE subskill_id = ?1",
-            params![sub.id.as_str()],
-        )?;
-        for topic_id in &sub.topics {
-            tx.execute(
-                "INSERT OR IGNORE INTO topic_subskills (topic_id, subskill_id) VALUES (?1, ?2)",
-                params![topic_id.as_str(), sub.id.as_str()],
-            )?;
+        stmt.execute(params![
+            sub.id.as_str(),
+            sub.title,
+            sub.mastery_level.as_u8() as i64,
+            sub.target_level.as_u8() as i64,
+            sub.fsrs.stability,
+            sub.fsrs.difficulty,
+            due_text(&sub.fsrs),
+            sub.notes_markdown,
+        ])?;
+        if !fresh {
+            let mut del =
+                tx.prepare_cached("DELETE FROM topic_subskills WHERE subskill_id = ?1")?;
+            del.execute(params![sub.id.as_str()])?;
         }
-        delete_subskill_sources(tx, &sub.id)?;
+        if !sub.topics.is_empty() {
+            let mut topic_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO topic_subskills (topic_id, subskill_id) VALUES (?1, ?2)",
+            )?;
+            for topic_id in &sub.topics {
+                topic_stmt.execute(params![topic_id.as_str(), sub.id.as_str()])?;
+            }
+        }
+        if !fresh {
+            delete_subskill_sources(tx, &sub.id)?;
+        }
         for anchor in &sub.source_anchors {
             insert_subskill_source(tx, &sub.id, anchor)?;
         }
-        tx.execute(
-            "DELETE FROM dag_edges WHERE dependent_id = ?1",
-            params![sub.id.as_str()],
-        )?;
-        for prereq in &sub.prerequisites {
-            let weight = sub
-                .prerequisite_weights
-                .get(prereq)
-                .map(|w| w.as_f32() as f64)
-                .unwrap_or(0.5);
-            tx.execute(
-                "INSERT OR IGNORE INTO dag_edges (prereq_id, dependent_id, weight) VALUES (?1, ?2, ?3)",
-                params![prereq.as_str(), sub.id.as_str(), weight],
-            )?;
+        if !fresh {
+            let mut del = tx.prepare_cached("DELETE FROM dag_edges WHERE dependent_id = ?1")?;
+            del.execute(params![sub.id.as_str()])?;
         }
-        replace_fts(
-            tx,
-            "subskill",
-            sub.id.as_str(),
-            &sub.title,
-            &sub.notes_markdown,
-        )
+        if !sub.prerequisites.is_empty() {
+            let mut edge_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO dag_edges (prereq_id, dependent_id, weight) VALUES (?1, ?2, ?3)",
+            )?;
+            for prereq in &sub.prerequisites {
+                let weight = sub
+                    .prerequisite_weights
+                    .get(prereq)
+                    .map(|w| w.as_f32() as f64)
+                    .unwrap_or(0.5);
+                edge_stmt.execute(params![prereq.as_str(), sub.id.as_str(), weight])?;
+            }
+        }
+        if fresh {
+            insert_fts(
+                tx,
+                "subskill",
+                sub.id.as_str(),
+                &sub.title,
+                &sub.notes_markdown,
+            )
+        } else {
+            replace_fts(
+                tx,
+                "subskill",
+                sub.id.as_str(),
+                &sub.title,
+                &sub.notes_markdown,
+            )
+        }
     }
 
     pub fn upsert_subskill(&mut self, sub: &Subskill) -> Result<(), IndexError> {
@@ -1710,24 +1812,42 @@ impl SqliteIndex {
         tx: &rusqlite::Transaction<'_>,
         belief: &BeliefRecord,
     ) -> Result<(), IndexError> {
-        tx.execute(
+        Self::write_belief_inner(tx, belief, false)
+    }
+
+    fn write_belief_inner(
+        tx: &rusqlite::Transaction<'_>,
+        belief: &BeliefRecord,
+        fresh: bool,
+    ) -> Result<(), IndexError> {
+        let mut stmt = tx.prepare_cached(
             "INSERT OR REPLACE INTO beliefs (id, proposition, reasoning_pattern, status, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                belief.id.as_str(),
-                belief.proposition,
-                belief.reasoning_pattern,
-                format!("{:?}", belief.status),
-                belief.updated_at.to_rfc3339(),
-            ],
         )?;
-        replace_fts(
-            tx,
-            "belief",
+        stmt.execute(params![
             belief.id.as_str(),
-            &belief.proposition,
-            &belief.reasoning_pattern,
-        )
+            belief.proposition,
+            belief.reasoning_pattern,
+            format!("{:?}", belief.status),
+            belief.updated_at.to_rfc3339(),
+        ])?;
+        if fresh {
+            insert_fts(
+                tx,
+                "belief",
+                belief.id.as_str(),
+                &belief.proposition,
+                &belief.reasoning_pattern,
+            )
+        } else {
+            replace_fts(
+                tx,
+                "belief",
+                belief.id.as_str(),
+                &belief.proposition,
+                &belief.reasoning_pattern,
+            )
+        }
     }
 
     pub fn upsert_belief(&mut self, belief: &BeliefRecord) -> Result<(), IndexError> {
@@ -1746,25 +1866,43 @@ impl SqliteIndex {
     }
 
     fn write_capture(tx: &rusqlite::Transaction<'_>, c: &CaptureItem) -> Result<(), IndexError> {
-        tx.execute(
+        Self::write_capture_inner(tx, c, false)
+    }
+
+    fn write_capture_inner(
+        tx: &rusqlite::Transaction<'_>,
+        c: &CaptureItem,
+        fresh: bool,
+    ) -> Result<(), IndexError> {
+        let mut stmt = tx.prepare_cached(
             "INSERT OR REPLACE INTO captures (id, concept, source_path, source_line, captured_at, status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                c.id.as_str(),
-                c.concept,
-                c.source.as_ref().map(|s| s.path.as_str()),
-                c.source.as_ref().and_then(|s| s.line).map(i64::from),
-                c.captured_at.to_rfc3339(),
-                capture_status_text(&c.status),
-            ],
         )?;
-        replace_fts(
-            tx,
-            "capture",
+        stmt.execute(params![
             c.id.as_str(),
-            &c.concept,
-            &capture_fts_content(c),
-        )
+            c.concept,
+            c.source.as_ref().map(|s| s.path.as_str()),
+            c.source.as_ref().and_then(|s| s.line).map(i64::from),
+            c.captured_at.to_rfc3339(),
+            capture_status_text(&c.status),
+        ])?;
+        if fresh {
+            insert_fts(
+                tx,
+                "capture",
+                c.id.as_str(),
+                &c.concept,
+                &capture_fts_content(c),
+            )
+        } else {
+            replace_fts(
+                tx,
+                "capture",
+                c.id.as_str(),
+                &c.concept,
+                &capture_fts_content(c),
+            )
+        }
     }
 
     pub fn upsert_capture(&mut self, capture: &CaptureItem) -> Result<(), IndexError> {
