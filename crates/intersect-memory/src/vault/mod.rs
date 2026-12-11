@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -411,13 +412,13 @@ struct BeliefsSnapshot {
 
 #[derive(Debug, Default)]
 struct DagCache {
-    topics: HashMap<PathBuf, (FileStamp, CachedParse<Topic>)>,
-    subskills: HashMap<PathBuf, (FileStamp, CachedParse<Subskill>)>,
+    topics: HashMap<OsString, (FileStamp, CachedParse<Topic>)>,
+    subskills: HashMap<OsString, (FileStamp, CachedParse<Subskill>)>,
     dag_snapshot: Option<DagSnapshot>,
-    beliefs: HashMap<PathBuf, (FileStamp, BeliefFileEntries)>,
+    beliefs: HashMap<OsString, (FileStamp, BeliefFileEntries)>,
     beliefs_snapshot: Option<BeliefsSnapshot>,
-    captures: HashMap<PathBuf, (FileStamp, Option<CaptureItem>)>,
-    reconciled_clean: HashMap<PathBuf, (FileStamp, Option<FileStamp>)>,
+    captures: HashMap<OsString, (FileStamp, Option<CaptureItem>)>,
+    reconciled_clean: HashMap<OsString, (FileStamp, Option<FileStamp>)>,
 }
 
 pub(super) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -636,18 +637,32 @@ impl VaultStore {
     }
 
     /// Returns `true` when `path` is a Markdown note whose current on-disk stamp matches the
-    /// entry this `VaultStore` already parsed or wrote, letting the watcher skip self-writes.
+    /// entry this `VaultStore` already parsed or wrote, letting the watcher skip self-writes
+    /// even when the OS delivers canonicalized paths (e.g. `/private/var` vs `/var` on macOS).
     pub(crate) fn matches_cached_stamp(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        let Some(parent_name) = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        else {
+            return false;
+        };
         let Some(stamp) = FileStamp::of_path(path) else {
             return false;
         };
         let Ok(cache) = self.dag_cache.read() else {
             return false;
         };
-        cache.subskills.get(path).is_some_and(|(s, _)| *s == stamp)
-            || cache.topics.get(path).is_some_and(|(s, _)| *s == stamp)
-            || cache.beliefs.get(path).is_some_and(|(s, _)| *s == stamp)
-            || cache.captures.get(path).is_some_and(|(s, _)| *s == stamp)
+        match parent_name {
+            "subskills" => cache.subskills.get(name).is_some_and(|(s, _)| *s == stamp),
+            "topics" => cache.topics.get(name).is_some_and(|(s, _)| *s == stamp),
+            "beliefs" => cache.beliefs.get(name).is_some_and(|(s, _)| *s == stamp),
+            "captures" => cache.captures.get(name).is_some_and(|(s, _)| *s == stamp),
+            _ => false,
+        }
     }
 
     /// Returns whether reconcile at open changed vault state, clearing the flag.
@@ -1187,21 +1202,22 @@ impl VaultStore {
 
     pub fn load_subskill(&self, id: &SubskillId) -> Result<Subskill, VaultError> {
         let path = self.subskill_path(id);
+        let key = path.file_name().map(OsString::from);
         let stamp = FileStamp::of_path(&path);
-        if let Some(stamp) = stamp
+        if let (Some(key), Some(stamp)) = (&key, stamp)
             && let Ok(cache) = self.dag_cache.read()
-            && let Some((cached_stamp, CachedParse::Parsed(sub))) = cache.subskills.get(&path)
+            && let Some((cached_stamp, CachedParse::Parsed(sub))) = cache.subskills.get(key)
             && *cached_stamp == stamp
         {
             return Ok(sub.clone());
         }
         let sub = Self::parse_subskill_from_path(&path)?;
-        if let Some(stamp) = stamp
+        if let (Some(key), Some(stamp)) = (key, stamp)
             && let Ok(mut cache) = self.dag_cache.write()
         {
             cache
                 .subskills
-                .insert(path, (stamp, CachedParse::Parsed(sub.clone())));
+                .insert(key, (stamp, CachedParse::Parsed(sub.clone())));
         }
         Ok(sub)
     }
@@ -1232,11 +1248,13 @@ impl VaultStore {
         let path = self.subskill_path(&subskill.id);
         let doc = render_frontmatter_doc(&fm, &subskill.notes_markdown, &path)?;
         atomic_write_opt_dir_sync(&path, doc.as_bytes(), do_sync_dir)?;
-        if let Ok(mut cache) = self.dag_cache.write() {
+        if let Some(key) = path.file_name().map(OsString::from)
+            && let Ok(mut cache) = self.dag_cache.write()
+        {
             if let Some(stamp) = FileStamp::of_path(&path) {
                 cache
                     .subskills
-                    .insert(path, (stamp, CachedParse::Parsed(subskill.clone())));
+                    .insert(key, (stamp, CachedParse::Parsed(subskill.clone())));
                 let sub_dir_stamp = FileStamp::of_path(&self.subskills_dir());
                 if let Some(ref mut snap) = cache.dag_snapshot {
                     Arc::make_mut(&mut snap.load)
@@ -1246,7 +1264,7 @@ impl VaultStore {
                     snap.subskills_dir = sub_dir_stamp;
                 }
             } else {
-                cache.subskills.remove(&path);
+                cache.subskills.remove(&key);
                 cache.dag_snapshot = None;
             }
         }
@@ -1288,21 +1306,22 @@ impl VaultStore {
 
     pub fn load_topic(&self, id: &TopicId) -> Result<Topic, VaultError> {
         let path = self.topic_path(id);
+        let key = path.file_name().map(OsString::from);
         let stamp = FileStamp::of_path(&path);
-        if let Some(stamp) = stamp
+        if let (Some(key), Some(stamp)) = (&key, stamp)
             && let Ok(cache) = self.dag_cache.read()
-            && let Some((cached_stamp, CachedParse::Parsed(topic))) = cache.topics.get(&path)
+            && let Some((cached_stamp, CachedParse::Parsed(topic))) = cache.topics.get(key)
             && *cached_stamp == stamp
         {
             return Ok(topic.clone());
         }
         let topic = Self::parse_topic_from_path(&path)?;
-        if let Some(stamp) = stamp
+        if let (Some(key), Some(stamp)) = (key, stamp)
             && let Ok(mut cache) = self.dag_cache.write()
         {
             cache
                 .topics
-                .insert(path, (stamp, CachedParse::Parsed(topic.clone())));
+                .insert(key, (stamp, CachedParse::Parsed(topic.clone())));
         }
         Ok(topic)
     }
@@ -1326,11 +1345,13 @@ impl VaultStore {
         let path = self.topic_path(&topic.id);
         let doc = render_frontmatter_doc(&fm, &topic.overview_markdown, &path)?;
         atomic_write(&path, doc.as_bytes())?;
-        if let Ok(mut cache) = self.dag_cache.write() {
+        if let Some(key) = path.file_name().map(OsString::from)
+            && let Ok(mut cache) = self.dag_cache.write()
+        {
             if let Some(stamp) = FileStamp::of_path(&path) {
                 cache
                     .topics
-                    .insert(path, (stamp, CachedParse::Parsed(topic.clone())));
+                    .insert(key, (stamp, CachedParse::Parsed(topic.clone())));
                 let topic_dir_stamp = FileStamp::of_path(&self.topics_dir());
                 if let Some(ref mut snap) = cache.dag_snapshot {
                     Arc::make_mut(&mut snap.load)
@@ -1340,7 +1361,7 @@ impl VaultStore {
                     snap.topics_dir = topic_dir_stamp;
                 }
             } else {
-                cache.topics.remove(&path);
+                cache.topics.remove(&key);
                 cache.dag_snapshot = None;
             }
         }
@@ -1387,12 +1408,20 @@ impl VaultStore {
             if let Some(snap) = &cache.dag_snapshot {
                 let topics_match = topic_files.len() == cache.topics.len()
                     && topic_files.iter().all(|(p, s)| {
-                        s.is_some_and(|st| cache.topics.get(p).is_some_and(|(cs, _)| *cs == st))
+                        s.is_some_and(|st| {
+                            p.file_name()
+                                .and_then(|n| cache.topics.get(n))
+                                .is_some_and(|(cs, _)| *cs == st)
+                        })
                     });
                 let subskills_match = topics_match
                     && subskill_files.len() == cache.subskills.len()
                     && subskill_files.iter().all(|(p, s)| {
-                        s.is_some_and(|st| cache.subskills.get(p).is_some_and(|(cs, _)| *cs == st))
+                        s.is_some_and(|st| {
+                            p.file_name()
+                                .and_then(|n| cache.subskills.get(n))
+                                .is_some_and(|(cs, _)| *cs == st)
+                        })
                     });
                 if subskills_match {
                     return Ok(Arc::clone(&snap.load));
@@ -1402,8 +1431,8 @@ impl VaultStore {
 
         let mut dag = SkillDag::new();
         let mut skipped = Vec::new();
-        let mut topic_updates: Vec<(PathBuf, FileStamp, CachedParse<Topic>)> = Vec::new();
-        let mut subskill_updates: Vec<(PathBuf, FileStamp, CachedParse<Subskill>)> = Vec::new();
+        let mut topic_updates: Vec<(OsString, FileStamp, CachedParse<Topic>)> = Vec::new();
+        let mut subskill_updates: Vec<(OsString, FileStamp, CachedParse<Subskill>)> = Vec::new();
 
         {
             let cache = self
@@ -1418,10 +1447,10 @@ impl VaultStore {
                 if TopicId::new(stem).is_err() {
                     continue;
                 }
+                let fname = path.file_name();
                 let cached = stamp.and_then(|s| {
-                    cache
-                        .topics
-                        .get(path)
+                    fname
+                        .and_then(|n| cache.topics.get(n))
                         .filter(|(cs, _)| *cs == s)
                         .map(|(_, entry)| entry)
                 });
@@ -1443,9 +1472,9 @@ impl VaultStore {
                         )?;
                         match loaded {
                             Some(topic) => {
-                                if let Some(s) = *stamp {
+                                if let (Some(s), Some(n)) = (*stamp, fname) {
                                     topic_updates.push((
-                                        path.clone(),
+                                        n.to_os_string(),
                                         s,
                                         CachedParse::Parsed(topic.clone()),
                                     ));
@@ -1453,11 +1482,11 @@ impl VaultStore {
                                 topic
                             }
                             None => {
-                                if let Some(s) = *stamp
+                                if let (Some(s), Some(n)) = (*stamp, fname)
                                     && skipped.len() > before
                                 {
                                     topic_updates.push((
-                                        path.clone(),
+                                        n.to_os_string(),
                                         s,
                                         CachedParse::Skipped(skipped[before].reason.clone()),
                                     ));
@@ -1483,10 +1512,10 @@ impl VaultStore {
                 if SubskillId::new(stem).is_err() {
                     continue;
                 }
+                let fname = path.file_name();
                 let cached = stamp.and_then(|s| {
-                    cache
-                        .subskills
-                        .get(path)
+                    fname
+                        .and_then(|n| cache.subskills.get(n))
                         .filter(|(cs, _)| *cs == s)
                         .map(|(_, entry)| entry)
                 });
@@ -1508,9 +1537,9 @@ impl VaultStore {
                         )?;
                         match loaded {
                             Some(sub) => {
-                                if let Some(s) = *stamp {
+                                if let (Some(s), Some(n)) = (*stamp, fname) {
                                     subskill_updates.push((
-                                        path.clone(),
+                                        n.to_os_string(),
                                         s,
                                         CachedParse::Parsed(sub.clone()),
                                     ));
@@ -1518,11 +1547,11 @@ impl VaultStore {
                                 sub
                             }
                             None => {
-                                if let Some(s) = *stamp
+                                if let (Some(s), Some(n)) = (*stamp, fname)
                                     && skipped.len() > before
                                 {
                                     subskill_updates.push((
-                                        path.clone(),
+                                        n.to_os_string(),
                                         s,
                                         CachedParse::Skipped(skipped[before].reason.clone()),
                                     ));
@@ -1550,19 +1579,25 @@ impl VaultStore {
             .dag_cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (path, stamp, entry) in topic_updates {
-            cache.topics.insert(path, (stamp, entry));
+        for (name, stamp, entry) in topic_updates {
+            cache.topics.insert(name, (stamp, entry));
         }
-        for (path, stamp, entry) in subskill_updates {
-            cache.subskills.insert(path, (stamp, entry));
+        for (name, stamp, entry) in subskill_updates {
+            cache.subskills.insert(name, (stamp, entry));
         }
         if cache.topics.len() > topic_files.len() {
-            let live: BTreeSet<&PathBuf> = topic_files.iter().map(|(p, _)| p).collect();
-            cache.topics.retain(|p, _| live.contains(p));
+            let live: BTreeSet<&std::ffi::OsStr> = topic_files
+                .iter()
+                .filter_map(|(p, _)| p.file_name())
+                .collect();
+            cache.topics.retain(|n, _| live.contains(n.as_os_str()));
         }
         if cache.subskills.len() > subskill_files.len() {
-            let live: BTreeSet<&PathBuf> = subskill_files.iter().map(|(p, _)| p).collect();
-            cache.subskills.retain(|p, _| live.contains(p));
+            let live: BTreeSet<&std::ffi::OsStr> = subskill_files
+                .iter()
+                .filter_map(|(p, _)| p.file_name())
+                .collect();
+            cache.subskills.retain(|n, _| live.contains(n.as_os_str()));
         }
         // Only cache the full snapshot when every valid-slug file is represented cleanly.
         if all_stamped
