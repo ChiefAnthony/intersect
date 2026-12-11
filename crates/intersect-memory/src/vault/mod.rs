@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use fs4::fs_std::FileExt;
@@ -326,24 +326,100 @@ pub(super) fn render_frontmatter_doc<T: Serialize>(
     Ok(doc)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+
+    fn of_path(path: &Path) -> Option<Self> {
+        fs::metadata(path).ok().map(|m| Self::from_metadata(&m))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CachedParse<T> {
+    Parsed(T),
+    Skipped(String),
+}
+
+#[derive(Debug, Default)]
+struct DagCache {
+    topics: HashMap<PathBuf, (FileStamp, CachedParse<Topic>)>,
+    subskills: HashMap<PathBuf, (FileStamp, CachedParse<Subskill>)>,
+}
+
 pub(super) fn list_md_files(dir: &Path) -> Result<Vec<PathBuf>, VaultError> {
-    let mut paths = Vec::new();
+    let mut entries = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| VaultError::Io {
         path: dir.to_path_buf(),
         source: e,
     })? {
-        let path = entry
-            .map_err(|e| VaultError::Io {
-                path: dir.to_path_buf(),
-                source: e,
-            })?
-            .path();
-        if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            paths.push(path);
+        let entry = entry.map_err(|e| VaultError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })?;
+        let name = entry.file_name();
+        if Path::new(&name).extension().and_then(|e| e.to_str()) == Some("md") {
+            entries.push((name, entry.path()));
         }
     }
-    paths.sort();
-    Ok(paths)
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries.into_iter().map(|(_, p)| p).collect())
+}
+
+fn list_md_files_with_stamps(dir: &Path) -> Result<Vec<(PathBuf, Option<FileStamp>)>, VaultError> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| VaultError::Io {
+        path: dir.to_path_buf(),
+        source: e,
+    })? {
+        let entry = entry.map_err(|e| VaultError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })?;
+        let name = entry.file_name();
+        if Path::new(&name).extension().and_then(|e| e.to_str()) == Some("md") {
+            let stamp = entry.metadata().ok().map(|m| FileStamp::from_metadata(&m));
+            entries.push((name, entry.path(), stamp));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries.into_iter().map(|(_, p, s)| (p, s)).collect())
 }
 
 fn split_frontmatter<'a>(content: &'a str, path: &Path) -> Result<(&'a str, &'a str), VaultError> {
@@ -431,6 +507,8 @@ pub struct VaultStore {
     root: PathBuf,
     /// Set when reconcile at open changed vault state the SQLite index has not seen.
     index_stale: Arc<AtomicBool>,
+    /// Stamp-validated parsed topic/subskill cache shared across clones of this store.
+    dag_cache: Arc<RwLock<DagCache>>,
 }
 
 impl VaultStore {
@@ -447,6 +525,7 @@ impl VaultStore {
         let store = Self {
             root: root.into(),
             index_stale: Arc::new(AtomicBool::new(false)),
+            dag_cache: Arc::new(RwLock::new(DagCache::default())),
         };
         store.ensure_layout()?;
         Ok(store)
@@ -850,16 +929,15 @@ impl VaultStore {
         Ok(ids)
     }
 
-    pub fn load_subskill(&self, id: &SubskillId) -> Result<Subskill, VaultError> {
-        let path = self.subskill_path(id);
-        let content = fs::read_to_string(&path).map_err(|e| VaultError::Io {
-            path: path.clone(),
+    fn parse_subskill_from_path(path: &Path) -> Result<Subskill, VaultError> {
+        let content = fs::read_to_string(path).map_err(|e| VaultError::Io {
+            path: path.to_path_buf(),
             source: e,
         })?;
-        let (yaml_str, body) = split_frontmatter(&content, &path)?;
+        let (yaml_str, body) = split_frontmatter(&content, path)?;
         let fm: SubskillFrontmatter =
             serde_yaml_ng::from_str(yaml_str).map_err(|e| VaultError::Yaml {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 source: e,
             })?;
 
@@ -890,6 +968,27 @@ impl VaultStore {
         })
     }
 
+    pub fn load_subskill(&self, id: &SubskillId) -> Result<Subskill, VaultError> {
+        let path = self.subskill_path(id);
+        let stamp = FileStamp::of_path(&path);
+        if let Some(stamp) = stamp
+            && let Ok(cache) = self.dag_cache.read()
+            && let Some((cached_stamp, CachedParse::Parsed(sub))) = cache.subskills.get(&path)
+            && *cached_stamp == stamp
+        {
+            return Ok(sub.clone());
+        }
+        let sub = Self::parse_subskill_from_path(&path)?;
+        if let Some(stamp) = stamp
+            && let Ok(mut cache) = self.dag_cache.write()
+        {
+            cache
+                .subskills
+                .insert(path, (stamp, CachedParse::Parsed(sub.clone())));
+        }
+        Ok(sub)
+    }
+
     pub fn save_subskill(&self, subskill: &Subskill) -> Result<(), VaultError> {
         let fm = SubskillFrontmatter {
             id: subskill.id.clone(),
@@ -907,19 +1006,28 @@ impl VaultStore {
         };
         let path = self.subskill_path(&subskill.id);
         let doc = render_frontmatter_doc(&fm, &subskill.notes_markdown, &path)?;
-        atomic_write(&path, doc.as_bytes())
+        atomic_write(&path, doc.as_bytes())?;
+        if let Ok(mut cache) = self.dag_cache.write() {
+            if let Some(stamp) = FileStamp::of_path(&path) {
+                cache
+                    .subskills
+                    .insert(path, (stamp, CachedParse::Parsed(subskill.clone())));
+            } else {
+                cache.subskills.remove(&path);
+            }
+        }
+        Ok(())
     }
 
-    pub fn load_topic(&self, id: &TopicId) -> Result<Topic, VaultError> {
-        let path = self.topic_path(id);
-        let content = fs::read_to_string(&path).map_err(|e| VaultError::Io {
-            path: path.clone(),
+    fn parse_topic_from_path(path: &Path) -> Result<Topic, VaultError> {
+        let content = fs::read_to_string(path).map_err(|e| VaultError::Io {
+            path: path.to_path_buf(),
             source: e,
         })?;
-        let (yaml_str, body) = split_frontmatter(&content, &path)?;
+        let (yaml_str, body) = split_frontmatter(&content, path)?;
         let fm: TopicFrontmatter =
             serde_yaml_ng::from_str(yaml_str).map_err(|e| VaultError::Yaml {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 source: e,
             })?;
         let mut subskills = Vec::with_capacity(fm.subskills.len());
@@ -944,6 +1052,27 @@ impl VaultStore {
         })
     }
 
+    pub fn load_topic(&self, id: &TopicId) -> Result<Topic, VaultError> {
+        let path = self.topic_path(id);
+        let stamp = FileStamp::of_path(&path);
+        if let Some(stamp) = stamp
+            && let Ok(cache) = self.dag_cache.read()
+            && let Some((cached_stamp, CachedParse::Parsed(topic))) = cache.topics.get(&path)
+            && *cached_stamp == stamp
+        {
+            return Ok(topic.clone());
+        }
+        let topic = Self::parse_topic_from_path(&path)?;
+        if let Some(stamp) = stamp
+            && let Ok(mut cache) = self.dag_cache.write()
+        {
+            cache
+                .topics
+                .insert(path, (stamp, CachedParse::Parsed(topic.clone())));
+        }
+        Ok(topic)
+    }
+
     pub fn save_topic(&self, topic: &Topic) -> Result<(), VaultError> {
         let fm = TopicFrontmatter {
             id: topic.id.clone(),
@@ -962,7 +1091,17 @@ impl VaultStore {
         };
         let path = self.topic_path(&topic.id);
         let doc = render_frontmatter_doc(&fm, &topic.overview_markdown, &path)?;
-        atomic_write(&path, doc.as_bytes())
+        atomic_write(&path, doc.as_bytes())?;
+        if let Ok(mut cache) = self.dag_cache.write() {
+            if let Some(stamp) = FileStamp::of_path(&path) {
+                cache
+                    .topics
+                    .insert(path, (stamp, CachedParse::Parsed(topic.clone())));
+            } else {
+                cache.topics.remove(&path);
+            }
+        }
+        Ok(())
     }
 
     /// Loads the DAG, ignoring notes that fail to parse. Use `load_dag_report` to see which.
@@ -975,42 +1114,170 @@ impl VaultStore {
     /// I/O failures and duplicate ids still fail the load. A valid subskill whose prerequisite
     /// was skipped (or is simply absent) keeps its dangling edge, as before.
     pub fn load_dag_report(&self) -> Result<DagLoad, VaultError> {
+        let topic_files = list_md_files_with_stamps(&self.topics_dir())?;
+        let subskill_files = list_md_files_with_stamps(&self.subskills_dir())?;
+
         let mut dag = SkillDag::new();
         let mut skipped = Vec::new();
+        let mut topic_updates: Vec<(PathBuf, FileStamp, CachedParse<Topic>)> = Vec::new();
+        let mut subskill_updates: Vec<(PathBuf, FileStamp, CachedParse<Subskill>)> = Vec::new();
 
-        for path in list_md_files(&self.topics_dir())? {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && let Ok(id) = TopicId::new(stem)
-            {
-                let Some(topic) = skip_if_unparseable(self.load_topic(&id), &path, &mut skipped)?
-                else {
+        {
+            let cache = self
+                .dag_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            for (path, stamp) in &topic_files {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
+                };
+                if TopicId::new(stem).is_err() {
+                    continue;
+                }
+                let cached = stamp.and_then(|s| {
+                    cache
+                        .topics
+                        .get(path)
+                        .filter(|(cs, _)| *cs == s)
+                        .map(|(_, entry)| entry)
+                });
+                let topic = match cached {
+                    Some(CachedParse::Parsed(topic)) => topic.clone(),
+                    Some(CachedParse::Skipped(reason)) => {
+                        skipped.push(SkippedNote {
+                            path: path.clone(),
+                            reason: reason.clone(),
+                        });
+                        continue;
+                    }
+                    None => {
+                        let before = skipped.len();
+                        let loaded = skip_if_unparseable(
+                            Self::parse_topic_from_path(path),
+                            path,
+                            &mut skipped,
+                        )?;
+                        match loaded {
+                            Some(topic) => {
+                                if let Some(s) = *stamp {
+                                    topic_updates.push((
+                                        path.clone(),
+                                        s,
+                                        CachedParse::Parsed(topic.clone()),
+                                    ));
+                                }
+                                topic
+                            }
+                            None => {
+                                if let Some(s) = *stamp
+                                    && skipped.len() > before
+                                {
+                                    topic_updates.push((
+                                        path.clone(),
+                                        s,
+                                        CachedParse::Skipped(skipped[before].reason.clone()),
+                                    ));
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 };
                 if dag.topics.contains_key(&topic.id) {
                     return Err(VaultError::DuplicateId {
                         id: topic.id.to_string(),
-                        path,
+                        path: path.clone(),
                     });
                 }
                 dag.topics.insert(topic.id.clone(), topic);
             }
-        }
 
-        for path in list_md_files(&self.subskills_dir())? {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && let Ok(id) = SubskillId::new(stem)
-            {
-                let Some(sub) = skip_if_unparseable(self.load_subskill(&id), &path, &mut skipped)?
-                else {
+            for (path, stamp) in &subskill_files {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
+                };
+                if SubskillId::new(stem).is_err() {
+                    continue;
+                }
+                let cached = stamp.and_then(|s| {
+                    cache
+                        .subskills
+                        .get(path)
+                        .filter(|(cs, _)| *cs == s)
+                        .map(|(_, entry)| entry)
+                });
+                let sub = match cached {
+                    Some(CachedParse::Parsed(sub)) => sub.clone(),
+                    Some(CachedParse::Skipped(reason)) => {
+                        skipped.push(SkippedNote {
+                            path: path.clone(),
+                            reason: reason.clone(),
+                        });
+                        continue;
+                    }
+                    None => {
+                        let before = skipped.len();
+                        let loaded = skip_if_unparseable(
+                            Self::parse_subskill_from_path(path),
+                            path,
+                            &mut skipped,
+                        )?;
+                        match loaded {
+                            Some(sub) => {
+                                if let Some(s) = *stamp {
+                                    subskill_updates.push((
+                                        path.clone(),
+                                        s,
+                                        CachedParse::Parsed(sub.clone()),
+                                    ));
+                                }
+                                sub
+                            }
+                            None => {
+                                if let Some(s) = *stamp
+                                    && skipped.len() > before
+                                {
+                                    subskill_updates.push((
+                                        path.clone(),
+                                        s,
+                                        CachedParse::Skipped(skipped[before].reason.clone()),
+                                    ));
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 };
                 if dag.subskills.contains_key(&sub.id) {
                     return Err(VaultError::DuplicateId {
                         id: sub.id.to_string(),
-                        path,
+                        path: path.clone(),
                     });
                 }
                 dag.subskills.insert(sub.id.clone(), sub);
+            }
+        }
+
+        if !topic_updates.is_empty() || !subskill_updates.is_empty() {
+            let mut cache = self
+                .dag_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (path, stamp, entry) in topic_updates {
+                cache.topics.insert(path, (stamp, entry));
+            }
+            for (path, stamp, entry) in subskill_updates {
+                cache.subskills.insert(path, (stamp, entry));
+            }
+            // Evict deleted files so cache memory stays bounded to active vault files.
+            if cache.topics.len() > topic_files.len() {
+                let live: BTreeSet<&PathBuf> = topic_files.iter().map(|(p, _)| p).collect();
+                cache.topics.retain(|p, _| live.contains(p));
+            }
+            if cache.subskills.len() > subskill_files.len() {
+                let live: BTreeSet<&PathBuf> = subskill_files.iter().map(|(p, _)| p).collect();
+                cache.subskills.retain(|p, _| live.contains(p));
             }
         }
 
