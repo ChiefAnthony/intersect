@@ -1610,6 +1610,24 @@ mod tests {
     }
 
     #[test]
+    fn difficulty_can_be_changed_while_the_session_asks_questions() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        for (phase, adjustable) in [
+            (TrackPhase::Diagnostic, true),
+            (TrackPhase::DeepStudySession, true),
+            (TrackPhase::CurriculumMapping, false),
+            (TrackPhase::Review, false),
+        ] {
+            state.active_view.as_mut().expect("view").header.phase = phase;
+            assert_eq!(state.can_adjust_difficulty(), adjustable, "{phase:?}");
+            assert_eq!(state.difficulty_ready(), adjustable, "{phase:?}");
+        }
+        state.active_view.as_mut().expect("view").header.phase = TrackPhase::Diagnostic;
+        state.session_busy = true;
+        assert!(!state.difficulty_ready());
+    }
+
+    #[test]
     fn completed_sessions_hide_controls_the_engine_rejects() {
         let (state, _) = state_with_view("quick_exit_debrief");
         assert_eq!(
