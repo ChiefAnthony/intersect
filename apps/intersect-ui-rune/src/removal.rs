@@ -148,6 +148,9 @@ impl RemovalItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemovalConfirm {
     pub item: RemovalItem,
+    /// What else this could start over instead: a chapter and then its book. Empty when there
+    /// is no choice.
+    pub scopes: Vec<RemovalItem>,
     pub action: RemovalAction,
     /// `None` until the daemon has counted what would change.
     pub preview: Option<RemovalPreview>,
@@ -310,6 +313,47 @@ impl UiAppState {
         self.dispatch_enabled() && self.transport_ready()
     }
 
+    fn topic_removal_item(&self, id: &TopicId) -> Option<RemovalItem> {
+        self.launcher
+            .topics
+            .iter()
+            .find(|topic| &topic.topic_id == id)
+            .map(crate::surfaces::launcher::topic_item)
+    }
+
+    /// What starting `item` over would start over: itself, or the topic a session studies.
+    pub fn start_over_item(&self, item: &RemovalItem) -> Option<RemovalItem> {
+        match item {
+            RemovalItem::Topic { .. } => Some(item.clone()),
+            RemovalItem::Session { session_id, .. } => {
+                let sessions = &self.launcher.sessions;
+                let session = sessions.iter().find(|s| &s.session_id == session_id)?;
+                self.topic_removal_item(session.topic.as_ref()?)
+            }
+            RemovalItem::Source { .. } | RemovalItem::Capture { .. } => None,
+        }
+    }
+
+    /// The track or chapter open in the lesson, to start it over from there.
+    pub fn open_lesson_item(&self) -> Option<RemovalItem> {
+        let id = self.active_view.as_ref()?.header.topic_id.as_ref()?;
+        self.topic_removal_item(id)
+    }
+
+    /// A chapter with the book it belongs to; nothing for anything else.
+    fn start_over_scopes(&self, item: &RemovalItem) -> Vec<RemovalItem> {
+        let RemovalItem::Topic { topic_id, .. } = item else {
+            return Vec::new();
+        };
+        let topics = &self.launcher.topics;
+        topics
+            .iter()
+            .find(|topic| &topic.topic_id == topic_id)
+            .and_then(|topic| topic.parent_topic.as_ref())
+            .and_then(|book| self.topic_removal_item(book))
+            .map_or_else(Vec::new, |book| vec![item.clone(), book])
+    }
+
     pub fn open_row_menu(&mut self, item: RemovalItem) {
         if !self.can_remove() || self.removal.confirm.is_some() {
             return;
@@ -334,8 +378,37 @@ impl UiAppState {
         if action == RemovalAction::StartOver && !item.can_start_over() {
             return;
         }
+        let scopes = match action {
+            RemovalAction::StartOver => self.start_over_scopes(&item),
+            RemovalAction::Delete => Vec::new(),
+        };
+        self.ask_removal_among(item, action, scopes);
+    }
+
+    /// Put another of the card's choices on it and count that one instead.
+    pub fn choose_removal_scope(&mut self, index: usize) {
+        let Some(confirm) = &self.removal.confirm else {
+            return;
+        };
+        let Some(item) = confirm.scopes.get(index).cloned() else {
+            return;
+        };
+        if item == confirm.item || (confirm.running && confirm.preview.is_some()) {
+            return;
+        }
+        let (action, scopes) = (confirm.action, confirm.scopes.clone());
+        self.ask_removal_among(item, action, scopes);
+    }
+
+    fn ask_removal_among(
+        &mut self,
+        item: RemovalItem,
+        action: RemovalAction,
+        scopes: Vec<RemovalItem>,
+    ) {
         let mut confirm = RemovalConfirm {
             item,
+            scopes,
             action,
             preview: None,
             also_sources: false,
@@ -455,6 +528,7 @@ impl UiAppState {
         let preview =
             crate::transport::fixture::fixture_removal_preview(scene, &item.target(action, false));
         self.removal.confirm = Some(RemovalConfirm {
+            scopes: self.start_over_scopes(&item),
             item,
             action,
             preview,

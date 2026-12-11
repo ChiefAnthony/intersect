@@ -1745,6 +1745,17 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                     );
                 }
             }),
+            ("launcher_start_over_chapter", |s| {
+                s.set_scene("launcher_removal");
+                if let Some(item) = s.scene_topic_item("Fault models and failure detectors") {
+                    s.scene_removal_confirm(
+                        "launcher_removal",
+                        item,
+                        crate::removal::RemovalAction::StartOver,
+                        None,
+                    );
+                }
+            }),
             ("launcher_removal_error", |s| {
                 s.set_scene("launcher_removal");
                 if let Some(item) = s.scene_topic_item("Raft Consensus") {
