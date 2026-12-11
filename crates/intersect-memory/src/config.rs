@@ -265,6 +265,7 @@ pub fn suggested_models(provider_id: &str) -> &'static [&'static str] {
         "claude-code" => &["sonnet", "opus", "haiku", "fable"],
         "opencode-cli" => &["opencode/deepseek-v4.1-flash-free"],
         "anthropic" => &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+        "agy" => &["gemini-4-neon", "gemini-4-hydrogen"],
         _ => &[],
     }
 }
@@ -289,6 +290,11 @@ pub fn recommended_models(provider_id: &str) -> Option<RoleModels> {
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
         )),
+        "agy" => Some(split(
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-hydrogen",
+        )),
         "opencode-cli" => {
             let one = suggested_models(provider_id).first()?;
             Some(split(one, one, one))
@@ -300,12 +306,13 @@ pub fn recommended_models(provider_id: &str) -> Option<RoleModels> {
 /// Effort levels a provider is known to accept, weakest first. Empty means the provider takes no
 /// effort setting: either it has none, or (opencode, whose variants differ per model; the HTTP
 /// endpoints other than Anthropic, whose models we cannot name) accepting one cannot be
-/// confirmed. Claude Code and Anthropic list every level their models take; agy follows its
-/// `--effort` help minus `none`; Codex lists the levels every reasoning model has.
+/// confirmed. These are every level some model of the provider takes; a given model may take
+/// fewer, which `list_models` reports.
 pub fn effort_levels(provider_id: &str) -> &'static [&'static str] {
     match provider_id {
-        "claude-code" | "anthropic" | "agy" => &["low", "medium", "high", "xhigh", "max"],
-        "codex" => &["low", "medium", "high"],
+        "claude-code" | "anthropic" => &["low", "medium", "high", "xhigh", "max"],
+        "agy" => &["low", "medium", "high", "xhigh"],
+        "codex" => &["low", "medium", "high", "xhigh", "max", "ultra"],
         "pi" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         _ => &[],
     }
@@ -391,9 +398,9 @@ pub fn provider_availability(config: &ProviderConfig) -> Result<(), String> {
             if env.is_empty() {
                 return Err("no api_key_env configured".into());
             }
-            match std::env::var(env) {
-                Ok(value) if !value.trim().is_empty() => Ok(()),
-                _ => Err(format!("{env} is not set")),
+            match crate::credentials::api_key(env) {
+                Some(_) => Ok(()),
+                None => Err(format!("{env} is not set")),
             }
         }
     }

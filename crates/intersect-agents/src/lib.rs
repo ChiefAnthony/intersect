@@ -1,4 +1,5 @@
 pub mod embedder;
+pub mod models;
 pub mod pi;
 pub mod prompt;
 pub mod provider;

@@ -7,11 +7,12 @@ use intersect_protocol::TopicSummary;
 use rune::{El, col, row, spacer, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::app::UiAppState;
+use crate::app::{DeskSection, UiAppState};
 use crate::components::ds::{self, Chip, QuietButton, Severity};
 use crate::components::row_menu::with_row_menu;
 use crate::library::{AddedSource, IngestOutcome, PlanState, StudyLanguageChoice, can_plan_book};
 use crate::removal::RemovalItem;
+use crate::surfaces::launcher::{section_heading, section_open};
 use crate::theme::{self, layout};
 
 const SOURCE_ROW_HEIGHT: f32 = 44.0;
@@ -384,11 +385,15 @@ pub(crate) fn sources_list(s: &UiAppState, k: &Kit) -> Option<El> {
     if s.launcher.sources.is_empty() {
         return None;
     }
-    let mut list = col()
-        .key("desk-sources")
-        .w_full()
-        .child(label("Sources", k).px(layout::SPACE_3).pb(layout::SPACE_1));
-    for (index, source) in s.launcher.sources.iter().enumerate() {
+    let mut list = col().key("desk-sources").w_full().child(section_heading(
+        s,
+        DeskSection::Sources,
+        "Sources",
+        s.launcher.sources.len(),
+        k,
+    ));
+    let open = section_open(s, DeskSection::Sources);
+    for (index, source) in s.launcher.sources.iter().enumerate().filter(|_| open) {
         let mut line = row()
             .key(format!("desk-source-{index}"))
             .h(SOURCE_ROW_HEIGHT)

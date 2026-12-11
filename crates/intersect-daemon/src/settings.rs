@@ -2,13 +2,13 @@
 //! `update_settings` params into a vault-level [`SettingsUpdate`].
 
 use intersect_memory::{
-    ProviderConfig, RoleEfforts, RoleEffortsPatch, RoleModels, RoleModelsPatch, SettingsUpdate,
-    VaultConfig, WireProtocol, effort_levels, provider_availability, recommended_efforts,
-    recommended_models, suggested_models,
+    ApiKeySource, ProviderConfig, RoleEfforts, RoleEffortsPatch, RoleModels, RoleModelsPatch,
+    SettingsUpdate, VaultConfig, WireProtocol, api_key, effort_levels, provider_availability,
+    recommended_efforts, recommended_models, suggested_models,
 };
 use intersect_protocol::{
-    ProviderInfo, ProviderKind, RoleEffortsWire, RoleModelsWire, RpcError, SettingsResult,
-    UpdateSettingsParams,
+    ApiKeyStatus, ProviderInfo, ProviderKind, RoleEffortsWire, RoleModelsWire, RpcError,
+    SettingsResult, UpdateSettingsParams,
 };
 
 pub(crate) fn role_models_wire(models: &RoleModels) -> RoleModelsWire {
@@ -28,6 +28,27 @@ pub(crate) fn role_efforts_wire(efforts: &RoleEfforts) -> RoleEffortsWire {
         extractor: efforts.extractor.clone(),
         author: efforts.author.clone(),
     }
+}
+
+fn takes_api_key(config: &ProviderConfig) -> bool {
+    config.protocol != WireProtocol::CliHarness && !config.api_key_env.trim().is_empty()
+}
+
+/// Checks a key someone typed or pasted. It becomes an HTTP header, so it is one word of
+/// visible ASCII. The message never repeats it.
+pub(crate) fn validate_api_key(
+    provider_id: &str,
+    config: &ProviderConfig,
+    key: &str,
+) -> Result<(), RpcError> {
+    let message = if !takes_api_key(config) {
+        format!("`{provider_id}` takes no API key")
+    } else if key.len() > 4096 || !key.chars().all(|c| c.is_ascii_graphic()) {
+        "that does not look like an API key: it should be one word with no spaces".to_owned()
+    } else {
+        return Ok(());
+    };
+    Err(RpcError::InvalidParams { message })
 }
 
 fn provider_info(id: &str, config: &ProviderConfig) -> ProviderInfo {
@@ -50,6 +71,12 @@ fn provider_info(id: &str, config: &ProviderConfig) -> ProviderInfo {
             .iter()
             .map(|level| (*level).to_owned())
             .collect(),
+        api_key: takes_api_key(config).then(|| {
+            api_key(&config.api_key_env).map_or(ApiKeyStatus::Missing, |key| match key.source {
+                ApiKeySource::Stored => ApiKeyStatus::Stored,
+                ApiKeySource::Environment => ApiKeyStatus::Environment,
+            })
+        }),
     }
 }
 

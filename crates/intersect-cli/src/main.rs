@@ -1200,7 +1200,16 @@ async fn run_daemon(
     // Read the provider config without reconciling; Daemon::start takes the vault lock
     // before it opens (and reconciles) the vault.
     let vault = VaultStore::open_without_reconcile(&vault_path)?;
-    let provider = build_provider(&vault, config.provider.as_deref(), config.mock)?;
+    let provider = match build_provider(&vault, config.provider.as_deref(), config.mock) {
+        Ok(provider) => provider,
+        // An explicit `--provider` that cannot run is an error. The vault's own choice is not:
+        // the app has to open for its settings to fix it (a missing API key, say).
+        Err(err) if config.provider.is_none() => {
+            eprintln!("intersect daemon: {err}; choose a provider or add its API key in settings");
+            Arc::new(UnavailableProvider::new(err.to_string()))
+        }
+        Err(err) => return Err(err),
+    };
     drop(vault);
 
     let socket_path = socket.unwrap_or_else(|| default_socket_path(&vault_path));

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{Duration, Utc};
-use intersect_agents::{AgentError, LlmProvider, ProviderRegistry, SwappableProvider};
+use intersect_agents::{
+    AgentError, LlmProvider, ProviderRegistry, SwappableProvider, UnavailableProvider, models,
+};
 use intersect_domain::{
     ActiveWorkspaceView, BeliefRecord, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
@@ -17,8 +19,9 @@ use intersect_domain::{
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
 use intersect_memory::{
-    RoleEfforts, RoleModels, SettingsError, SettingsUpdate, SqliteIndex, VaultConfig, VaultError,
-    VaultStore, VaultWatcher, WatcherHandle, new_capture_id,
+    ProviderConfig, RoleEfforts, RoleModels, SettingsError, SettingsUpdate, SqliteIndex,
+    VaultConfig, VaultError, VaultStore, VaultWatcher, WatcherHandle, new_capture_id,
+    store_api_key,
 };
 use intersect_protocol::{
     AttachSessionParams, BackfillEmbeddingsParams, BackfillEmbeddingsResult, CreateCaptureParams,
@@ -26,12 +29,13 @@ use intersect_protocol::{
     DispatchCommandParams, DispatchCommandResult, FrontierSubskillSummary,
     GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSourceOutlineParams,
     GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams, IngestSourceResult,
-    InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult, ListSessionsResult,
-    ListSourcesResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
-    OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult,
-    PreviewRemovalParams, RebuildVaultResult, RemovalPreview, RemovalResult, RemovalTarget,
-    ResetTopicParams, ResumeSessionParams, RpcError, SessionAccepted, SessionClosedParams,
-    SessionKind, SessionStatusParams, SessionSummary, SettingsResult, SourceSummary,
+    InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult, ListModelsParams,
+    ListModelsResult, ListSessionsResult, ListSourcesResult, ListTopicsResult,
+    LogMisconceptionParams, LogMisconceptionResult, ModelInfo, OpenSurfaceParams,
+    OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult, PreviewRemovalParams,
+    RebuildVaultResult, RemovalPreview, RemovalResult, RemovalTarget, ResetTopicParams,
+    ResumeSessionParams, RpcError, SessionAccepted, SessionClosedParams, SessionKind,
+    SessionStatusParams, SessionSummary, SetApiKeyParams, SettingsResult, SourceSummary,
     StartReviewParams, StartTrackParams, TopicFrontierSummary, TopicSummary, UpdateSettingsParams,
     ViewUpdatedParams,
 };
@@ -46,7 +50,7 @@ use crate::ingestion::{IngestionError, SourceIngestionWorker};
 use crate::lock::{VaultDaemonLock, VaultLockError};
 use crate::review::ReviewRuntime;
 use crate::runtime::{RuntimeError, SessionRuntime, StartTrackInput, derive_allow_code_exercises};
-use crate::settings::{settings_result, settings_update, validate_efforts};
+use crate::settings::{settings_result, settings_update, validate_api_key, validate_efforts};
 
 mod removal;
 
@@ -241,6 +245,17 @@ impl DaemonHandle {
 
     pub fn get_settings(&self) -> Result<SettingsResult, RpcError> {
         self.inner.get_settings()
+    }
+
+    pub async fn list_models(
+        &self,
+        params: ListModelsParams,
+    ) -> Result<ListModelsResult, RpcError> {
+        self.inner.list_models(params).await
+    }
+
+    pub fn set_api_key(&self, params: SetApiKeyParams) -> Result<SettingsResult, RpcError> {
+        self.inner.set_api_key(params)
     }
 
     pub fn update_settings(
@@ -888,6 +903,64 @@ impl DaemonInner {
             &self.live_models(),
             &self.live_efforts(),
         ))
+    }
+
+    fn configured_provider(&self, id: &str) -> Result<(VaultConfig, ProviderConfig), RpcError> {
+        let config = self.vault.load_config().map_err(|err| RpcError::Internal {
+            message: err.to_string(),
+        })?;
+        let provider =
+            config
+                .providers
+                .get(id)
+                .cloned()
+                .ok_or_else(|| RpcError::InvalidParams {
+                    message: format!("unknown provider `{id}`"),
+                })?;
+        Ok((config, provider))
+    }
+
+    /// Asks the provider which models it offers. A provider that cannot answer is not an
+    /// error: the presets stand in and `error` says why.
+    async fn list_models(&self, params: ListModelsParams) -> Result<ListModelsResult, RpcError> {
+        let ListModelsParams { provider: id } = params;
+        let (_, provider) = self.configured_provider(&id)?;
+        let (options, error) = match models::list_models(&id, &provider).await {
+            Ok(options) => (options, None),
+            Err(error) => (models::preset_models(&id), Some(error.to_string())),
+        };
+        Ok(ListModelsResult {
+            provider: id,
+            models: options
+                .into_iter()
+                .map(|model| ModelInfo {
+                    id: model.id,
+                    label: model.label,
+                    effort_levels: model.effort_levels,
+                })
+                .collect(),
+            error,
+        })
+    }
+
+    /// Stores (or, with an empty key, removes) a provider's API key. When that provider is the
+    /// one in use, its client is rebuilt so the next call uses the change.
+    fn set_api_key(&self, params: SetApiKeyParams) -> Result<SettingsResult, RpcError> {
+        let _serial = self.settings_lock.lock().map_err(|_| RpcError::Internal {
+            message: "settings lock is poisoned".into(),
+        })?;
+        let (config, provider) = self.configured_provider(&params.provider)?;
+        let key = params.key.trim();
+        validate_api_key(&params.provider, &provider, key)?;
+        store_api_key(provider.api_key_env.trim(), key).map_err(|err| RpcError::Internal {
+            message: format!("the API key could not be saved: {err}"),
+        })?;
+        if !self.mock && params.provider == self.live_provider_id() {
+            let next = ProviderRegistry::build_shared_client(&config, Some(&params.provider))
+                .unwrap_or_else(|err| Arc::new(UnavailableProvider::new(err.to_string())));
+            self.swappable.swap(next);
+        }
+        self.get_settings()
     }
 
     /// Validates, writes `config.toml` atomically, then swaps the shared provider and the live

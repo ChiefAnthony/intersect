@@ -282,7 +282,10 @@ impl EmbedderRegistry {
                  vault/config.toml. {FALLBACK_HINT}"
             )));
         }
-        let api_key = api_key_from_lookup(key_env, |name| std::env::var(name))?;
+        let api_key = api_key_from_lookup(key_env, |name| match intersect_memory::api_key(name) {
+            Some(key) => Ok(key.value),
+            None => std::env::var(name),
+        })?;
 
         Ok(Arc::new(OpenAiCompatibleEmbedder::new(
             provider.base_url.clone(),

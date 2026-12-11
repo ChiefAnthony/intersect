@@ -612,6 +612,12 @@ pub struct ResolvedProvider {
     pub config: ProviderConfig,
 }
 
+fn provider_api_key(config: &ProviderConfig) -> Result<String, AgentError> {
+    intersect_memory::api_key(&config.api_key_env)
+        .map(|key| key.value)
+        .ok_or_else(|| AgentError::MissingApiKey(config.api_key_env.clone()))
+}
+
 pub struct ProviderRegistry;
 
 impl ProviderRegistry {
@@ -667,16 +673,14 @@ impl ProviderRegistry {
                 Ok(Box::new(CliHarnessClient::new(harness, binary)))
             }
             WireProtocol::Anthropic => {
-                let api_key = std::env::var(&resolved.config.api_key_env)
-                    .map_err(|_| AgentError::MissingApiKey(resolved.config.api_key_env.clone()))?;
+                let api_key = provider_api_key(&resolved.config)?;
                 Ok(Box::new(AnthropicClient::new(
                     resolved.config.base_url,
                     api_key,
                 )))
             }
             WireProtocol::OpenAiCompatible => {
-                let api_key = std::env::var(&resolved.config.api_key_env)
-                    .map_err(|_| AgentError::MissingApiKey(resolved.config.api_key_env.clone()))?;
+                let api_key = provider_api_key(&resolved.config)?;
                 Ok(Box::new(OpenAiCompatibleClient::new(
                     resolved.config.base_url,
                     api_key,

@@ -221,7 +221,11 @@ fn suggested_models_follow_the_contract_table() {
         suggested_models("anthropic"),
         ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
     );
-    for id in ["codex", "agy", "openai", "openrouter", "opencode", "custom"] {
+    assert_eq!(
+        suggested_models("agy"),
+        ["gemini-4-neon", "gemini-4-hydrogen"]
+    );
+    for id in ["codex", "openai", "openrouter", "opencode", "custom"] {
         assert!(suggested_models(id).is_empty(), "{id}");
     }
 }
@@ -263,14 +267,19 @@ fn recommended_models_put_the_strong_model_on_the_tutor_and_cheap_ones_on_helper
         recommended_models("opencode-cli"),
         Some(roles(one, one, one, one, one))
     );
-    for id in ["codex", "agy", "openai", "openrouter", "opencode", "custom"] {
+    let (neon, hydrogen) = ("gemini-4-neon", "gemini-4-hydrogen");
+    assert_eq!(
+        recommended_models("agy"),
+        Some(roles(neon, neon, hydrogen, hydrogen, hydrogen))
+    );
+    for id in ["codex", "openai", "openrouter", "opencode", "custom"] {
         assert_eq!(recommended_models(id), None, "{id}");
     }
 }
 
 #[test]
 fn every_recommended_model_is_also_a_suggestion() {
-    for id in ["claude-code", "anthropic", "opencode-cli"] {
+    for id in ["claude-code", "anthropic", "agy", "opencode-cli"] {
         let recommended = recommended_models(id).unwrap();
         for model in [
             &recommended.tutor,
@@ -364,11 +373,11 @@ fn effort_levels_are_only_listed_where_the_provider_is_known_to_take_them() {
         effort_levels("anthropic"),
         ["low", "medium", "high", "xhigh", "max"]
     );
+    assert_eq!(effort_levels("agy"), ["low", "medium", "high", "xhigh"]);
     assert_eq!(
-        effort_levels("agy"),
-        ["low", "medium", "high", "xhigh", "max"]
+        effort_levels("codex"),
+        ["low", "medium", "high", "xhigh", "max", "ultra"]
     );
-    assert_eq!(effort_levels("codex"), ["low", "medium", "high"]);
     // opencode's variants differ per model and the HTTP endpoints take models we cannot name.
     for id in ["opencode-cli", "openai", "openrouter", "opencode", "custom"] {
         assert!(effort_levels(id).is_empty(), "{id}");

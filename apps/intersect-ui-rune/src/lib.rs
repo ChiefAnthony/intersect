@@ -28,11 +28,11 @@ mod tests {
         validate_flaw_artifact,
     };
     use intersect_protocol::{
-        AUTO_EMBEDDER, BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult,
-        GetSourceOutlineResult, IngestSourceParams, IngestSourceResult, ListCapturesResult,
-        ListSessionsResult, ListTopicsResult, PlanBookParams, PlanBookResult, RebuildVaultResult,
-        RequestId, RpcError, SessionAccepted, SettingsResult, StartTrackParams,
-        UpdateSettingsParams,
+        AUTO_EMBEDDER, ApiKeyStatus, BackfillEmbeddingsResult, CreateCaptureParams,
+        CreateCaptureResult, GetSourceOutlineResult, IngestSourceParams, IngestSourceResult,
+        ListCapturesResult, ListModelsResult, ListSessionsResult, ListTopicsResult, ModelInfo,
+        PlanBookParams, PlanBookResult, RebuildVaultResult, RequestId, RpcError, SessionAccepted,
+        SetApiKeyParams, SettingsResult, StartTrackParams, UpdateSettingsParams,
     };
     use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 
@@ -65,6 +65,8 @@ mod tests {
         GetSourceOutline(SourceId),
         GetSettings,
         UpdateSettings(UpdateSettingsParams),
+        ListModels(String),
+        SetApiKey(SetApiKeyParams),
         ListSources,
         IngestSource(IngestSourceParams),
         PlanBook(PlanBookParams),
@@ -160,6 +162,14 @@ mod tests {
             params: UpdateSettingsParams,
         ) -> Result<RequestId, TransportError> {
             self.record(RecordedRequest::UpdateSettings(params))
+        }
+
+        fn list_models(&self, provider: &str) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::ListModels(provider.to_owned()))
+        }
+
+        fn set_api_key(&self, params: SetApiKeyParams) -> Result<RequestId, TransportError> {
+            self.record(RecordedRequest::SetApiKey(params))
         }
 
         fn list_sources(&self) -> Result<RequestId, TransportError> {
@@ -2151,6 +2161,11 @@ mod tests {
             .collect()
     }
 
+    fn model_ids(state: &UiAppState) -> Vec<String> {
+        let models = state.settings.models();
+        models.into_iter().map(|model| model.id).collect()
+    }
+
     fn drafted(state: &UiAppState) -> [String; 4] {
         Job::ALL.map(|job| state.settings.draft_model(job).to_owned())
     }
@@ -2222,8 +2237,9 @@ mod tests {
             strings(["high", "high", "medium", "low"])
         );
         assert!(!state.settings.can_apply(), "nothing changed yet");
-        assert!(
-            recorder.take_requests().is_empty(),
+        assert_eq!(
+            recorder.take_requests(),
+            [RecordedRequest::ListModels("claude-code".to_owned())],
             "settings are already known"
         );
         state.close_settings();
@@ -2474,8 +2490,9 @@ mod tests {
         let (mut state, _) = settings_state();
         state.open_settings();
         assert_eq!(
-            state.settings.suggestions(),
-            ["sonnet", "opus", "haiku", "fable"]
+            model_ids(&state),
+            ["sonnet", "opus", "haiku", "fable"],
+            "the daemon's suggestions, until the provider's own list arrives"
         );
         assert_eq!(
             state.settings.effort_levels(),
@@ -2493,6 +2510,178 @@ mod tests {
             "a level the provider does not list is ignored"
         );
         assert!(state.settings.can_apply());
+    }
+
+    fn model(id: &str, label: &str, levels: &[&str]) -> ModelInfo {
+        ModelInfo {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            effort_levels: levels.iter().map(|level| (*level).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_panel_asks_each_provider_once_for_its_models() {
+        let (mut state, recorder) = settings_state();
+        let listed = |recorder: &RecordingTransport| {
+            let requests = recorder.take_requests();
+            requests
+                .into_iter()
+                .filter(|request| matches!(request, RecordedRequest::ListModels(_)))
+                .collect::<Vec<_>>()
+        };
+        state.open_settings();
+        assert_eq!(
+            listed(&recorder),
+            [RecordedRequest::ListModels("claude-code".to_owned())]
+        );
+        state.apply_transport_event(TransportEvent::ModelsListed(ListModelsResult {
+            provider: "claude-code".to_owned(),
+            models: vec![model("opus", "Opus", &["low", "max"])],
+            error: None,
+        }));
+        assert_eq!(model_ids(&state), ["opus"]);
+        assert_eq!(state.settings.model_label(Job::Tutor), "Opus");
+        state.close_settings();
+        state.open_settings();
+        assert!(listed(&recorder).is_empty(), "the answer is kept");
+        state.pick_settings_provider("opencode-cli");
+        assert_eq!(
+            listed(&recorder),
+            [RecordedRequest::ListModels("opencode-cli".to_owned())]
+        );
+        state.apply_transport_event(TransportEvent::ModelsUnavailable("opencode-cli".to_owned()));
+        assert_eq!(model_ids(&state), ["opencode/deepseek-v4.1-flash-free"]);
+    }
+
+    #[test]
+    fn a_job_offers_only_the_efforts_its_model_takes() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.apply_transport_event(TransportEvent::ModelsListed(ListModelsResult {
+            provider: "claude-code".to_owned(),
+            models: vec![
+                model("opus", "Opus", &["low", "high", "max"]),
+                model("small", "Small", &["low", "high"]),
+                model("plain", "Plain", &[]),
+            ],
+            error: None,
+        }));
+        state.pick_settings_effort(Job::Tutor, "max");
+        assert_eq!(state.settings.draft_effort(Job::Tutor), "max");
+        state.pick_settings_model(Job::Tutor, "small");
+        assert_eq!(
+            state.settings.job_effort_levels(Job::Tutor),
+            ["low", "high"]
+        );
+        assert_eq!(state.settings.draft_effort(Job::Tutor), "");
+        state.pick_settings_model(Job::Tutor, "plain");
+        assert!(state.settings.job_effort_levels(Job::Tutor).is_empty());
+        state.pick_settings_model(Job::Tutor, "");
+        assert_eq!(
+            state.settings.job_effort_levels(Job::Tutor),
+            ["low", "high"],
+            "the provider may choose any model, so only what all of them take"
+        );
+    }
+
+    #[test]
+    fn the_model_search_narrows_the_list_and_takes_an_unlisted_name() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.toggle_model_picker(Job::Writer);
+        state.settings.model_search = TextEdit::new("son");
+        assert_eq!(state.settings.matching_models().len(), 1);
+        state.submit_model_search();
+        assert_eq!(state.settings.draft_model(Job::Writer), "sonnet");
+        assert_eq!(state.settings.picker, None);
+
+        state.toggle_model_picker(Job::Writer);
+        assert!(state.settings.model_search.text.is_empty());
+        state.settings.model_search = TextEdit::new(" my-model ");
+        assert_eq!(state.settings.custom_model(), Some("my-model"));
+        state.submit_model_search();
+        assert_eq!(state.settings.draft_model(Job::Writer), "my-model");
+    }
+
+    #[test]
+    fn saving_an_api_key_makes_its_provider_pickable_and_forgets_the_key() {
+        let (mut state, recorder) = settings_state();
+        state.open_settings();
+        let _ = recorder.take_requests();
+        state.open_key_entry("claude-code");
+        assert_eq!(state.settings.key_entry.provider, None, "it takes no key");
+
+        state.open_key_entry("anthropic");
+        state.settings.key_entry.text = TextEdit::new(" sk-secret ");
+        assert!(!format!("{:?}", state.settings).contains("sk-secret"));
+        state.save_api_key();
+        state.save_api_key();
+        assert_eq!(
+            recorder.take_requests(),
+            [RecordedRequest::SetApiKey(SetApiKeyParams {
+                provider: "anthropic".to_owned(),
+                key: "sk-secret".to_owned(),
+            })],
+            "sent once"
+        );
+
+        let mut saved = fixture_settings();
+        for provider in &mut saved.providers {
+            if provider.id == "anthropic" {
+                provider.available = true;
+                provider.api_key = Some(ApiKeyStatus::Stored);
+            }
+        }
+        state.apply_transport_event(TransportEvent::ApiKeySaved(saved));
+        assert_eq!(state.settings.key_entry.provider, None);
+        assert!(state.settings.key_entry.text.text.is_empty());
+        assert_eq!(state.settings.provider.as_deref(), Some("anthropic"));
+        assert!(state.settings.can_apply());
+        state.pick_settings_model(Job::Tutor, "");
+        assert!(
+            !state.settings.can_apply(),
+            "an HTTP provider needs a model"
+        );
+
+        // Removing it leaves the panel on the provider in use.
+        state.open_key_entry("anthropic");
+        state.remove_api_key();
+        state.apply_transport_event(TransportEvent::ApiKeySaved(fixture_settings()));
+        assert_eq!(state.settings.provider.as_deref(), Some("claude-code"));
+    }
+
+    #[test]
+    fn a_refused_api_key_says_why_and_esc_steps_back_out() {
+        let (mut state, _) = settings_state();
+        state.open_settings();
+        state.open_key_entry("anthropic");
+        state.settings.key_entry.text = TextEdit::new("bad key");
+        state.save_api_key();
+        state.apply_transport_event(TransportEvent::ApiKeyFailed(ResponseError::Message(
+            "no spaces".to_owned(),
+        )));
+        assert_eq!(state.settings.key_entry.error.as_deref(), Some("no spaces"));
+        state.toggle_model_picker(Job::Tutor);
+        state.escape_settings();
+        assert_eq!(state.settings.key_entry.provider, None);
+        state.escape_settings();
+        assert_eq!(state.settings.picker, None);
+        assert!(state.settings.open);
+        state.escape_settings();
+        assert!(!state.settings.open);
+    }
+
+    #[test]
+    fn books_start_folded_and_a_press_unfolds_one() {
+        let mut state = UiAppState::new(Arc::new(FixtureTransport::new("launcher")));
+        state.set_scene("launcher_many_chapters");
+        let book = state.launcher.topics[0].topic_id.clone();
+        assert!(!state.launcher.open_books.contains(&book));
+        state.launcher.toggle_book(&book);
+        assert!(state.launcher.open_books.contains(&book));
+        state.launcher.toggle_book(&book);
+        assert!(state.launcher.open_books.is_empty());
     }
 
     #[test]
@@ -2571,6 +2760,7 @@ mod tests {
     fn apply_waits_for_the_daemon_connection() {
         let (mut state, recorder) = settings_state();
         state.open_settings();
+        let _ = recorder.take_requests();
         state.pick_settings_model(Job::Tutor, "fable");
         state.connection = ConnectionStatus::Disconnected {
             reason: "gone".to_owned(),
@@ -2616,6 +2806,7 @@ mod tests {
             Some(ShortcutAction::ApplySettings)
         );
 
+        let _ = recorder.take_requests();
         state.pick_settings_model(Job::Tutor, "fable");
         assert!(handle_key_event(&mut state, &cmd_enter, &mut tx));
         assert_eq!(recorder.take_requests().len(), 1);
@@ -3076,6 +3267,7 @@ mod tests {
     fn rebuild_index_asks_the_daemon_and_reports_the_counts() {
         let (mut state, recorder) = settings_state();
         state.open_settings();
+        let _ = recorder.take_requests();
         state.rebuild_index();
         assert_eq!(
             recorder.take_requests(),
@@ -3108,6 +3300,7 @@ mod tests {
     fn backfill_embeddings_reports_what_it_added() {
         let (mut state, recorder) = settings_state();
         state.open_settings();
+        let _ = recorder.take_requests();
         state.backfill_embeddings();
         assert_eq!(
             recorder.take_requests(),

@@ -137,9 +137,43 @@ pub struct LauncherState {
     /// The sole selected source whose chapter chips are on offer, and the toggled sections.
     pub chapter_source: Option<SourceId>,
     pub selected_chapters: BTreeSet<u32>,
+    /// Books whose chapters are listed; the rest show one line.
+    pub open_books: BTreeSet<TopicId>,
+    pub collapsed: BTreeSet<DeskSection>,
+}
+
+/// A list on the Study Desk or its sidebar that folds away under its heading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeskSection {
+    Topics,
+    Sources,
+    Continue,
+    Review,
+    Captures,
 }
 
 impl LauncherState {
+    pub fn toggle_book(&mut self, id: &TopicId) {
+        if !self.open_books.remove(id) {
+            self.open_books.insert(id.clone());
+        }
+    }
+
+    pub fn toggle_section(&mut self, section: DeskSection) {
+        if !self.collapsed.remove(&section) {
+            self.collapsed.insert(section);
+        }
+    }
+
+    fn open_every_book(&mut self) {
+        self.open_books = self
+            .topics
+            .iter()
+            .filter(|topic| topic.is_book_container)
+            .map(|topic| topic.topic_id.clone())
+            .collect();
+    }
+
     pub fn from_fixture(fixture: LauncherFixture) -> Self {
         let chapter_source = if fixture.selected_sources.len() == 1 {
             fixture.selected_sources.first().cloned()
@@ -167,6 +201,8 @@ impl LauncherState {
             outline_failed: BTreeSet::new(),
             chapter_source,
             selected_chapters: fixture.selected_chapters,
+            open_books: BTreeSet::new(),
+            collapsed: BTreeSet::new(),
         }
     }
 
@@ -386,6 +422,8 @@ impl UiAppState {
         self.settings.open = false;
         self.settings.error = None;
         self.settings.applied = false;
+        self.settings.picker = None;
+        self.settings.key_entry = Default::default();
         self.removal = RemovalState::default();
         self.sidebar_open = true;
         self.difficulty_controls = false;
@@ -929,6 +967,10 @@ impl UiAppState {
             TransportEvent::SettingsLoaded(result) => self.settings_loaded(result),
             TransportEvent::SettingsUpdated(result) => self.settings_updated(result),
             TransportEvent::SettingsUpdateFailed(error) => self.settings_update_failed(&error),
+            TransportEvent::ModelsListed(result) => self.models_listed(result),
+            TransportEvent::ModelsUnavailable(provider) => self.models_unavailable(&provider),
+            TransportEvent::ApiKeySaved(result) => self.api_key_saved(result),
+            TransportEvent::ApiKeyFailed(error) => self.api_key_failed(&error),
             TransportEvent::SettingsUnavailable => self.settings.current = None,
             TransportEvent::SourceIngested(result) => self.source_ingested(result),
             TransportEvent::SourceIngestFailed(error) => self.source_ingest_failed(&error),
@@ -1558,6 +1600,10 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("launcher_many_chapters", |s| {
                 s.set_scene("launcher_many_chapters")
             }),
+            ("launcher_open_book", |s| {
+                s.set_scene("launcher_many_chapters");
+                s.launcher.open_every_book();
+            }),
             ("launcher_long_list", |s| s.set_scene("launcher_long_list")),
             ("launcher_connecting", |s| {
                 s.set_scene("launcher_connecting");
@@ -1569,6 +1615,32 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("launcher_settings", |s| {
                 s.set_scene("launcher");
                 s.open_settings();
+            }),
+            ("launcher_model_picker", |s| {
+                s.set_scene("launcher");
+                let mut settings = fixture_settings();
+                for provider in &mut settings.providers {
+                    if provider.id == "agy" {
+                        provider.available = true;
+                        provider.unavailable_reason = None;
+                    }
+                }
+                settings.default_provider = "agy".to_owned();
+                settings.models.tutor = "gemini-4-neon".to_owned();
+                settings.models.architect = "claude-opus-5-5".to_owned();
+                settings.models.author = "gemini-4-hydrogen".to_owned();
+                settings.models.extractor = String::new();
+                s.settings_loaded(settings);
+                s.open_settings();
+                while let Some(event) = s.transport.try_recv() {
+                    s.apply_transport_event(event);
+                }
+                s.toggle_model_picker(crate::settings::Job::Tutor);
+            }),
+            ("launcher_api_key", |s| {
+                s.set_scene("launcher");
+                s.open_settings();
+                s.open_key_entry("anthropic");
             }),
             ("launcher_one_model", |s| {
                 // Every job on one model: the Study Desk line names it without "+ helpers".
@@ -1597,6 +1669,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("launcher_removal", |s| s.set_scene("launcher_removal")),
             ("launcher_removal_menu", |s| {
                 s.set_scene("launcher_removal");
+                s.launcher.open_every_book();
                 if let Some(item) = s.scene_topic_item("Fault models and failure detectors") {
                     s.open_row_menu(item);
                 }
