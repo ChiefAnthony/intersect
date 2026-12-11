@@ -1,11 +1,11 @@
 //! The glass sidebar: the window's chrome row, the session (or the Study Desk's own list),
 //! and the switches and connection state pinned to its foot. ⌘\ collapses it.
 
-use intersect_domain::{SemanticSurface, TrackPhase};
+use intersect_domain::{Command, DifficultyBias, DifficultyDirection, SemanticSurface, TrackPhase};
 use rune::{El, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, glyphs, shell};
 
-use super::ds::{self, IconButton, SkillRow, SwitchRow, focusable, shortcut_glyphs};
+use super::ds::{self, IconButton, QuietButton, SkillRow, focusable, shortcut_glyphs};
 use super::shell::{leading_inset, phase_label, stage_label};
 use crate::app::UiAppState;
 use crate::surfaces;
@@ -15,6 +15,8 @@ use crate::update::UpdatePhase;
 
 const ROW_HEIGHT: f32 = 28.0;
 const ICON_SIZE: f32 = 16.0;
+/// Fits the longest difficulty word, so the buttons stay put as it changes.
+const DIFFICULTY_WORD_WIDTH: f32 = 64.0;
 
 /// Sidebar and floating toggle: one button, whichever place it sits in.
 fn toggle_button(open: bool) -> El {
@@ -284,6 +286,75 @@ fn connection_row(state: &UiAppState, k: &Kit) -> El {
         )
 }
 
+fn difficulty_label(diff: DifficultyBias) -> &'static str {
+    match diff {
+        DifficultyBias::Easier => "Easier",
+        DifficultyBias::Standard => "Standard",
+        DifficultyBias::Harder => "Harder",
+    }
+}
+
+/// How hard the tutor's next questions are, with a button each way. Only while the session
+/// asks questions it applies to.
+fn difficulty_row(state: &UiAppState, k: &Kit) -> Option<El> {
+    if !state.can_adjust_difficulty() {
+        return None;
+    }
+    let difficulty = state.active_view.as_ref()?.header.difficulty;
+    let step = |sign: &str, name: &str, help: &str, at_end: bool, direction| {
+        QuietButton::new(sign)
+            .disabled(at_end || !state.difficulty_ready())
+            .on_press(move |s: &mut UiAppState| {
+                s.dispatch_command(Command::SetDifficulty { direction });
+            })
+            .build(k)
+            .label(name)
+            .help(help)
+    };
+    Some(
+        row()
+            .key("difficulty-row")
+            .w_full()
+            .h(ROW_HEIGHT)
+            .pl(layout::SPACE_2)
+            .center_y()
+            .child(
+                text("Difficulty")
+                    .font(theme::ui_small_style(k))
+                    .color(theme::ink_secondary()),
+            )
+            .child(spacer())
+            .child(
+                step(
+                    "−",
+                    "Easier",
+                    "Easier from the next question (⌘[)",
+                    difficulty == difficulty.easier(),
+                    DifficultyDirection::Easier,
+                )
+                .key("btn-difficulty-easier"),
+            )
+            .child(
+                row().w(DIFFICULTY_WORD_WIDTH).center().child(
+                    text(difficulty_label(difficulty))
+                        .key("difficulty-word")
+                        .font(theme::ui_small_style(k))
+                        .color(theme::ink()),
+                ),
+            )
+            .child(
+                step(
+                    "+",
+                    "Harder",
+                    "Harder from the next question (⌘])",
+                    difficulty == difficulty.harder(),
+                    DifficultyDirection::Harder,
+                )
+                .key("btn-difficulty-harder"),
+            ),
+    )
+}
+
 /// A newer version of the app, and the one press that gets it. Nothing to show otherwise.
 fn update_row(state: &UiAppState, k: &Kit) -> Option<El> {
     if !state.update.supported {
@@ -316,7 +387,7 @@ fn update_row(state: &UiAppState, k: &Kit) -> Option<El> {
     })
 }
 
-/// Pinned to the bottom: Difficulty controls, Shortcuts, and the connection.
+/// Pinned to the bottom: updates, difficulty, Shortcuts, and the connection.
 fn footer(state: &UiAppState, k: &Kit) -> El {
     let shortcuts = focusable(
         link_row("Shortcuts", Some(shortcut_glyphs("cmd+/")), None, k).key("btn-shortcuts"),
@@ -330,12 +401,7 @@ fn footer(state: &UiAppState, k: &Kit) -> El {
         .pb(layout::SPACE_3)
         .gap(layout::SPACE_1)
         .children(update_row(state, k))
-        .child(
-            SwitchRow::new("Difficulty controls", state.difficulty_controls)
-                .on_toggle(|s: &mut UiAppState| s.difficulty_controls = !s.difficulty_controls)
-                .build(k)
-                .key("switch-difficulty-controls"),
-        )
+        .children(difficulty_row(state, k))
         .child(shortcuts)
         .child(connection_row(state, k))
 }

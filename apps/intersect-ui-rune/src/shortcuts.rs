@@ -259,14 +259,14 @@ pub fn route_key_event(state: &UiAppState, ev: &KeyEvent) -> Option<ShortcutActi
     }
 
     if ev.is_command(']') && !ev.mods.shift {
-        if !state.can_adjust_difficulty() {
+        if !state.difficulty_ready() {
             return None;
         }
         return Some(ShortcutAction::DifficultyHarder);
     }
 
     if ev.is_command('[') && !ev.mods.shift {
-        if !state.can_adjust_difficulty() {
+        if !state.difficulty_ready() {
             return None;
         }
         return Some(ShortcutAction::DifficultyEasier);

@@ -346,8 +346,6 @@ pub struct UiAppState {
     pub show_shortcut_help: bool,
     /// UI-only: the sidebar is shown (Cmd+backslash and its toggle button collapse it).
     pub sidebar_open: bool,
-    /// UI-only: the sidebar's Difficulty controls switch; adds - and + to the status line.
-    pub difficulty_controls: bool,
     /// UI-only: the answer card's Scratchpad chip is on (its field sits beside the answer).
     /// Reset when the view revision changes and by `set_scene`.
     pub scratchpad_open: bool,
@@ -392,7 +390,6 @@ impl UiAppState {
             validation_error: None,
             show_shortcut_help: false,
             sidebar_open: true,
-            difficulty_controls: false,
             scratchpad_open: false,
             prerequisites_open: false,
             ds_gallery: false,
@@ -436,7 +433,6 @@ impl UiAppState {
         self.removal = RemovalState::default();
         self.update = UpdateState::default();
         self.sidebar_open = true;
-        self.difficulty_controls = false;
         self.scratchpad_open = false;
         self.prerequisites_open = false;
         self.ds_gallery = false;
@@ -847,9 +843,18 @@ impl UiAppState {
     }
 
     pub fn can_adjust_difficulty(&self) -> bool {
-        self.active_view
-            .as_ref()
-            .is_some_and(|v| v.header.phase == TrackPhase::DeepStudySession)
+        self.active_view.as_ref().is_some_and(|v| {
+            matches!(
+                v.header.phase,
+                TrackPhase::Diagnostic | TrackPhase::DeepStudySession
+            )
+        })
+    }
+
+    /// Whether the difficulty buttons take a press now. A model call in progress already has
+    /// its difficulty, and the daemon refuses commands until it ends.
+    pub fn difficulty_ready(&self) -> bool {
+        self.can_adjust_difficulty() && !self.input_disabled() && !self.session_busy
     }
 
     /// Apply an inbound transport event. Preserves `draft` on header-only updates and on
@@ -1777,6 +1782,13 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                 s.set_scene("prompt_reason");
                 s.update.supported = true;
                 s.update.phase = UpdatePhase::Installing;
+            }),
+            ("diagnostic_difficulty", |s| {
+                s.set_scene("prompt_reason");
+                if let Some(view) = &mut s.active_view {
+                    view.header.phase = TrackPhase::Diagnostic;
+                    view.header.difficulty = intersect_domain::DifficultyBias::Harder;
+                }
             }),
             ("prompt_reason_collapsed", |s| {
                 s.set_scene("prompt_reason");

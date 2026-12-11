@@ -75,8 +75,8 @@ fn controls(k: &Kit) -> El {
 
     let switches = col()
         .w(SIDEBAR_GROUP_WIDTH)
-        .child(SwitchRow::new("Difficulty controls", false).build(k))
-        .child(SwitchRow::new("Difficulty controls", true).build(k));
+        .child(SwitchRow::new("A switch", false).build(k))
+        .child(SwitchRow::new("A switch", true).build(k));
 
     let notices = col()
         .w(SIDEBAR_GROUP_WIDTH + layout::SPACE_8)

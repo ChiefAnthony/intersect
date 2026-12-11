@@ -1,11 +1,8 @@
 //! The window shell: the glass sidebar beside a scrolling lesson column, with the answer card
 //! floating over the column's end. Every surface hands the shell a [`SurfaceLayout`].
 
-use intersect_domain::{
-    Command, DifficultyBias, DifficultyDirection, SessionStage, TrackPhase, TurnFeedback,
-    VerdictKind,
-};
-use rune::{Align, Color, El, ScrollSpec, col, el, row, spacer, text};
+use intersect_domain::{SessionStage, TrackPhase, TurnFeedback, VerdictKind};
+use rune::{Align, Color, El, ScrollSpec, col, el, row, text};
 use rune_kit::{Kit, Spinner};
 
 use super::ds::{self, QuietButton, Severity};
@@ -56,14 +53,6 @@ pub(crate) fn stage_label(stage: SessionStage) -> &'static str {
         SessionStage::FrontierClimb => "Frontier climb",
         SessionStage::CompressedSynthesis => "Synthesis",
         SessionStage::Debrief => "Debrief",
-    }
-}
-
-fn difficulty_label(diff: DifficultyBias) -> &'static str {
-    match diff {
-        DifficultyBias::Easier => "Easier",
-        DifficultyBias::Standard => "Standard",
-        DifficultyBias::Harder => "Harder",
     }
 }
 
@@ -213,64 +202,6 @@ fn thinking_pill(state: &UiAppState, k: &Kit) -> Option<El> {
     )
 }
 
-/// The status line. With the sidebar's Difficulty controls on during a study block, the
-/// difficulty word and its quiet − and + buttons follow the items.
-fn status_row(state: &UiAppState, items: &[String], right: Option<El>, k: &Kit) -> El {
-    let Some(view) = state
-        .active_view
-        .as_ref()
-        .filter(|_| state.difficulty_controls && state.can_adjust_difficulty())
-    else {
-        return ds::status_line(items, right, k);
-    };
-    let disabled = view.header.paused;
-    let font = theme::status_line_style(k);
-    let mut line = row()
-        .w_full()
-        .gap(layout::SPACE_1)
-        .center_y()
-        .child(
-            text(format!("{} ·", items.join(" · ")))
-                .font(font)
-                .color(theme::ink_muted()),
-        )
-        .child(
-            QuietButton::new("−")
-                .disabled(disabled)
-                .on_press(|s: &mut UiAppState| {
-                    s.dispatch_command(Command::SetDifficulty {
-                        direction: DifficultyDirection::Easier,
-                    });
-                })
-                .build(k)
-                .help("Easier (⌘[)")
-                .key("btn-difficulty-easier"),
-        )
-        .child(
-            text(difficulty_label(view.header.difficulty))
-                .key("header-difficulty")
-                .font(font)
-                .color(theme::ink_secondary()),
-        )
-        .child(
-            QuietButton::new("+")
-                .disabled(disabled)
-                .on_press(|s: &mut UiAppState| {
-                    s.dispatch_command(Command::SetDifficulty {
-                        direction: DifficultyDirection::Harder,
-                    });
-                })
-                .build(k)
-                .help("Harder (⌘])")
-                .key("btn-difficulty-harder"),
-        )
-        .child(spacer());
-    if let Some(right) = right {
-        line = line.child(right);
-    }
-    line
-}
-
 /// The verdict line under the status line: a calm dot plus the verdict word and the tutor's
 /// gap line. Correct stays muted; partial and vague warn; incorrect uses the danger token.
 fn feedback_line(feedback: &TurnFeedback, k: &Kit) -> El {
@@ -356,7 +287,7 @@ fn main_area(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_inset
         );
     }
     if !status.is_empty() || status_right.is_some() {
-        heading = heading.child(status_row(state, &status, status_right, k));
+        heading = heading.child(ds::status_line(&status, status_right, k));
     }
 
     let mut column = col()
