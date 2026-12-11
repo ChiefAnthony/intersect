@@ -347,6 +347,42 @@ impl SkillDag {
         Ok(())
     }
 
+    /// Clones only the slice of the DAG reachable from `topic_id` (the topic, its subskills,
+    /// any `extra_subskills`, and their transitive prerequisites) so per-turn reducers avoid
+    /// cloning unrelated topics and subskills.
+    pub fn scoped_clone<'a>(
+        &self,
+        topic_id: &TopicId,
+        extra_subskills: impl IntoIterator<Item = &'a SubskillId>,
+    ) -> Self {
+        let mut out = Self::new();
+        let mut queue: Vec<SubskillId> = Vec::new();
+        if let Some(topic) = self.topics.get(topic_id) {
+            out.topics.insert(topic.id.clone(), topic.clone());
+            queue.extend(topic.subskills.iter().cloned());
+        }
+        for sub in self.subskills.values() {
+            if sub.topics.contains(topic_id) {
+                queue.push(sub.id.clone());
+            }
+        }
+        queue.extend(extra_subskills.into_iter().cloned());
+        while let Some(id) = queue.pop() {
+            if out.subskills.contains_key(&id) {
+                continue;
+            }
+            if let Some(sub) = self.subskills.get(&id) {
+                for prereq in &sub.prerequisites {
+                    if !out.subskills.contains_key(prereq) {
+                        queue.push(prereq.clone());
+                    }
+                }
+                out.subskills.insert(id, sub.clone());
+            }
+        }
+        out
+    }
+
     pub fn topic_subskills(&self, topic_id: &TopicId) -> Vec<&Subskill> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();

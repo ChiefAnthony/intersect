@@ -101,11 +101,14 @@ pub struct SourceScope {
     pub page_end: Option<u32>,
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv1a_step(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
     }
     hash
 }
@@ -122,24 +125,35 @@ pub fn hash_embed(text: &str, dims: usize) -> Vec<f32> {
         .filter(|word| !word.is_empty())
         .collect();
     let mut vector = vec![0.0f32; dims];
-    let mut add = |feature: &str, weight: f32| {
-        let hash = fnv1a(feature.as_bytes());
+    let mut add_hash = |hash: u64, weight: f32| {
         let index = ((hash >> 1) as usize) % dims;
         let sign = if hash & 1 == 0 { 1.0 } else { -1.0 };
         vector[index] += sign * weight;
     };
+    let u_prefix = fnv1a_step(FNV1A_OFFSET_BASIS, b"u:");
+    let b_prefix = fnv1a_step(FNV1A_OFFSET_BASIS, b"b:");
+    let t_prefix = fnv1a_step(FNV1A_OFFSET_BASIS, b"t:");
     for word in &words {
-        add(&format!("u:{word}"), 1.0);
+        add_hash(fnv1a_step(u_prefix, word.as_bytes()), 1.0);
     }
     for pair in words.windows(2) {
-        add(&format!("b:{}\u{1f}{}", pair[0], pair[1]), 0.5);
+        let h = fnv1a_step(b_prefix, pair[0].as_bytes());
+        let h = fnv1a_step(h, &[0x1f]);
+        add_hash(fnv1a_step(h, pair[1].as_bytes()), 0.5);
     }
     for word in &words {
-        let chars: Vec<char> = word.chars().collect();
-        for trigram in chars.windows(3) {
-            let text: String = trigram.iter().copied().collect();
-            add(&format!("t:{text}"), 0.25);
+        let mut iter = word.char_indices().map(|(idx, _)| idx);
+        let (Some(mut b0), Some(mut b1), Some(mut b2)) = (iter.next(), iter.next(), iter.next())
+        else {
+            continue;
+        };
+        for b3 in iter {
+            add_hash(fnv1a_step(t_prefix, &word.as_bytes()[b0..b3]), 0.25);
+            b0 = b1;
+            b1 = b2;
+            b2 = b3;
         }
+        add_hash(fnv1a_step(t_prefix, &word.as_bytes()[b0..]), 0.25);
     }
     let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
     if norm > 0.0 {

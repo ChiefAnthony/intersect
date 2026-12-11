@@ -832,12 +832,24 @@ fn reduce_active(
                     handle_diagnostic_turn(state, dag, *output, now, &mut eb, &mut effects)?;
                 }
                 TrackPhase::DeepStudySession => {
+                    let mut extra: Vec<&SubskillId> = Vec::new();
+                    if let Some(id) = &state.active_subskill {
+                        extra.push(id);
+                    }
+                    if let Some(s) = &state.surprise {
+                        extra.push(&s.target);
+                    }
+                    for frame in &state.repair_stack {
+                        extra.push(&frame.origin);
+                        extra.push(&frame.repair);
+                    }
+                    extra.extend(state.topic_subskills.iter());
                     let mut cx = TurnCx {
                         state,
                         now,
                         eb: &mut eb,
                         effects: &mut effects,
-                        work: dag.clone(),
+                        work: dag.scoped_clone(&state.topic_id, extra),
                     };
                     handle_deep_study_turn(&mut cx, *output)?;
                 }
