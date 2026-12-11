@@ -873,3 +873,121 @@ fn m6_methods_are_frozen_strings() {
     assert_eq!(methods::INGEST_SOURCE, "ingest_source");
     assert_eq!(methods::LIST_SOURCES, "list_sources");
 }
+
+#[test]
+fn set_api_key_params_debug_redacts_secret() {
+    let secret = "sk-live-secret-token-987654321";
+    let params = intersect_protocol::SetApiKeyParams {
+        provider: "anthropic".into(),
+        key: secret.into(),
+    };
+    let rendered = format!("{params:?}");
+    assert!(
+        !rendered.contains(secret),
+        "SetApiKeyParams Debug leaked secret: {rendered}"
+    );
+}
+
+#[test]
+fn wire_types_never_leak_internal_engine_or_answer_key_fields() {
+    let surfaces = vec![
+        SemanticSurface::FlawSpotterSurface {
+            numbered_artifact: "1 | fn f() {}".into(),
+            language_or_domain: "rust".into(),
+            prompt_question: "Find the bug.".into(),
+        },
+        SemanticSurface::SandboxExerciseSurface {
+            starter_artifact: "SELECT 1;".into(),
+            language: "sql".into(),
+            exercise_prompt: "Count rows.".into(),
+            test_specs: Vec::new(),
+            last_runner_output: Some("PASS: ok".into()),
+        },
+        SemanticSurface::ExcerptInterrogationSurface {
+            source_id: source_id(),
+            citation: "Raft (p. 2)".into(),
+            excerpt_markdown: "Leaders append entries.".into(),
+            highlighted_anchor: "append entries".into(),
+            question: "Explain the claim.".into(),
+        },
+    ];
+
+    let forbidden = [
+        "active_subskill",
+        "flaw_spans",
+        "answer_explanation",
+        "test_code",
+        "reference_solution",
+        "grounding_rubric",
+        "chunk_text",
+        "\"vector\"",
+        "\"events\"",
+    ];
+
+    let mut payloads = vec![
+        serde_json::to_string(&InspectWorkspaceResult {
+            session_id: session(),
+            kind: SessionKind::Study,
+            topic: Some(topic()),
+            phase: TrackPhase::DeepStudySession,
+            stage: SessionStage::FrontierClimb,
+            view_seq: 3,
+            paused: false,
+            attached_clients: 1,
+            busy: false,
+            view: view(),
+        })
+        .unwrap(),
+        serde_json::to_string(&source_summary()).unwrap(),
+        serde_json::to_string(&SessionStatusParams {
+            session_id: session(),
+            busy: false,
+            view_seq: 3,
+            error: None,
+        })
+        .unwrap(),
+    ];
+
+    for surface in surfaces {
+        let mut v = view();
+        v.surface = surface;
+        payloads.push(
+            serde_json::to_string(&ViewUpdatedParams {
+                session_id: session(),
+                view_seq: 4,
+                view: v,
+                header_only: false,
+            })
+            .unwrap(),
+        );
+    }
+
+    for payload in payloads {
+        for field in forbidden {
+            assert!(
+                !payload.contains(field),
+                "wire payload leaked forbidden field `{field}`: {payload}"
+            );
+        }
+    }
+}
+
+#[test]
+fn serde_json_preserves_bit_exact_f64_roundtrip() {
+    let samples = [
+        1.0_f64 / 3.0,
+        std::f64::consts::PI,
+        std::f64::consts::E,
+        0.1_f64 + 0.2_f64,
+        19.0_f64.powf(-0.5),
+    ];
+    for x in samples {
+        let json = serde_json::to_string(&x).unwrap();
+        let back: f64 = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.to_bits(),
+            x.to_bits(),
+            "serde_json float_roundtrip lost bits for {x} ({json})"
+        );
+    }
+}

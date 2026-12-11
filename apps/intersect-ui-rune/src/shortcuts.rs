@@ -157,10 +157,26 @@ pub fn action_context(state: &UiAppState) -> Option<ActionContext> {
     }
 }
 
+/// Exhaustive mapping from every `ActionContext` variant to its table row. Adding a new
+/// `ActionContext` variant without a table entry fails at compile time.
+pub const fn primary_action_row_for(context: ActionContext) -> &'static PrimaryActionRow {
+    match context {
+        ActionContext::IntentGuard => &PRIMARY_ACTIONS[0],
+        ActionContext::Answering => &PRIMARY_ACTIONS[1],
+        ActionContext::SandboxExercise => &PRIMARY_ACTIONS[2],
+        ActionContext::PlacementReview => &PRIMARY_ACTIONS[3],
+        ActionContext::SkillMap => &PRIMARY_ACTIONS[4],
+        ActionContext::BlockDebrief => &PRIMARY_ACTIONS[5],
+        ActionContext::TrackDebrief => &PRIMARY_ACTIONS[6],
+        ActionContext::CompletedReview => &PRIMARY_ACTIONS[7],
+        ActionContext::Launcher => &PRIMARY_ACTIONS[8],
+    }
+}
+
 /// The table row for the current context.
 pub fn primary_action_row(state: &UiAppState) -> Option<&'static PrimaryActionRow> {
     let context = action_context(state)?;
-    PRIMARY_ACTIONS.iter().find(|row| row.context == context)
+    Some(primary_action_row_for(context))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

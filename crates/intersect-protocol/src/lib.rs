@@ -5,8 +5,8 @@
 //! depends only on `intersect-domain` and serde, so a client can depend on it by path
 //! without pulling in the engine, memory, agents, or an async runtime.
 //!
-//! Wire changes after [`PROTOCOL_VERSION`] 1 are additive only and must be announced in
-//! `docs/daemon-protocol.md` under "Changes since freeze".
+//! Wire changes after [`PROTOCOL_VERSION`] 1 are additive only and must keep existing golden
+//! fixtures in `tests/fixtures/` round-tripping byte-for-byte.
 
 pub mod error;
 pub mod rpc;

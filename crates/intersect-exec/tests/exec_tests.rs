@@ -139,6 +139,61 @@ async fn sql_blocks_attach_vacuum_oversized_blob_and_infinite_cte() {
         .await
         .unwrap();
     assert!(!setup_res.passed);
+
+    // 6. load_extension() must be disabled on the hardened connection.
+    let load_ext_res = reg
+        .evaluate(&ex, "SELECT load_extension('/tmp/evil.so');", &limits)
+        .await
+        .unwrap();
+    assert!(!load_ext_res.passed);
+
+    // 7. Untrusted setup SQL cannot VACUUM INTO an external path.
+    let setup_vacuum_target = dir.path().join("setup_escaped.db");
+    let evil_vacuum_setup = artifact(
+        SandboxLanguage::Sql,
+        "SELECT 1;",
+        &serde_json::json!({
+            "setup": format!("VACUUM INTO '{}';", setup_vacuum_target.display()),
+            "expected": [[1]]
+        })
+        .to_string(),
+        "SELECT 1;",
+    );
+    let setup_vacuum_res = reg
+        .evaluate(&evil_vacuum_setup, "SELECT 1;", &limits)
+        .await
+        .unwrap();
+    assert!(!setup_vacuum_res.passed);
+    assert!(
+        !setup_vacuum_target.exists(),
+        "setup VACUUM INTO must not create an external file"
+    );
+
+    // 8. Page cap must stop unbounded table growth inside in-memory SQLite.
+    let tight_pages = ExecutionLimits {
+        max_sql_pages: 16,
+        max_sql_vm_steps: 500_000,
+        ..limits.clone()
+    };
+    let page_ex = artifact(
+        SandboxLanguage::Sql,
+        "SELECT 1;",
+        r#"{"setup":"CREATE TABLE fill(b BLOB);","expected":[[1]]}"#,
+        "SELECT 1;",
+    );
+    let page_res = reg
+        .evaluate(
+            &page_ex,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 200) \
+             INSERT INTO fill SELECT zeroblob(4000) FROM r; SELECT COUNT(*) FROM fill;",
+            &tight_pages,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !page_res.passed,
+        "expected max_page_count cap to fail oversized inserts: {page_res:?}"
+    );
 }
 
 #[tokio::test]
@@ -374,4 +429,28 @@ async fn seatbelt_denies_network_and_vault_read_when_host_permits_sandbox_exec()
     };
     let net_out = strict.run(&net_spec).await.unwrap();
     assert_ne!(net_out.exit_code, Some(0));
+
+    let outside_dir = tempfile::tempdir().unwrap();
+    let escape_file = outside_dir.path().join("escaped.txt");
+    let write_spec = RunSpec {
+        program: "python3".into(),
+        args: vec![
+            "-I".into(),
+            "-c".into(),
+            format!(
+                "open({:?}, 'w').write('escaped')",
+                escape_file.display().to_string()
+            ),
+        ],
+        workdir: workdir.path().to_path_buf(),
+        denied_read_paths: vec![],
+        stdin: None,
+        limits: ExecutionLimits::default(),
+    };
+    let write_out = strict.run(&write_spec).await.unwrap();
+    assert_ne!(write_out.exit_code, Some(0));
+    assert!(
+        !escape_file.exists(),
+        "Seatbelt must deny writes outside workdir"
+    );
 }

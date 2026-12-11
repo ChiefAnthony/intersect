@@ -398,3 +398,69 @@ async fn mcp_tools_drive_frontier_captures_misconceptions_and_live_open_surface(
     mcp_task.await.unwrap().unwrap();
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn open_surface_without_session_id_rejects_multiple_open_study_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = DaemonOptions::new(dir.path(), Arc::new(MockLlmProvider::new()));
+    opts.start_watcher = false;
+    let daemon = Daemon::start(opts).await.unwrap();
+    let handle = daemon.handle();
+
+    let conn1 = handle.connect();
+    let conn2 = handle.connect();
+    let s1 = conn1
+        .start_track(StartTrackParams {
+            topic: Some("Raft Consensus".into()),
+            capture_id: None,
+            target_level: Some(MasteryLevel::INDEPENDENT),
+            ambiguous: false,
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .unwrap();
+    let s2 = conn2
+        .start_track(StartTrackParams {
+            topic: Some("Paxos Consensus".into()),
+            capture_id: None,
+            target_level: Some(MasteryLevel::INDEPENDENT),
+            ambiguous: false,
+            source_ids: Vec::new(),
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .unwrap();
+    assert_ne!(s1.session_id, s2.session_id);
+
+    let err = handle
+        .open_surface(intersect_protocol::OpenSurfaceParams {
+            session_id: None,
+            surface: SemanticSurface::SandboxExerciseSurface {
+                starter_artifact: "SELECT 1;".into(),
+                language: "sql".into(),
+                exercise_prompt: "Count rows.".into(),
+                test_specs: Vec::new(),
+                last_runner_output: None,
+            },
+            flaw_artifact: None,
+            sandbox_artifact: Some(SandboxExerciseArtifact {
+                language: SandboxLanguage::Sql,
+                starter_artifact: "SELECT 1;".into(),
+                exercise_prompt: "Count rows.".into(),
+                test_specs: Vec::new(),
+                test_code: r#"{"setup":"CREATE TABLE t(x INT);","expected":[[1]]}"#.into(),
+                reference_solution: "SELECT 1;".into(),
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, intersect_protocol::RpcError::InvalidParams { .. }),
+        "expected InvalidParams when multiple study sessions are open, got: {err:?}"
+    );
+
+    daemon.shutdown().await;
+}
