@@ -158,7 +158,7 @@ impl Daemon {
             options.mock,
         ));
         let watcher = if options.start_watcher {
-            match VaultWatcher::spawn(vault.root().to_path_buf()) {
+            match VaultWatcher::spawn_for_vault(vault.clone()) {
                 Ok(handle) => Some(handle),
                 Err(err) => {
                     eprintln!("intersect daemon: vault watcher not started: {err}");

@@ -211,13 +211,45 @@ impl VaultWatcher {
     /// Starts a watcher thread with its own `VaultStore` and SQLite connection.
     pub fn spawn(vault_root: PathBuf) -> Result<WatcherHandle, WatcherError> {
         let vault = VaultStore::open_without_reconcile(&vault_root)?;
-        let mut index = SqliteIndex::open_or_rebuild(&vault)?;
+        Self::spawn_inner(vault, false)
+    }
+
+    /// Starts a watcher thread bound to an existing `VaultStore`, invalidating its caches on
+    /// external edits, skipping self-writes, and opening its SQLite connection off the boot path.
+    pub fn spawn_for_vault(vault: VaultStore) -> Result<WatcherHandle, WatcherError> {
+        Self::spawn_inner(vault, true)
+    }
+
+    fn spawn_inner(vault: VaultStore, shared_vault: bool) -> Result<WatcherHandle, WatcherError> {
+        let mut initial_index = if shared_vault {
+            None
+        } else {
+            Some(SqliteIndex::open_or_rebuild(&vault)?)
+        };
         let (tx, rx) = mpsc::channel::<Msg>();
         let fs_tx = tx.clone();
-        let mut watcher = notify::recommended_watcher(move |res| {
-            let _ = fs_tx.send(Msg::Fs(res));
-        })?;
+        let cb_vault = if shared_vault {
+            Some(vault.clone())
+        } else {
+            None
+        };
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let (Some(v), Ok(event)) = (&cb_vault, &res)
+                    && !matches!(event.kind, EventKind::Access(_))
+                    && event.paths.iter().any(|p| {
+                        p.extension().and_then(|e| e.to_str()) == Some("md")
+                            && !v.matches_cached_stamp(p)
+                    })
+                {
+                    v.invalidate_caches();
+                }
+                let _ = fs_tx.send(Msg::Fs(res));
+            })?;
         watcher.watch(vault.root(), RecursiveMode::Recursive)?;
+        if shared_vault {
+            vault.set_watcher_attached(true);
+        }
 
         let dirs = WatchedDirs::new(&vault);
         let thread = thread::Builder::new()
@@ -255,11 +287,36 @@ impl VaultWatcher {
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                     }
-                    for path in std::mem::take(&mut pending) {
-                        if let Err(err) = sync_path_with_dirs(&vault, &mut index, &dirs, &path) {
+                    let batch = std::mem::take(&mut pending);
+                    let to_sync: Vec<PathBuf> = if shared_vault {
+                        batch
+                            .into_iter()
+                            .filter(|p| !vault.matches_cached_stamp(p))
+                            .collect()
+                    } else {
+                        batch.into_iter().collect()
+                    };
+                    if to_sync.is_empty() {
+                        continue;
+                    }
+                    let index = match initial_index.as_mut() {
+                        Some(idx) => idx,
+                        None => match SqliteIndex::open_or_rebuild(&vault) {
+                            Ok(idx) => initial_index.insert(idx),
+                            Err(err) => {
+                                eprintln!("intersect watcher: index open failed: {err}");
+                                continue;
+                            }
+                        },
+                    };
+                    for path in to_sync {
+                        if let Err(err) = sync_path_with_dirs(&vault, index, &dirs, &path) {
                             eprintln!("intersect watcher: skipping {}: {err}", path.display());
                         }
                     }
+                }
+                if shared_vault {
+                    vault.set_watcher_attached(false);
                 }
             })
             .map_err(WatcherError::Thread)?;
