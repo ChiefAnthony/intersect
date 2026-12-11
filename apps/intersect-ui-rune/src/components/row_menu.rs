@@ -26,8 +26,9 @@ pub fn more_button(s: &UiAppState, item: &RemovalItem) -> El {
         .key(format!("btn-row-more-{}", item.key()))
 }
 
-/// The open menu under a row: "Start over…" for tracks, books and chapters, then "Delete…".
-fn menu_tray(item: &RemovalItem, k: &Kit) -> El {
+/// The open menu under a row: "Start over…" for tracks, books, chapters and the sessions on
+/// them, then "Delete…".
+fn menu_tray(s: &UiAppState, item: &RemovalItem, k: &Kit) -> El {
     let key = item.key();
     let mut tray = row()
         .key(format!("row-menu-{key}"))
@@ -39,8 +40,7 @@ fn menu_tray(item: &RemovalItem, k: &Kit) -> El {
         .pr(layout::SPACE_3)
         .on_escape(|s: &mut UiAppState, _| s.close_row_menu())
         .child(spacer());
-    if item.can_start_over() {
-        let target = item.clone();
+    if let Some(target) = s.start_over_item(item) {
         tray = tray.child(
             QuietButton::new("Start over…")
                 .on_press(move |state: &mut UiAppState| {
@@ -74,7 +74,7 @@ pub fn with_row_menu(main: El, item: RemovalItem, s: &UiAppState, k: &Kit) -> El
             .child(more_button(s, &item)),
     );
     if open {
-        block = block.child(menu_tray(&item, k));
+        block = block.child(menu_tray(s, &item, k));
     }
     block
 }

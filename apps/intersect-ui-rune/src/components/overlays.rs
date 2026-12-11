@@ -599,6 +599,33 @@ pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
 
 // ---- Delete and start over (additive, grouped) ----
 
+/// "This chapter" or "Whole book", when a start-over could mean either.
+fn scope_chips(confirm: &crate::removal::RemovalConfirm, k: &Kit) -> Option<El> {
+    if confirm.scopes.len() < 2 {
+        return None;
+    }
+    let chips = confirm.scopes.iter().enumerate().map(|(index, scope)| {
+        let label = match scope {
+            crate::removal::RemovalItem::Topic {
+                kind: crate::removal::TopicKind::Book,
+                ..
+            } => "Whole book",
+            _ => "This chapter",
+        };
+        ds::Chip::new(label)
+            .pressed(scope == &confirm.item)
+            .on_press(move |s: &mut UiAppState| s.choose_removal_scope(index))
+            .build(k)
+            .key(format!("removal-scope-{index}"))
+    });
+    Some(
+        row()
+            .key("removal-scopes")
+            .gap(layout::SPACE_2)
+            .children(chips),
+    )
+}
+
 /// The confirm card for a delete or start-over: what it names, what the daemon says it
 /// changes, and one danger button named for the action. Cancel has the focus.
 pub fn removal_overlay(state: &UiAppState, k: &Kit) -> Option<El> {
@@ -654,6 +681,7 @@ pub fn removal_overlay(state: &UiAppState, k: &Kit) -> Option<El> {
                 .color(theme::ink_strong())
                 .key("removal-title"),
         )
+        .children(scope_chips(confirm, k))
         .child(words);
 
     if confirm.offers_sources() {

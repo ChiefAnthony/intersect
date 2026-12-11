@@ -2857,6 +2857,63 @@ mod tests {
     }
 
     #[test]
+    fn a_lesson_can_start_its_chapter_or_whole_book_over() {
+        use crate::removal::{RemovalAction, RemovalItem, TopicKind};
+        use intersect_domain::TopicId;
+        use intersect_protocol::{SessionKind, SessionSummary, TopicSummary};
+        let id = |id: &str| TopicId::new(id).unwrap();
+        let topic = |topic_id: &str, parent: Option<&str>| TopicSummary {
+            topic_id: id(topic_id),
+            title: topic_id.to_owned(),
+            target_level: MasteryLevel::UNSEEN,
+            subskill_count: 1,
+            parent_topic: parent.map(id),
+            sources: Vec::new(),
+            is_book_container: parent.is_none(),
+        };
+        let (mut state, _) = state_with_view("prompt_reason");
+        assert_eq!(state.open_lesson_item(), None, "the topic is not known yet");
+
+        state.launcher.topics = vec![topic("book", None), topic("ch1", Some("book"))];
+        state.active_view.as_mut().unwrap().header.topic_id = Some(id("ch1"));
+        let item = state.open_lesson_item().expect("the open chapter");
+        let session = SessionId::new("sess-1").unwrap();
+        state.launcher.sessions = vec![SessionSummary {
+            session_id: session.clone(),
+            kind: SessionKind::Study,
+            topic: Some(id("ch1")),
+            phase: TrackPhase::Diagnostic,
+            stage: SessionStage::FrontierClimb,
+            paused: false,
+            last_activity_at: chrono::Utc::now(),
+            visible_focus: None,
+            attached_clients: 0,
+        }];
+        let row = RemovalItem::Session {
+            session_id: session,
+            title: "ch1".to_owned(),
+        };
+        assert_eq!(state.start_over_item(&row).as_ref(), Some(&item));
+
+        state.ask_removal(item, RemovalAction::StartOver);
+        assert_eq!(state.removal.confirm.as_ref().unwrap().scopes.len(), 2);
+        state.choose_removal_scope(1);
+        let confirm = state.removal.confirm.as_ref().expect("the card stays");
+        assert!(matches!(
+            &confirm.item,
+            RemovalItem::Topic {
+                kind: TopicKind::Book,
+                ..
+            }
+        ));
+        assert!(!confirm.can_confirm(), "the book is not counted yet");
+
+        state.cancel_removal();
+        state.ask_removal(row, RemovalAction::Delete);
+        assert!(state.removal.confirm.as_ref().unwrap().scopes.is_empty());
+    }
+
+    #[test]
     fn the_settings_panel_and_the_removal_card_are_never_open_together() {
         use crate::removal::{RemovalAction, RemovalItem, TopicKind};
         let key = |key, shift| KeyEvent {

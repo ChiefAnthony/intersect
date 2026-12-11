@@ -8,6 +8,7 @@ use rune_kit::{Kit, glyphs, shell};
 use super::ds::{self, IconButton, QuietButton, SkillRow, focusable, shortcut_glyphs};
 use super::shell::{leading_inset, phase_label, stage_label};
 use crate::app::UiAppState;
+use crate::removal::RemovalAction;
 use crate::surfaces;
 use crate::theme::{self, layout};
 use crate::transport::ConnectionStatus;
@@ -294,6 +295,19 @@ fn difficulty_label(diff: DifficultyBias) -> &'static str {
     }
 }
 
+/// Start the open track or chapter over, from inside the lesson.
+fn start_over_link(state: &UiAppState, k: &Kit) -> Option<El> {
+    let item = state.open_lesson_item()?;
+    let e = link_row("Start over…", None, None, k).key("btn-lesson-start-over");
+    let ready = state.transport_ready() && state.removal.confirm.is_none();
+    let e = focusable(e, ready);
+    Some(if ready {
+        e.on_press(move |s: &mut UiAppState| s.ask_removal(item.clone(), RemovalAction::StartOver))
+    } else {
+        e.disabled(true).layer_opacity(0.5)
+    })
+}
+
 /// How hard the tutor's next questions are, with a button each way. Only while the session
 /// asks questions it applies to.
 fn difficulty_row(state: &UiAppState, k: &Kit) -> Option<El> {
@@ -402,6 +416,7 @@ fn footer(state: &UiAppState, k: &Kit) -> El {
         .gap(layout::SPACE_1)
         .children(update_row(state, k))
         .children(difficulty_row(state, k))
+        .children(start_over_link(state, k))
         .child(shortcuts)
         .child(connection_row(state, k))
 }
