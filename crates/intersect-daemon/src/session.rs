@@ -936,17 +936,18 @@ impl DaemonHandle {
     }
 
     pub fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
-        let dag = self
-            .inner
-            .vault
-            .load_dag()
-            .map_err(|err| RpcError::Internal {
-                message: err.to_string(),
-            })?;
+        let dag_load =
+            self.inner
+                .vault
+                .load_dag_report_arc()
+                .map_err(|err| RpcError::Internal {
+                    message: err.to_string(),
+                })?;
+        let dag = &dag_load.dag;
         let topics = dag
             .topics
             .values()
-            .map(|topic| topic_summary(&dag, topic))
+            .map(|topic| topic_summary(dag, topic))
             .collect();
         Ok(ListTopicsResult { topics })
     }

@@ -678,6 +678,7 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_tutor_step<'a, O, F>(
         &self,
+        dag: &'a intersect_domain::SkillDag,
         inv: &'a TutorInvocation,
         window: &'a VecDeque<TurnExchange>,
         submission: Option<&'a UserSubmission>,
@@ -704,8 +705,7 @@ impl Core {
         let answered_question = active_question.unwrap_or_default().to_owned();
 
         async move {
-            let dag = vault.load_dag()?;
-            let beliefs = vault.load_beliefs().unwrap_or_default();
+            let beliefs = vault.load_beliefs_arc().unwrap_or_default();
             // The answer key only goes out while a FlawSpotter submission is being graded.
             let flaw_key =
                 flaw_key.filter(|_| matches!(submission, Some(UserSubmission::FlawSpotter { .. })));
@@ -727,7 +727,7 @@ impl Core {
                 .with_effort(&effort)
                 .with_study_language(study_language)
                 .next_turn(
-                    &dag,
+                    dag,
                     &beliefs,
                     window,
                     &TutorPromptParams {
@@ -755,7 +755,7 @@ impl Core {
 
             let failure_reason = match generated {
                 Ok(output) => match step(
-                    &dag,
+                    dag,
                     intersect_engine::EngineInput::Runtime(
                         intersect_domain::RuntimeEvent::TutorTurnGenerated {
                             output: Box::new(output),
@@ -771,7 +771,7 @@ impl Core {
             };
 
             let retry_out = step(
-                &dag,
+                dag,
                 intersect_engine::EngineInput::Runtime(
                     intersect_domain::RuntimeEvent::TutorValidationFailed {
                         reason: failure_reason,
