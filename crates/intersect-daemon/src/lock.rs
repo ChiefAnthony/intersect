@@ -48,7 +48,7 @@ impl VaultDaemonLock {
         writer.set_len(0).map_err(io)?;
         writeln!(writer, "{}", std::process::id()).map_err(io)?;
         writeln!(writer, "{}", socket_path.display()).map_err(io)?;
-        file.sync_all().map_err(io)?;
+        intersect_memory::sync_file(&file).map_err(io)?;
         Ok(Self { file })
     }
 }

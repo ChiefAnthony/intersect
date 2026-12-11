@@ -957,6 +957,7 @@ dependencies = [
  "fs4",
  "intersect-domain",
  "intersect-engine",
+ "libc",
  "notify",
  "pdf-extract",
  "rusqlite",
