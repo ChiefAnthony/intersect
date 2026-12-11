@@ -392,10 +392,16 @@ enum CachedParse<T> {
     Skipped(String),
 }
 
+type BeliefFileEntries = Option<Vec<(bool, BeliefRecord)>>;
+
 #[derive(Debug, Default)]
 struct DagCache {
     topics: HashMap<PathBuf, (FileStamp, CachedParse<Topic>)>,
     subskills: HashMap<PathBuf, (FileStamp, CachedParse<Subskill>)>,
+    dag_snapshot: Option<Arc<DagLoad>>,
+    beliefs: HashMap<PathBuf, (FileStamp, BeliefFileEntries)>,
+    beliefs_snapshot: Option<Arc<Vec<BeliefRecord>>>,
+    captures: HashMap<PathBuf, (FileStamp, Option<CaptureItem>)>,
 }
 
 pub(super) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1164,6 +1170,7 @@ impl VaultStore {
             } else {
                 cache.subskills.remove(&path);
             }
+            cache.dag_snapshot = None;
         }
         Ok(())
     }
@@ -1249,22 +1256,44 @@ impl VaultStore {
             } else {
                 cache.topics.remove(&path);
             }
+            cache.dag_snapshot = None;
         }
         Ok(())
     }
 
     /// Loads the DAG, ignoring notes that fail to parse. Use `load_dag_report` to see which.
     pub fn load_dag(&self) -> Result<SkillDag, VaultError> {
-        Ok(self.load_dag_report()?.dag)
+        Ok(self.load_dag_report_arc()?.dag.clone())
     }
 
-    /// Loads the DAG, skipping topic/subskill notes that are not valid vault documents (for
-    /// example a plain Obsidian note without frontmatter) and reporting them in `skipped`.
-    /// I/O failures and duplicate ids still fail the load. A valid subskill whose prerequisite
-    /// was skipped (or is simply absent) keeps its dangling edge, as before.
-    pub fn load_dag_report(&self) -> Result<DagLoad, VaultError> {
+    /// Loads the DAG as a shared `Arc<DagLoad>`, reusing the cached snapshot without cloning
+    /// topics or subskills when no file stamps changed on disk.
+    pub fn load_dag_report_arc(&self) -> Result<Arc<DagLoad>, VaultError> {
         let topic_files = list_md_files_with_stamps(&self.topics_dir())?;
         let subskill_files = list_md_files_with_stamps(&self.subskills_dir())?;
+
+        // Fast path: if a snapshot exists and every file path and stamp still matches, return
+        // the Arc directly with zero Topic/Subskill cloning or BTreeMap rebuild.
+        {
+            let cache = self
+                .dag_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(snapshot) = &cache.dag_snapshot {
+                let topics_match = topic_files.len() == cache.topics.len()
+                    && topic_files.iter().all(|(p, s)| {
+                        s.is_some_and(|st| cache.topics.get(p).is_some_and(|(cs, _)| *cs == st))
+                    });
+                let subskills_match = topics_match
+                    && subskill_files.len() == cache.subskills.len()
+                    && subskill_files.iter().all(|(p, s)| {
+                        s.is_some_and(|st| cache.subskills.get(p).is_some_and(|(cs, _)| *cs == st))
+                    });
+                if subskills_match {
+                    return Ok(Arc::clone(snapshot));
+                }
+            }
+        }
 
         let mut dag = SkillDag::new();
         let mut skipped = Vec::new();
@@ -1408,29 +1437,47 @@ impl VaultStore {
             }
         }
 
-        if !topic_updates.is_empty() || !subskill_updates.is_empty() {
-            let mut cache = self
-                .dag_cache
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (path, stamp, entry) in topic_updates {
-                cache.topics.insert(path, (stamp, entry));
-            }
-            for (path, stamp, entry) in subskill_updates {
-                cache.subskills.insert(path, (stamp, entry));
-            }
-            // Evict deleted files so cache memory stays bounded to active vault files.
-            if cache.topics.len() > topic_files.len() {
-                let live: BTreeSet<&PathBuf> = topic_files.iter().map(|(p, _)| p).collect();
-                cache.topics.retain(|p, _| live.contains(p));
-            }
-            if cache.subskills.len() > subskill_files.len() {
-                let live: BTreeSet<&PathBuf> = subskill_files.iter().map(|(p, _)| p).collect();
-                cache.subskills.retain(|p, _| live.contains(p));
-            }
+        let load = Arc::new(DagLoad { dag, skipped });
+        let all_stamped = topic_files.iter().all(|(_, s)| s.is_some())
+            && subskill_files.iter().all(|(_, s)| s.is_some());
+
+        let mut cache = self
+            .dag_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (path, stamp, entry) in topic_updates {
+            cache.topics.insert(path, (stamp, entry));
+        }
+        for (path, stamp, entry) in subskill_updates {
+            cache.subskills.insert(path, (stamp, entry));
+        }
+        if cache.topics.len() > topic_files.len() {
+            let live: BTreeSet<&PathBuf> = topic_files.iter().map(|(p, _)| p).collect();
+            cache.topics.retain(|p, _| live.contains(p));
+        }
+        if cache.subskills.len() > subskill_files.len() {
+            let live: BTreeSet<&PathBuf> = subskill_files.iter().map(|(p, _)| p).collect();
+            cache.subskills.retain(|p, _| live.contains(p));
+        }
+        // Only cache the full snapshot when every valid-slug file is represented cleanly.
+        if all_stamped
+            && cache.topics.len() == topic_files.len()
+            && cache.subskills.len() == subskill_files.len()
+        {
+            cache.dag_snapshot = Some(Arc::clone(&load));
+        } else {
+            cache.dag_snapshot = None;
         }
 
-        Ok(DagLoad { dag, skipped })
+        Ok(load)
+    }
+
+    /// Loads the DAG, skipping topic/subskill notes that are not valid vault documents (for
+    /// example a plain Obsidian note without frontmatter) and reporting them in `skipped`.
+    /// I/O failures and duplicate ids still fail the load. A valid subskill whose prerequisite
+    /// was skipped (or is simply absent) keeps its dangling edge, as before.
+    pub fn load_dag_report(&self) -> Result<DagLoad, VaultError> {
+        Ok((*self.load_dag_report_arc()?).clone())
     }
 
     /// Non-destructively merges a newly mapped curriculum into the vault.

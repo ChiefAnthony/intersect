@@ -438,10 +438,10 @@ impl SessionRuntime {
     /// Reduces and commits `cmd`, returning the effects still to run. A daemon actor replies
     /// to the client after this acceptance step and drains the returned effects in its task.
     pub(crate) fn dispatch_pending(&mut self, cmd: Command) -> Result<Vec<Effect>, RuntimeError> {
-        let dag = self.core.vault.load_dag()?;
+        let dag_load = self.core.vault.load_dag_report_arc()?;
         let out = reduce(
             Some(&self.state),
-            &dag,
+            &dag_load.dag,
             EngineInput::Command(cmd),
             Utc::now(),
         )?;
@@ -456,10 +456,10 @@ impl SessionRuntime {
         sandbox_artifact: Option<SandboxExerciseArtifact>,
         flaw_artifact: Option<FlawSpotterArtifact>,
     ) -> Result<Vec<Effect>, RuntimeError> {
-        let dag = self.core.vault.load_dag()?;
+        let dag_load = self.core.vault.load_dag_report_arc()?;
         let out = reduce(
             Some(&self.state),
-            &dag,
+            &dag_load.dag,
             EngineInput::Runtime(RuntimeEvent::ExternalSurfaceRequested {
                 surface: Box::new(surface),
                 sandbox_artifact: sandbox_artifact.map(Box::new),
@@ -752,10 +752,11 @@ impl SessionRuntime {
     /// Runs one tutor turn and commits it. A reply that is not parseable JSON is retried
     /// exactly like one that fails structural validation; both go through `TutorValidationFailed`.
     async fn invoke_tutor(&mut self, inv: TutorInvocation) -> Result<Vec<Effect>, RuntimeError> {
-        let dag = self.core.vault.load_dag()?;
+        let dag_load = self.core.vault.load_dag_report_arc()?;
+        let dag = &dag_load.dag;
         let state = &self.state;
         let scopes = self.core.effective_source_scopes(
-            &dag,
+            dag,
             Some(&state.topic_id),
             &state.source_ids,
             &state.source_scopes,
@@ -781,23 +782,25 @@ impl SessionRuntime {
         } else {
             target_query()
         };
-        let passages = if scopes.is_empty() {
-            None
-        } else {
-            let budget = targets.len().max(5);
-            let vectors = self
-                .core
-                .retrieval_plan()
-                .embed_for_grounding(&dag, &targets, &query)
-                .await;
-            Some(self.core.resolve_closed_source_passages(
-                &dag, &targets, &scopes, &query, &vectors, budget,
-            )?)
-        };
+        let passages =
+            if scopes.is_empty() {
+                None
+            } else {
+                let budget = targets.len().max(5);
+                let vectors = self
+                    .core
+                    .retrieval_plan()
+                    .embed_for_grounding(dag, &targets, &query)
+                    .await;
+                Some(self.core.resolve_closed_source_passages(
+                    dag, &targets, &scopes, &query, &vectors, budget,
+                )?)
+            };
         let grounding = grounding_for(passages.as_deref());
         let (out, answered_question) = self
             .core
             .run_tutor_step(
+                dag,
                 &inv,
                 &state.exchange_window,
                 state.pending_submission.as_ref(),

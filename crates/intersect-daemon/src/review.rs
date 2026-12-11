@@ -318,6 +318,7 @@ impl ReviewRuntime {
         let (out, answered_question) = self
             .core
             .run_tutor_step(
+                &dag,
                 &inv,
                 &empty,
                 state.pending_submission.as_ref(),
