@@ -30,7 +30,7 @@ This document records the settled design decisions that refine [prd.md](prd.md) 
 - Local self-hosted model runtimes (Ollama, vLLM, bundled ONNX) are skipped.
 - Default execution uses local AI CLI harnesses via `CliHarnessClient` (`WireProtocol::CliHarness`) with zero API keys required:
   - `opencode-cli` (`opencode run --archived --format json`, defaulting to free `opencode/deepseek-v4.1-flash-free`)
-  - `agy` (`agy -p --output-format json --disable-slash-commands`)
+  - `agy` (`agy --output-format json --disable-slash-commands -p=<prompt>`)
   - `claude-code` (`claude -p --output-format json --tools "" --no-session-persistence`)
   - `codex` (`codex exec --ephemeral --skip-git-repo-check --sandbox read-only --json`)
 - Direct cloud HTTP providers remain supported via `AnthropicClient` (with `cache_control: ephemeral` on the static prefix) and `OpenAiCompatibleClient` with presets for `anthropic`, `openai`, `opencode`, `openrouter`, and custom `base_url`.

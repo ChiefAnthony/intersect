@@ -65,19 +65,17 @@ fn agy_args_without_effort_are_unchanged_and_with_effort_gain_the_flag() {
     assert_eq!(
         CliHarnessClient::build_command_args(HarnessKind::Agy, &request("m", None)),
         strings(&[
-            "-p",
             "--output-format",
             "json",
             "--disable-slash-commands",
             "--model",
             "m",
-            "SYSTEM\n\n---\n\nPROMPT",
+            "-p=SYSTEM\n\n---\n\nPROMPT",
         ])
     );
     assert_eq!(
         CliHarnessClient::build_command_args(HarnessKind::Agy, &request("m", Some("high"))),
         strings(&[
-            "-p",
             "--output-format",
             "json",
             "--disable-slash-commands",
@@ -85,7 +83,7 @@ fn agy_args_without_effort_are_unchanged_and_with_effort_gain_the_flag() {
             "m",
             "--effort",
             "high",
-            "SYSTEM\n\n---\n\nPROMPT",
+            "-p=SYSTEM\n\n---\n\nPROMPT",
         ])
     );
 }

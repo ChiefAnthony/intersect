@@ -352,7 +352,6 @@ impl CliHarnessClient {
             }
             HarnessKind::Agy => {
                 let mut args = vec![
-                    "-p".into(),
                     "--output-format".into(),
                     "json".into(),
                     "--disable-slash-commands".into(),
@@ -365,7 +364,8 @@ impl CliHarnessClient {
                     args.push("--effort".into());
                     args.push(effort.to_owned());
                 }
-                args.push(combined);
+                // agy's `-p` takes the next argument as its prompt, so the prompt rides on the flag.
+                args.push(format!("-p={combined}"));
                 args
             }
             HarnessKind::ClaudeCode => {
