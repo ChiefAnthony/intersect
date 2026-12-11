@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use intersect_domain::{
     ActiveWorkspaceView, AssessmentVerdict, CheckKind, Command, DebriefSummary,
     DifficultyDirection, DomainError, DomainEvent, EVENT_SCHEMA_VERSION, Effect, EventEnvelope,
-    EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface,
+    EventSeq, EvidenceRecord, FsrsRating, MasteryLevel, RuntimeEvent, SemanticSurface, SessionId,
     SessionStage, SkillDag, SkillMapEdge, SkillMapNode, SourceId, SourceScope, Subskill,
     SubskillId, TopicId, TrackPhase, TurnFeedback, TurnMode, TurnNumber, TutorTurnOutput,
     UserSubmission, VaultMutation, VerdictKind, WorkspaceHeader, is_topic_placed,
@@ -18,11 +18,11 @@ use crate::mastery::{
     within_hint_window,
 };
 use crate::pacer::{self, tutor_effect};
-use crate::scheduling::{nominate_weak_prereq, rating_for, schedule_outcome};
+use crate::scheduling::{FsrsUpdate, nominate_weak_prereq, rating_for, schedule_outcome};
 use crate::state::{MAX_REPAIR_DEPTH, SessionState};
 use crate::validation::{
     ValidationError, validate_single_question_with_language, validate_suspected_prereq,
-    validate_turn_fields_in_stage_with_language,
+    validate_turn_fields,
 };
 
 pub const MAX_VALIDATION_RETRIES: u8 = 2;
@@ -126,6 +126,55 @@ impl EventBuilder {
         self.events.push(env);
         self.next_seq = self.next_seq.next();
         seq
+    }
+
+    fn emit_mastery(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        subskill_id: &SubskillId,
+        before: MasteryLevel,
+        after: MasteryLevel,
+        evidence_added: Option<EvidenceRecord>,
+        evidence_cleared: bool,
+    ) {
+        let session_id = self.state.session_id.clone();
+        let _ = push_mastery_update(
+            &session_id,
+            subskill_id,
+            before,
+            after,
+            evidence_added,
+            evidence_cleared,
+            effects,
+            |event| Ok::<_, std::convert::Infallible>(self.push(event)),
+        );
+    }
+
+    fn emit_fsrs(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        updates: impl IntoIterator<Item = FsrsUpdate>,
+    ) {
+        let session_id = self.state.session_id.clone();
+        let _ = push_fsrs_updates(&session_id, updates, effects, |event| {
+            Ok::<_, std::convert::Infallible>(self.push(event))
+        });
+    }
+
+    fn apply_fsrs(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        work: &mut SkillDag,
+        id: &SubskillId,
+        rating: FsrsRating,
+    ) {
+        let updates = schedule_outcome(work, id, rating, self.now, &self.state.scheduler);
+        for update in &updates {
+            if let Some(sub) = work.subskills.get_mut(&update.subskill_id) {
+                sub.fsrs = update.after.clone();
+            }
+        }
+        self.emit_fsrs(effects, updates);
     }
 
     fn finish(self) -> Result<(SessionState, Vec<EventEnvelope>), EngineError> {
@@ -244,24 +293,7 @@ fn emit_diagnostic_placement_updates(
         {
             let before = sub.mastery_level;
             sub.mastery_level = est;
-            let seq = eb.push(DomainEvent::MasteryUpdated {
-                subskill_id: sub_id.clone(),
-                before_level: before,
-                after_level: est,
-                evidence_added: None,
-                evidence_cleared: false,
-            });
-            effects.push(Effect::PersistVaultMutation {
-                mutation: VaultMutation::ApplyMasteryUpdate {
-                    session_id: state.session_id.clone(),
-                    seq,
-                    subskill_id: sub_id.clone(),
-                    before_level: before,
-                    after_level: est,
-                    evidence_added: None,
-                    evidence_cleared: false,
-                },
-            });
+            eb.emit_mastery(effects, sub_id, before, est, None, false);
         }
     }
     seeded
@@ -280,18 +312,25 @@ fn initial_mode_for_subskill(subskill: Option<&Subskill>, target_level: MasteryL
     }
 }
 
-fn prompt_view(header: WorkspaceHeader, text: String, hint_locked: bool) -> ActiveWorkspaceView {
+fn surface_view(header: WorkspaceHeader, surface: SemanticSurface) -> ActiveWorkspaceView {
     ActiveWorkspaceView {
         header,
-        surface: SemanticSurface::PromptAndReasonSurface {
+        surface,
+        last_feedback: None,
+    }
+}
+
+fn prompt_view(header: WorkspaceHeader, text: String, hint_locked: bool) -> ActiveWorkspaceView {
+    surface_view(
+        header,
+        SemanticSurface::PromptAndReasonSurface {
             prompt_markdown: text,
             scaffold_card: None,
             explanation_card: None,
             timer_seconds: None,
             hint_locked,
         },
-        last_feedback: None,
-    }
+    )
 }
 
 /// Attaches every scoped source so excerpt cadence and source checks see the full target set.
@@ -338,49 +377,36 @@ pub fn reduce(
                     .get(&topic_id)
                     .is_some_and(|topic| !topic.subskills.is_empty())
                 && is_topic_placed(dag, &topic_id);
-            let phase = if ambiguous_intent {
-                TrackPhase::IntentGuard
-            } else if placed_now {
-                TrackPhase::DeepStudySession
-            } else {
-                TrackPhase::CurriculumMapping
-            };
-            let surface = if ambiguous_intent {
-                SemanticSurface::PromptAndReasonSurface {
-                    prompt_markdown: format!(
+            let (phase, prompt_text, hint_locked) = if ambiguous_intent {
+                (
+                    TrackPhase::IntentGuard,
+                    format!(
                         "Do you want a quick direct answer about \"{}\", or a full mastery track?",
                         topic_prompt
                     ),
-                    scaffold_card: None,
-                    explanation_card: None,
-                    timer_seconds: None,
-                    hint_locked: true,
-                }
+                    true,
+                )
             } else if placed_now {
-                SemanticSurface::PromptAndReasonSurface {
-                    prompt_markdown: format!(
+                (
+                    TrackPhase::DeepStudySession,
+                    format!(
                         "Returning to placed topic \"{}\". Opening the next study block...",
                         topic_prompt
                     ),
-                    scaffold_card: None,
-                    explanation_card: None,
-                    timer_seconds: None,
-                    hint_locked: false,
-                }
+                    false,
+                )
             } else {
-                SemanticSurface::PromptAndReasonSurface {
-                    prompt_markdown: format!(
+                (
+                    TrackPhase::CurriculumMapping,
+                    format!(
                         "Mapping prerequisite curriculum for \"{}\"...",
                         topic_prompt
                     ),
-                    scaffold_card: None,
-                    explanation_card: None,
-                    timer_seconds: None,
-                    hint_locked: true,
-                }
+                    true,
+                )
             };
-            let view = ActiveWorkspaceView {
-                header: WorkspaceHeader {
+            let view = prompt_view(
+                WorkspaceHeader {
                     topic_id: Some(topic_id.clone()),
                     phase,
                     stage: SessionStage::FrontierClimb,
@@ -389,9 +415,9 @@ pub fn reduce(
                     difficulty: Default::default(),
                     paused: false,
                 },
-                surface,
-                last_feedback: None,
-            };
+                prompt_text,
+                hint_locked,
+            );
 
             let mut events = vec![EventEnvelope {
                 schema_version: EVENT_SCHEMA_VERSION,
@@ -493,23 +519,25 @@ fn reduce_active(
                     phase: state.phase,
                 });
             }
-            let (next_phase, surface) = if mastery_track {
-                (
-                    TrackPhase::CurriculumMapping,
-                    SemanticSurface::PromptAndReasonSurface {
-                        prompt_markdown: format!(
-                            "Mapping prerequisite curriculum for \"{}\"...",
-                            state.topic_title
-                        ),
-                        scaffold_card: None,
-                        explanation_card: None,
-                        timer_seconds: None,
-                        hint_locked: true,
-                    },
+            let next_phase = if mastery_track {
+                TrackPhase::CurriculumMapping
+            } else {
+                TrackPhase::Completed
+            };
+            let mut header = header_from(state);
+            header.phase = next_phase;
+            let view = if mastery_track {
+                prompt_view(
+                    header,
+                    format!(
+                        "Mapping prerequisite curriculum for \"{}\"...",
+                        state.topic_title
+                    ),
+                    true,
                 )
             } else {
-                (
-                    TrackPhase::Completed,
+                surface_view(
+                    header,
                     SemanticSurface::SessionDebriefSurface {
                         debrief: DebriefSummary {
                             frontier_gains: Vec::new(),
@@ -520,13 +548,6 @@ fn reduce_active(
                         track_completed: true,
                     },
                 )
-            };
-            let mut header = header_from(state);
-            header.phase = next_phase;
-            let view = ActiveWorkspaceView {
-                header,
-                surface,
-                last_feedback: None,
             };
             eb.push(DomainEvent::IntentResolved {
                 chosen_mastery_track: mastery_track,
@@ -634,31 +655,17 @@ fn reduce_active(
                     .or_else(|| state.topic_subskills.first().cloned())
                     .ok_or_else(|| EngineError::Replay("topic has no subskills".into()))?,
             };
-            let next_mode =
-                initial_mode_for_subskill(seeded_dag.subskills.get(&focus), state.target_level);
-            let mut header = header_from(state);
-            header.phase = TrackPhase::DeepStudySession;
-            header.visible_focus = Some(focus.clone());
-            header.turn_mode = next_mode;
-            let view = prompt_view(
-                header,
-                format!("Entering deep study on `{}`...", focus),
-                false,
-            );
-
-            eb.push(DomainEvent::PlacementConfirmed {
-                focus_subskill: focus.clone(),
-                overridden: override_focus.is_some(),
-                next_phase: TrackPhase::DeepStudySession,
-                next_mode,
-                view,
-            });
-            effects.push(Effect::PersistVaultMutation {
-                mutation: VaultMutation::MarkTopicPlaced {
-                    topic_id: state.topic_id.clone(),
-                },
-            });
-            start_block(&mut eb, &mut effects, &seeded_dag, Some(&focus), now)?;
+            let notice = format!("Entering deep study on `{focus}`...");
+            confirm_focus_placement(
+                state,
+                &seeded_dag,
+                &focus,
+                override_focus.is_some(),
+                notice,
+                true,
+                &mut eb,
+                &mut effects,
+            )?;
         }
 
         EngineInput::Command(Command::OverrideFocus { subskill_id }) => {
@@ -674,14 +681,7 @@ fn reduce_active(
             if state.turn_mode == TurnMode::ForcedRetest {
                 return Err(EngineError::ForcedRetestLocked);
             }
-            if state.pending_submission.is_some()
-                || state.awaiting_tutor_turn
-                || state.awaiting_sandbox_check
-            {
-                return Err(EngineError::TutorTurnPending {
-                    command: "override_focus",
-                });
-            }
+            require_no_pending_turn(state, "override_focus")?;
             if let Some(surprise) = &state.surprise {
                 // Changing focus ends the stealth review without a grade. The target keeps its
                 // FSRS schedule, so a later review picks it up instead of losing it.
@@ -713,43 +713,17 @@ fn reduce_active(
                     origin: frame.origin.clone(),
                 });
             }
-            let next_mode = initial_mode_for_subskill(
-                effective_dag.subskills.get(&subskill_id),
-                state.target_level,
-            );
-            let mut header = header_from(state);
-            header.phase = TrackPhase::DeepStudySession;
-            header.visible_focus = Some(subskill_id.clone());
-            header.turn_mode = next_mode;
-            let view = prompt_view(
-                header,
-                format!("Shifting focus to `{}`...", subskill_id),
-                false,
-            );
-            eb.push(DomainEvent::PlacementConfirmed {
-                focus_subskill: subskill_id.clone(),
-                overridden: true,
-                next_phase: TrackPhase::DeepStudySession,
-                next_mode,
-                view: view.clone(),
-            });
-            if state.phase == TrackPhase::PlacementReview {
-                effects.push(Effect::PersistVaultMutation {
-                    mutation: VaultMutation::MarkTopicPlaced {
-                        topic_id: state.topic_id.clone(),
-                    },
-                });
-                start_block(
-                    &mut eb,
-                    &mut effects,
-                    &effective_dag,
-                    Some(&subskill_id),
-                    now,
-                )?;
-            } else {
-                effects.push(Effect::UpdateUiSurface { view });
-                effects.push(tutor_effect(&eb.state, None, 0));
-            }
+            let notice = format!("Shifting focus to `{subskill_id}`...");
+            confirm_focus_placement(
+                state,
+                &effective_dag,
+                &subskill_id,
+                true,
+                notice,
+                state.phase == TrackPhase::PlacementReview,
+                &mut eb,
+                &mut effects,
+            )?;
         }
 
         EngineInput::Command(Command::SubmitAnswer { submission }) => {
@@ -772,14 +746,7 @@ fn reduce_active(
                 });
             }
 
-            if state.pending_submission.is_some()
-                || state.awaiting_tutor_turn
-                || state.awaiting_sandbox_check
-            {
-                return Err(EngineError::TutorTurnPending {
-                    command: "submit_answer",
-                });
-            }
+            require_no_pending_turn(state, "submit_answer")?;
 
             match (&submission, state.pending_sandbox_exercise.clone()) {
                 (
@@ -836,7 +803,7 @@ fn reduce_active(
             } else {
                 SessionStage::FrontierClimb
             };
-            validate_turn_fields_in_stage_with_language(
+            validate_turn_fields(
                 &mut output,
                 state.phase,
                 validation_stage,
@@ -875,7 +842,7 @@ fn reduce_active(
                     handle_deep_study_turn(&mut cx, *output)?;
                 }
                 TrackPhase::FinalAssessment => {
-                    handle_final_assessment_turn(state, dag, *output, now, &mut eb, &mut effects)?;
+                    handle_final_assessment_turn(state, dag, *output, &mut eb, &mut effects)?;
                 }
                 _ => {
                     return Err(EngineError::InvalidPhaseForCommand {
@@ -949,26 +916,16 @@ fn reduce_active(
 
         EngineInput::Runtime(RuntimeEvent::ArtifactAuthored { artifact }) => {
             // The artifact only makes sense as a follow-up to a committed FrontierClimb turn.
-            if state.phase != TrackPhase::DeepStudySession
-                || state.stage != SessionStage::FrontierClimb
-                || state.surprise.is_some()
-                || state.pending_submission.is_some()
-            {
-                return Err(EngineError::InvalidPhaseForCommand {
-                    command: "artifact_authored",
-                    phase: state.phase,
-                });
-            }
+            require_authored_surface_ready(state, "artifact_authored", false)?;
             validate_flaw_artifact(&artifact).map_err(EngineError::InvalidArtifact)?;
-            let view = ActiveWorkspaceView {
-                header: header_from(state),
-                surface: SemanticSurface::FlawSpotterSurface {
+            let view = surface_view(
+                header_from(state),
+                SemanticSurface::FlawSpotterSurface {
                     numbered_artifact: artifact.numbered_artifact.clone(),
                     language_or_domain: artifact.language_or_domain.clone(),
                     prompt_question: artifact.prompt_question.clone(),
                 },
-                last_feedback: None,
-            };
+            );
             // The answer key travels in the event only. The view never carries it.
             eb.push(DomainEvent::FlawSpotterPresented {
                 artifact,
@@ -978,29 +935,18 @@ fn reduce_active(
         }
 
         EngineInput::Runtime(RuntimeEvent::SandboxExerciseAuthored { artifact }) => {
-            if state.phase != TrackPhase::DeepStudySession
-                || state.stage != SessionStage::FrontierClimb
-                || state.surprise.is_some()
-                || state.pending_submission.is_some()
-                || state.awaiting_sandbox_check
-            {
-                return Err(EngineError::InvalidPhaseForCommand {
-                    command: "sandbox_exercise_authored",
-                    phase: state.phase,
-                });
-            }
+            require_authored_surface_ready(state, "sandbox_exercise_authored", true)?;
             validate_sandbox_artifact(&artifact).map_err(EngineError::InvalidArtifact)?;
-            let view = ActiveWorkspaceView {
-                header: header_from(state),
-                surface: SemanticSurface::SandboxExerciseSurface {
+            let view = surface_view(
+                header_from(state),
+                SemanticSurface::SandboxExerciseSurface {
                     starter_artifact: artifact.starter_artifact.clone(),
                     language: artifact.language.as_str().to_owned(),
                     exercise_prompt: artifact.exercise_prompt.clone(),
                     test_specs: artifact.test_specs.clone(),
                     last_runner_output: None,
                 },
-                last_feedback: None,
-            };
+            );
             eb.push(DomainEvent::SandboxExercisePresented {
                 artifact,
                 view: view.clone(),
@@ -1009,30 +955,19 @@ fn reduce_active(
         }
 
         EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored { artifact }) => {
-            if state.phase != TrackPhase::DeepStudySession
-                || state.stage != SessionStage::FrontierClimb
-                || state.surprise.is_some()
-                || state.pending_submission.is_some()
-                || state.awaiting_sandbox_check
-            {
-                return Err(EngineError::InvalidPhaseForCommand {
-                    command: "excerpt_interrogation_authored",
-                    phase: state.phase,
-                });
-            }
+            require_authored_surface_ready(state, "excerpt_interrogation_authored", true)?;
             validate_excerpt_artifact_structure(&artifact).map_err(EngineError::InvalidArtifact)?;
             validate_single_question_with_language(&artifact.question, study_language)?;
-            let view = ActiveWorkspaceView {
-                header: header_from(state),
-                surface: SemanticSurface::ExcerptInterrogationSurface {
+            let view = surface_view(
+                header_from(state),
+                SemanticSurface::ExcerptInterrogationSurface {
                     source_id: artifact.source_id.clone(),
                     citation: artifact.citation.clone(),
                     excerpt_markdown: artifact.excerpt_markdown.clone(),
                     highlighted_anchor: artifact.highlighted_anchor.clone(),
                     question: artifact.question.clone(),
                 },
-                last_feedback: None,
-            };
+            );
             // The rubric travels in the event only. The view never carries it.
             eb.push(DomainEvent::ExcerptInterrogationPresented {
                 artifact,
@@ -1068,17 +1003,16 @@ fn reduce_active(
             };
             // Echoing the submitted code into `starter_artifact` lets unmodified UI clients
             // preserve the learner's edited code across `Run Tests` updates.
-            let view = ActiveWorkspaceView {
-                header: header_from(state),
-                surface: SemanticSurface::SandboxExerciseSurface {
+            let view = surface_view(
+                header_from(state),
+                SemanticSurface::SandboxExerciseSurface {
                     starter_artifact: submitted_code,
                     language: artifact.language.as_str().to_owned(),
                     exercise_prompt: artifact.exercise_prompt.clone(),
                     test_specs: artifact.test_specs.clone(),
                     last_runner_output: Some(result.summary.clone()),
                 },
-                last_feedback: None,
-            };
+            );
             eb.push(DomainEvent::SandboxRunRecorded {
                 result,
                 submit_final,
@@ -1104,14 +1038,7 @@ fn reduce_active(
                     phase: state.phase,
                 });
             }
-            if state.pending_submission.is_some()
-                || state.awaiting_tutor_turn
-                || state.awaiting_sandbox_check
-            {
-                return Err(EngineError::TutorTurnPending {
-                    command: "open_surface",
-                });
-            }
+            require_no_pending_turn(state, "open_surface")?;
             let surface = *surface;
             let sandbox_artifact = sandbox_artifact.map(|b| *b);
             let flaw_artifact = flaw_artifact.map(|b| *b);
@@ -1121,11 +1048,7 @@ fn reduce_active(
             if let Some(ref artifact) = flaw_artifact {
                 validate_flaw_artifact(artifact).map_err(EngineError::InvalidArtifact)?;
             }
-            let view = ActiveWorkspaceView {
-                header: header_from(state),
-                surface: surface.clone(),
-                last_feedback: None,
-            };
+            let view = surface_view(header_from(state), surface.clone());
             eb.push(DomainEvent::ExternalSurfaceOpened {
                 surface,
                 sandbox_artifact,
@@ -1199,17 +1122,11 @@ fn reduce_active(
         }
 
         EngineInput::Command(Command::PauseSession) => {
-            let mut view = state.active_view.clone();
-            view.header.paused = true;
-            eb.push(DomainEvent::SessionPaused { view: view.clone() });
-            effects.push(Effect::UpdateUiSurface { view });
+            set_paused(state, true, &mut eb, &mut effects);
         }
 
         EngineInput::Command(Command::ResumeSession) => {
-            let mut view = state.active_view.clone();
-            view.header.paused = false;
-            eb.push(DomainEvent::SessionResumed { view: view.clone() });
-            effects.push(Effect::UpdateUiSurface { view });
+            set_paused(state, false, &mut eb, &mut effects);
         }
 
         EngineInput::Command(Command::StartNextBlock) => {
@@ -1222,10 +1139,7 @@ fn reduce_active(
 
         EngineInput::Command(Command::EndBlock) => {
             require_debrief(state, "end_block")?;
-            let mut view = state.active_view.clone();
-            view.header.paused = true;
-            eb.push(DomainEvent::SessionPaused { view: view.clone() });
-            effects.push(Effect::UpdateUiSurface { view });
+            set_paused(state, true, &mut eb, &mut effects);
         }
 
         // Standalone review sessions run through `reduce_review`.
@@ -1243,6 +1157,91 @@ fn reduce_active(
         events,
         effects,
     })
+}
+
+fn require_no_pending_turn(state: &SessionState, command: &'static str) -> Result<(), EngineError> {
+    if state.pending_submission.is_some()
+        || state.awaiting_tutor_turn
+        || state.awaiting_sandbox_check
+    {
+        return Err(EngineError::TutorTurnPending { command });
+    }
+    Ok(())
+}
+
+fn require_authored_surface_ready(
+    state: &SessionState,
+    command: &'static str,
+    reject_sandbox_check: bool,
+) -> Result<(), EngineError> {
+    if state.phase != TrackPhase::DeepStudySession
+        || state.stage != SessionStage::FrontierClimb
+        || state.surprise.is_some()
+        || state.pending_submission.is_some()
+        || (reject_sandbox_check && state.awaiting_sandbox_check)
+    {
+        return Err(EngineError::InvalidPhaseForCommand {
+            command,
+            phase: state.phase,
+        });
+    }
+    Ok(())
+}
+
+fn set_paused(
+    state: &SessionState,
+    paused: bool,
+    eb: &mut EventBuilder,
+    effects: &mut Vec<Effect>,
+) {
+    let mut view = state.active_view.clone();
+    view.header.paused = paused;
+    let event = if paused {
+        DomainEvent::SessionPaused { view: view.clone() }
+    } else {
+        DomainEvent::SessionResumed { view: view.clone() }
+    };
+    eb.push(event);
+    effects.push(Effect::UpdateUiSurface { view });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_focus_placement(
+    state: &SessionState,
+    dag: &SkillDag,
+    focus: &SubskillId,
+    overridden: bool,
+    notice: String,
+    from_placement_review: bool,
+    eb: &mut EventBuilder,
+    effects: &mut Vec<Effect>,
+) -> Result<(), EngineError> {
+    let next_mode = initial_mode_for_subskill(dag.subskills.get(focus), state.target_level);
+    let mut header = header_from(state);
+    header.phase = TrackPhase::DeepStudySession;
+    header.visible_focus = Some(focus.clone());
+    header.turn_mode = next_mode;
+    let view = prompt_view(header, notice, false);
+    eb.push(DomainEvent::PlacementConfirmed {
+        focus_subskill: focus.clone(),
+        overridden,
+        next_phase: TrackPhase::DeepStudySession,
+        next_mode,
+        view: view.clone(),
+    });
+    if from_placement_review {
+        effects.push(Effect::PersistVaultMutation {
+            mutation: VaultMutation::MarkTopicPlaced {
+                topic_id: state.topic_id.clone(),
+            },
+        });
+        let now = eb.now;
+        start_block(eb, effects, dag, Some(focus), now)?;
+    } else {
+        effects.push(Effect::UpdateUiSurface { view });
+        effects.push(tutor_effect(&eb.state, None, 0));
+    }
+    Ok(())
 }
 
 fn require_debrief(state: &SessionState, command: &'static str) -> Result<(), EngineError> {
@@ -1353,18 +1352,20 @@ fn gate_sandbox_verdict(state: &SessionState, output: &mut TutorTurnOutput) {
     }
 }
 
-/// `ExtractBeliefs` for an assessed turn with something to extract from.
-fn belief_extraction_effect(state: &SessionState, output: &TutorTurnOutput) -> Option<Effect> {
-    let submission = state.pending_submission.as_ref()?;
-    let verdict = output.verdict.as_ref()?;
-    let subskill_id = pacer::tutor_context(state).subskill_id?;
+pub(crate) fn extract_beliefs_effect(
+    session_id: &SessionId,
+    turn: TurnNumber,
+    subskill_id: SubskillId,
+    submission: &UserSubmission,
+    verdict: &AssessmentVerdict,
+) -> Option<Effect> {
     let (scratchpad, answer) = submission.reasoning_and_answer();
     if scratchpad.trim().is_empty() && answer.trim().is_empty() {
         return None;
     }
     Some(Effect::ExtractBeliefs {
-        session_id: state.session_id.clone(),
-        turn: state.turn,
+        session_id: session_id.clone(),
+        turn,
         subskill_id,
         scratchpad,
         answer,
@@ -1372,28 +1373,65 @@ fn belief_extraction_effect(state: &SessionState, output: &TutorTurnOutput) -> O
     })
 }
 
-/// Records one explicit FSRS review (and its FIRe fan-out) outside the deep-study pacer.
-/// Diagnostic and final-exam answers are unassisted recalls, so they must seed and refresh FSRS:
-/// otherwise a skill placed at or passed to target keeps stability 0 and never enters review.
-fn record_fsrs_review(
-    state: &SessionState,
-    dag: &SkillDag,
-    id: &SubskillId,
-    rating: FsrsRating,
-    now: DateTime<Utc>,
-    eb: &mut EventBuilder,
+/// `ExtractBeliefs` for an assessed turn with something to extract from.
+fn belief_extraction_effect(state: &SessionState, output: &TutorTurnOutput) -> Option<Effect> {
+    extract_beliefs_effect(
+        &state.session_id,
+        state.turn,
+        pacer::tutor_context(state).subskill_id?,
+        state.pending_submission.as_ref()?,
+        output.verdict.as_ref()?,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_mastery_update<E>(
+    session_id: &SessionId,
+    subskill_id: &SubskillId,
+    before_level: MasteryLevel,
+    after_level: MasteryLevel,
+    evidence_added: Option<EvidenceRecord>,
+    evidence_cleared: bool,
     effects: &mut Vec<Effect>,
-) {
-    for update in schedule_outcome(dag, id, rating, now, &state.scheduler) {
-        let seq = eb.push(DomainEvent::FsrsUpdated {
+    mut emit: impl FnMut(DomainEvent) -> Result<EventSeq, E>,
+) -> Result<(), E> {
+    let seq = emit(DomainEvent::MasteryUpdated {
+        subskill_id: subskill_id.clone(),
+        before_level,
+        after_level,
+        evidence_added: evidence_added.clone(),
+        evidence_cleared,
+    })?;
+    effects.push(Effect::PersistVaultMutation {
+        mutation: VaultMutation::ApplyMasteryUpdate {
+            session_id: session_id.clone(),
+            seq,
+            subskill_id: subskill_id.clone(),
+            before_level,
+            after_level,
+            evidence_added,
+            evidence_cleared,
+        },
+    });
+    Ok(())
+}
+
+pub(crate) fn push_fsrs_updates<E>(
+    session_id: &SessionId,
+    updates: impl IntoIterator<Item = FsrsUpdate>,
+    effects: &mut Vec<Effect>,
+    mut emit: impl FnMut(DomainEvent) -> Result<EventSeq, E>,
+) -> Result<(), E> {
+    for update in updates {
+        let seq = emit(DomainEvent::FsrsUpdated {
             subskill_id: update.subskill_id.clone(),
-            credit: update.credit.clone(),
+            credit: update.credit,
             before: update.before.clone(),
             after: update.after.clone(),
-        });
+        })?;
         effects.push(Effect::PersistVaultMutation {
             mutation: VaultMutation::ApplyFsrsUpdate {
-                session_id: state.session_id.clone(),
+                session_id: session_id.clone(),
                 seq,
                 subskill_id: update.subskill_id,
                 before: update.before,
@@ -1401,6 +1439,7 @@ fn record_fsrs_review(
             },
         });
     }
+    Ok(())
 }
 
 mod deep_study;

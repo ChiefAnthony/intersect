@@ -83,9 +83,6 @@ pub struct FtsHit {
     pub title: String,
 }
 
-/// Alias for the memory crate's index error, used by the M7 scoped retrieval API.
-pub type MemoryError = IndexError;
-
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn is_busy_error(err: &rusqlite::Error) -> bool {
@@ -236,40 +233,63 @@ fn insert_chunk(tx: &rusqlite::Transaction<'_>, chunk: &SourceChunk) -> Result<i
     Ok(chunk_id)
 }
 
-fn write_source(
+fn replace_fts(
     tx: &rusqlite::Transaction<'_>,
-    record: &SourceRecord,
-    chunks: &[SourceChunk],
-    sections: &[SourceSection],
-    embeddings: Option<(&str, usize, &[Vec<f32>])>,
+    kind: &str,
+    id: &str,
+    title: &str,
+    content: &str,
 ) -> Result<(), IndexError> {
     tx.execute(
-        "DELETE FROM vault_fts WHERE kind = 'source' AND id = ?1",
-        params![record.id.as_str()],
+        "DELETE FROM vault_fts WHERE kind = ?1 AND id = ?2",
+        params![kind, id],
     )?;
     tx.execute(
-        "DELETE FROM vault_fts WHERE kind = 'source_chunk' AND id LIKE ?1",
-        params![format!("{}:%", record.id.as_str())],
+        "INSERT INTO vault_fts (kind, id, title, content) VALUES (?1, ?2, ?3, ?4)",
+        params![kind, id, title, content],
     )?;
+    Ok(())
+}
+
+fn delete_source_rows(tx: &rusqlite::Transaction<'_>, id: &SourceId) -> Result<(), IndexError> {
     if table_exists(tx, "source_chunk_vecs") {
         tx.execute(
             "DELETE FROM source_chunk_vecs
              WHERE chunk_id IN (SELECT chunk_id FROM source_chunks WHERE source_id = ?1)",
-            params![record.id.as_str()],
+            params![id.as_str()],
         )?;
     }
     tx.execute(
-        "DELETE FROM source_sections WHERE source_id = ?1",
-        params![record.id.as_str()],
+        "DELETE FROM source_chunks WHERE source_id = ?1",
+        params![id.as_str()],
     )?;
     tx.execute(
-        "DELETE FROM source_chunks WHERE source_id = ?1",
-        params![record.id.as_str()],
+        "DELETE FROM source_sections WHERE source_id = ?1",
+        params![id.as_str()],
     )?;
     tx.execute(
         "DELETE FROM source_topics WHERE source_id = ?1",
-        params![record.id.as_str()],
+        params![id.as_str()],
     )?;
+    tx.execute("DELETE FROM sources WHERE id = ?1", params![id.as_str()])?;
+    tx.execute(
+        "DELETE FROM vault_fts WHERE kind = 'source' AND id = ?1",
+        params![id.as_str()],
+    )?;
+    tx.execute(
+        "DELETE FROM vault_fts WHERE kind = 'source_chunk' AND id LIKE ?1",
+        params![format!("{}:%", id.as_str())],
+    )?;
+    Ok(())
+}
+
+fn write_source_metadata(
+    tx: &rusqlite::Transaction<'_>,
+    record: &SourceRecord,
+    content_hash: &str,
+    chunk_count: usize,
+    replace_topics: bool,
+) -> Result<(), IndexError> {
     tx.execute(
         "INSERT OR REPLACE INTO sources
              (id, title, kind, origin_path, content_hash, ingested_at, chunk_count,
@@ -280,22 +300,42 @@ fn write_source(
             record.title,
             kind_text(record.kind),
             record.origin_path,
-            record.content_hash,
+            content_hash,
             record.ingested_at.to_rfc3339(),
-            record.chunk_count as i64,
+            chunk_count as i64,
             record.summary_markdown,
         ],
     )?;
+    if replace_topics {
+        tx.execute(
+            "DELETE FROM source_topics WHERE source_id = ?1",
+            params![record.id.as_str()],
+        )?;
+    }
     for topic_id in &record.topics {
         tx.execute(
             "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
             params![record.id.as_str(), topic_id.as_str()],
         )?;
     }
-    tx.execute(
-        "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
-        params![record.id.as_str(), record.title, record.summary_markdown],
-    )?;
+    replace_fts(
+        tx,
+        "source",
+        record.id.as_str(),
+        &record.title,
+        &record.summary_markdown,
+    )
+}
+
+fn write_source(
+    tx: &rusqlite::Transaction<'_>,
+    record: &SourceRecord,
+    chunks: &[SourceChunk],
+    sections: &[SourceSection],
+    embeddings: Option<(&str, usize, &[Vec<f32>])>,
+) -> Result<(), IndexError> {
+    delete_source_rows(tx, &record.id)?;
+    write_source_metadata(tx, record, &record.content_hash, record.chunk_count, false)?;
     write_source_sections(tx, &record.id, sections)?;
     for (index, chunk) in chunks.iter().enumerate() {
         let chunk_id = insert_chunk(tx, chunk)?;
@@ -416,6 +456,25 @@ fn delete_subskill_sources(
         params![subskill_id.as_str()],
     )?;
     Ok(())
+}
+
+fn push_source_id_filter(
+    source_ids: &[SourceId],
+    sql: &mut String,
+    values: &mut Vec<rusqlite::types::Value>,
+) {
+    if source_ids.is_empty() {
+        return;
+    }
+    sql.push_str(" AND sc.source_id IN (");
+    for (index, id) in source_ids.iter().enumerate() {
+        if index > 0 {
+            sql.push(',');
+        }
+        values.push(rusqlite::types::Value::Text(id.as_str().to_owned()));
+        sql.push_str(&format!("?{}", values.len()));
+    }
+    sql.push(')');
 }
 
 fn push_scope_filter(
@@ -709,90 +768,15 @@ impl SqliteIndex {
         ensure_vec_table(&tx, &embedding_model, embedding_dims)?;
 
         for topic in dag.topics.values() {
-            tx.execute(
-                "INSERT INTO topics (id, title, target_level, parent_topic, overview_markdown)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    topic.id.as_str(),
-                    topic.title,
-                    topic.target_level.as_u8() as i64,
-                    topic.parent_topic.as_ref().map(|t| t.as_str()),
-                    topic.overview_markdown,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO vault_fts (kind, id, title, content) VALUES ('topic', ?1, ?2, ?3)",
-                params![topic.id.as_str(), topic.title, topic.overview_markdown],
-            )?;
-            for source_id in &topic.sources {
-                tx.execute(
-                    "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
-                    params![source_id.as_str(), topic.id.as_str()],
-                )?;
-            }
+            Self::write_topic(&tx, topic)?;
         }
 
         for sub in dag.subskills.values() {
-            tx.execute(
-                "INSERT INTO subskills (id, title, mastery_level, target_level, fsrs_stability, fsrs_difficulty, fsrs_due, notes_markdown)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    sub.id.as_str(),
-                    sub.title,
-                    sub.mastery_level.as_u8() as i64,
-                    sub.target_level.as_u8() as i64,
-                    sub.fsrs.stability,
-                    sub.fsrs.difficulty,
-                    due_text(&sub.fsrs),
-                    sub.notes_markdown,
-                ],
-            )?;
-            for topic_id in &sub.topics {
-                tx.execute(
-                    "INSERT OR IGNORE INTO topic_subskills (topic_id, subskill_id) VALUES (?1, ?2)",
-                    params![topic_id.as_str(), sub.id.as_str()],
-                )?;
-            }
-            for prereq in &sub.prerequisites {
-                let weight = sub
-                    .prerequisite_weights
-                    .get(prereq)
-                    .map(|w| w.as_f32() as f64)
-                    .unwrap_or(0.5);
-                tx.execute(
-                    "INSERT OR IGNORE INTO dag_edges (prereq_id, dependent_id, weight) VALUES (?1, ?2, ?3)",
-                    params![prereq.as_str(), sub.id.as_str(), weight],
-                )?;
-            }
-            tx.execute(
-                "INSERT INTO vault_fts (kind, id, title, content) VALUES ('subskill', ?1, ?2, ?3)",
-                params![sub.id.as_str(), sub.title, sub.notes_markdown],
-            )?;
-            for anchor in &sub.source_anchors {
-                insert_subskill_source(&tx, &sub.id, anchor)?;
-            }
+            Self::write_subskill(&tx, sub)?;
         }
 
         for belief in &beliefs {
-            tx.execute(
-                "INSERT INTO beliefs (id, proposition, reasoning_pattern, status, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    belief.id.as_str(),
-                    belief.proposition,
-                    belief.reasoning_pattern,
-                    format!("{:?}", belief.status),
-                    belief.updated_at.to_rfc3339(),
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO vault_fts (kind, id, title, content) VALUES ('belief', ?1, ?2, ?3)",
-                params![
-                    belief.id.as_str(),
-                    belief.proposition,
-                    belief.reasoning_pattern
-                ],
-            )?;
+            Self::write_belief(&tx, belief)?;
         }
 
         for capture in &captures {
@@ -801,28 +785,12 @@ impl SqliteIndex {
 
         for sid in &session_ids {
             let events = vault.load_session_events(sid)?;
-            for env in &events {
-                let payload = serde_json::to_string(&env.event)?;
-                tx.execute(
-                    "INSERT INTO session_events (session_id, seq, schema_version, at, payload_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        sid.as_str(),
-                        env.seq.as_u64() as i64,
-                        env.schema_version as i64,
-                        env.at.to_rfc3339(),
-                        payload,
-                    ],
-                )?;
-            }
+            Self::write_events(&tx, sid, &events)?;
             let debrief_path = vault.session_debrief_path(sid);
             if debrief_path.exists()
                 && let Ok(content) = fs::read_to_string(&debrief_path)
             {
-                tx.execute(
-                    "INSERT INTO vault_fts (kind, id, title, content) VALUES ('session', ?1, ?2, ?3)",
-                    params![sid.as_str(), sid.as_str(), content],
-                )?;
+                Self::write_session_debrief(&tx, sid, &content)?;
             }
         }
 
@@ -858,32 +826,7 @@ impl SqliteIndex {
                 .as_ref()
                 .map(|chunked| chunked.chunks.len())
                 .unwrap_or(source.chunk_count);
-            tx.execute(
-                "INSERT OR REPLACE INTO sources
-                     (id, title, kind, origin_path, content_hash, ingested_at, chunk_count,
-                      summary_markdown)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    source.id.as_str(),
-                    source.title,
-                    kind_text(source.kind),
-                    source.origin_path,
-                    indexed_hash,
-                    source.ingested_at.to_rfc3339(),
-                    indexed_chunk_count as i64,
-                    source.summary_markdown,
-                ],
-            )?;
-            for topic_id in &source.topics {
-                tx.execute(
-                    "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
-                    params![source.id.as_str(), topic_id.as_str()],
-                )?;
-            }
-            tx.execute(
-                "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
-                params![source.id.as_str(), source.title, source.summary_markdown],
-            )?;
+            write_source_metadata(&tx, source, &indexed_hash, indexed_chunk_count, false)?;
             let Some(chunked) = chunked else {
                 continue;
             };
@@ -915,18 +858,7 @@ impl SqliteIndex {
         chunks: &[SourceChunk],
         embeddings: Option<(&str, usize, &[Vec<f32>])>,
     ) -> Result<(), IndexError> {
-        self.upsert_source_with_chunks_and_mode(record, chunks, PdfExtractorMode::Auto, embeddings)
-    }
-
-    /// Replaces a source's chunks while resolving sections with the configured PDF extractor.
-    pub fn upsert_source_with_chunks_and_mode(
-        &mut self,
-        record: &SourceRecord,
-        chunks: &[SourceChunk],
-        mode: PdfExtractorMode,
-        embeddings: Option<(&str, usize, &[Vec<f32>])>,
-    ) -> Result<(), IndexError> {
-        let sections = sections_for_record(record, chunks, mode);
+        let sections = sections_for_record(record, chunks, PdfExtractorMode::Auto);
         self.upsert_source_with_sections(record, chunks, &sections, embeddings)
     }
 
@@ -964,18 +896,6 @@ impl SqliteIndex {
         }
         let tx = self.conn.transaction()?;
         write_source(&tx, record, chunks, sections, embeddings)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Replaces only a source's section outline, leaving chunks and vectors untouched.
-    pub fn upsert_source_sections(
-        &mut self,
-        source_id: &SourceId,
-        sections: &[SourceSection],
-    ) -> Result<(), IndexError> {
-        let tx = self.conn.transaction()?;
-        write_source_sections(&tx, source_id, sections)?;
         tx.commit()?;
         Ok(())
     }
@@ -1035,78 +955,36 @@ impl SqliteIndex {
     }
 
     pub fn delete_source(&mut self, id: &SourceId) -> Result<(), IndexError> {
-        let has_vectors = table_exists(&self.conn, "source_chunk_vecs");
         let tx = self.conn.transaction()?;
-        if has_vectors {
-            tx.execute(
-                "DELETE FROM source_chunk_vecs
-                 WHERE chunk_id IN (SELECT chunk_id FROM source_chunks WHERE source_id = ?1)",
-                params![id.as_str()],
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM source_chunks WHERE source_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM source_sections WHERE source_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM source_topics WHERE source_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute("DELETE FROM sources WHERE id = ?1", params![id.as_str()])?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'source' AND id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'source_chunk' AND id LIKE ?1",
-            params![format!("{}:%", id.as_str())],
-        )?;
+        delete_source_rows(&tx, id)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// KNN over source chunk vectors, optionally restricted to `source_ids`.
-    pub fn search_source_chunks_vec(
+    fn query_source_chunks_vec(
         &self,
         query_embedding: &[f32],
-        source_ids: &[SourceId],
+        k: usize,
         limit: usize,
+        push_filter: impl FnOnce(&mut String, &mut Vec<rusqlite::types::Value>),
     ) -> Result<Vec<(SourceChunk, f64)>, IndexError> {
         if limit == 0 || !table_exists(&self.conn, "source_chunk_vecs") {
             return Ok(Vec::new());
         }
-        let k = if source_ids.is_empty() {
-            limit
-        } else {
-            limit.saturating_mul(8).max(limit)
-        };
         let mut sql = format!(
             "WITH knn AS (
                  SELECT chunk_id, distance FROM source_chunk_vecs
                  WHERE embedding MATCH ?1 AND k = ?2
              )
              SELECT {SOURCE_CHUNK_COLUMNS}, knn.distance
-             FROM knn JOIN source_chunks sc ON sc.chunk_id = knn.chunk_id"
+             FROM knn JOIN source_chunks sc ON sc.chunk_id = knn.chunk_id
+             WHERE 1 = 1"
         );
         let mut values = vec![
             rusqlite::types::Value::Blob(embedding_to_blob(query_embedding)),
             rusqlite::types::Value::Integer(k as i64),
         ];
-        if !source_ids.is_empty() {
-            sql.push_str(" WHERE sc.source_id IN (");
-            for (index, id) in source_ids.iter().enumerate() {
-                if index > 0 {
-                    sql.push(',');
-                }
-                sql.push_str(&format!("?{}", index + 3));
-                values.push(rusqlite::types::Value::Text(id.as_str().to_owned()));
-            }
-            sql.push(')');
-        }
+        push_filter(&mut sql, &mut values);
         values.push(rusqlite::types::Value::Integer(limit as i64));
         sql.push_str(&format!(
             " ORDER BY knn.distance ASC LIMIT ?{}",
@@ -1121,11 +999,11 @@ impl SqliteIndex {
         Ok(rows)
     }
 
-    pub fn search_source_chunks_fts(
+    fn query_source_chunks_fts(
         &self,
         query: &str,
-        source_ids: &[SourceId],
         limit: usize,
+        push_filter: impl FnOnce(&mut String, &mut Vec<rusqlite::types::Value>),
     ) -> Result<Vec<SourceChunk>, IndexError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -1138,17 +1016,7 @@ impl SqliteIndex {
              WHERE vault_fts MATCH ?1 AND vault_fts.kind = 'source_chunk'"
         );
         let mut values = vec![rusqlite::types::Value::Text(query.to_owned())];
-        if !source_ids.is_empty() {
-            sql.push_str(" AND sc.source_id IN (");
-            for (index, id) in source_ids.iter().enumerate() {
-                if index > 0 {
-                    sql.push(',');
-                }
-                sql.push_str(&format!("?{}", index + 2));
-                values.push(rusqlite::types::Value::Text(id.as_str().to_owned()));
-            }
-            sql.push(')');
-        }
+        push_filter(&mut sql, &mut values);
         values.push(rusqlite::types::Value::Integer(limit as i64));
         sql.push_str(&format!(" ORDER BY vault_fts.rank LIMIT ?{}", values.len()));
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1156,6 +1024,34 @@ impl SqliteIndex {
             .query_map(params_from_iter(values), |row| chunk_from_row(row, 0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// KNN over source chunk vectors, optionally restricted to `source_ids`.
+    pub fn search_source_chunks_vec(
+        &self,
+        query_embedding: &[f32],
+        source_ids: &[SourceId],
+        limit: usize,
+    ) -> Result<Vec<(SourceChunk, f64)>, IndexError> {
+        let k = if source_ids.is_empty() {
+            limit
+        } else {
+            limit.saturating_mul(8).max(limit)
+        };
+        self.query_source_chunks_vec(query_embedding, k, limit, |sql, values| {
+            push_source_id_filter(source_ids, sql, values);
+        })
+    }
+
+    pub fn search_source_chunks_fts(
+        &self,
+        query: &str,
+        source_ids: &[SourceId],
+        limit: usize,
+    ) -> Result<Vec<SourceChunk>, IndexError> {
+        self.query_source_chunks_fts(query, limit, |sql, values| {
+            push_source_id_filter(source_ids, sql, values);
+        })
     }
 
     pub fn list_source_chunks(
@@ -1281,34 +1177,14 @@ impl SqliteIndex {
         limit: usize,
     ) -> Result<Vec<SourceChunk>, IndexError> {
         self.verify_source_scopes(scopes)?;
-        if scopes.is_empty() || limit == 0 || !table_exists(&self.conn, "source_chunk_vecs") {
+        if scopes.is_empty() {
             return Ok(Vec::new());
         }
         let k = limit.saturating_mul(32).max(64);
-        let mut sql = format!(
-            "WITH knn AS (
-                 SELECT chunk_id, distance FROM source_chunk_vecs
-                 WHERE embedding MATCH ?1 AND k = ?2
-             )
-             SELECT {SOURCE_CHUNK_COLUMNS}
-             FROM knn JOIN source_chunks sc ON sc.chunk_id = knn.chunk_id
-             WHERE 1 = 1"
-        );
-        let mut values = vec![
-            rusqlite::types::Value::Blob(embedding_to_blob(query_embedding)),
-            rusqlite::types::Value::Integer(k as i64),
-        ];
-        push_scope_filter(scopes, &mut sql, &mut values);
-        sql.push_str(&format!(
-            " ORDER BY knn.distance ASC LIMIT ?{}",
-            values.len() + 1
-        ));
-        values.push(rusqlite::types::Value::Integer(limit as i64));
-        let mut stmt = self.conn.prepare(&sql)?;
-        let chunks = stmt
-            .query_map(params_from_iter(values), |row| chunk_from_row(row, 0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(chunks)
+        let rows = self.query_source_chunks_vec(query_embedding, k, limit, |sql, values| {
+            push_scope_filter(scopes, sql, values);
+        })?;
+        Ok(rows.into_iter().map(|(chunk, _)| chunk).collect())
     }
 
     /// FTS5 search restricted to scoped sections and page ranges.
@@ -1319,28 +1195,12 @@ impl SqliteIndex {
         limit: usize,
     ) -> Result<Vec<SourceChunk>, IndexError> {
         self.verify_source_scopes(scopes)?;
-        if scopes.is_empty() || limit == 0 {
+        if scopes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut sql = format!(
-            "SELECT {SOURCE_CHUNK_COLUMNS}
-             FROM vault_fts
-             JOIN source_chunks sc
-               ON sc.source_id || ':' || sc.chunk_index = vault_fts.id
-             WHERE vault_fts MATCH ?1 AND vault_fts.kind = 'source_chunk'"
-        );
-        let mut values = vec![rusqlite::types::Value::Text(query.to_owned())];
-        push_scope_filter(scopes, &mut sql, &mut values);
-        sql.push_str(&format!(
-            " ORDER BY vault_fts.rank LIMIT ?{}",
-            values.len() + 1
-        ));
-        values.push(rusqlite::types::Value::Integer(limit as i64));
-        let mut stmt = self.conn.prepare(&sql)?;
-        let chunks = stmt
-            .query_map(params_from_iter(values), |row| chunk_from_row(row, 0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(chunks)
+        self.query_source_chunks_fts(query, limit, |sql, values| {
+            push_scope_filter(scopes, sql, values);
+        })
     }
 
     /// Anchors persisted for a subskill, ordered deterministically.
@@ -1374,50 +1234,23 @@ impl SqliteIndex {
         Ok(rows)
     }
 
-    pub fn source_count(&self) -> Result<usize, IndexError> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM sources", [], |row| row.get(0))?;
+    fn count_table(&self, table: &str) -> Result<usize, IndexError> {
+        let count: i64 =
+            self.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
         Ok(count as usize)
+    }
+
+    pub fn source_count(&self) -> Result<usize, IndexError> {
+        self.count_table("sources")
     }
 
     /// Updates a source's metadata and topic links without touching its chunks or vectors.
     pub fn upsert_source_record(&mut self, record: &SourceRecord) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO sources
-                 (id, title, kind, origin_path, content_hash, ingested_at, chunk_count,
-                  summary_markdown)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                record.id.as_str(),
-                record.title,
-                kind_text(record.kind),
-                record.origin_path,
-                record.content_hash,
-                record.ingested_at.to_rfc3339(),
-                record.chunk_count as i64,
-                record.summary_markdown,
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM source_topics WHERE source_id = ?1",
-            params![record.id.as_str()],
-        )?;
-        for topic_id in &record.topics {
-            tx.execute(
-                "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
-                params![record.id.as_str(), topic_id.as_str()],
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'source' AND id = ?1",
-            params![record.id.as_str()],
-        )?;
-        tx.execute(
-            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source', ?1, ?2, ?3)",
-            params![record.id.as_str(), record.title, record.summary_markdown],
-        )?;
+        write_source_metadata(&tx, record, &record.content_hash, record.chunk_count, true)?;
         tx.commit()?;
         Ok(())
     }
@@ -1476,12 +1309,7 @@ impl SqliteIndex {
         if !table_exists(&self.conn, "source_chunk_vecs") {
             return Ok(0);
         }
-        let count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM source_chunk_vecs", [], |row| {
-                    row.get(0)
-                })?;
-        Ok(count as usize)
+        self.count_table("source_chunk_vecs")
     }
 
     pub fn search_fts(&self, query: &str) -> Result<Vec<FtsHit>, IndexError> {
@@ -1514,10 +1342,7 @@ impl SqliteIndex {
     }
 
     pub fn dag_edge_count(&self) -> Result<usize, IndexError> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM dag_edges", [], |r| r.get(0))?;
-        Ok(count as usize)
+        self.count_table("dag_edges")
     }
 
     pub fn session_event_count(&self, session_id: &SessionId) -> Result<usize, IndexError> {
@@ -1529,15 +1354,11 @@ impl SqliteIndex {
         Ok(count as usize)
     }
 
-    pub fn upsert_events(
-        &mut self,
+    fn write_events(
+        tx: &rusqlite::Transaction<'_>,
         session_id: &SessionId,
         envelopes: &[EventEnvelope],
     ) -> Result<(), IndexError> {
-        if envelopes.is_empty() {
-            return Ok(());
-        }
-        let tx = self.conn.transaction()?;
         for env in envelopes {
             let payload = serde_json::to_string(&env.event)?;
             tx.execute(
@@ -1552,12 +1373,24 @@ impl SqliteIndex {
                 ],
             )?;
         }
+        Ok(())
+    }
+
+    pub fn upsert_events(
+        &mut self,
+        session_id: &SessionId,
+        envelopes: &[EventEnvelope],
+    ) -> Result<(), IndexError> {
+        if envelopes.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        Self::write_events(&tx, session_id, envelopes)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn upsert_topic(&mut self, topic: &Topic) -> Result<(), IndexError> {
-        let tx = self.conn.transaction()?;
+    fn write_topic(tx: &rusqlite::Transaction<'_>, topic: &Topic) -> Result<(), IndexError> {
         tx.execute(
             "INSERT OR REPLACE INTO topics (id, title, target_level, parent_topic, overview_markdown)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1569,13 +1402,12 @@ impl SqliteIndex {
                 topic.overview_markdown,
             ],
         )?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'topic' AND id = ?1",
-            params![topic.id.as_str()],
-        )?;
-        tx.execute(
-            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('topic', ?1, ?2, ?3)",
-            params![topic.id.as_str(), topic.title, topic.overview_markdown],
+        replace_fts(
+            tx,
+            "topic",
+            topic.id.as_str(),
+            &topic.title,
+            &topic.overview_markdown,
         )?;
         tx.execute(
             "DELETE FROM source_topics WHERE topic_id = ?1",
@@ -1587,12 +1419,17 @@ impl SqliteIndex {
                 params![source_id.as_str(), topic.id.as_str()],
             )?;
         }
+        Ok(())
+    }
+
+    pub fn upsert_topic(&mut self, topic: &Topic) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        Self::write_topic(&tx, topic)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn upsert_subskill(&mut self, sub: &Subskill) -> Result<(), IndexError> {
-        let tx = self.conn.transaction()?;
+    fn write_subskill(tx: &rusqlite::Transaction<'_>, sub: &Subskill) -> Result<(), IndexError> {
         tx.execute(
             "INSERT OR REPLACE INTO subskills (id, title, mastery_level, target_level, fsrs_stability, fsrs_difficulty, fsrs_due, notes_markdown)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1617,9 +1454,9 @@ impl SqliteIndex {
                 params![topic_id.as_str(), sub.id.as_str()],
             )?;
         }
-        delete_subskill_sources(&tx, &sub.id)?;
+        delete_subskill_sources(tx, &sub.id)?;
         for anchor in &sub.source_anchors {
-            insert_subskill_source(&tx, &sub.id, anchor)?;
+            insert_subskill_source(tx, &sub.id, anchor)?;
         }
         tx.execute(
             "DELETE FROM dag_edges WHERE dependent_id = ?1",
@@ -1636,20 +1473,26 @@ impl SqliteIndex {
                 params![prereq.as_str(), sub.id.as_str(), weight],
             )?;
         }
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'subskill' AND id = ?1",
-            params![sub.id.as_str()],
-        )?;
-        tx.execute(
-            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('subskill', ?1, ?2, ?3)",
-            params![sub.id.as_str(), sub.title, sub.notes_markdown],
-        )?;
+        replace_fts(
+            tx,
+            "subskill",
+            sub.id.as_str(),
+            &sub.title,
+            &sub.notes_markdown,
+        )
+    }
+
+    pub fn upsert_subskill(&mut self, sub: &Subskill) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        Self::write_subskill(&tx, sub)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn upsert_belief(&mut self, belief: &BeliefRecord) -> Result<(), IndexError> {
-        let tx = self.conn.transaction()?;
+    fn write_belief(
+        tx: &rusqlite::Transaction<'_>,
+        belief: &BeliefRecord,
+    ) -> Result<(), IndexError> {
         tx.execute(
             "INSERT OR REPLACE INTO beliefs (id, proposition, reasoning_pattern, status, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1661,18 +1504,18 @@ impl SqliteIndex {
                 belief.updated_at.to_rfc3339(),
             ],
         )?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'belief' AND id = ?1",
-            params![belief.id.as_str()],
-        )?;
-        tx.execute(
-            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('belief', ?1, ?2, ?3)",
-            params![
-                belief.id.as_str(),
-                belief.proposition,
-                belief.reasoning_pattern
-            ],
-        )?;
+        replace_fts(
+            tx,
+            "belief",
+            belief.id.as_str(),
+            &belief.proposition,
+            &belief.reasoning_pattern,
+        )
+    }
+
+    pub fn upsert_belief(&mut self, belief: &BeliefRecord) -> Result<(), IndexError> {
+        let tx = self.conn.transaction()?;
+        Self::write_belief(&tx, belief)?;
         tx.commit()?;
         Ok(())
     }
@@ -1701,15 +1544,13 @@ impl SqliteIndex {
                 capture_status_text(&c.status),
             ],
         )?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'capture' AND id = ?1",
-            params![c.id.as_str()],
-        )?;
-        tx.execute(
-            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('capture', ?1, ?2, ?3)",
-            params![c.id.as_str(), c.concept, capture_fts_content(c)],
-        )?;
-        Ok(())
+        replace_fts(
+            tx,
+            "capture",
+            c.id.as_str(),
+            &c.concept,
+            &capture_fts_content(c),
+        )
     }
 
     pub fn upsert_capture(&mut self, capture: &CaptureItem) -> Result<(), IndexError> {
@@ -1795,17 +1636,11 @@ impl SqliteIndex {
     }
 
     pub fn topic_count(&self) -> Result<usize, IndexError> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM topics", [], |row| row.get(0))?;
-        Ok(count as usize)
+        self.count_table("topics")
     }
 
     pub fn subskill_count(&self) -> Result<usize, IndexError> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM subskills", [], |row| row.get(0))?;
-        Ok(count as usize)
+        self.count_table("subskills")
     }
 
     /// Brings the index in step with an executed removal.
@@ -1872,17 +1707,11 @@ impl SqliteIndex {
     }
 
     pub fn capture_count(&self) -> Result<usize, IndexError> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM captures", [], |r| r.get(0))?;
-        Ok(n as usize)
+        self.count_table("captures")
     }
 
     pub fn belief_count(&self) -> Result<usize, IndexError> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM beliefs", [], |r| r.get(0))?;
-        Ok(n as usize)
+        self.count_table("beliefs")
     }
 
     /// RFC3339 (microsecond, `Z`) due text for a subskill, `None` if absent or not scheduled.
@@ -1897,20 +1726,27 @@ impl SqliteIndex {
         }
     }
 
+    fn write_session_debrief(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &SessionId,
+        content: &str,
+    ) -> Result<(), IndexError> {
+        replace_fts(
+            tx,
+            "session",
+            session_id.as_str(),
+            session_id.as_str(),
+            content,
+        )
+    }
+
     pub fn upsert_session_debrief(
         &mut self,
         session_id: &SessionId,
         content: &str,
     ) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'session' AND id = ?1",
-            params![session_id.as_str()],
-        )?;
-        tx.execute(
-            "INSERT INTO vault_fts (kind, id, title, content) VALUES ('session', ?1, ?2, ?3)",
-            params![session_id.as_str(), session_id.as_str(), content],
-        )?;
+        Self::write_session_debrief(&tx, session_id, content)?;
         tx.commit()?;
         Ok(())
     }

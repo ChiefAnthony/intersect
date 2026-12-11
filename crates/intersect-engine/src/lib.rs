@@ -24,6 +24,5 @@ pub use scheduling::{FsrsUpdate, nominate_weak_prereq, rating_for, schedule_outc
 pub use state::{MAX_REPAIR_DEPTH, PacerState, RepairFrame, SessionState, SurpriseState};
 pub use validation::{
     ValidationError, validate_single_question, validate_single_question_with_language,
-    validate_suspected_prereq, validate_turn_fields, validate_turn_fields_in_stage,
-    validate_turn_fields_in_stage_with_language,
+    validate_suspected_prereq, validate_turn_fields,
 };

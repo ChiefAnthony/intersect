@@ -11,6 +11,7 @@ use crate::app::{DeskSection, UiAppState};
 use crate::components::ds::{self, Chip, QuietButton, Severity};
 use crate::components::row_menu::with_row_menu;
 use crate::library::{AddedSource, IngestOutcome, PlanState, StudyLanguageChoice, can_plan_book};
+use crate::plural;
 use crate::removal::RemovalItem;
 use crate::surfaces::launcher::{section_heading, section_open};
 use crate::theme::{self, layout};
@@ -18,10 +19,6 @@ use crate::theme::{self, layout};
 const SOURCE_ROW_HEIGHT: f32 = 44.0;
 /// Skipped folder entries and planned chapters show this many lines before "and N more".
 const LIST_PREVIEW: usize = 6;
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
 
 fn kind_name(kind: SourceKind) -> &'static str {
     match kind {

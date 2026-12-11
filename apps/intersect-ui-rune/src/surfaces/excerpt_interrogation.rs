@@ -172,7 +172,6 @@ pub fn view_excerpt_interrogation(
             s,
             k,
         )),
-        wide: false,
     }
 }
 

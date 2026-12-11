@@ -1,12 +1,15 @@
-use intersect_domain::{Command, SessionStage, TrackPhase};
+use intersect_domain::{Command, TrackPhase};
 use rune::{Cx, El, col, el, row, spacer, text};
 use rune_kit::{Kit, TextArea};
 
+use super::card_inner_width;
+use super::teach_back::section_label;
 use crate::app::{SurfaceDraft, UiAppState};
 use crate::components::confidence::confidence_slider;
 use crate::components::ds::{self, Chip, PrimaryButton, QuietButton, Severity};
 use crate::components::markdown_view::{inline_markdown, markdown_title, markdown_view};
-use crate::components::shell::SurfaceLayout;
+use crate::components::shell::{SurfaceLayout, phase_label, stage_label};
+use crate::humanise_id;
 use crate::theme::{self, layout};
 
 /// Width of the "Confidence" label, the "Just tell me ⇧⌘T" button and the "Submit ⌘↵" button
@@ -20,16 +23,6 @@ const MIN_SLIDER_WIDTH: f32 = 260.0;
 /// Narrowest a field may be before the scratchpad stacks above the answer instead of beside it.
 const MIN_SPLIT_COLUMN: f32 = layout::SPACE_12 * 5.0;
 
-/// Sentence-case a skill or topic id: `aliasing-and-borrowing` -> `Aliasing and borrowing`.
-pub(crate) fn humanise_id(id: &str) -> String {
-    let spaced = id.replace(['-', '_'], " ");
-    let mut chars = spaced.trim().chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
-}
-
 /// The stage words for the status line, in sentence case: what kind of turn this is, then the
 /// visible focus (or, with none, the topic), using the Study Desk's display name where the
 /// client has one and the humanised id otherwise.
@@ -39,19 +32,8 @@ pub(crate) fn status_items(s: &UiAppState) -> Vec<String> {
     };
     let h = &view.header;
     let stage = match h.phase {
-        TrackPhase::IntentGuard => "Intent",
-        TrackPhase::CurriculumMapping => "Mapping",
-        TrackPhase::Diagnostic => "Diagnostic",
-        TrackPhase::PlacementReview => "Placement review",
-        TrackPhase::FinalAssessment => "Final assessment",
-        TrackPhase::Completed => "Completed",
-        TrackPhase::Review => "Review",
-        TrackPhase::DeepStudySession => match h.stage {
-            SessionStage::ColdRecall => "Cold recall",
-            SessionStage::FrontierClimb => "Frontier climb",
-            SessionStage::CompressedSynthesis => "Synthesis",
-            SessionStage::Debrief => "Debrief",
-        },
+        TrackPhase::DeepStudySession => stage_label(h.stage),
+        phase => phase_label(phase),
     };
     let mut items = vec![stage.to_owned()];
     if let Some(focus) = &h.visible_focus {
@@ -143,19 +125,6 @@ fn prompt_prose(markdown: &str, k: &Kit) -> El {
     prose
 }
 
-/// The answer card's inner width: the card is `CARD_WIDTH` at most and narrower where the
-/// window leaves less room beside the sidebar.
-fn card_inner_width(s: &UiAppState, cx: &Cx<UiAppState>) -> f32 {
-    let (window, _) = cx.window_size();
-    let sidebar = if s.sidebar_open {
-        layout::SIDEBAR_WIDTH
-    } else {
-        0.0
-    };
-    let dock = (window - sidebar - 2.0 * layout::SPACE_6).max(0.0);
-    dock.min(layout::CARD_WIDTH) - 2.0 * layout::SPACE_5
-}
-
 /// The countdown at the status line's right end: plain `ink_muted` text, `warning` at 15s.
 fn timer_text(secs: u32, k: &Kit) -> El {
     text(format!("{}:{:02}", secs / 60, secs % 60))
@@ -220,7 +189,6 @@ pub fn view_prompt_reason(
                 .grow(1.0)
                 .min_h(0.0),
             card: None,
-            wide: false,
         };
     };
 
@@ -239,11 +207,7 @@ pub fn view_prompt_reason(
                 .key("explanation-card")
                 .w_full()
                 .gap(layout::SPACE_2)
-                .child(
-                    text("Explanation")
-                        .font(theme::label_style(k))
-                        .color(theme::ink_muted()),
-                )
+                .child(section_label("Explanation", k))
                 .child(markdown_view(explanation, k)),
         );
     }
@@ -254,11 +218,7 @@ pub fn view_prompt_reason(
                 .key("scaffold-card")
                 .w_full()
                 .gap(layout::SPACE_2)
-                .child(
-                    text("Foothold")
-                        .font(theme::label_style(k))
-                        .color(theme::ink_muted()),
-                )
+                .child(section_label("Foothold", k))
                 .child(markdown_view(scaffold, k)),
         );
     }
@@ -307,11 +267,7 @@ pub fn view_prompt_reason(
         .w_full()
         .gap(layout::SPACE_2)
         .center_y()
-        .child(
-            text("Your answer")
-                .font(theme::label_style(k))
-                .color(theme::ink_muted()),
-        )
+        .child(section_label("Your answer", k))
         .child(spacer())
         .child(
             Chip::new("Scratchpad")
@@ -460,7 +416,6 @@ pub fn view_prompt_reason(
         status_right: timer_remaining_secs.map(|secs| timer_text(secs, k)),
         body,
         card: Some(card),
-        wide: false,
     }
 }
 

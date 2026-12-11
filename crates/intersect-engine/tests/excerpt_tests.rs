@@ -1,345 +1,77 @@
-use std::collections::BTreeMap;
+mod common;
 
-use chrono::{TimeZone, Utc};
-use intersect_domain::{
-    AssessmentVerdict, CheckKind, CodeSpan, Command, ConfidencePct, DomainEvent, Effect,
-    EventEnvelope, ExcerptInterrogationArtifact, FlawSpotterArtifact, MappedCurriculum,
-    MasteryLevel, ProposedSubskill, RuntimeEvent, SchedulerConfig, SemanticSurface, SessionId,
-    SkillDag, SourceId, SourceScope, Subskill, SubskillId, Topic, TopicId, TutorTurnOutput,
-    UserSubmission, VerdictKind,
+use common::{
+    StartConfig, StudyHarness, excerpt_artifact, flat_curriculum, flaw_artifact, flaw_submission,
+    prompt_submission, src as source, tutor_turn, verdict_with_kind,
 };
-use intersect_engine::{EngineError, EngineInput, SessionState, pacer, reduce};
+use intersect_domain::{
+    CheckKind, DomainEvent, Effect, MasteryLevel, RuntimeEvent, SemanticSurface, SourceId,
+    SourceScope, VerdictKind,
+};
+use intersect_engine::{EngineError, SessionState, pacer};
 
-fn now() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()
-}
-
-fn sub(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
-
-fn source(s: &str) -> SourceId {
-    SourceId::new(s).unwrap()
-}
-
-fn topic() -> TopicId {
-    TopicId::new("raft-consensus").unwrap()
-}
-
-fn artifact() -> ExcerptInterrogationArtifact {
-    ExcerptInterrogationArtifact {
-        source_id: source("src-raft"),
-        chunk_index: 0,
-        citation: "raft.md:1-2 (# Leader Election)".into(),
-        excerpt_markdown: "A leader needs a majority\nof votes before committing.".into(),
-        highlighted_anchor: "a majority of votes".into(),
-        question: "Why does a leader need a majority of votes?".into(),
-        grounding_rubric: "Mentions quorum intersection.".into(),
-    }
-}
-
-fn flaw() -> FlawSpotterArtifact {
-    FlawSpotterArtifact {
-        numbered_artifact: "1: a\n2: b\n3: c".into(),
-        language_or_domain: "rust".into(),
-        prompt_question: "Which line is wrong?".into(),
-        flaw_spans: vec![CodeSpan {
-            start_line: 3,
-            end_line: 3,
-        }],
-        answer_explanation: "line 3 is off by one".into(),
-    }
-}
-
-fn tutor_reply(verdict: Option<AssessmentVerdict>, question: &str) -> TutorTurnOutput {
-    TutorTurnOutput {
-        verdict,
-        scaffold_markdown: None,
-        explanation_markdown: None,
-        question: question.into(),
-        surface: SemanticSurface::PromptAndReasonSurface {
-            prompt_markdown: question.into(),
-            scaffold_card: None,
-            explanation_card: None,
-            timer_seconds: None,
-            hint_locked: false,
-        },
-    }
-}
-
-fn correct() -> AssessmentVerdict {
-    AssessmentVerdict {
-        verdict: VerdictKind::Correct,
-        check_kind: CheckKind::Prediction,
-        explanation_of_gap: None,
-        suspected_weak_prereq: None,
-        detected_misconceptions: vec![],
-    }
-}
-
-fn setup(source_ids: Vec<SourceId>) -> (SkillDag, SessionState, Vec<EventEnvelope>) {
-    setup_with_scopes(source_ids, Vec::new())
-}
-
-fn setup_with_scopes(
-    source_ids: Vec<SourceId>,
-    source_scopes: Vec<SourceScope>,
-) -> (SkillDag, SessionState, Vec<EventEnvelope>) {
-    setup_full(source_ids, source_scopes, true)
+fn setup(source_ids: Vec<SourceId>) -> StudyHarness {
+    setup_full(source_ids, Vec::new(), true)
 }
 
 fn setup_full(
     source_ids: Vec<SourceId>,
     source_scopes: Vec<SourceScope>,
     allow_code_exercises: bool,
-) -> (SkillDag, SessionState, Vec<EventEnvelope>) {
-    let mut dag = SkillDag::new();
-    let t = topic();
-    let ids = [sub("raft-1"), sub("raft-2"), sub("raft-3"), sub("raft-4")];
-    dag.topics.insert(
-        t.clone(),
-        Topic {
-            id: t.clone(),
-            title: "Raft Consensus".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            subskills: ids.to_vec(),
-            parent_topic: None,
-            overview_markdown: String::new(),
-            sources: source_ids.clone(),
-            source_scopes: Vec::new(),
-            placement_completed: false,
-            study_language: Default::default(),
+) -> StudyHarness {
+    let ids = ["raft-1", "raft-2", "raft-3", "raft-4"];
+    let mut h = StudyHarness::start_with(
+        StartConfig {
+            session_id: "sess-excerpt01".into(),
+            curriculum: flat_curriculum(
+                "raft-consensus",
+                "Raft Consensus",
+                &ids,
+                source_ids.clone(),
+            ),
+            allow_code_exercises,
+            source_ids,
+            source_scopes,
+            ..StartConfig::default()
+        },
+        |dag| {
+            for s in dag.subskills.values_mut() {
+                s.mastery_level = MasteryLevel::GUIDED;
+            }
         },
     );
-    for id in &ids {
-        dag.subskills.insert(
-            id.clone(),
-            Subskill {
-                id: id.clone(),
-                title: id.as_str().to_owned(),
-                topics: vec![t.clone()],
-                mastery_level: MasteryLevel::GUIDED,
-                target_level: MasteryLevel::INDEPENDENT,
-                prerequisites: vec![],
-                prerequisite_weights: BTreeMap::new(),
-                fsrs: Default::default(),
-                evidence_at_current_level: vec![],
-                last_applied_events: BTreeMap::new(),
-                notes_markdown: String::new(),
-                source_anchors: Vec::new(),
-            },
-        );
-    }
-
-    let mut log = Vec::new();
-    let out = reduce(
-        None,
-        &dag,
-        EngineInput::Command(Command::StartTrack {
-            session_id: SessionId::new("sess-excerpt01").unwrap(),
-            topic_prompt: "Raft Consensus".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            reveal_threshold: 2,
-            // The seeded topic already carries Guided mastery, which now counts as placed.
-            // Intent Guard is the remaining path that still maps and diagnoses.
-            ambiguous_intent: true,
-            allow_code_exercises,
-            scheduler: SchedulerConfig::default(),
-            source_ids: source_ids.clone(),
-            topic_id: None,
-            source_scopes: source_scopes.clone(),
-            parent_topic: None,
-        }),
-        now(),
-    )
-    .unwrap();
-    log.extend(out.events);
-    let mut state = out.state;
-
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::ConfirmIntent {
-            mastery_track: true,
-        }),
-        now(),
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-
-    let curriculum = MappedCurriculum {
-        topic_id: t.clone(),
-        title: "Raft Consensus".into(),
-        subskills: ids
-            .iter()
-            .map(|id| ProposedSubskill {
-                id: id.clone(),
-                title: id.as_str().to_owned(),
-                prerequisites: vec![],
-                prerequisite_weights: BTreeMap::new(),
-                initial_notes: String::new(),
-                source_anchors: Vec::new(),
-                resolved_anchors: Vec::new(),
-            })
-            .collect(),
-        overview_markdown: String::new(),
-        sources: source_ids,
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    };
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
-        now(),
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(tutor_reply(None, "Diagnostic Q1?")),
-        }),
-        now(),
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-
-    for i in 0..4 {
-        let out = reduce(
-            Some(&state),
-            &dag,
-            EngineInput::Command(Command::SubmitAnswer {
-                submission: UserSubmission::PromptAndReason {
-                    reasoning_scratchpad: "thinking".into(),
-                    final_answer: "idk".into(),
-                    confidence_pct: ConfidencePct::new(20).unwrap(),
-                },
-            }),
-            now(),
-        )
-        .unwrap();
-        log.extend(out.events);
-        state = out.state;
-
-        let out = reduce(
-            Some(&state),
-            &dag,
-            EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                output: Box::new(tutor_reply(
-                    Some(AssessmentVerdict {
-                        verdict: VerdictKind::Incorrect,
-                        check_kind: CheckKind::Prediction,
-                        explanation_of_gap: None,
-                        suspected_weak_prereq: None,
-                        detected_misconceptions: vec![],
-                    }),
-                    &format!("Diagnostic Q{}?", i + 2),
-                )),
-            }),
-            now(),
-        )
-        .unwrap();
-        log.extend(out.events);
-        state = out.state;
-    }
-
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::ConfirmPlacement {
-            override_focus: None,
-        }),
-        now(),
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(tutor_reply(None, "Ready to practice Raft?")),
-        }),
-        now(),
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-
-    (dag, state, log)
+    h.confirm(None);
+    h.opener_with("Ready to practice Raft?");
+    h
 }
 
 /// Runs one assessed FrontierClimb turn and returns its effects.
-fn assessed_turn(
-    dag: &SkillDag,
-    state: &mut SessionState,
-    log: &mut Vec<EventEnvelope>,
-) -> Vec<Effect> {
-    let submission = if state.pending_flaw_key.is_some() {
-        UserSubmission::FlawSpotter {
-            selected_spans: vec![CodeSpan {
-                start_line: 3,
-                end_line: 3,
-            }],
-            explanation: "inclusive range is off by one".into(),
-            confidence_pct: ConfidencePct::new(90).unwrap(),
-        }
+fn assessed_turn(h: &mut StudyHarness) -> Vec<Effect> {
+    let submission = if h.state.pending_flaw_key.is_some() {
+        flaw_submission(3, 3)
     } else {
-        UserSubmission::PromptAndReason {
-            reasoning_scratchpad: "quorum".into(),
-            final_answer: "a majority agrees".into(),
-            confidence_pct: ConfidencePct::new(90).unwrap(),
-        }
+        prompt_submission("a majority agrees", 90)
     };
-    let out = reduce(
-        Some(state),
-        dag,
-        EngineInput::Command(Command::SubmitAnswer { submission }),
-        now(),
-    )
-    .unwrap();
-    log.extend(out.events);
-    *state = out.state;
-
-    let out = reduce(
-        Some(state),
-        dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(tutor_reply(
-                Some(correct()),
-                "What does quorum intersection guarantee?",
+    h.submit_raw(submission);
+    let effects = h
+        .tutor(tutor_turn(
+            Some(verdict_with_kind(
+                VerdictKind::Correct,
+                CheckKind::Prediction,
             )),
-        }),
-        now(),
-    )
-    .unwrap();
-    log.extend(out.events.clone());
-    *state = out.state;
-    let effects = out.effects;
+            "What does quorum intersection guarantee?",
+        ))
+        .effects;
 
     // A FlawSpotter effect must be presented before the next submission, because the committed
     // view is a transition that owes the learner an authored card. Excerpts are left to the test
     // so it can assert the cadence reset itself.
-    if effects
-        .iter()
-        .any(|effect| matches!(effect, Effect::AuthorArtifact { .. }))
-    {
-        let out = reduce(
-            Some(state),
-            dag,
-            EngineInput::Runtime(RuntimeEvent::ArtifactAuthored { artifact: flaw() }),
-            now(),
-        )
-        .unwrap();
-        log.extend(out.events);
-        *state = out.state;
+    if has_flaw_effect(&effects) {
+        h.runtime(RuntimeEvent::ArtifactAuthored {
+            artifact: flaw_artifact(),
+        });
+    } else if h.state.awaiting_tutor_turn {
+        h.opener();
     }
     effects
 }
@@ -387,14 +119,12 @@ fn authored_surface_cooldown_is_symmetric_across_all_three_surfaces() {
 
 #[test]
 fn sourced_sessions_schedule_excerpt_after_three_frontier_turns() {
-    let (dag, mut state, mut log) = setup(vec![source("src-raft")]);
-    assert_eq!(state.source_ids, vec![source("src-raft")]);
+    let mut h = setup(vec![source("src-raft")]);
+    assert_eq!(h.state.source_ids, vec![source("src-raft")]);
 
-    let first = assessed_turn(&dag, &mut state, &mut log);
-    assert!(!has_excerpt_effect(&first));
-    let second = assessed_turn(&dag, &mut state, &mut log);
-    assert!(!has_excerpt_effect(&second));
-    let third = assessed_turn(&dag, &mut state, &mut log);
+    assert!(!has_excerpt_effect(&assessed_turn(&mut h)));
+    assert!(!has_excerpt_effect(&assessed_turn(&mut h)));
+    let third = assessed_turn(&mut h);
     assert!(
         has_excerpt_effect(&third),
         "third assessed frontier turn should schedule an excerpt interrogation"
@@ -407,12 +137,12 @@ fn sourced_sessions_schedule_excerpt_after_three_frontier_turns() {
 
 #[test]
 fn prose_book_session_schedules_excerpt_but_never_code_exercises() {
-    let (dag, mut state, mut log) = setup_full(vec![source("book")], Vec::new(), false);
-    assert!(!state.allow_code_exercises);
+    let mut h = setup_full(vec![source("book")], Vec::new(), false);
+    assert!(!h.state.allow_code_exercises);
 
     let mut saw_excerpt = false;
     for _ in 0..3 {
-        let effects = assessed_turn(&dag, &mut state, &mut log);
+        let effects = assessed_turn(&mut h);
         assert!(
             !has_flaw_effect(&effects),
             "a prose-only book must never schedule a FlawSpotter"
@@ -438,13 +168,13 @@ fn sourced_scopes_reach_excerpt_effects_and_survive_replay() {
         page_start: Some(3),
         page_end: Some(5),
     };
-    let (dag, mut state, mut log) = setup_with_scopes(Vec::new(), vec![scope.clone()]);
-    assert_eq!(state.source_ids, vec![source("src-raft")]);
-    assert_eq!(state.source_scopes, vec![scope.clone()]);
+    let mut h = setup_full(Vec::new(), vec![scope.clone()], true);
+    assert_eq!(h.state.source_ids, vec![source("src-raft")]);
+    assert_eq!(h.state.source_scopes, vec![scope.clone()]);
 
     let mut scheduled_scopes = None;
     for _ in 0..3 {
-        let effects = assessed_turn(&dag, &mut state, &mut log);
+        let effects = assessed_turn(&mut h);
         if let Some(scopes) = effects.iter().find_map(|effect| match effect {
             Effect::AuthorExcerptInterrogation { source_scopes, .. } => Some(source_scopes.clone()),
             _ => None,
@@ -454,18 +184,18 @@ fn sourced_scopes_reach_excerpt_effects_and_survive_replay() {
     }
     assert_eq!(scheduled_scopes, Some(vec![scope.clone()]));
 
-    let replayed = SessionState::replay(&log).unwrap();
+    let replayed = SessionState::replay(&h.log).unwrap();
     assert_eq!(replayed.source_scopes, vec![scope]);
     assert_eq!(replayed.parent_topic, None);
 }
 
 #[test]
 fn unsourced_sessions_never_schedule_excerpt_interrogation() {
-    let (dag, mut state, mut log) = setup(Vec::new());
+    let mut h = setup(Vec::new());
     let mut scheduled_excerpt = false;
     let mut scheduled_flaw = false;
     for _ in 0..6 {
-        let effects = assessed_turn(&dag, &mut state, &mut log);
+        let effects = assessed_turn(&mut h);
         scheduled_excerpt |= has_excerpt_effect(&effects);
         scheduled_flaw |= has_flaw_effect(&effects);
         if scheduled_flaw {
@@ -481,22 +211,16 @@ fn unsourced_sessions_never_schedule_excerpt_interrogation() {
 
 #[test]
 fn presenting_an_excerpt_resets_the_interval_and_replays_identically() {
-    let (dag, mut state, mut log) = setup(vec![source("src-raft")]);
+    let mut h = setup(vec![source("src-raft")]);
     for _ in 0..3 {
-        assessed_turn(&dag, &mut state, &mut log);
+        assessed_turn(&mut h);
     }
-    assert_eq!(state.pacer.turns_since_excerpt, 3);
+    assert_eq!(h.state.pacer.turns_since_excerpt, 3);
 
-    let artifact = artifact();
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored {
-            artifact: artifact.clone(),
-        }),
-        now(),
-    )
-    .unwrap();
+    let artifact = excerpt_artifact();
+    let out = h.runtime(RuntimeEvent::ExcerptInterrogationAuthored {
+        artifact: artifact.clone(),
+    });
     assert!(out.events.iter().any(|envelope| matches!(
         &envelope.event,
         DomainEvent::ExcerptInterrogationPresented { artifact: presented, .. }
@@ -507,7 +231,7 @@ fn presenting_an_excerpt_resets_the_interval_and_replays_identically() {
             .iter()
             .any(|effect| matches!(effect, Effect::UpdateUiSurface { .. }))
     );
-    match &out.state.active_view.surface {
+    match &h.state.active_view.surface {
         SemanticSurface::ExcerptInterrogationSurface {
             citation,
             highlighted_anchor,
@@ -520,58 +244,45 @@ fn presenting_an_excerpt_resets_the_interval_and_replays_identically() {
         }
         other => panic!("expected ExcerptInterrogationSurface, got {other:?}"),
     }
-    assert_eq!(out.state.pacer.turns_since_excerpt, 0);
-    assert_eq!(out.state.pending_excerpt.as_ref(), Some(&artifact));
-    let view_json = serde_json::to_string(&out.state.active_view).unwrap();
+    assert_eq!(h.state.pacer.turns_since_excerpt, 0);
+    assert_eq!(h.state.pending_excerpt.as_ref(), Some(&artifact));
+    let view_json = serde_json::to_string(&h.state.active_view).unwrap();
     assert!(!view_json.contains(&artifact.grounding_rubric));
     assert!(!view_json.contains("grounding_rubric"));
 
-    log.extend(out.events);
-    let replayed = SessionState::replay(&log).unwrap();
-    assert_eq!(replayed, out.state);
+    let replayed = SessionState::replay(&h.log).unwrap();
+    assert_eq!(replayed, h.state);
     assert_eq!(replayed.pending_excerpt.as_ref(), Some(&artifact));
 }
 
 #[test]
 fn excerpt_authoring_rejects_bad_anchors_and_multi_question_output() {
-    let (dag, state, _log) = setup(vec![source("src-raft")]);
+    let mut h = setup(vec![source("src-raft")]);
 
-    let mut bad_anchor = artifact();
+    let mut bad_anchor = excerpt_artifact();
     bad_anchor.highlighted_anchor = "not in the excerpt".into();
-    let err = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored {
+    let err = h
+        .try_runtime(RuntimeEvent::ExcerptInterrogationAuthored {
             artifact: bad_anchor,
-        }),
-        now(),
-    )
-    .unwrap_err();
+        })
+        .unwrap_err();
     assert!(matches!(err, EngineError::InvalidArtifact(_)), "{err}");
 
-    let mut multi_question = artifact();
+    let mut multi_question = excerpt_artifact();
     multi_question.question = "Why a majority? What breaks without it?".into();
-    let err = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored {
+    let err = h
+        .try_runtime(RuntimeEvent::ExcerptInterrogationAuthored {
             artifact: multi_question,
-        }),
-        now(),
-    )
-    .unwrap_err();
+        })
+        .unwrap_err();
     assert!(matches!(err, EngineError::Validation(_)), "{err}");
 
-    let mut empty_rubric = artifact();
+    let mut empty_rubric = excerpt_artifact();
     empty_rubric.grounding_rubric.clear();
-    let err = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored {
+    let err = h
+        .try_runtime(RuntimeEvent::ExcerptInterrogationAuthored {
             artifact: empty_rubric,
-        }),
-        now(),
-    )
-    .unwrap_err();
+        })
+        .unwrap_err();
     assert!(matches!(err, EngineError::InvalidArtifact(_)), "{err}");
 }

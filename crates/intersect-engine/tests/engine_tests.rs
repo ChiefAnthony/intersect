@@ -1,11 +1,16 @@
+mod common;
+
 use std::collections::BTreeMap;
 
-use chrono::{TimeZone, Utc};
+use common::{
+    ELECTION, StudyHarness, TERMS, apply_mutations, chain_curriculum, dag_from, exam_items_for,
+    opener, prompt_submission as submission, sched, seed, sid, start_track_command,
+    t0 as fixed_time, tid, tutor_turn, verdict_with_kind,
+};
 use intersect_domain::{
     AssessmentVerdict, CheckKind, Command, ConfidencePct, DifficultyDirection, Effect,
-    EventEnvelope, FinalExamItem, FinalExamPlan, FsrsState, MappedCurriculum, MasteryLevel,
-    PrerequisiteWeight, ProposedSubskill, RuntimeEvent, SemanticSurface, SessionId, SkillDag,
-    Subskill, SubskillId, Topic, TopicId, TrackPhase, TurnMode, TutorTurnOutput, UserSubmission,
+    EventEnvelope, FinalExamItem, FinalExamPlan, MasteryLevel, RuntimeEvent, SemanticSurface,
+    SessionStage, SkillDag, StudyLanguage, TrackPhase, TurnMode, TutorTurnOutput, UserSubmission,
     VerdictKind,
 };
 use intersect_engine::{
@@ -13,306 +18,6 @@ use intersect_engine::{
     validate_single_question, validate_turn_fields,
 };
 use proptest::prelude::*;
-
-fn fixed_time() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap()
-}
-
-fn prompt_surface(q: &str) -> SemanticSurface {
-    SemanticSurface::PromptAndReasonSurface {
-        prompt_markdown: q.to_owned(),
-        scaffold_card: None,
-        explanation_card: None,
-        timer_seconds: None,
-        hint_locked: false,
-    }
-}
-
-fn opener(question: &str) -> TutorTurnOutput {
-    TutorTurnOutput {
-        verdict: None,
-        scaffold_markdown: None,
-        explanation_markdown: None,
-        question: question.into(),
-        surface: prompt_surface(question),
-    }
-}
-
-fn sample_curriculum() -> MappedCurriculum {
-    let w = PrerequisiteWeight::new(0.7).unwrap();
-    MappedCurriculum {
-        topic_id: TopicId::new("raft-consensus").unwrap(),
-        title: "Raft Consensus".into(),
-        subskills: vec![
-            ProposedSubskill {
-                id: SubskillId::new("terms-and-clocks").unwrap(),
-                title: "Terms and Logical Clocks".into(),
-                prerequisites: vec![],
-                prerequisite_weights: BTreeMap::new(),
-                initial_notes: String::new(),
-                source_anchors: Vec::new(),
-                resolved_anchors: Vec::new(),
-            },
-            ProposedSubskill {
-                id: SubskillId::new("leader-election").unwrap(),
-                title: "Leader Election".into(),
-                prerequisites: vec![SubskillId::new("terms-and-clocks").unwrap()],
-                prerequisite_weights: BTreeMap::from([(
-                    SubskillId::new("terms-and-clocks").unwrap(),
-                    w,
-                )]),
-                initial_notes: String::new(),
-                source_anchors: Vec::new(),
-                resolved_anchors: Vec::new(),
-            },
-            ProposedSubskill {
-                id: SubskillId::new("log-replication").unwrap(),
-                title: "Log Replication".into(),
-                prerequisites: vec![SubskillId::new("leader-election").unwrap()],
-                prerequisite_weights: BTreeMap::from([(
-                    SubskillId::new("leader-election").unwrap(),
-                    w,
-                )]),
-                initial_notes: String::new(),
-                source_anchors: Vec::new(),
-                resolved_anchors: Vec::new(),
-            },
-            ProposedSubskill {
-                id: SubskillId::new("safety-commit-rule").unwrap(),
-                title: "Safety Commit Rule".into(),
-                prerequisites: vec![SubskillId::new("log-replication").unwrap()],
-                prerequisite_weights: BTreeMap::from([(
-                    SubskillId::new("log-replication").unwrap(),
-                    w,
-                )]),
-                initial_notes: String::new(),
-                source_anchors: Vec::new(),
-                resolved_anchors: Vec::new(),
-            },
-        ],
-        overview_markdown: "Raft consensus overview".into(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    }
-}
-
-fn dag_from_curriculum(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDag {
-    let mut dag = SkillDag::new();
-    dag.topics.insert(
-        curr.topic_id.clone(),
-        Topic {
-            id: curr.topic_id.clone(),
-            title: curr.title.clone(),
-            target_level: target,
-            subskills: curr.subskills.iter().map(|s| s.id.clone()).collect(),
-            parent_topic: None,
-            overview_markdown: curr.overview_markdown.clone(),
-            sources: Vec::new(),
-            source_scopes: Vec::new(),
-            placement_completed: false,
-            study_language: Default::default(),
-        },
-    );
-    for p in &curr.subskills {
-        dag.subskills.insert(
-            p.id.clone(),
-            Subskill {
-                id: p.id.clone(),
-                title: p.title.clone(),
-                topics: vec![curr.topic_id.clone()],
-                mastery_level: MasteryLevel::UNSEEN,
-                target_level: target,
-                prerequisites: p.prerequisites.clone(),
-                prerequisite_weights: p.prerequisite_weights.clone(),
-                fsrs: FsrsState::default(),
-                evidence_at_current_level: Vec::new(),
-                last_applied_events: BTreeMap::new(),
-                notes_markdown: p.initial_notes.clone(),
-                source_anchors: Vec::new(),
-            },
-        );
-    }
-    dag
-}
-
-fn apply_mutations(dag: &mut SkillDag, effects: &[Effect]) {
-    for eff in effects {
-        if let Effect::PersistVaultMutation {
-            mutation:
-                intersect_domain::VaultMutation::ApplyMasteryUpdate {
-                    subskill_id,
-                    after_level,
-                    evidence_added,
-                    evidence_cleared,
-                    ..
-                },
-        } = eff
-            && let Some(sub) = dag.subskills.get_mut(subskill_id)
-        {
-            sub.mastery_level = *after_level;
-            if *evidence_cleared {
-                sub.evidence_at_current_level.clear();
-            } else if let Some(ev) = evidence_added {
-                sub.evidence_at_current_level.push(ev.clone());
-            }
-        }
-        if let Effect::PersistVaultMutation {
-            mutation:
-                intersect_domain::VaultMutation::ApplyFsrsUpdate {
-                    subskill_id, after, ..
-                },
-        } = eff
-            && let Some(sub) = dag.subskills.get_mut(subskill_id)
-        {
-            sub.fsrs = after.clone();
-        }
-    }
-}
-
-fn submission(answer: &str, confidence: u8) -> UserSubmission {
-    UserSubmission::PromptAndReason {
-        reasoning_scratchpad: "thinking through invariants".into(),
-        final_answer: answer.to_owned(),
-        confidence_pct: ConfidencePct::new(confidence).unwrap(),
-    }
-}
-
-fn bootstrap_deep_study(target: MasteryLevel) -> (SessionState, SkillDag, Vec<EventEnvelope>) {
-    let now = fixed_time();
-    let curr = sample_curriculum();
-    let mut dag = SkillDag::new();
-    let mut log = Vec::new();
-
-    let out = reduce(
-        None,
-        &dag,
-        EngineInput::Command(Command::StartTrack {
-            session_id: SessionId::new("sess-1").unwrap(),
-            topic_prompt: "Raft Consensus".into(),
-            target_level: target,
-            reveal_threshold: 2,
-            ambiguous_intent: false,
-            allow_code_exercises: true,
-            scheduler: Default::default(),
-            source_ids: Vec::new(),
-            topic_id: None,
-            source_scopes: Vec::new(),
-            parent_topic: None,
-        }),
-        now,
-    )
-    .unwrap();
-    log.extend(out.events);
-    let mut state = out.state;
-
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::CurriculumMapped {
-            curriculum: curr.clone(),
-        }),
-        now,
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-    dag = dag_from_curriculum(&curr, target);
-
-    // Opening diagnostic prompt.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: None,
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "What does a Raft term number represent?".into(),
-                surface: prompt_surface("What does a Raft term number represent?"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-
-    // Complete 4 diagnostic turns (clamped to 4 for 4 subskills).
-    for _ in 0..state.diagnostic_target_turns {
-        let out = reduce(
-            Some(&state),
-            &dag,
-            EngineInput::Command(Command::SubmitAnswer {
-                submission: submission("not sure", 30),
-            }),
-            now,
-        )
-        .unwrap();
-        log.extend(out.events);
-        state = out.state;
-
-        let out = reduce(
-            Some(&state),
-            &dag,
-            EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                output: Box::new(TutorTurnOutput {
-                    verdict: Some(AssessmentVerdict {
-                        verdict: VerdictKind::Incorrect,
-                        check_kind: CheckKind::Prediction,
-                        explanation_of_gap: Some("should be stripped in diagnostic".into()),
-                        suspected_weak_prereq: None,
-                        detected_misconceptions: vec![],
-                    }),
-                    scaffold_markdown: None,
-                    explanation_markdown: None,
-                    question: "Next diagnostic question?".into(),
-                    surface: prompt_surface("Next diagnostic question?"),
-                }),
-            }),
-            now,
-        )
-        .unwrap();
-        log.extend(out.events);
-        state = out.state;
-    }
-
-    assert_eq!(state.phase, TrackPhase::PlacementReview);
-
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::ConfirmPlacement {
-            override_focus: None,
-        }),
-        now,
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-    assert_eq!(state.phase, TrackPhase::DeepStudySession);
-
-    // Opening deep-study question: the learner may only answer once it has been shown.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: None,
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Why does a candidate bump its term?".into(),
-                surface: prompt_surface("Why does a candidate bump its term?"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-    assert!(!state.awaiting_tutor_turn);
-    (state, dag, log)
-}
 
 #[test]
 fn single_question_validator_handles_imperatives_code_and_rejects_multi_questions() {
@@ -357,26 +62,15 @@ fn single_question_validator_handles_imperatives_code_and_rejects_multi_question
 fn intent_guard_handles_quick_answer_exit_and_mastery_track_entry() {
     let now = fixed_time();
     let dag = SkillDag::new();
+    let mut cmd = start_track_command("sess-intent", "Raft");
+    if let Command::StartTrack {
+        ambiguous_intent, ..
+    } = &mut cmd
+    {
+        *ambiguous_intent = true;
+    }
 
-    let started = reduce(
-        None,
-        &dag,
-        EngineInput::Command(Command::StartTrack {
-            session_id: SessionId::new("sess-intent").unwrap(),
-            topic_prompt: "Raft".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            reveal_threshold: 2,
-            ambiguous_intent: true,
-            allow_code_exercises: true,
-            scheduler: Default::default(),
-            source_ids: Vec::new(),
-            topic_id: None,
-            source_scopes: Vec::new(),
-            parent_topic: None,
-        }),
-        now,
-    )
-    .unwrap();
+    let started = reduce(None, &dag, EngineInput::Command(cmd), now).unwrap();
     assert_eq!(started.state.phase, TrackPhase::IntentGuard);
 
     let quick = reduce(
@@ -410,42 +104,36 @@ fn intent_guard_handles_quick_answer_exit_and_mastery_track_entry() {
 
 #[test]
 fn micro_scaffold_foothold_is_capped_at_seven_hundred_chars() {
-    let mut within = TutorTurnOutput {
-        verdict: None,
-        scaffold_markdown: Some("a".repeat(700)),
-        explanation_markdown: None,
-        question: "What breaks first?".into(),
-        surface: prompt_surface("What breaks first?"),
-    };
+    let mut within = opener("What breaks first?");
+    within.scaffold_markdown = Some("a".repeat(700));
     assert!(
         validate_turn_fields(
             &mut within,
             TrackPhase::DeepStudySession,
+            SessionStage::FrontierClimb,
             TurnMode::MicroScaffold,
             0,
             2,
             0,
-            false
+            false,
+            StudyLanguage::English,
         )
         .is_ok()
     );
 
-    let mut too_long = TutorTurnOutput {
-        verdict: None,
-        scaffold_markdown: Some("a".repeat(701)),
-        explanation_markdown: None,
-        question: "What breaks first?".into(),
-        surface: prompt_surface("What breaks first?"),
-    };
+    let mut too_long = opener("What breaks first?");
+    too_long.scaffold_markdown = Some("a".repeat(701));
     assert_eq!(
         validate_turn_fields(
             &mut too_long,
             TrackPhase::DeepStudySession,
+            SessionStage::FrontierClimb,
             TurnMode::MicroScaffold,
             0,
             2,
             0,
-            false
+            false,
+            StudyLanguage::English,
         ),
         Err(ValidationError::ScaffoldTooLong { len: 701, max: 700 })
     );
@@ -453,29 +141,22 @@ fn micro_scaffold_foothold_is_capped_at_seven_hundred_chars() {
 
 #[test]
 fn diagnostic_blocks_scaffolds_explanations_and_strips_gap_feedback() {
-    let mut output = TutorTurnOutput {
-        verdict: Some(AssessmentVerdict {
-            verdict: VerdictKind::Incorrect,
-            check_kind: CheckKind::Prediction,
-            explanation_of_gap: Some("Raft uses monotonic terms".into()),
-            suspected_weak_prereq: None,
-            detected_misconceptions: vec![],
-        }),
-        scaffold_markdown: Some("Here is a hint".into()),
-        explanation_markdown: None,
-        question: "What happens on a stale term?".into(),
-        surface: prompt_surface("What happens on a stale term?"),
-    };
+    let mut v = verdict_with_kind(VerdictKind::Incorrect, CheckKind::Prediction);
+    v.explanation_of_gap = Some("Raft uses monotonic terms".into());
+    let mut output = tutor_turn(Some(v), "What happens on a stale term?");
+    output.scaffold_markdown = Some("Here is a hint".into());
 
     assert!(matches!(
         validate_turn_fields(
             &mut output,
             TrackPhase::Diagnostic,
+            SessionStage::FrontierClimb,
             TurnMode::Normal,
             0,
             2,
             0,
-            false
+            false,
+            StudyLanguage::English,
         ),
         Err(ValidationError::ScaffoldNotAllowed { .. })
     ));
@@ -486,11 +167,13 @@ fn diagnostic_blocks_scaffolds_explanations_and_strips_gap_feedback() {
         validate_turn_fields(
             &mut output,
             TrackPhase::Diagnostic,
+            SessionStage::FrontierClimb,
             TurnMode::Normal,
             0,
             2,
             0,
-            false
+            false,
+            StudyLanguage::English,
         ),
         Err(ValidationError::ExplanationNotAllowed { .. })
     ));
@@ -500,11 +183,13 @@ fn diagnostic_blocks_scaffolds_explanations_and_strips_gap_feedback() {
         validate_turn_fields(
             &mut output,
             TrackPhase::Diagnostic,
+            SessionStage::FrontierClimb,
             TurnMode::Normal,
             0,
             2,
             0,
-            false
+            false,
+            StudyLanguage::English,
         )
         .is_ok()
     );
@@ -513,25 +198,21 @@ fn diagnostic_blocks_scaffolds_explanations_and_strips_gap_feedback() {
 
 #[test]
 fn field_allow_list_blocks_premature_explanation_and_retries_bounded() {
-    let (state, dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
-    let now = fixed_time();
+    let mut h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
 
-    let mut bad = TutorTurnOutput {
-        verdict: None,
-        scaffold_markdown: None,
-        explanation_markdown: Some("Premature full answer".into()),
-        question: "What is a term?".into(),
-        surface: prompt_surface("What is a term?"),
-    };
+    let mut bad = opener("What is a term?");
+    bad.explanation_markdown = Some("Premature full answer".into());
     assert!(matches!(
         validate_turn_fields(
             &mut bad,
             TrackPhase::DeepStudySession,
+            SessionStage::FrontierClimb,
             TurnMode::Normal,
             1,
             2,
             0,
-            false
+            false,
+            StudyLanguage::English,
         ),
         Err(ValidationError::ExplanationNotAllowed { .. })
     ));
@@ -541,40 +222,31 @@ fn field_allow_list_blocks_premature_explanation_and_retries_bounded() {
         validate_turn_fields(
             &mut bad,
             TrackPhase::DeepStudySession,
+            SessionStage::FrontierClimb,
             TurnMode::Normal,
             2,
             2,
             0,
-            false
+            false,
+            StudyLanguage::English,
         )
         .is_ok()
     );
 
     // Retry bound: attempt 1 retries, attempt 2 exhausts.
-    let retry = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
-            reason: "multiple questions".into(),
-            attempt: 1,
-        }),
-        now,
-    )
-    .unwrap();
+    let retry = h.runtime(RuntimeEvent::TutorValidationFailed {
+        reason: "multiple questions".into(),
+        attempt: 1,
+    });
     assert!(matches!(
         retry.effects.first(),
         Some(Effect::InvokeTutorAgent { attempt: 2, .. })
     ));
 
-    let exhausted = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorValidationFailed {
-            reason: "multiple questions".into(),
-            attempt: MAX_VALIDATION_RETRIES,
-        }),
-        now,
-    );
+    let exhausted = h.try_runtime(RuntimeEvent::TutorValidationFailed {
+        reason: "multiple questions".into(),
+        attempt: MAX_VALIDATION_RETRIES,
+    });
     assert!(matches!(
         exhausted,
         Err(EngineError::ValidationRetriesExhausted { .. })
@@ -583,127 +255,61 @@ fn field_allow_list_blocks_premature_explanation_and_retries_bounded() {
 
 #[test]
 fn just_tell_me_locks_forced_retest_across_pause_and_resume() {
-    let (mut state, dag, mut log) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
-    let now = fixed_time();
+    let mut h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
 
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::JustTellMe),
-        now,
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-    assert_eq!(state.turn_mode, TurnMode::JustTellMe);
+    h.cmd(Command::JustTellMe);
+    assert_eq!(h.state.turn_mode, TurnMode::JustTellMe);
 
     // Tutor supplies direct explanation + fresh-angle retest prompt.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: None,
-                scaffold_markdown: None,
-                explanation_markdown: Some("Terms act as logical clocks detecting stale leaders.".into()),
-                question: "Suppose leader A has term 3 and receives AppendEntries from term 5; what must A do?".into(),
-                surface: prompt_surface("Suppose leader A has term 3 and receives AppendEntries from term 5; what must A do?"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    log.extend(out.events);
-    state = out.state;
-    assert_eq!(state.turn_mode, TurnMode::ForcedRetest);
+    let mut retest = opener(
+        "Suppose leader A has term 3 and receives AppendEntries from term 5; what must A do?",
+    );
+    retest.explanation_markdown =
+        Some("Terms act as logical clocks detecting stale leaders.".into());
+    h.tutor(retest);
+    assert_eq!(h.state.turn_mode, TurnMode::ForcedRetest);
 
     // Pause, replay from event log, and resume: ForcedRetest must remain locked.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::PauseSession),
-        now,
-    )
-    .unwrap();
-    log.extend(out.events);
-    let replayed = SessionState::replay(&log).unwrap();
+    h.cmd(Command::PauseSession);
+    let replayed = SessionState::replay(&h.log).unwrap();
     assert!(replayed.paused);
     assert_eq!(replayed.turn_mode, TurnMode::ForcedRetest);
 
     // Submitting while paused is rejected.
     assert!(matches!(
-        reduce(
-            Some(&replayed),
-            &dag,
-            EngineInput::Command(Command::SubmitAnswer {
-                submission: submission("step down", 80),
-            }),
-            now,
-        ),
+        h.try_cmd(Command::SubmitAnswer {
+            submission: submission("step down", 80),
+        }),
         Err(EngineError::SessionPaused)
     ));
 
-    let resumed = reduce(
-        Some(&replayed),
-        &dag,
-        EngineInput::Command(Command::ResumeSession),
-        now,
-    )
-    .unwrap();
-    assert!(!resumed.state.paused);
-    assert_eq!(resumed.state.turn_mode, TurnMode::ForcedRetest);
+    h.cmd(Command::ResumeSession);
+    assert!(!h.state.paused);
+    assert_eq!(h.state.turn_mode, TurnMode::ForcedRetest);
 }
 
 #[test]
 fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
-    let (mut state, mut dag, _) = bootstrap_deep_study(MasteryLevel::CAN_TEACH);
-    let now = fixed_time();
-    let focus = state.active_subskill.clone().unwrap();
-
     // Put active subskill directly at Level 4 to test low-confidence Devil's Advocate + Level 5 gates.
-    dag.subskills.get_mut(&focus).unwrap().mastery_level = MasteryLevel::INDEPENDENT;
-    state.turn_mode = TurnMode::EdgeCaseProbe;
+    let mut h = StudyHarness::start(
+        MasteryLevel::CAN_TEACH,
+        sched(|c| c.cold_recall_max = 0),
+        |dag| seed(dag, TERMS, 4, None),
+    );
+    h.confirm(None);
+    h.opener_with("Why does a candidate bump its term?");
+    let focus = h.state.active_subskill.clone().unwrap();
+    assert_eq!(h.state.turn_mode, TurnMode::EdgeCaseProbe);
 
     // 1) Correct EdgeCase with LOW confidence (35%) -> must hold credit and enter DevilsAdvocate.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("stale term forces step-down", 35),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Correct,
-                    check_kind: CheckKind::EdgeCase,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: None,
-                    detected_misconceptions: vec![],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Could the old leader ignore the higher term if its log is longer?"
-                    .into(),
-                surface: prompt_surface(
-                    "Could the old leader ignore the higher term if its log is longer?",
-                ),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    apply_mutations(&mut dag, &out.effects);
-    state = out.state;
-    assert_eq!(state.turn_mode, TurnMode::DevilsAdvocate);
-    assert!(dag.subskills[&focus].evidence_at_current_level.is_empty());
-    assert!(state.awaiting_tutor_turn, "a new mode owes its opener");
+    h.submit_answer("stale term forces step-down", 35);
+    let out = h.tutor(tutor_turn(
+        Some(verdict_with_kind(VerdictKind::Correct, CheckKind::EdgeCase)),
+        "Could the old leader ignore the higher term if its log is longer?",
+    ));
+    assert_eq!(h.state.turn_mode, TurnMode::DevilsAdvocate);
+    assert!(h.dag.subskills[&focus].evidence_at_current_level.is_empty());
+    assert!(h.state.awaiting_tutor_turn, "a new mode owes its opener");
     assert!(out.effects.iter().any(|e| matches!(
         e,
         Effect::InvokeTutorAgent {
@@ -713,142 +319,43 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
     )));
 
     // The engine discarded the old-mode question, so the opener must arrive before answering.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(opener("Defend that claim against a partitioned leader?")),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    assert!(!state.awaiting_tutor_turn);
+    h.opener_with("Defend that claim against a partitioned leader?");
+    assert!(!h.state.awaiting_tutor_turn);
 
     // 2) Fail Devil's Advocate -> held credit dropped, failed_attempts incremented.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("actually maybe it keeps leading", 40),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Incorrect,
-                    check_kind: CheckKind::EdgeCase,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: None,
-                    detected_misconceptions: vec!["longer log overrides higher term".into()],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Re-evaluate what rule governs RPC term comparison in Raft.".into(),
-                surface: prompt_surface("Re-evaluate"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    apply_mutations(&mut dag, &out.effects);
-    state = out.state;
-    assert_eq!(state.failed_attempts, 1);
-    assert!(state.held_devils_advocate.is_none());
-    assert!(dag.subskills[&focus].evidence_at_current_level.is_empty());
+    h.submit_answer("actually maybe it keeps leading", 40);
+    let mut fail = verdict_with_kind(VerdictKind::Incorrect, CheckKind::EdgeCase);
+    fail.detected_misconceptions = vec!["longer log overrides higher term".into()];
+    h.tutor(tutor_turn(
+        Some(fail),
+        "Re-evaluate what rule governs RPC term comparison in Raft.",
+    ));
+    assert_eq!(h.state.failed_attempts, 1);
+    assert!(h.state.held_devils_advocate.is_none());
+    assert!(h.dag.subskills[&focus].evidence_at_current_level.is_empty());
 
     // 3) Low-confidence EdgeCase followed by PASSING Devil's Advocate -> commits EdgeCase credit.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("higher term always forces follower", 40),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Correct,
-                    check_kind: CheckKind::EdgeCase,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: None,
-                    detected_misconceptions: vec![],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Defend that against a partitioned leader?".into(),
-                surface: prompt_surface("Defend that?"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    assert_eq!(state.turn_mode, TurnMode::DevilsAdvocate);
-    assert!(state.awaiting_tutor_turn);
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(opener("Defend that against a partitioned leader?")),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
+    h.submit_answer("higher term always forces follower", 40);
+    h.tutor(tutor_turn(
+        Some(verdict_with_kind(VerdictKind::Correct, CheckKind::EdgeCase)),
+        "Defend that against a partitioned leader?",
+    ));
+    assert_eq!(h.state.turn_mode, TurnMode::DevilsAdvocate);
+    assert!(h.state.awaiting_tutor_turn);
+    h.opener_with("Defend that against a partitioned leader?");
 
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("rule applies to all RPCs unconditionally", 85),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Correct,
-                    check_kind: CheckKind::EdgeCase,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: None,
-                    detected_misconceptions: vec![],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Now teach terms and logical clocks to a peer.".into(),
-                surface: prompt_surface("Teach terms"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    apply_mutations(&mut dag, &out.effects);
-    state = out.state;
-    assert_eq!(dag.subskills[&focus].evidence_at_current_level.len(), 1);
+    h.submit_answer("rule applies to all RPCs unconditionally", 85);
+    let out = h.tutor(tutor_turn(
+        Some(verdict_with_kind(VerdictKind::Correct, CheckKind::EdgeCase)),
+        "Now teach terms and logical clocks to a peer.",
+    ));
+    assert_eq!(h.dag.subskills[&focus].evidence_at_current_level.len(), 1);
     assert_eq!(
-        dag.subskills[&focus].mastery_level,
+        h.dag.subskills[&focus].mastery_level,
         MasteryLevel::INDEPENDENT
     );
-    assert_eq!(state.turn_mode, TurnMode::EdgeCaseProbe);
-    assert!(state.awaiting_tutor_turn);
+    assert_eq!(h.state.turn_mode, TurnMode::EdgeCaseProbe);
+    assert!(h.state.awaiting_tutor_turn);
     assert!(out.effects.iter().any(|e| matches!(
         e,
         Effect::InvokeTutorAgent {
@@ -856,59 +363,20 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
             ..
         }
     )));
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(opener(
-                "Identify the nastiest boundary condition in that rule.",
-            )),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
+    h.opener_with("Identify the nastiest boundary condition in that rule.");
 
     // 4) Second EdgeCase alone is NOT enough for Level 5 (needs TeachBack too).
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("another edge case", 90),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Correct,
-                    check_kind: CheckKind::EdgeCase,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: None,
-                    detected_misconceptions: vec![],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Teach it clearly.".into(),
-                surface: prompt_surface("Teach it"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    apply_mutations(&mut dag, &out.effects);
-    state = out.state;
+    h.submit_answer("another edge case", 90);
+    let out = h.tutor(tutor_turn(
+        Some(verdict_with_kind(VerdictKind::Correct, CheckKind::EdgeCase)),
+        "Teach it clearly.",
+    ));
     assert_eq!(
-        dag.subskills[&focus].mastery_level,
+        h.dag.subskills[&focus].mastery_level,
         MasteryLevel::INDEPENDENT
     );
-    assert_eq!(state.turn_mode, TurnMode::TeachBack);
-    assert!(state.awaiting_tutor_turn);
+    assert_eq!(h.state.turn_mode, TurnMode::TeachBack);
+    assert!(h.state.awaiting_tutor_turn);
     assert!(out.effects.iter().any(|e| matches!(
         e,
         Effect::InvokeTutorAgent {
@@ -916,101 +384,49 @@ fn low_confidence_devils_advocate_pass_and_fail_and_level5_promotion_gates() {
             ..
         }
     )));
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(opener("Teach that rule to a peer from scratch.")),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
+    h.opener_with("Teach that rule to a peer from scratch.");
 
     // 5) Passing TeachBack promotes Level 4 -> Level 5 and clears evidence_at_current_level.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("clear teach-back explanation", 90),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Correct,
-                    check_kind: CheckKind::TeachBack,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: None,
-                    detected_misconceptions: vec![],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Great, moving on.".into(),
-                surface: prompt_surface("Moving on"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    apply_mutations(&mut dag, &out.effects);
-    assert_eq!(dag.subskills[&focus].mastery_level, MasteryLevel::CAN_TEACH);
-    assert!(dag.subskills[&focus].evidence_at_current_level.is_empty());
+    h.submit_answer("clear teach-back explanation", 90);
+    h.tutor(tutor_turn(
+        Some(verdict_with_kind(
+            VerdictKind::Correct,
+            CheckKind::TeachBack,
+        )),
+        "Great, moving on.",
+    ));
+    assert_eq!(
+        h.dag.subskills[&focus].mastery_level,
+        MasteryLevel::CAN_TEACH
+    );
+    assert!(h.dag.subskills[&focus].evidence_at_current_level.is_empty());
 }
 
 #[test]
 fn turn_exchange_pairs_the_shown_question_with_its_answer_not_the_next_one() {
-    let (state, dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
-    let now = fixed_time();
-    let shown = state
+    let mut h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
+    let shown = h
+        .state
         .active_question
         .clone()
         .expect("the deep-study opener is the active question");
     assert_eq!(shown, "Why does a candidate bump its term?");
 
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("because it observes a higher term", 85),
-        }),
-        now,
-    )
-    .unwrap();
-    let out = reduce(
-        Some(&out.state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Correct,
-                    check_kind: CheckKind::CausalExplanation,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: None,
-                    detected_misconceptions: vec![],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Follow-up question Q2?".into(),
-                surface: prompt_surface("Follow-up question Q2?"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
+    h.submit_answer("because it observes a higher term", 85);
+    h.tutor(tutor_turn(
+        Some(verdict_with_kind(
+            VerdictKind::Correct,
+            CheckKind::CausalExplanation,
+        )),
+        "Follow-up question Q2?",
+    ));
 
-    let exchange = out.state.exchange_window.back().expect("one exchange");
+    let exchange = h.state.exchange_window.back().expect("one exchange");
     assert_eq!(exchange.question, shown, "Q1 must pair with A1");
     assert_eq!(exchange.final_answer, "because it observes a higher term");
     assert_ne!(exchange.question, "Follow-up question Q2?");
     assert_eq!(
-        out.state.active_question.as_deref(),
+        h.state.active_question.as_deref(),
         Some("Follow-up question Q2?"),
         "the next turn grades against Q2"
     );
@@ -1027,211 +443,119 @@ fn shown_prompt(state: &SessionState) -> Option<String> {
 
 #[test]
 fn final_assessment_displays_every_item_prompt_verbatim() {
-    let (mut state, mut dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
-    let now = fixed_time();
-    for sub in dag.subskills.values_mut() {
+    let mut h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
+    for sub in h.dag.subskills.values_mut() {
         sub.mastery_level = MasteryLevel::INDEPENDENT;
     }
-    let items: Vec<FinalExamItem> = state
-        .topic_subskills
-        .iter()
-        .enumerate()
-        .map(|(i, s)| FinalExamItem {
-            target_subskills: vec![s.clone()],
-            prompt: format!("Exam item {i} on {s}?"),
-            integrative: false,
-        })
-        .chain(std::iter::once(FinalExamItem {
-            target_subskills: vec![
-                SubskillId::new("leader-election").unwrap(),
-                SubskillId::new("log-replication").unwrap(),
-            ],
-            prompt: "Integrative final item?".into(),
-            integrative: true,
-        }))
-        .collect();
+    let items = exam_items_for(&h.state);
+    h.runtime(RuntimeEvent::FinalExamGenerated {
+        plan: FinalExamPlan {
+            items: items.clone(),
+        },
+    });
 
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::FinalExamGenerated {
-            plan: FinalExamPlan {
-                items: items.clone(),
-            },
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-
-    for item in &items {
-        assert_eq!(shown_prompt(&state).as_deref(), Some(item.prompt.as_str()));
-        assert_eq!(state.active_question.as_deref(), Some(item.prompt.as_str()));
-        let out = reduce(
-            Some(&state),
-            &dag,
-            EngineInput::Command(Command::SubmitAnswer {
-                submission: submission("exam answer", 85),
-            }),
-            now,
-        )
-        .unwrap();
-        let out = reduce(
-            Some(&out.state),
-            &dag,
-            EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                output: Box::new(TutorTurnOutput {
-                    verdict: Some(AssessmentVerdict {
-                        verdict: VerdictKind::Correct,
-                        check_kind: CheckKind::TransferApplication,
-                        explanation_of_gap: None,
-                        suspected_weak_prereq: None,
-                        detected_misconceptions: vec![],
-                    }),
-                    scaffold_markdown: None,
-                    explanation_markdown: None,
-                    question: "Not an exam prompt -- ignore me.".into(),
-                    surface: prompt_surface("Not an exam prompt -- ignore me."),
-                }),
-            }),
-            now,
-        )
-        .unwrap();
-        state = out.state;
+    for (idx, item) in items.iter().enumerate() {
+        assert_eq!(
+            shown_prompt(&h.state).as_deref(),
+            Some(item.prompt.as_str())
+        );
+        assert_eq!(
+            h.state.active_question.as_deref(),
+            Some(item.prompt.as_str())
+        );
+        h.submit_answer("exam answer", 85);
+        let out = h.tutor(tutor_turn(
+            Some(verdict_with_kind(
+                VerdictKind::Correct,
+                CheckKind::TransferApplication,
+            )),
+            "Not an exam prompt -- ignore me.",
+        ));
+        if let Some(next_item) = items.get(idx + 1) {
+            let shown = out
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::UpdateUiSurface { view } => match &view.surface {
+                        SemanticSurface::PromptAndReasonSurface {
+                            prompt_markdown, ..
+                        } => Some(prompt_markdown.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("exam turn should update the surface");
+            assert_eq!(shown, next_item.prompt, "the engine owns the exam prompt");
+            assert_ne!(shown, "Not an exam prompt -- ignore me.");
+        }
     }
-    assert_eq!(state.phase, TrackPhase::Completed);
+    assert_eq!(h.state.phase, TrackPhase::Completed);
 }
 
 #[test]
 fn final_assessment_failure_demotes_only_missed_subskills() {
-    let (mut state, mut dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
-    let now = fixed_time();
-
-    for sub in dag.subskills.values_mut() {
+    let mut h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
+    for sub in h.dag.subskills.values_mut() {
         sub.mastery_level = MasteryLevel::INDEPENDENT;
     }
-
-    let items: Vec<FinalExamItem> = state
-        .topic_subskills
-        .iter()
-        .map(|s| FinalExamItem {
-            target_subskills: vec![s.clone()],
-            prompt: format!("Verify {}", s),
-            integrative: false,
-        })
-        .chain(std::iter::once(FinalExamItem {
-            target_subskills: vec![
-                SubskillId::new("leader-election").unwrap(),
-                SubskillId::new("log-replication").unwrap(),
-            ],
-            prompt: "Integrative Raft scenario.".into(),
-            integrative: true,
-        }))
-        .collect();
-
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::FinalExamGenerated {
-            plan: FinalExamPlan { items },
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    assert_eq!(state.phase, TrackPhase::FinalAssessment);
+    let items = exam_items_for(&h.state);
+    h.runtime(RuntimeEvent::FinalExamGenerated {
+        plan: FinalExamPlan { items },
+    });
+    assert_eq!(h.state.phase, TrackPhase::FinalAssessment);
 
     // Pass all items except item 1 (leader-election).
-    for idx in 0..state.final_exam_items.len() {
-        let out = reduce(
-            Some(&state),
-            &dag,
-            EngineInput::Command(Command::SubmitAnswer {
-                submission: submission("exam answer", 85),
-            }),
-            now,
-        )
-        .unwrap();
-        state = out.state;
-
+    for idx in 0..h.state.final_exam_items.len() {
+        h.submit_answer("exam answer", 85);
         let verdict_kind = if idx == 1 {
             VerdictKind::Incorrect
         } else {
             VerdictKind::Correct
         };
-        let out = reduce(
-            Some(&state),
-            &dag,
-            EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                output: Box::new(TutorTurnOutput {
-                    verdict: Some(AssessmentVerdict {
-                        verdict: verdict_kind,
-                        check_kind: CheckKind::TransferApplication,
-                        explanation_of_gap: None,
-                        suspected_weak_prereq: None,
-                        detected_misconceptions: vec![],
-                    }),
-                    scaffold_markdown: None,
-                    explanation_markdown: None,
-                    question: "Proceeding to next item.".into(),
-                    surface: prompt_surface("Proceeding"),
-                }),
-            }),
-            now,
-        )
-        .unwrap();
-        apply_mutations(&mut dag, &out.effects);
-        state = out.state;
+        h.tutor(tutor_turn(
+            Some(verdict_with_kind(
+                verdict_kind,
+                CheckKind::TransferApplication,
+            )),
+            "Proceeding to next item.",
+        ));
     }
 
-    assert_eq!(state.phase, TrackPhase::DeepStudySession);
+    assert_eq!(h.state.phase, TrackPhase::DeepStudySession);
     assert_eq!(
-        dag.subskills[&SubskillId::new("leader-election").unwrap()].mastery_level,
+        h.dag.subskills[&sid(ELECTION)].mastery_level,
         MasteryLevel::DEVELOPING
     );
     assert_eq!(
-        dag.subskills[&SubskillId::new("terms-and-clocks").unwrap()].mastery_level,
+        h.dag.subskills[&sid(TERMS)].mastery_level,
         MasteryLevel::INDEPENDENT
     );
     // Every exam answer is an unassisted recall of its targets, so each one is scheduled.
-    for id in &state.topic_subskills {
-        let fsrs = &dag.subskills[id].fsrs;
+    for id in &h.state.topic_subskills {
+        let fsrs = &h.dag.subskills[id].fsrs;
         assert!(
             fsrs.stability > 0.0,
             "`{id}` was examined but never scheduled"
         );
-        assert_eq!(fsrs.last_reviewed, Some(now));
+        assert_eq!(fsrs.last_reviewed, Some(h.now));
     }
 }
 
 #[test]
 fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
     let now = fixed_time();
-    let curr = sample_curriculum();
+    let curr = chain_curriculum();
     let mut dag = SkillDag::new();
 
-    let out = reduce(
+    let mut state = reduce(
         None,
         &dag,
-        EngineInput::Command(Command::StartTrack {
-            session_id: SessionId::new("sess-diag").unwrap(),
-            topic_prompt: "Raft Consensus".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            reveal_threshold: 2,
-            ambiguous_intent: false,
-            allow_code_exercises: true,
-            scheduler: Default::default(),
-            source_ids: Vec::new(),
-            topic_id: None,
-            source_scopes: Vec::new(),
-            parent_topic: None,
-        }),
+        EngineInput::Command(start_track_command("sess-diag", "Raft Consensus")),
         now,
     )
-    .unwrap();
-    let mut state = out.state;
-
-    let out = reduce(
+    .unwrap()
+    .state;
+    state = reduce(
         Some(&state),
         &dag,
         EngineInput::Runtime(RuntimeEvent::CurriculumMapped {
@@ -1239,39 +563,31 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
         }),
         now,
     )
-    .unwrap();
-    state = out.state;
-    dag = dag_from_curriculum(&curr, MasteryLevel::INDEPENDENT);
+    .unwrap()
+    .state;
+    dag = dag_from(&curr, MasteryLevel::INDEPENDENT);
 
     // Opening diagnostic question.
-    let out = reduce(
+    state = reduce(
         Some(&state),
         &dag,
         EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: None,
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Explain Raft terms.".into(),
-                surface: prompt_surface("Explain Raft terms."),
-            }),
+            output: Box::new(opener("Explain Raft terms.")),
         }),
         now,
     )
-    .unwrap();
-    state = out.state;
+    .unwrap()
+    .state;
 
     // Answer root (`terms-and-clocks`) correctly with high confidence (85%),
     // and the remaining 3 subskills with Partial (Level 1) / Incorrect (Level 0).
     for idx in 0..state.diagnostic_target_turns {
-        let (ans, conf, vkind) = if idx == 0 {
-            ("monotonic logical clock", 85, VerdictKind::Correct)
-        } else if idx == 1 {
-            ("partially know election", 50, VerdictKind::Partial)
-        } else {
-            ("not sure", 20, VerdictKind::Incorrect)
+        let (ans, conf, vkind) = match idx {
+            0 => ("monotonic logical clock", 85, VerdictKind::Correct),
+            1 => ("partially know election", 50, VerdictKind::Partial),
+            _ => ("not sure", 20, VerdictKind::Incorrect),
         };
-        let out = reduce(
+        state = reduce(
             Some(&state),
             &dag,
             EngineInput::Command(Command::SubmitAnswer {
@@ -1279,26 +595,17 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
             }),
             now,
         )
-        .unwrap();
-        state = out.state;
+        .unwrap()
+        .state;
 
         let out = reduce(
             Some(&state),
             &dag,
             EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-                output: Box::new(TutorTurnOutput {
-                    verdict: Some(AssessmentVerdict {
-                        verdict: vkind,
-                        check_kind: CheckKind::Prediction,
-                        explanation_of_gap: None,
-                        suspected_weak_prereq: None,
-                        detected_misconceptions: vec![],
-                    }),
-                    scaffold_markdown: None,
-                    explanation_markdown: None,
-                    question: "Next diagnostic probe?".into(),
-                    surface: prompt_surface("Next diagnostic probe?"),
-                }),
+                output: Box::new(tutor_turn(
+                    Some(verdict_with_kind(vkind, CheckKind::Prediction)),
+                    "Next diagnostic probe?",
+                )),
             }),
             now,
         )
@@ -1323,27 +630,21 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
     // Root was seeded to Level 4 (Independent), leader-election to Level 1 (Novice),
     // and focus moved off the mastered root directly to `leader-election`.
     assert_eq!(
-        dag.subskills[&SubskillId::new("terms-and-clocks").unwrap()].mastery_level,
+        dag.subskills[&sid(TERMS)].mastery_level,
         MasteryLevel::INDEPENDENT
     );
     assert_eq!(
-        dag.subskills[&SubskillId::new("leader-election").unwrap()].mastery_level,
+        dag.subskills[&sid(ELECTION)].mastery_level,
         MasteryLevel::NOVICE
     );
-    assert_eq!(
-        state.active_subskill,
-        Some(SubskillId::new("leader-election").unwrap())
-    );
+    assert_eq!(state.active_subskill, Some(sid(ELECTION)));
 
     // Diagnostic answers that show memory seed FSRS, so a placed-out skill still enters review.
     // An Incorrect answer leaves nothing to schedule.
-    let stability = |id: &str| dag.subskills[&SubskillId::new(id).unwrap()].fsrs.stability;
+    let stability = |id: &str| dag.subskills[&sid(id)].fsrs.stability;
+    assert!(stability(TERMS) > 0.0, "placed-out root must be scheduled");
     assert!(
-        stability("terms-and-clocks") > 0.0,
-        "placed-out root must be scheduled"
-    );
-    assert!(
-        stability("leader-election") > 0.0,
+        stability(ELECTION) > 0.0,
         "partial recall must be scheduled"
     );
     assert_eq!(stability("log-replication"), 0.0);
@@ -1352,147 +653,49 @@ fn diagnostic_confirm_persists_estimates_and_moves_focus_off_mastered_roots() {
 
 #[test]
 fn forced_retest_ignores_suspected_prereq_and_just_tell_me_clears_devils_advocate() {
-    let (mut state, dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
-    let now = fixed_time();
+    let mut h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
 
     // Move focus to leader-election (which has prerequisite terms-and-clocks).
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::OverrideFocus {
-            subskill_id: SubskillId::new("leader-election").unwrap(),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-
+    h.cmd(Command::OverrideFocus {
+        subskill_id: sid(ELECTION),
+    });
     // The refocused question must be shown before the learner can answer it.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: None,
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Why must a leader win a majority?".into(),
-                surface: prompt_surface("Why must a leader win a majority?"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
+    h.opener_with("Why must a leader win a majority?");
 
     // Trigger low-confidence correct answer -> enters DevilsAdvocate with held credit.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("majority quorum", 30),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Correct,
-                    check_kind: CheckKind::Prediction,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: None,
-                    detected_misconceptions: vec![],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Defend your quorum claim?".into(),
-                surface: prompt_surface("Defend your quorum claim?"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    assert_eq!(state.turn_mode, TurnMode::DevilsAdvocate);
-    assert!(state.held_devils_advocate.is_some());
+    h.submit_answer("majority quorum", 30);
+    h.tutor(tutor_turn(
+        Some(verdict_with_kind(
+            VerdictKind::Correct,
+            CheckKind::Prediction,
+        )),
+        "Defend your quorum claim?",
+    ));
+    assert_eq!(h.state.turn_mode, TurnMode::DevilsAdvocate);
+    assert!(h.state.held_devils_advocate.is_some());
 
     // Invoking JustTellMe during DevilsAdvocate must clear held_devils_advocate!
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::JustTellMe),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    assert!(state.held_devils_advocate.is_none());
-    assert_eq!(state.turn_mode, TurnMode::JustTellMe);
+    h.cmd(Command::JustTellMe);
+    assert!(h.state.held_devils_advocate.is_none());
+    assert_eq!(h.state.turn_mode, TurnMode::JustTellMe);
 
     // Direct explanation locks ForcedRetest.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: None,
-                scaffold_markdown: None,
-                explanation_markdown: Some(
-                    "Majority intersection guarantees single leader.".into(),
-                ),
-                question: "Apply majority intersection to a 5-node cluster.".into(),
-                surface: prompt_surface("Apply majority intersection to a 5-node cluster."),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    assert_eq!(state.turn_mode, TurnMode::ForcedRetest);
+    let mut explain = opener("Apply majority intersection to a 5-node cluster.");
+    explain.explanation_markdown = Some("Majority intersection guarantees single leader.".into());
+    h.tutor(explain);
+    assert_eq!(h.state.turn_mode, TurnMode::ForcedRetest);
 
     // Wrong answer during ForcedRetest that nominates a prerequisite must stay in ForcedRetest
     // on leader-election instead of routing away to PrereqCheck.
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Command(Command::SubmitAnswer {
-            submission: submission("2 nodes suffice", 70),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    let out = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: Some(AssessmentVerdict {
-                    verdict: VerdictKind::Incorrect,
-                    check_kind: CheckKind::Prediction,
-                    explanation_of_gap: None,
-                    suspected_weak_prereq: Some(SubskillId::new("terms-and-clocks").unwrap()),
-                    detected_misconceptions: vec![],
-                }),
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Try again: how many nodes form a majority of 5?".into(),
-                surface: prompt_surface("Try again: how many nodes form a majority of 5?"),
-            }),
-        }),
-        now,
-    )
-    .unwrap();
-    state = out.state;
-    assert_eq!(state.turn_mode, TurnMode::ForcedRetest);
-    assert_eq!(
-        state.active_subskill,
-        Some(SubskillId::new("leader-election").unwrap())
-    );
+    h.submit_answer("2 nodes suffice", 70);
+    let mut wrong = verdict_with_kind(VerdictKind::Incorrect, CheckKind::Prediction);
+    wrong.suspected_weak_prereq = Some(sid(TERMS));
+    h.tutor(tutor_turn(
+        Some(wrong),
+        "Try again: how many nodes form a majority of 5?",
+    ));
+    assert_eq!(h.state.turn_mode, TurnMode::ForcedRetest);
+    assert_eq!(h.state.active_subskill, Some(sid(ELECTION)));
 }
 
 /// How the (fake) tutor answers the learner. The output is always structurally legitimate for the
@@ -1652,11 +855,11 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let (state, dag, log) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
+        let h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
         Self {
-            state,
-            dag,
-            log,
+            state: h.state,
+            dag: h.dag,
+            log: h.log,
             accepted: 0,
             rejected: BTreeMap::new(),
             not_applicable: 0,
@@ -2005,29 +1208,17 @@ fn replay_from_json_matches_live_state_for_mixed_command_and_runtime_sequences()
 fn curriculum_topic_id_is_owned_by_engine_not_llm() {
     let now = fixed_time();
     let dag = SkillDag::new();
-    let mut curr = sample_curriculum();
-    curr.topic_id = TopicId::new("raft").unwrap();
+    let mut curr = chain_curriculum();
+    curr.topic_id = tid("raft");
 
-    let out = reduce(
+    let state = reduce(
         None,
         &dag,
-        EngineInput::Command(Command::StartTrack {
-            session_id: SessionId::new("sess-topic").unwrap(),
-            topic_prompt: "Raft Consensus".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            reveal_threshold: 2,
-            ambiguous_intent: false,
-            allow_code_exercises: true,
-            scheduler: Default::default(),
-            source_ids: Vec::new(),
-            topic_id: None,
-            source_scopes: Vec::new(),
-            parent_topic: None,
-        }),
+        EngineInput::Command(start_track_command("sess-topic", "Raft Consensus")),
         now,
     )
-    .unwrap();
-    let state = out.state;
+    .unwrap()
+    .state;
     assert_ne!(state.topic_id, curr.topic_id);
 
     let out = reduce(
@@ -2054,7 +1245,7 @@ fn curriculum_topic_id_is_owned_by_engine_not_llm() {
         intersect_domain::DomainEvent::CurriculumMapped { topic_id, .. } if *topic_id == state.topic_id
     )));
     assert!(
-        !dag_from_curriculum(&merged, MasteryLevel::INDEPENDENT)
+        !dag_from(&merged, MasteryLevel::INDEPENDENT)
             .knowledge_frontier(&state.topic_id)
             .is_empty()
     );
@@ -2062,67 +1253,27 @@ fn curriculum_topic_id_is_owned_by_engine_not_llm() {
 
 #[test]
 fn missing_verdict_with_pending_submission_is_a_validation_error() {
-    let now = fixed_time();
-    let no_verdict = || {
-        EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(TutorTurnOutput {
-                verdict: None,
-                scaffold_markdown: None,
-                explanation_markdown: None,
-                question: "Next question?".into(),
-                surface: prompt_surface("Next question?"),
-            }),
-        })
-    };
-    let submit = |state: &SessionState, dag: &SkillDag| {
-        reduce(
-            Some(state),
-            dag,
-            EngineInput::Command(Command::SubmitAnswer {
-                submission: submission("my answer", 85),
-            }),
-            now,
-        )
-        .unwrap()
-        .state
+    let no_verdict = || RuntimeEvent::TutorTurnGenerated {
+        output: Box::new(opener("Next question?")),
     };
 
     // Deep study: an unscored answer must not be silently dropped.
-    let (state, dag, _) = bootstrap_deep_study(MasteryLevel::INDEPENDENT);
-    let pending = submit(&state, &dag);
+    let mut h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
+    h.submit(85);
     assert!(matches!(
-        reduce(Some(&pending), &dag, no_verdict(), now),
+        h.try_runtime(no_verdict()),
         Err(EngineError::Validation(_))
     ));
 
     // Final assessment: a missing verdict must not count as a missed item.
-    let mut items: Vec<FinalExamItem> = state
-        .topic_subskills
-        .iter()
-        .map(|s| FinalExamItem {
-            target_subskills: vec![s.clone()],
-            prompt: format!("Verify {}", s),
-            integrative: false,
-        })
-        .collect();
-    items.push(FinalExamItem {
-        target_subskills: state.topic_subskills[..2].to_vec(),
-        prompt: "Connect them".into(),
-        integrative: true,
+    let mut h = StudyHarness::deep_study(MasteryLevel::INDEPENDENT);
+    let items = exam_items_for(&h.state);
+    h.runtime(RuntimeEvent::FinalExamGenerated {
+        plan: FinalExamPlan { items },
     });
-    let exam = reduce(
-        Some(&state),
-        &dag,
-        EngineInput::Runtime(RuntimeEvent::FinalExamGenerated {
-            plan: FinalExamPlan { items },
-        }),
-        now,
-    )
-    .unwrap()
-    .state;
-    let pending = submit(&exam, &dag);
+    h.submit(85);
     assert!(matches!(
-        reduce(Some(&pending), &dag, no_verdict(), now),
+        h.try_runtime(no_verdict()),
         Err(EngineError::Validation(_))
     ));
 }

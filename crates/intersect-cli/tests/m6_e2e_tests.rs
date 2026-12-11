@@ -1,102 +1,17 @@
 //! Milestone 6 end-to-end verification against the real `intersect` binary.
 
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Output, Stdio};
+mod common;
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::{JsonSession, build_pdf, delete_index, next_command, run_cli, run_cli_ok};
 use intersect_domain::{
     ActiveWorkspaceView, Command, ConfidencePct, HASH_EMBEDDING_DIMS, SemanticSurface, SourceId,
-    TrackPhase, UserSubmission, hash_embed,
+    UserSubmission, hash_embed,
 };
 use intersect_memory::{SqliteIndex, VaultStore};
-use pdf_extract::content::{Content, Operation};
-use pdf_extract::{Document, Object, Stream, dictionary};
-use serde_json::Value;
 use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_intersect");
-
-fn run_cli(vault: &Path, args: &[&str]) -> Output {
-    Process::new(BIN)
-        .arg("--vault")
-        .arg(vault)
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn run_cli_ok(vault: &Path, args: &[&str]) -> Value {
-    let output = run_cli(vault, args);
-    assert!(
-        output.status.success(),
-        "`intersect {}` failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "`intersect {}` did not print one JSON value: {err}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
-}
-
-fn page_stream(text: &str) -> Stream {
-    let content = Content {
-        operations: vec![
-            Operation::new("BT", vec![]),
-            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
-            Operation::new("Td", vec![72.into(), 720.into()]),
-            Operation::new("Tj", vec![Object::string_literal(text.as_bytes().to_vec())]),
-            Operation::new("ET", vec![]),
-        ],
-    };
-    Stream::new(dictionary! {}, content.encode().unwrap())
-}
-
-fn build_pdf(pages: &[&str]) -> Vec<u8> {
-    let mut doc = Document::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let font_id = doc.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-        "Encoding" => "WinAnsiEncoding",
-    });
-    let resources_id = doc.add_object(dictionary! {
-        "Font" => dictionary! { "F1" => font_id },
-    });
-    let mut kids = Vec::new();
-    for text in pages {
-        let content_id = doc.add_object(page_stream(text));
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-            "Resources" => resources_id,
-            "Contents" => content_id,
-        });
-        kids.push(page_id.into());
-    }
-    doc.objects.insert(
-        pages_id,
-        Object::Dictionary(dictionary! {
-            "Type" => "Pages",
-            "Kids" => kids,
-            "Count" => pages.len() as i64,
-        }),
-    );
-    let catalog_id = doc.add_object(dictionary! {
-        "Type" => "Catalog",
-        "Pages" => pages_id,
-    });
-    doc.trailer.set("Root", catalog_id);
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).unwrap();
-    bytes
-}
 
 fn repo_fixture(dir: &Path) -> PathBuf {
     let repo = dir.join("mini-repo");
@@ -125,120 +40,6 @@ fn pdf_fixture(dir: &Path) -> PathBuf {
     )
     .unwrap();
     path
-}
-
-fn delete_index(vault: &VaultStore) {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = vault.index_path().into_os_string();
-        path.push(suffix);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => panic!("failed to delete index file: {err}"),
-        }
-    }
-}
-
-fn idk_answer() -> Command {
-    Command::SubmitAnswer {
-        submission: UserSubmission::PromptAndReason {
-            reasoning_scratchpad: "not sure".into(),
-            final_answer: "idk".into(),
-            confidence_pct: ConfidencePct::new(20).unwrap(),
-        },
-    }
-}
-
-fn good_answer() -> Command {
-    Command::SubmitAnswer {
-        submission: UserSubmission::PromptAndReason {
-            reasoning_scratchpad: "quorum intersection and term monotonicity".into(),
-            final_answer: "a majority agrees on the committed entry".into(),
-            confidence_pct: ConfidencePct::new(90).unwrap(),
-        },
-    }
-}
-
-fn flaw_answer() -> Command {
-    Command::SubmitAnswer {
-        submission: UserSubmission::FlawSpotter {
-            selected_spans: vec![intersect_domain::CodeSpan {
-                start_line: 3,
-                end_line: 3,
-            }],
-            explanation: "the inclusive range reads one element past the end".into(),
-            confidence_pct: ConfidencePct::new(85).unwrap(),
-        },
-    }
-}
-
-struct JsonSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    reader: BufReader<ChildStdout>,
-    frame: Value,
-}
-
-impl JsonSession {
-    fn spawn(vault: &Path, args: &[&str]) -> Self {
-        let mut child = Process::new(BIN)
-            .arg("--vault")
-            .arg(vault)
-            .args(["--embedded", "--mock", "--json"])
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).unwrap();
-        assert!(
-            n > 0,
-            "intersect start closed stdout before its first frame"
-        );
-        let frame = parse_frame(&line);
-        Self {
-            child,
-            stdin,
-            reader,
-            frame,
-        }
-    }
-
-    fn view(&self) -> ActiveWorkspaceView {
-        serde_json::from_value(self.frame["view"].clone()).unwrap()
-    }
-
-    fn send(&mut self, command: &Command) -> ActiveWorkspaceView {
-        let stdin = self.stdin.as_mut().expect("session already closed");
-        writeln!(stdin, "{}", serde_json::to_string(command).unwrap()).unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line).unwrap();
-        assert!(n > 0, "intersect exited before answering {command:?}");
-        self.frame = parse_frame(&line);
-        self.view()
-    }
-
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "intersect exited with {status}");
-    }
-}
-
-fn parse_frame(line: &str) -> Value {
-    assert!(
-        !line.contains("grounding_rubric"),
-        "rubric leaked into the JSON stream: {line}"
-    );
-    let frame: Value = serde_json::from_str(line.trim())
-        .unwrap_or_else(|err| panic!("frame is not JSON ({err}): {line:?}"));
-    assert!(frame.get("error").is_none(), "engine error frame: {frame}");
-    frame
 }
 
 fn normalize_whitespace(text: &str) -> String {
@@ -413,33 +214,25 @@ fn full_m6_source_ingest_rebuild_and_excerpt_flow() {
         ],
     );
 
+    let mut current = session.first.view.clone();
     let mut excerpt = None;
     for _ in 0..40 {
-        let view = session.view();
-        if let Some(fields) = excerpt_fields(&view) {
+        if let Some(fields) = excerpt_fields(&current) {
             excerpt = Some(fields);
             break;
         }
-        let command = match &view.surface {
-            SemanticSurface::SkillMapSurface {
-                placement_review: true,
-                ..
-            } => Command::ConfirmPlacement {
-                override_focus: None,
-            },
-            SemanticSurface::SessionDebriefSurface {
-                track_completed: false,
-                ..
-            } => Command::StartNextBlock,
-            SemanticSurface::FlawSpotterSurface { .. } => flaw_answer(),
-            _ if view.header.phase == TrackPhase::Diagnostic => idk_answer(),
-            SemanticSurface::SessionDebriefSurface {
-                track_completed: true,
-                ..
-            } => panic!("track completed before an excerpt interrogation was presented"),
-            _ => good_answer(),
-        };
-        session.send(&command);
+        assert!(
+            !matches!(
+                current.surface,
+                SemanticSurface::SessionDebriefSurface {
+                    track_completed: true,
+                    ..
+                }
+            ),
+            "track completed before an excerpt interrogation was presented"
+        );
+        let command = next_command(&current);
+        current = session.send(&command).view;
     }
     let (source_id, citation, excerpt_markdown, anchor, question) =
         excerpt.expect("no ExcerptInterrogationSurface within 40 turns");
@@ -469,15 +262,17 @@ fn full_m6_source_ingest_rebuild_and_excerpt_flow() {
     drop(index);
 
     // 5. Grade the excerpt over JSON stdin. The turn must commit and advance mastery/FSRS.
-    let focus = session.view().header.visible_focus.clone().unwrap();
+    let focus = current.header.visible_focus.clone().unwrap();
     let before = vault.load_subskill(&focus).unwrap();
-    let after_view = session.send(&Command::SubmitAnswer {
-        submission: UserSubmission::ExcerptInterrogation {
-            reasoning_scratchpad: "A majority guarantees overlapping quorums.".into(),
-            final_answer: "Without a majority two leaders could both commit an entry.".into(),
-            confidence_pct: ConfidencePct::new(90).unwrap(),
-        },
-    });
+    let after_view = session
+        .send(&Command::SubmitAnswer {
+            submission: UserSubmission::ExcerptInterrogation {
+                reasoning_scratchpad: "A majority guarantees overlapping quorums.".into(),
+                final_answer: "Without a majority two leaders could both commit an entry.".into(),
+                confidence_pct: ConfidencePct::new(90).unwrap(),
+            },
+        })
+        .view;
     assert!(
         !matches!(
             after_view.surface,

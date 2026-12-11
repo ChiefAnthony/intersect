@@ -1,37 +1,21 @@
-use std::collections::BTreeMap;
+mod common;
 
-use chrono::{TimeZone, Utc};
+use common::{make_subskill, t0, verdict_with_kind};
 use intersect_domain::{
-    AssessmentVerdict, CheckKind, ConfidencePct, EvidenceRecord, FsrsState, MasteryLevel, Subskill,
-    SubskillId, TurnMode, TurnNumber, VerdictKind,
+    CheckKind, ConfidencePct, EvidenceRecord, FsrsState, MasteryLevel, Subskill, TurnMode,
+    TurnNumber, VerdictKind,
 };
 use intersect_engine::{MasteryOutcome, evaluate_mastery_step};
 
 fn independent_subskill() -> Subskill {
-    Subskill {
-        id: SubskillId::new("leader-election").unwrap(),
-        title: "Leader Election".into(),
-        topics: vec![],
-        mastery_level: MasteryLevel::INDEPENDENT,
-        target_level: MasteryLevel::CAN_TEACH,
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
-        fsrs: FsrsState::default(),
-        evidence_at_current_level: Vec::new(),
-        last_applied_events: BTreeMap::new(),
-        notes_markdown: String::new(),
-        source_anchors: Vec::new(),
-    }
-}
-
-fn correct(kind: CheckKind) -> AssessmentVerdict {
-    AssessmentVerdict {
-        verdict: VerdictKind::Correct,
-        check_kind: kind,
-        explanation_of_gap: None,
-        suspected_weak_prereq: None,
-        detected_misconceptions: Vec::new(),
-    }
+    make_subskill(
+        "leader-election",
+        "Leader Election",
+        vec![],
+        MasteryLevel::INDEPENDENT,
+        MasteryLevel::CAN_TEACH,
+        FsrsState::default(),
+    )
 }
 
 /// Runs one turn and applies the outcome to the subskill like the reducer does.
@@ -43,17 +27,16 @@ fn step(
     confidence: u8,
     held: Option<&EvidenceRecord>,
 ) -> MasteryOutcome {
-    let now = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
     let out = evaluate_mastery_step(
         s,
-        &correct(claimed),
+        &verdict_with_kind(VerdictKind::Correct, claimed),
         mode,
         TurnNumber::new(turn),
         ConfidencePct::new(confidence).unwrap(),
         0,
         None,
         held,
-        now,
+        t0(),
     );
     s.mastery_level = out.after_level;
     if out.evidence_cleared {

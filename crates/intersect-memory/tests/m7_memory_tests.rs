@@ -1,113 +1,21 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use chrono::{DateTime, TimeZone, Utc};
+use common::{build_pdf, hash_config, push_page, sid, skid, source_record, tid};
 use intersect_domain::{
     HASH_EMBEDDING_DIMS, MappedCurriculum, MasteryLevel, ProposedSubskill, SourceChunkRef,
-    SourceId, SourceKind, SourceRecord, SourceScope, Subskill, SubskillId, Topic, TopicId,
-    hash_embed,
+    SourceKind, SourceRecord, SourceScope, Subskill, Topic, TopicId, hash_embed,
 };
 use intersect_memory::{
-    ChunkedSource, IndexError, PdfExtractorMode, SqliteIndex, VaultConfig, VaultStore,
-    chunk_source_path, chunk_source_path_with_mode, parse_pdftotext_pages,
+    ChunkedSource, IndexError, PdfExtractorMode, SqliteIndex, VaultStore, chunk_source_path,
+    chunk_source_path_with_mode, parse_pdftotext_pages,
 };
-use pdf_extract::content::{Content, Operation};
 use pdf_extract::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use tempfile::TempDir;
-
-fn sid(raw: &str) -> SourceId {
-    SourceId::new(raw).unwrap()
-}
-
-fn tid(raw: &str) -> TopicId {
-    TopicId::new(raw).unwrap()
-}
-
-fn skid(raw: &str) -> SubskillId {
-    SubskillId::new(raw).unwrap()
-}
-
-fn at() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()
-}
-
-fn hash_config() -> VaultConfig {
-    let mut config = VaultConfig::default();
-    config.embeddings.provider = "hash".into();
-    config.embeddings.model = "hash".into();
-    config.embeddings.dimensions = HASH_EMBEDDING_DIMS;
-    config
-}
-
-fn page_stream(text: &str) -> Stream {
-    let content = Content {
-        operations: vec![
-            Operation::new("BT", vec![]),
-            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
-            Operation::new("Td", vec![72.into(), 720.into()]),
-            Operation::new("Tj", vec![Object::string_literal(text.as_bytes().to_vec())]),
-            Operation::new("ET", vec![]),
-        ],
-    };
-    Stream::new(dictionary! {}, content.encode().unwrap())
-}
-
-fn push_page(
-    doc: &mut Document,
-    pages_id: ObjectId,
-    resources_id: ObjectId,
-    text: &str,
-) -> ObjectId {
-    let content_id = doc.add_object(page_stream(text));
-    doc.add_object(dictionary! {
-        "Type" => "Page",
-        "Parent" => pages_id,
-        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-        "Resources" => resources_id,
-        "Contents" => content_id,
-    })
-}
-
-fn build_pdf(pages: &[&str]) -> Vec<u8> {
-    let mut doc = Document::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let font_id = doc.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-        "Encoding" => "WinAnsiEncoding",
-    });
-    let resources_id = doc.add_object(dictionary! {
-        "Font" => dictionary! { "F1" => font_id },
-    });
-    let mut kids = Vec::new();
-    for text in pages {
-        kids.push(Object::from(push_page(
-            &mut doc,
-            pages_id,
-            resources_id,
-            text,
-        )));
-    }
-    doc.objects.insert(
-        pages_id,
-        Object::Dictionary(dictionary! {
-            "Type" => "Pages",
-            "Kids" => kids,
-            "Count" => pages.len() as i64,
-        }),
-    );
-    let catalog_id = doc.add_object(dictionary! {
-        "Type" => "Catalog",
-        "Pages" => pages_id,
-    });
-    doc.trailer.set("Root", catalog_id);
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).unwrap();
-    bytes
-}
 
 fn dest_array(page: ObjectId) -> Object {
     Object::Array(vec![
@@ -442,18 +350,7 @@ fn chunked_pdf(pages: &[&str]) -> (TempDir, ChunkedSource) {
 }
 
 fn record_for(chunked: &ChunkedSource, path: &Path) -> SourceRecord {
-    SourceRecord {
-        id: sid("src-book"),
-        title: chunked.title.clone(),
-        kind: chunked.kind,
-        origin_path: path.to_string_lossy().into_owned(),
-        content_hash: chunked.content_hash.clone(),
-        ingested_at: at(),
-        chunk_count: chunked.chunks.len(),
-        topics: Vec::new(),
-        summary_markdown: chunked.outline_markdown.clone(),
-        detected_language: Default::default(),
-    }
+    source_record(&sid("src-book"), path, chunked)
 }
 
 fn source_scope(hash: &str) -> SourceScope {

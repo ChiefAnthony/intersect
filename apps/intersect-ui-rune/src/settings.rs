@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use rune::TextEdit;
 
 use crate::app::UiAppState;
+use crate::plural;
 use crate::transport::{MaintenanceAction, ResponseError};
 
 /// The vault maintenance buttons: which action is running and what the daemon last said.
@@ -430,10 +431,6 @@ pub(crate) fn error_text(error: &ResponseError) -> String {
         ) => message.clone(),
         ResponseError::Typed(other) => other.to_string(),
     }
-}
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 impl UiAppState {

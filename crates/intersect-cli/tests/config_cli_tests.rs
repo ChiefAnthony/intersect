@@ -1,14 +1,14 @@
 //! End-to-end tests for `intersect config show|use|model`.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
-use std::process::{Child, Command as Process, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command as Process, Output};
 
+use common::{BIN, kill_daemon, parse_json_output, spawn_daemon};
 use serde_json::Value;
 use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_intersect");
 
 /// An older vault: only HTTP providers, so `claude-code` can only come from the preset merge.
 const OLD_CONFIG: &str = r#"
@@ -50,17 +50,7 @@ fn intersect(vault: &Path, args: &[&str]) -> Output {
 }
 
 fn json_of(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "not json ({err}): {}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
+    parse_json_output(output, "intersect")
 }
 
 fn provider<'a>(settings: &'a Value, id: &str) -> &'a Value {
@@ -153,35 +143,12 @@ fn config_show_human_output_lists_models_and_providers() {
     );
 }
 
-fn wait_for_socket(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the daemon socket never appeared"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    std::thread::sleep(Duration::from_millis(100));
-}
-
 #[test]
 fn config_use_goes_through_a_running_daemon() {
     let tmp = TempDir::new().unwrap();
     let vault = old_vault(&tmp);
     let socket = tmp.path().join("d.sock");
-    let mut daemon: Child = Process::new(BIN)
-        .args(["daemon", "--vault"])
-        .arg(&vault)
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--mock")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    wait_for_socket(&socket);
+    let daemon = spawn_daemon(&vault, &socket);
 
     let run = |args: &[&str]| {
         Process::new(BIN)
@@ -201,8 +168,7 @@ fn config_use_goes_through_a_running_daemon() {
     let raw = fs::read_to_string(vault.join("config.toml")).unwrap();
     assert!(raw.contains("default_provider = \"claude-code\""), "{raw}");
 
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    kill_daemon(daemon);
 }
 
 fn roles_of(settings: &Value, group: &str) -> Vec<String> {

@@ -23,15 +23,6 @@ pub struct SurfaceLayout {
     pub body: El,
     /// Content for the floating glass answer card.
     pub card: Option<El>,
-    /// Skill Map and Study Desk may use the wider column.
-    pub wide: bool,
-}
-
-impl SurfaceLayout {
-    pub fn wide(mut self) -> Self {
-        self.wide = true;
-        self
-    }
 }
 
 pub(crate) fn phase_label(phase: TrackPhase) -> &'static str {
@@ -267,13 +258,8 @@ fn main_area(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_inset
         status_right,
         body,
         card,
-        wide,
     } = surface;
-    let width = if wide {
-        layout::MAX_SURFACE_WIDTH
-    } else {
-        layout::CONTENT_WIDTH
-    };
+    let width = layout::CONTENT_WIDTH;
 
     let mut heading = col().key("lesson-heading").w_full().gap(layout::SPACE_2);
     if let Some(title) = title {

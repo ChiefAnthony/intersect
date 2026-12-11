@@ -2,7 +2,6 @@
 //! card, the requests it sends and how it reacts to the daemon's answers. The offline fixture
 //! transport applies the operations, so the whole flow also runs without a daemon.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -27,7 +26,6 @@ enum Sent {
 
 struct Recorder {
     sent: Mutex<Vec<Sent>>,
-    queue: Mutex<VecDeque<TransportEvent>>,
     next: AtomicU64,
 }
 
@@ -35,16 +33,12 @@ impl Recorder {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             sent: Mutex::new(Vec::new()),
-            queue: Mutex::new(VecDeque::new()),
             next: AtomicU64::new(1),
         })
     }
-    fn id(&self) -> Result<RequestId, TransportError> {
-        Ok(RequestId::Number(self.next.fetch_add(1, Ordering::Relaxed)))
-    }
     fn push(&self, sent: Sent) -> Result<RequestId, TransportError> {
         self.sent.lock().unwrap().push(sent);
-        self.id()
+        Ok(RequestId::Number(self.next.fetch_add(1, Ordering::Relaxed)))
     }
     fn take(&self) -> Vec<Sent> {
         std::mem::take(&mut *self.sent.lock().unwrap())
@@ -77,7 +71,7 @@ impl WorkspaceTransport for Recorder {
         self.push(Sent::Remove(target))
     }
     fn try_recv(&self) -> Option<TransportEvent> {
-        self.queue.lock().unwrap().pop_front()
+        None
     }
     fn set_waker(&self, _waker: rune::Waker) {}
     fn status(&self) -> ConnectionStatus {
@@ -118,6 +112,17 @@ fn recording_state() -> (UiAppState, Arc<Recorder>) {
     let recorder = Recorder::new();
     let transport: Arc<dyn WorkspaceTransport> = recorder.clone();
     let state = UiAppState::new(transport);
+    recorder.take();
+    (state, recorder)
+}
+
+fn counted_delete_state() -> (UiAppState, Arc<Recorder>) {
+    let (mut state, recorder) = recording_state();
+    state.ask_removal(book_item(), RemovalAction::Delete);
+    state.apply_transport_event(TransportEvent::RemovalPreviewed(preview(
+        RemovalOperation::DeleteTopic,
+        "distributed-systems",
+    )));
     recorder.take();
     (state, recorder)
 }
@@ -186,12 +191,7 @@ fn start_over_asks_for_a_reset_and_only_topics_can_be_started_over() {
 
 #[test]
 fn the_daemons_counts_become_plain_words_and_the_button_names_its_action() {
-    let (mut state, _) = recording_state();
-    state.ask_removal(book_item(), RemovalAction::Delete);
-    state.apply_transport_event(TransportEvent::RemovalPreviewed(preview(
-        RemovalOperation::DeleteTopic,
-        "distributed-systems",
-    )));
+    let (state, _) = counted_delete_state();
     let confirm = state.removal.confirm.as_ref().unwrap();
     assert!(confirm.can_confirm());
     assert_eq!(
@@ -241,13 +241,7 @@ fn start_over_words_say_the_next_start_begins_with_a_diagnostic() {
 
 #[test]
 fn the_button_sends_one_request_even_when_pressed_twice() {
-    let (mut state, recorder) = recording_state();
-    state.ask_removal(book_item(), RemovalAction::Delete);
-    state.apply_transport_event(TransportEvent::RemovalPreviewed(preview(
-        RemovalOperation::DeleteTopic,
-        "distributed-systems",
-    )));
-    recorder.take();
+    let (mut state, recorder) = counted_delete_state();
     state.confirm_removal();
     state.confirm_removal();
     assert_eq!(
@@ -267,16 +261,10 @@ fn the_button_sends_one_request_even_when_pressed_twice() {
 
 #[test]
 fn the_source_checkbox_changes_the_request_and_the_words() {
-    let (mut state, recorder) = recording_state();
-    state.ask_removal(book_item(), RemovalAction::Delete);
-    state.apply_transport_event(TransportEvent::RemovalPreviewed(preview(
-        RemovalOperation::DeleteTopic,
-        "distributed-systems",
-    )));
+    let (mut state, recorder) = counted_delete_state();
     state.toggle_removal_sources();
     let lines = state.removal.confirm.as_ref().unwrap().lines().join(" ");
     assert!(lines.contains("and 1 source"), "{lines}");
-    recorder.take();
     state.confirm_removal();
     assert_eq!(
         recorder.take(),
@@ -289,12 +277,7 @@ fn the_source_checkbox_changes_the_request_and_the_words() {
 
 #[test]
 fn a_refusal_shows_inline_and_the_card_can_be_tried_again_or_cancelled() {
-    let (mut state, recorder) = recording_state();
-    state.ask_removal(book_item(), RemovalAction::Delete);
-    state.apply_transport_event(TransportEvent::RemovalPreviewed(preview(
-        RemovalOperation::DeleteTopic,
-        "distributed-systems",
-    )));
+    let (mut state, recorder) = counted_delete_state();
     state.confirm_removal();
     state.apply_transport_event(TransportEvent::RemovalFailed(ResponseError::Typed(
         RpcError::Engine {
@@ -339,12 +322,7 @@ fn a_blocked_source_cannot_be_deleted_and_names_its_tracks() {
 
 #[test]
 fn finishing_refreshes_the_lists_and_leaves_a_note() {
-    let (mut state, recorder) = recording_state();
-    state.ask_removal(book_item(), RemovalAction::Delete);
-    state.apply_transport_event(TransportEvent::RemovalPreviewed(preview(
-        RemovalOperation::DeleteTopic,
-        "distributed-systems",
-    )));
+    let (mut state, recorder) = counted_delete_state();
     state.confirm_removal();
     recorder.take();
     state.apply_transport_event(TransportEvent::RemovalDone(RemovalResult {
@@ -410,13 +388,13 @@ fn a_session_closed_elsewhere_only_refreshes_the_lists() {
 
 // ---- The offline fixture applies the operations ------------------------------------------
 
-fn fixture_state() -> (UiAppState, Arc<FixtureTransport>) {
-    let fixture = Arc::new(FixtureTransport::new("launcher_removal"));
-    let transport: Arc<dyn WorkspaceTransport> = fixture.clone();
+fn fixture_state() -> UiAppState {
+    let transport: Arc<dyn WorkspaceTransport> =
+        Arc::new(FixtureTransport::new("launcher_removal"));
     let mut state = UiAppState::new(transport);
     state.set_scene("launcher_removal");
     pump(&mut state);
-    (state, fixture)
+    state
 }
 
 fn pump(state: &mut UiAppState) {
@@ -437,15 +415,10 @@ fn titles(state: &UiAppState) -> Vec<String> {
 
 #[test]
 fn the_fixture_deletes_a_book_with_its_chapters_and_source() {
-    let (mut state, _fixture) = fixture_state();
+    let mut state = fixture_state();
     let before = titles(&state);
     assert!(before.contains(&"Distributed systems".to_owned()));
-    let book = RemovalItem::Topic {
-        topic_id: topic_id("distributed-systems"),
-        title: "Distributed systems".into(),
-        kind: TopicKind::Book,
-    };
-    state.ask_removal(book, RemovalAction::Delete);
+    state.ask_removal(book_item(), RemovalAction::Delete);
     pump(&mut state);
     let confirm = state.removal.confirm.as_ref().expect("counted");
     let counted = confirm.preview.clone().expect("preview arrived");
@@ -481,7 +454,7 @@ fn the_fixture_deletes_a_book_with_its_chapters_and_source() {
 
 #[test]
 fn the_fixture_starts_a_track_over_and_drops_its_session_but_keeps_the_track() {
-    let (mut state, _fixture) = fixture_state();
+    let mut state = fixture_state();
     assert_eq!(state.launcher.sessions.len(), 2);
     let item = RemovalItem::Topic {
         topic_id: topic_id("raft-consensus"),
@@ -502,7 +475,7 @@ fn the_fixture_starts_a_track_over_and_drops_its_session_but_keeps_the_track() {
 
 #[test]
 fn the_fixture_refuses_a_source_a_track_still_uses_and_deletes_a_capture() {
-    let (mut state, _fixture) = fixture_state();
+    let mut state = fixture_state();
     let source = RemovalItem::Source {
         source_id: intersect_domain::SourceId::new("raft-consensus-paper").unwrap(),
         title: "Raft consensus paper".into(),

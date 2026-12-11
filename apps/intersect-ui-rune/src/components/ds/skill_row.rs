@@ -2,7 +2,7 @@ use intersect_domain::MasteryLevel;
 use rune::{El, row, spacer, text};
 use rune_kit::Kit;
 
-use super::{Press, focusable, level_name, mastery_bar};
+use super::{focusable, level_name, mastery_bar};
 use crate::theme::{self, layout};
 
 const HEIGHT: f32 = 32.0;
@@ -13,7 +13,6 @@ pub struct SkillRow {
     name: String,
     level: MasteryLevel,
     selected: bool,
-    press: Press,
 }
 
 impl SkillRow {
@@ -22,18 +21,11 @@ impl SkillRow {
             name: name.into(),
             level,
             selected: false,
-            press: Press::default(),
         }
     }
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
-        self
-    }
-
-    /// Makes the row pressable (and focusable); without it the row is read-only.
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.press.set(f);
         self
     }
 
@@ -74,6 +66,6 @@ impl SkillRow {
             .child(spacer())
             .child(mastery_bar(self.level));
         let e = if self.selected { e.checked(true) } else { e };
-        self.press.apply(focusable(e, true))
+        focusable(e, true)
     }
 }

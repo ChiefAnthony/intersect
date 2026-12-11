@@ -1,6 +1,9 @@
 //! Reasoning effort per request: how each provider receives it, and that an empty effort leaves
 //! every request exactly as it was before effort existed.
 
+mod common;
+
+use common::completion_req;
 use intersect_agents::{
     AnthropicClient, CliHarnessClient, CompletionRequest, OpenAiCompatibleClient,
 };
@@ -8,13 +11,7 @@ use intersect_memory::HarnessKind;
 use serde_json::json;
 
 fn request(model: &str, effort: Option<&str>) -> CompletionRequest {
-    CompletionRequest {
-        model: model.into(),
-        static_system_prefix: "SYSTEM".into(),
-        dynamic_prompt: "PROMPT".into(),
-        max_tokens: 64,
-        effort: effort.map(str::to_owned),
-    }
+    completion_req(model, "SYSTEM", "PROMPT", 64, effort)
 }
 
 fn strings(parts: &[&str]) -> Vec<String> {

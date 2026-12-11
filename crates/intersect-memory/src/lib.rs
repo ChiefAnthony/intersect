@@ -9,7 +9,7 @@ pub mod watcher;
 
 pub use chunker::{
     ChunkedSource, SourceError, chunk_source_path, chunk_source_path_with_mode,
-    format_chunk_excerpt, parse_pdftotext_pages,
+    parse_pdftotext_pages,
 };
 pub use config::{
     EmbeddingConfig, HarnessKind, PdfExtractorMode, ProviderConfig, RoleEfforts, RoleEffortsPatch,
@@ -18,7 +18,7 @@ pub use config::{
     suggested_models,
 };
 pub use credentials::{ApiKey, ApiKeySource, api_key, store_api_key, use_credentials_file};
-pub use index::{FtsHit, IndexError, MemoryError, SqliteIndex};
+pub use index::{FtsHit, IndexError, SqliteIndex};
 pub use vault::{
     ConflictKind, ReconcileConflict, ReconcileReport, RemovalOperation, RemovalOutcome,
     RemovalPreview, RemovalTarget, SessionLock, SettingsError, SettingsPlan, TopicRef, VaultError,

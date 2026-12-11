@@ -5,18 +5,8 @@ use rune_kit::Kit;
 use crate::app::{SurfaceDraft, UiAppState};
 use crate::components::ds::{self, Chip, PrimaryButton, QuietButton, Severity};
 use crate::components::shell::SurfaceLayout;
+use crate::humanise_id;
 use crate::theme::{self, layout};
-
-/// A skill id as a name when the data carries no title: `aliasing-and-borrowing` becomes
-/// `Aliasing and borrowing`.
-pub(crate) fn slug_name(slug: &str) -> String {
-    let words = slug.replace(['-', '_'], " ");
-    let mut chars = words.trim().chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
 
 /// The skill's title from the map, falling back to its id as a name.
 fn display_name(nodes: &[SkillMapNode], id: &SubskillId) -> String {
@@ -24,7 +14,7 @@ fn display_name(nodes: &[SkillMapNode], id: &SubskillId) -> String {
         .iter()
         .find(|n| &n.id == id)
         .map(|n| n.title.clone())
-        .unwrap_or_else(|| slug_name(id.as_str()))
+        .unwrap_or_else(|| humanise_id(id.as_str()))
 }
 
 /// Skills at or past their target level.
@@ -321,6 +311,5 @@ pub fn view_skill_map(
         status_right: None,
         body,
         card: None,
-        wide: false,
     }
 }

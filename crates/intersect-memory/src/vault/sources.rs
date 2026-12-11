@@ -6,7 +6,8 @@ use intersect_domain::{SourceId, SourceKind, SourceRecord, StudyLanguage, TopicI
 use serde::{Deserialize, Serialize};
 
 use super::{
-    VaultError, VaultStore, atomic_write, format_id_wikilink, split_frontmatter, wikilink_inner,
+    VaultError, VaultStore, atomic_write, format_id_wikilink, list_md_files,
+    render_frontmatter_doc, split_frontmatter, wikilink_inner,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,19 +58,7 @@ fn source_document(record: &SourceRecord, path: &Path) -> Result<String, VaultEr
             .collect(),
         detected_language: record.detected_language,
     };
-    let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let mut doc = String::new();
-    doc.push_str("---\n");
-    doc.push_str(&yaml);
-    if !yaml.ends_with('\n') {
-        doc.push('\n');
-    }
-    doc.push_str("---\n");
-    doc.push_str(&record.summary_markdown);
-    Ok(doc)
+    render_frontmatter_doc(&fm, &record.summary_markdown, path)
 }
 
 impl VaultStore {
@@ -122,20 +111,8 @@ impl VaultStore {
     }
 
     pub fn list_sources(&self) -> Result<Vec<SourceRecord>, VaultError> {
-        let dir = self.sources_dir();
         let mut sources = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(|e| VaultError::Io {
-            path: dir.clone(),
-            source: e,
-        })? {
-            let entry = entry.map_err(|e| VaultError::Io {
-                path: dir.clone(),
-                source: e,
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
+        for path in list_md_files(&self.sources_dir())? {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };

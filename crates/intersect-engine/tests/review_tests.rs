@@ -1,24 +1,19 @@
-use std::collections::BTreeMap;
+mod common;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, Utc};
+use common::{
+    apply_mutations, make_subskill, prompt_surface_locked, sess_id, sid as id, t0, tid, verdict,
+};
 use intersect_domain::{
-    AssessmentVerdict, CheckKind, Command, ConfidencePct, DomainEvent, Effect, EventEnvelope,
-    FsrsRating, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit, RuntimeEvent,
-    SchedulerConfig, SemanticSurface, SessionId, SkillDag, Subskill, SubskillId, TopicId,
-    TrackPhase, TurnMode, TutorTurnOutput, UserSubmission, VaultMutation, VerdictKind,
+    Command, ConfidencePct, DomainEvent, Effect, EventEnvelope, FsrsRating, FsrsState,
+    MasteryLevel, PrerequisiteWeight, ReviewCredit, RuntimeEvent, SchedulerConfig, SemanticSurface,
+    SkillDag, Subskill, SubskillId, TrackPhase, TurnMode, TutorTurnOutput, UserSubmission,
+    VaultMutation, VerdictKind,
 };
 use intersect_engine::{
     EngineError, EngineInput, ReviewReduceOutput, ReviewSessionState, SessionState,
     ValidationError, reduce_review, review_queue,
 };
-
-fn id(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
-
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap()
-}
 
 /// FSRS state reviewed `days_ago` days before `t0`, due one day after that.
 fn seen(stability: f64, days_ago: i64) -> FsrsState {
@@ -32,20 +27,14 @@ fn seen(stability: f64, days_ago: i64) -> FsrsState {
 }
 
 fn subskill(name: &str, level: u8, fsrs: FsrsState) -> Subskill {
-    Subskill {
-        id: id(name),
-        title: format!("Title of {name}"),
-        topics: vec![TopicId::new("raft").unwrap()],
-        mastery_level: MasteryLevel::new(level).unwrap(),
-        target_level: MasteryLevel::new(4).unwrap(),
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
+    make_subskill(
+        name,
+        &format!("Title of {name}"),
+        vec![tid("raft")],
+        MasteryLevel::new(level).unwrap(),
+        MasteryLevel::INDEPENDENT,
         fsrs,
-        evidence_at_current_level: vec![],
-        last_applied_events: BTreeMap::new(),
-        notes_markdown: String::new(),
-        source_anchors: Vec::new(),
-    }
+    )
 }
 
 fn add(dag: &mut SkillDag, name: &str, level: u8, fsrs: FsrsState) {
@@ -87,25 +76,16 @@ fn question(q: &str) -> TutorTurnOutput {
         scaffold_markdown: None,
         explanation_markdown: None,
         question: q.into(),
-        surface: SemanticSurface::PromptAndReasonSurface {
-            prompt_markdown: q.into(),
-            scaffold_card: None,
-            explanation_card: None,
-            timer_seconds: None,
-            hint_locked: true,
-        },
+        surface: prompt_surface_locked(q),
     }
 }
 
 fn graded(kind: VerdictKind, suspected: Option<&str>, misconceptions: &[&str]) -> TutorTurnOutput {
     let mut out = question("Feedback recorded.");
-    out.verdict = Some(AssessmentVerdict {
-        verdict: kind,
-        check_kind: CheckKind::CausalExplanation,
-        explanation_of_gap: None,
-        suspected_weak_prereq: suspected.map(id),
-        detected_misconceptions: misconceptions.iter().map(|s| (*s).to_owned()).collect(),
-    });
+    let mut v = verdict(kind);
+    v.suspected_weak_prereq = suspected.map(id);
+    v.detected_misconceptions = misconceptions.iter().map(|s| (*s).to_owned()).collect();
+    out.verdict = Some(v);
     out
 }
 
@@ -141,27 +121,7 @@ impl Harness {
     fn try_step(&mut self, input: EngineInput) -> Result<ReviewReduceOutput, EngineError> {
         self.now += Duration::minutes(1);
         let out = reduce_review(self.state.as_ref(), &self.dag, input, self.now)?;
-        for eff in &out.effects {
-            if let Effect::PersistVaultMutation { mutation } = eff {
-                match mutation {
-                    VaultMutation::ApplyFsrsUpdate {
-                        subskill_id, after, ..
-                    } => self.dag.subskills.get_mut(subskill_id).unwrap().fsrs = after.clone(),
-                    VaultMutation::ApplyMasteryUpdate {
-                        subskill_id,
-                        after_level,
-                        ..
-                    } => {
-                        self.dag
-                            .subskills
-                            .get_mut(subskill_id)
-                            .unwrap()
-                            .mastery_level = *after_level
-                    }
-                    _ => {}
-                }
-            }
-        }
+        apply_mutations(&mut self.dag, &out.effects);
         self.events.extend(out.events.iter().cloned());
         self.last_effects = out.effects.clone();
         self.state = Some(out.state.clone());
@@ -174,7 +134,7 @@ impl Harness {
 
     fn start(&mut self, quick: bool) -> ReviewReduceOutput {
         self.step(EngineInput::Command(Command::StartReview {
-            session_id: SessionId::new("review-1").unwrap(),
+            session_id: sess_id("review-1"),
             quick,
             scheduler: SchedulerConfig::default(),
         }))
@@ -340,7 +300,7 @@ fn start_twice_and_commands_without_a_session_are_rejected() {
     h.start(true);
     let err = h
         .try_step(EngineInput::Command(Command::StartReview {
-            session_id: SessionId::new("review-2").unwrap(),
+            session_id: sess_id("review-2"),
             quick: true,
             scheduler: SchedulerConfig::default(),
         }))

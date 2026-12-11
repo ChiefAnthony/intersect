@@ -42,6 +42,27 @@ struct CommitPlan {
     surface: CommitSurface,
 }
 
+impl CommitPlan {
+    fn transition(
+        subskill: SubskillId,
+        next_mode: TurnMode,
+        next_stage: SessionStage,
+        hint_turn: Option<TurnNumber>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            visible_focus: subskill.clone(),
+            subskill,
+            next_mode,
+            next_stage,
+            failed_attempts: 0,
+            scaffolds_used: 0,
+            hint_turn,
+            surface: CommitSurface::Transition(text.into()),
+        }
+    }
+}
+
 impl TurnCx<'_> {
     fn mastery(
         &mut self,
@@ -51,24 +72,14 @@ impl TurnCx<'_> {
         evidence_added: Option<EvidenceRecord>,
         evidence_cleared: bool,
     ) {
-        let seq = self.eb.push(DomainEvent::MasteryUpdated {
-            subskill_id: id.clone(),
-            before_level: before,
-            after_level: after,
-            evidence_added: evidence_added.clone(),
+        self.eb.emit_mastery(
+            self.effects,
+            id,
+            before,
+            after,
+            evidence_added.clone(),
             evidence_cleared,
-        });
-        self.effects.push(Effect::PersistVaultMutation {
-            mutation: VaultMutation::ApplyMasteryUpdate {
-                session_id: self.state.session_id.clone(),
-                seq,
-                subskill_id: id.clone(),
-                before_level: before,
-                after_level: after,
-                evidence_added: evidence_added.clone(),
-                evidence_cleared,
-            },
-        });
+        );
         if let Some(sub) = self.work.subskills.get_mut(id) {
             sub.mastery_level = after;
             if evidence_cleared {
@@ -97,35 +108,15 @@ impl TurnCx<'_> {
 
     /// One explicit review plus its FIRe fan-out. Empty when the skill was already reviewed today.
     fn fsrs(&mut self, id: &SubskillId, rating: FsrsRating) {
-        let cfg = self.state.scheduler.clone();
-        for update in schedule_outcome(&self.work, id, rating, self.now, &cfg) {
-            let seq = self.eb.push(DomainEvent::FsrsUpdated {
-                subskill_id: update.subskill_id.clone(),
-                credit: update.credit.clone(),
-                before: update.before.clone(),
-                after: update.after.clone(),
-            });
-            self.effects.push(Effect::PersistVaultMutation {
-                mutation: VaultMutation::ApplyFsrsUpdate {
-                    session_id: self.state.session_id.clone(),
-                    seq,
-                    subskill_id: update.subskill_id.clone(),
-                    before: update.before,
-                    after: update.after.clone(),
-                },
-            });
-            if let Some(sub) = self.work.subskills.get_mut(&update.subskill_id) {
-                sub.fsrs = update.after;
-            }
-        }
+        self.eb.apply_fsrs(self.effects, &mut self.work, id, rating);
     }
 
     /// Demotes `id` one level, recording the change when something moved.
     fn demote(&mut self, id: &SubskillId) -> Option<MasteryLevel> {
         let sub = self.work.subskills.get(id)?;
-        let (before, after, cleared) = demote_subskill(sub);
+        let (before, after) = demote_subskill(sub);
         if before != after || !sub.evidence_at_current_level.is_empty() {
-            self.mastery(id, before, after, None, cleared);
+            self.mastery(id, before, after, None, true);
         }
         Some(before)
     }
@@ -414,19 +405,17 @@ fn cold_turn(
         .find(|q| **q != item)
         .cloned();
     if let Some(next) = next_item {
+        let notice = format!("Cold recall: `{next}`.");
         cx.commit(
             state.turn,
             output,
-            CommitPlan {
-                subskill: next.clone(),
-                visible_focus: next.clone(),
-                next_mode: TurnMode::Normal,
-                next_stage: SessionStage::ColdRecall,
-                failed_attempts: 0,
-                scaffolds_used: 0,
-                hint_turn: state.recent_hint_turn,
-                surface: CommitSurface::Transition(format!("Cold recall: `{next}`.")),
-            },
+            CommitPlan::transition(
+                next,
+                TurnMode::Normal,
+                SessionStage::ColdRecall,
+                state.recent_hint_turn,
+                notice,
+            ),
         );
         cx.ask_tutor();
         return Ok(());
@@ -438,16 +427,13 @@ fn cold_turn(
     cx.commit(
         state.turn,
         output,
-        CommitPlan {
-            subskill: anchor.clone(),
-            visible_focus: anchor,
-            next_mode: TurnMode::Normal,
-            next_stage: SessionStage::ColdRecall,
-            failed_attempts: 0,
-            scaffolds_used: 0,
-            hint_turn: state.recent_hint_turn,
-            surface: CommitSurface::Transition("Cold recall done.".into()),
-        },
+        CommitPlan::transition(
+            anchor,
+            TurnMode::Normal,
+            SessionStage::ColdRecall,
+            state.recent_hint_turn,
+            "Cold recall done.",
+        ),
     );
     match first_target {
         Some(first) => {
@@ -1083,6 +1069,33 @@ fn surprise_question(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(),
     Ok(())
 }
 
+/// Demotes a failed surprise target, records `FsrsRating::Again`, and returns its pre-demotion
+/// mastery level when the repair stack still has room for a repair frame.
+fn fail_surprise_target(cx: &mut TurnCx<'_>, target: &SubskillId) -> Option<MasteryLevel> {
+    let before = cx.demote(target)?;
+    cx.fsrs(target, FsrsRating::Again);
+    (cx.eb.state.repair_stack.len() < MAX_REPAIR_DEPTH).then_some(before)
+}
+
+fn resolve_failed_surprise(
+    cx: &mut TurnCx<'_>,
+    target: SubskillId,
+    banner: SubskillId,
+    repair_level: Option<MasteryLevel>,
+) {
+    cx.eb.push(DomainEvent::SurpriseReviewResolved {
+        target: target.clone(),
+        passed: false,
+    });
+    if let Some(restore_level) = repair_level {
+        cx.eb.push(DomainEvent::RepairPushed {
+            origin: banner,
+            repair: target,
+            restore_level,
+        });
+    }
+}
+
 /// Grades the surprise answer. A pass is recorded and the learner silently returns to the
 /// question they left. A fail demotes the target and moves focus and banner onto it as a repair.
 fn surprise_verdict(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), EngineError> {
@@ -1099,10 +1112,8 @@ fn surprise_verdict(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), 
     let (verdict, confidence) = verdict_and_confidence(state, &output)?;
     let passed = verdict.verdict == VerdictKind::Correct;
 
-    let mut restore_level = None;
-    if let Some(subskill) = cx.work.subskills.get(&target).cloned() {
-        restore_level = Some(subskill.mastery_level);
-        if passed {
+    let repair_level = if passed {
+        if let Some(subskill) = cx.work.subskills.get(&target).cloned() {
             // Unprompted evidence at the target's current level, plus a Good review.
             let outcome = evaluate_single_turn(
                 &subskill,
@@ -1116,15 +1127,13 @@ fn surprise_verdict(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), 
             );
             cx.apply_outcome(&target, &outcome);
             cx.fsrs(&target, FsrsRating::Good);
-        } else {
-            cx.demote(&target);
-            cx.fsrs(&target, FsrsRating::Again);
         }
-    }
+        None
+    } else {
+        fail_surprise_target(cx, &target)
+    };
 
-    let repair_level =
-        restore_level.filter(|_| !passed && state.repair_stack.len() < MAX_REPAIR_DEPTH);
-    if let Some(restore_level) = repair_level {
+    if repair_level.is_some() {
         // The banner moves to the target: the stealth ends.
         cx.commit(
             state.turn,
@@ -1140,15 +1149,7 @@ fn surprise_verdict(cx: &mut TurnCx<'_>, output: TutorTurnOutput) -> Result<(), 
                 surface: CommitSurface::Tutor,
             },
         );
-        cx.eb.push(DomainEvent::SurpriseReviewResolved {
-            target: target.clone(),
-            passed: false,
-        });
-        cx.eb.push(DomainEvent::RepairPushed {
-            origin: banner,
-            repair: target,
-            restore_level,
-        });
+        resolve_failed_surprise(cx, target, banner, repair_level);
     } else {
         // Silent return to the view the learner left. A full repair stack also lands here: the
         // target is demoted but focus stays put.
@@ -1197,27 +1198,10 @@ pub(super) fn just_tell_me_during_surprise(
         effects,
         work: dag.clone(),
     };
-    let mut restore_level = None;
-    if let Some(subskill) = cx.work.subskills.get(&surprise.target).cloned() {
-        restore_level = Some(subskill.mastery_level);
-        cx.demote(&surprise.target);
-        cx.fsrs(&surprise.target, FsrsRating::Again);
-    }
+    let repair_level = fail_surprise_target(&mut cx, &surprise.target);
 
     // Keep the banner where the learner sees it; the repair is recorded for the engine.
-    cx.eb.push(DomainEvent::SurpriseReviewResolved {
-        target: surprise.target.clone(),
-        passed: false,
-    });
-    if let Some(restore_level) = restore_level
-        && cx.eb.state.repair_stack.len() < MAX_REPAIR_DEPTH
-    {
-        cx.eb.push(DomainEvent::RepairPushed {
-            origin: banner.clone(),
-            repair: surprise.target.clone(),
-            restore_level,
-        });
-    }
+    resolve_failed_surprise(&mut cx, surprise.target, banner.clone(), repair_level);
     cx.eb.push(DomainEvent::JustTellMeInvoked {
         subskill_id: banner,
         next_mode: TurnMode::JustTellMe,
@@ -1278,19 +1262,17 @@ fn synthesis_turn(
 
     if let Some(prereq) = spawn {
         // The failed item stays at the head of the queue and is re-asked after the detour.
+        let notice = format!("Checking a prerequisite: `{prereq}`.");
         cx.commit(
             state.turn,
             output,
-            CommitPlan {
-                subskill: prereq.clone(),
-                visible_focus: prereq.clone(),
-                next_mode: TurnMode::PrereqCheck,
-                next_stage: state.stage,
-                failed_attempts: 0,
-                scaffolds_used: 0,
-                hint_turn: state.recent_hint_turn,
-                surface: CommitSurface::Transition(format!("Checking a prerequisite: `{prereq}`.")),
-            },
+            CommitPlan::transition(
+                prereq,
+                TurnMode::PrereqCheck,
+                state.stage,
+                state.recent_hint_turn,
+                notice,
+            ),
         );
         cx.ask_tutor();
         return Ok(());
@@ -1304,21 +1286,17 @@ fn synthesis_turn(
         .cloned()
     {
         Some(next_lead) => {
+            let notice = format!("Next synthesis item: `{next_lead}`.");
             cx.commit(
                 state.turn,
                 output,
-                CommitPlan {
-                    subskill: next_lead.clone(),
-                    visible_focus: next_lead.clone(),
-                    next_mode: TurnMode::Normal,
-                    next_stage: state.stage,
-                    failed_attempts: 0,
-                    scaffolds_used: 0,
-                    hint_turn: state.recent_hint_turn,
-                    surface: CommitSurface::Transition(format!(
-                        "Next synthesis item: `{next_lead}`."
-                    )),
-                },
+                CommitPlan::transition(
+                    next_lead,
+                    TurnMode::Normal,
+                    state.stage,
+                    state.recent_hint_turn,
+                    notice,
+                ),
             );
             cx.ask_tutor();
         }
@@ -1326,16 +1304,13 @@ fn synthesis_turn(
             cx.commit(
                 state.turn,
                 output,
-                CommitPlan {
-                    subskill: lead.clone(),
-                    visible_focus: lead,
-                    next_mode: TurnMode::Normal,
-                    next_stage: state.stage,
-                    failed_attempts: 0,
-                    scaffolds_used: 0,
-                    hint_turn: state.recent_hint_turn,
-                    surface: CommitSurface::Transition("Synthesis done.".into()),
-                },
+                CommitPlan::transition(
+                    lead,
+                    TurnMode::Normal,
+                    state.stage,
+                    state.recent_hint_turn,
+                    "Synthesis done.",
+                ),
             );
             end_block(cx);
         }

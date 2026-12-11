@@ -7,7 +7,7 @@ use intersect_domain::{
     DifficultyBias, DifficultyDirection, MasteryLevel, SemanticSurface, SessionId, SessionStage,
     SkillMapEdge, SkillMapNode, SourceId, SourceKind, SourceRef, SourceSection, SubskillId,
     TestSpec, TopicId, TrackPhase, TurnFeedback, TurnMode, UserSubmission, VerdictKind,
-    WorkspaceHeader,
+    WorkspaceHeader, slugify,
 };
 use intersect_protocol::{
     ApiKeyStatus, BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult,
@@ -125,19 +125,6 @@ impl FixtureTransport {
         Self {
             state: Mutex::new(inner),
         }
-    }
-
-    /// Replace the active fixture scene immediately (used by Rune `--scene` hooks).
-    pub fn load_scene(&self, name: &str) -> ActiveWorkspaceView {
-        let view = fixture_for_scene(name);
-        if let Ok(mut inner) = self.state.lock() {
-            inner.current = view.clone();
-            inner.saved_study_view = None;
-            inner.queue.clear();
-            inner.launcher = launcher_fixture(name).unwrap_or_default();
-            inner.vectors = inner.total_chunks();
-        }
-        view
     }
 
     /// Run `f` on the canned state, queue the event it returns and wake the UI.
@@ -268,87 +255,39 @@ impl WorkspaceTransport for FixtureTransport {
     }
 
     fn list_sessions(&self) -> Result<RequestId, TransportError> {
-        let (id, waker) = {
-            let mut inner = self.lock()?;
-            let id = inner.next_request_id();
-            let sessions = inner.launcher.sessions.clone();
-            inner
-                .queue
-                .push_back(TransportEvent::SessionsListed(ListSessionsResult {
-                    sessions,
-                }));
-            (id, inner.waker.clone())
-        };
-        if let Some(wake) = waker {
-            wake();
-        }
-        Ok(id)
+        self.answer(|inner| {
+            TransportEvent::SessionsListed(ListSessionsResult {
+                sessions: inner.launcher.sessions.clone(),
+            })
+        })
     }
 
     fn list_captures(&self) -> Result<RequestId, TransportError> {
-        let (id, waker) = {
-            let mut inner = self.lock()?;
-            let id = inner.next_request_id();
-            let captures = inner.launcher.captures.clone();
-            inner
-                .queue
-                .push_back(TransportEvent::CapturesListed(ListCapturesResult {
-                    captures,
-                }));
-            (id, inner.waker.clone())
-        };
-        if let Some(wake) = waker {
-            wake();
-        }
-        Ok(id)
+        self.answer(|inner| {
+            TransportEvent::CapturesListed(ListCapturesResult {
+                captures: inner.launcher.captures.clone(),
+            })
+        })
     }
 
     fn list_topics(&self) -> Result<RequestId, TransportError> {
-        let (id, waker) = {
-            let mut inner = self.lock()?;
-            let id = inner.next_request_id();
-            let topics = inner.launcher.topics.clone();
-            inner
-                .queue
-                .push_back(TransportEvent::TopicsListed(ListTopicsResult { topics }));
-            (id, inner.waker.clone())
-        };
-        if let Some(wake) = waker {
-            wake();
-        }
-        Ok(id)
+        self.answer(|inner| {
+            TransportEvent::TopicsListed(ListTopicsResult {
+                topics: inner.launcher.topics.clone(),
+            })
+        })
     }
 
     fn list_sources(&self) -> Result<RequestId, TransportError> {
-        let (id, waker) = {
-            let mut inner = self.lock()?;
-            let id = inner.next_request_id();
-            let sources = inner.launcher.sources.clone();
-            inner
-                .queue
-                .push_back(TransportEvent::SourcesListed(ListSourcesResult { sources }));
-            (id, inner.waker.clone())
-        };
-        if let Some(wake) = waker {
-            wake();
-        }
-        Ok(id)
+        self.answer(|inner| {
+            TransportEvent::SourcesListed(ListSourcesResult {
+                sources: inner.launcher.sources.clone(),
+            })
+        })
     }
 
     fn get_settings(&self) -> Result<RequestId, TransportError> {
-        let (id, waker) = {
-            let mut inner = self.lock()?;
-            let id = inner.next_request_id();
-            let settings = inner.settings.clone();
-            inner
-                .queue
-                .push_back(TransportEvent::SettingsLoaded(settings));
-            (id, inner.waker.clone())
-        };
-        if let Some(wake) = waker {
-            wake();
-        }
-        Ok(id)
+        self.answer(|inner| TransportEvent::SettingsLoaded(inner.settings.clone()))
     }
 
     fn list_models(&self, provider: &str) -> Result<RequestId, TransportError> {
@@ -361,17 +300,7 @@ impl WorkspaceTransport for FixtureTransport {
     }
 
     fn update_settings(&self, params: UpdateSettingsParams) -> Result<RequestId, TransportError> {
-        let (id, waker) = {
-            let mut inner = self.lock()?;
-            let id = inner.next_request_id();
-            let event = apply_fixture_settings(&mut inner.settings, params);
-            inner.queue.push_back(event);
-            (id, inner.waker.clone())
-        };
-        if let Some(wake) = waker {
-            wake();
-        }
-        Ok(id)
+        self.answer(|inner| apply_fixture_settings(&mut inner.settings, params))
     }
 
     fn ingest_source(&self, params: IngestSourceParams) -> Result<RequestId, TransportError> {
@@ -432,20 +361,12 @@ impl WorkspaceTransport for FixtureTransport {
     }
 
     fn get_source_outline(&self, source_id: SourceId) -> Result<RequestId, TransportError> {
-        let (id, waker) = {
-            let mut inner = self.lock()?;
-            let id = inner.next_request_id();
-            let event = match fixture_outline(&inner.launcher.sources, &source_id) {
+        self.answer(
+            |inner| match fixture_outline(&inner.launcher.sources, &source_id) {
                 Some(outline) => TransportEvent::SourceOutlineLoaded(outline),
                 None => TransportEvent::SourceOutlineUnavailable(source_id),
-            };
-            inner.queue.push_back(event);
-            (id, inner.waker.clone())
-        };
-        if let Some(wake) = waker {
-            wake();
-        }
-        Ok(id)
+            },
+        )
     }
 
     fn resume_session(&self, _session_id: Option<SessionId>) -> Result<RequestId, TransportError> {
@@ -457,19 +378,7 @@ impl WorkspaceTransport for FixtureTransport {
     }
 
     fn detach_session(&self) -> Result<RequestId, TransportError> {
-        let (id, waker) = {
-            let mut inner = self.lock()?;
-            let id = inner.next_request_id();
-            let session_id = inner.session_id.clone();
-            inner
-                .queue
-                .push_back(TransportEvent::SessionDetached(session_id));
-            (id, inner.waker.clone())
-        };
-        if let Some(wake) = waker {
-            wake();
-        }
-        Ok(id)
+        self.answer(|inner| TransportEvent::SessionDetached(inner.session_id.clone()))
     }
 
     fn preview_removal(&self, target: RemovalTarget) -> Result<RequestId, TransportError> {
@@ -528,18 +437,7 @@ fn apply_fixture_command(inner: &mut FixtureInner, cmd: Command) -> TransportEve
             inner.emit(inner.current.clone(), true)
         }
         Command::StartReview { .. } => {
-            let mut next = fixture_for_scene("prompt_reason");
-            next.header.phase = TrackPhase::Review;
-            next.header.stage = SessionStage::ColdRecall;
-            if let SemanticSurface::PromptAndReasonSurface {
-                scaffold_card,
-                hint_locked,
-                ..
-            } = &mut next.surface
-            {
-                *scaffold_card = None;
-                *hint_locked = true;
-            }
+            let next = FixtureTransport::review_view();
             inner.current = next.clone();
             inner.emit(next, false)
         }
@@ -944,78 +842,82 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
     }
 }
 
+fn node(
+    id: &str,
+    title: &str,
+    mastery_level: MasteryLevel,
+    retrievability: f64,
+    on_frontier: bool,
+    misconceptions: &[&str],
+) -> SkillMapNode {
+    SkillMapNode {
+        id: subskill(id),
+        title: title.to_owned(),
+        mastery_level,
+        target_level: MasteryLevel::INDEPENDENT,
+        retrievability,
+        on_frontier,
+        active_misconceptions: misconceptions.iter().map(|m| (*m).to_owned()).collect(),
+    }
+}
+
+fn edge(from: &str, to: &str, weight: f32) -> SkillMapEdge {
+    SkillMapEdge {
+        from: subskill(from),
+        to: subskill(to),
+        weight,
+    }
+}
+
 fn skill_map_surface(placement_review: bool) -> SemanticSurface {
     SemanticSurface::SkillMapSurface {
         nodes: vec![
-            SkillMapNode {
-                id: subskill("stack-vs-heap"),
-                title: "Stack vs Heap Allocation".to_owned(),
-                mastery_level: MasteryLevel::INDEPENDENT,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.94,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
-            SkillMapNode {
-                id: subskill("move-semantics"),
-                title: "Move Semantics & Drop".to_owned(),
-                mastery_level: MasteryLevel::INDEPENDENT,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.88,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
-            SkillMapNode {
-                id: subskill("aliasing-and-borrowing"),
-                title: "Aliasing & Borrowing (NLL)".to_owned(),
-                mastery_level: MasteryLevel::DEVELOPING,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.72,
-                on_frontier: true,
-                active_misconceptions: vec![
-                    "Conflated lexical scope with NLL live region".to_owned(),
-                ],
-            },
-            SkillMapNode {
-                id: subskill("lifetime-elision"),
-                title: "Lifetime Elision Rules".to_owned(),
-                mastery_level: MasteryLevel::GUIDED,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.54,
-                on_frontier: true,
-                active_misconceptions: vec![],
-            },
-            SkillMapNode {
-                id: subskill("interior-mutability"),
-                title: "Interior Mutability (Cell / RefCell)".to_owned(),
-                mastery_level: MasteryLevel::UNSEEN,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.0,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
+            node(
+                "stack-vs-heap",
+                "Stack vs Heap Allocation",
+                MasteryLevel::INDEPENDENT,
+                0.94,
+                false,
+                &[],
+            ),
+            node(
+                "move-semantics",
+                "Move Semantics & Drop",
+                MasteryLevel::INDEPENDENT,
+                0.88,
+                false,
+                &[],
+            ),
+            node(
+                "aliasing-and-borrowing",
+                "Aliasing & Borrowing (NLL)",
+                MasteryLevel::DEVELOPING,
+                0.72,
+                true,
+                &["Conflated lexical scope with NLL live region"],
+            ),
+            node(
+                "lifetime-elision",
+                "Lifetime Elision Rules",
+                MasteryLevel::GUIDED,
+                0.54,
+                true,
+                &[],
+            ),
+            node(
+                "interior-mutability",
+                "Interior Mutability (Cell / RefCell)",
+                MasteryLevel::UNSEEN,
+                0.0,
+                false,
+                &[],
+            ),
         ],
         edges: vec![
-            SkillMapEdge {
-                from: subskill("stack-vs-heap"),
-                to: subskill("move-semantics"),
-                weight: 0.8,
-            },
-            SkillMapEdge {
-                from: subskill("move-semantics"),
-                to: subskill("aliasing-and-borrowing"),
-                weight: 1.0,
-            },
-            SkillMapEdge {
-                from: subskill("aliasing-and-borrowing"),
-                to: subskill("lifetime-elision"),
-                weight: 0.9,
-            },
-            SkillMapEdge {
-                from: subskill("aliasing-and-borrowing"),
-                to: subskill("interior-mutability"),
-                weight: 0.85,
-            },
+            edge("stack-vs-heap", "move-semantics", 0.8),
+            edge("move-semantics", "aliasing-and-borrowing", 1.0),
+            edge("aliasing-and-borrowing", "lifetime-elision", 0.9),
+            edge("aliasing-and-borrowing", "interior-mutability", 0.85),
         ],
         proposed_focus: Some(subskill("aliasing-and-borrowing")),
         placement_review,
@@ -1025,153 +927,97 @@ fn skill_map_surface(placement_review: bool) -> SemanticSurface {
 fn skill_map_large_surface() -> SemanticSurface {
     SemanticSurface::SkillMapSurface {
         nodes: vec![
-            SkillMapNode {
-                id: subskill("distributed-systems-basics"),
-                title: "Distributed Systems Basics".to_owned(),
-                mastery_level: MasteryLevel::INDEPENDENT,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.93,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
-            SkillMapNode {
-                id: subskill("leader-election"),
-                title: "Leader Election".to_owned(),
-                mastery_level: MasteryLevel::GUIDED,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.71,
-                on_frontier: true,
-                active_misconceptions: vec![
-                    "Assumed any follower can become leader at any time".to_owned(),
-                ],
-            },
-            SkillMapNode {
-                id: subskill("raft-consensus-mechanics"),
-                title: "Raft Consensus Mechanics".to_owned(),
-                mastery_level: MasteryLevel::DEVELOPING,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.64,
-                on_frontier: true,
-                active_misconceptions: vec![
-                    "Confused a majority of the cluster with a majority of reachable nodes"
-                        .to_owned(),
-                ],
-            },
-            SkillMapNode {
-                id: subskill("log-replication"),
-                title: "Log Replication".to_owned(),
-                mastery_level: MasteryLevel::GUIDED,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.58,
-                on_frontier: true,
-                active_misconceptions: vec![
-                    "Believed followers persist an entry before the leader commits it".to_owned(),
-                ],
-            },
-            SkillMapNode {
-                id: subskill("log-compaction"),
-                title: "Log Compaction".to_owned(),
-                mastery_level: MasteryLevel::UNSEEN,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.0,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
-            SkillMapNode {
-                id: subskill("term-and-election-safety"),
-                title: "Term & Election Safety".to_owned(),
-                mastery_level: MasteryLevel::NOVICE,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.42,
-                on_frontier: false,
-                active_misconceptions: vec![
-                    "Assumed a leader can commit an entry from a previous term immediately"
-                        .to_owned(),
-                ],
-            },
-            SkillMapNode {
-                id: subskill("commit-rules"),
-                title: "Commit Rules".to_owned(),
-                mastery_level: MasteryLevel::UNSEEN,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.0,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
-            SkillMapNode {
-                id: subskill("cluster-membership"),
-                title: "Cluster Membership Changes".to_owned(),
-                mastery_level: MasteryLevel::GUIDED,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.67,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
-            SkillMapNode {
-                id: subskill("network-partitions"),
-                title: "Network Partitions".to_owned(),
-                mastery_level: MasteryLevel::INDEPENDENT,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.86,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
-            SkillMapNode {
-                id: subskill("snapshot-installation"),
-                title: "Snapshot Installation".to_owned(),
-                mastery_level: MasteryLevel::UNSEEN,
-                target_level: MasteryLevel::INDEPENDENT,
-                retrievability: 0.0,
-                on_frontier: false,
-                active_misconceptions: vec![],
-            },
+            node(
+                "distributed-systems-basics",
+                "Distributed Systems Basics",
+                MasteryLevel::INDEPENDENT,
+                0.93,
+                false,
+                &[],
+            ),
+            node(
+                "leader-election",
+                "Leader Election",
+                MasteryLevel::GUIDED,
+                0.71,
+                true,
+                &["Assumed any follower can become leader at any time"],
+            ),
+            node(
+                "raft-consensus-mechanics",
+                "Raft Consensus Mechanics",
+                MasteryLevel::DEVELOPING,
+                0.64,
+                true,
+                &["Confused a majority of the cluster with a majority of reachable nodes"],
+            ),
+            node(
+                "log-replication",
+                "Log Replication",
+                MasteryLevel::GUIDED,
+                0.58,
+                true,
+                &["Believed followers persist an entry before the leader commits it"],
+            ),
+            node(
+                "log-compaction",
+                "Log Compaction",
+                MasteryLevel::UNSEEN,
+                0.0,
+                false,
+                &[],
+            ),
+            node(
+                "term-and-election-safety",
+                "Term & Election Safety",
+                MasteryLevel::NOVICE,
+                0.42,
+                false,
+                &["Assumed a leader can commit an entry from a previous term immediately"],
+            ),
+            node(
+                "commit-rules",
+                "Commit Rules",
+                MasteryLevel::UNSEEN,
+                0.0,
+                false,
+                &[],
+            ),
+            node(
+                "cluster-membership",
+                "Cluster Membership Changes",
+                MasteryLevel::GUIDED,
+                0.67,
+                false,
+                &[],
+            ),
+            node(
+                "network-partitions",
+                "Network Partitions",
+                MasteryLevel::INDEPENDENT,
+                0.86,
+                false,
+                &[],
+            ),
+            node(
+                "snapshot-installation",
+                "Snapshot Installation",
+                MasteryLevel::UNSEEN,
+                0.0,
+                false,
+                &[],
+            ),
         ],
         edges: vec![
-            SkillMapEdge {
-                from: subskill("distributed-systems-basics"),
-                to: subskill("leader-election"),
-                weight: 0.9,
-            },
-            SkillMapEdge {
-                from: subskill("distributed-systems-basics"),
-                to: subskill("network-partitions"),
-                weight: 0.7,
-            },
-            SkillMapEdge {
-                from: subskill("leader-election"),
-                to: subskill("raft-consensus-mechanics"),
-                weight: 1.0,
-            },
-            SkillMapEdge {
-                from: subskill("leader-election"),
-                to: subskill("term-and-election-safety"),
-                weight: 0.85,
-            },
-            SkillMapEdge {
-                from: subskill("raft-consensus-mechanics"),
-                to: subskill("log-replication"),
-                weight: 0.95,
-            },
-            SkillMapEdge {
-                from: subskill("log-replication"),
-                to: subskill("commit-rules"),
-                weight: 0.9,
-            },
-            SkillMapEdge {
-                from: subskill("log-replication"),
-                to: subskill("log-compaction"),
-                weight: 0.8,
-            },
-            SkillMapEdge {
-                from: subskill("log-compaction"),
-                to: subskill("snapshot-installation"),
-                weight: 0.75,
-            },
-            SkillMapEdge {
-                from: subskill("network-partitions"),
-                to: subskill("cluster-membership"),
-                weight: 0.65,
-            },
+            edge("distributed-systems-basics", "leader-election", 0.9),
+            edge("distributed-systems-basics", "network-partitions", 0.7),
+            edge("leader-election", "raft-consensus-mechanics", 1.0),
+            edge("leader-election", "term-and-election-safety", 0.85),
+            edge("raft-consensus-mechanics", "log-replication", 0.95),
+            edge("log-replication", "commit-rules", 0.9),
+            edge("log-replication", "log-compaction", 0.8),
+            edge("log-compaction", "snapshot-installation", 0.75),
+            edge("network-partitions", "cluster-membership", 0.65),
         ],
         proposed_focus: Some(subskill("raft-consensus-mechanics")),
         placement_review: false,
@@ -1429,23 +1275,18 @@ fn apply_fixture_settings(
             author: model,
         };
     }
+    let set = |slot: &mut String, value: Option<String>| {
+        if let Some(value) = value {
+            *slot = value.trim().to_owned();
+        }
+    };
     if let Some(models) = params.models {
-        let set = |slot: &mut String, value: Option<String>| {
-            if let Some(value) = value {
-                *slot = value.trim().to_owned();
-            }
-        };
         set(&mut settings.models.tutor, models.tutor);
         set(&mut settings.models.architect, models.architect);
         set(&mut settings.models.extractor, models.extractor);
         set(&mut settings.models.ingestion, models.ingestion);
         set(&mut settings.models.author, models.author);
     }
-    let set = |slot: &mut String, value: Option<String>| {
-        if let Some(value) = value {
-            *slot = value.trim().to_owned();
-        }
-    };
     set(&mut settings.efforts.tutor, efforts.tutor);
     set(&mut settings.efforts.architect, efforts.architect);
     set(&mut settings.efforts.extractor, efforts.extractor);
@@ -1455,10 +1296,7 @@ fn apply_fixture_settings(
 
 pub fn launcher_fixture(name: &str) -> Option<LauncherFixture> {
     let populated = || {
-        let at = Utc
-            .with_ymd_and_hms(2026, 12, 8, 12, 0, 0)
-            .single()
-            .expect("valid fixture timestamp");
+        let at = fixture_at();
         LauncherFixture {
             sessions: vec![
                 SessionSummary {
@@ -1768,18 +1606,6 @@ fn fixture_outline(
     Some(GetSourceOutlineResult { source, sections })
 }
 
-fn slugify(raw: &str) -> String {
-    let mut slug = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-        } else if !slug.ends_with('-') && !slug.is_empty() {
-            slug.push('-');
-        }
-    }
-    slug.trim_end_matches('-').to_owned()
-}
-
 /// The canned `ingest_source`: the kind follows the path's extension (no extension is a
 /// folder), the chunk count is fixed per kind, and a folder reports two skipped entries so
 /// the skipped list is visible offline. An archive or an executable is refused.
@@ -1821,7 +1647,7 @@ fn fixture_ingest(inner: &mut FixtureInner, params: IngestSourceParams) -> Trans
     let id = params
         .source_id
         .clone()
-        .or_else(|| SourceId::new(slugify(stem)).ok())
+        .or_else(|| slugify(stem).and_then(SourceId::new).ok())
         .unwrap_or_else(|| SourceId::new("source").expect("valid source id"));
     let existing = inner
         .launcher
@@ -1889,7 +1715,9 @@ fn fixture_plan_book(inner: &mut FixtureInner, params: PlanBookParams) -> Transp
         .map(str::to_owned)
         .unwrap_or_else(|| outline.source.title.clone());
     let level = params.target_level.unwrap_or(MasteryLevel::GUIDED);
-    let book_id = TopicId::new(slugify(&title)).unwrap_or_else(|_| topic("book"));
+    let book_id = slugify(&title)
+        .and_then(TopicId::new)
+        .unwrap_or_else(|_| topic("book"));
     let parent = TopicSummary {
         topic_id: book_id.clone(),
         title: title.clone(),
@@ -1907,7 +1735,7 @@ fn fixture_plan_book(inner: &mut FixtureInner, params: PlanBookParams) -> Transp
                 "{}-ch{:02}-{}",
                 book_id.as_str(),
                 index + 1,
-                slugify(&section.title)
+                slugify(&section.title).unwrap_or_default()
             ))
             .unwrap_or_else(|_| topic("chapter")),
             title: section.title.clone(),

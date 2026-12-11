@@ -21,13 +21,6 @@ impl RustEvaluator {
             rustc_bin: "rustc".into(),
         }
     }
-
-    pub fn with_binary(isolation: Arc<dyn IsolationBackend>, rustc_bin: impl Into<String>) -> Self {
-        Self {
-            isolation,
-            rustc_bin: rustc_bin.into(),
-        }
-    }
 }
 
 impl Evaluator for RustEvaluator {

@@ -12,16 +12,17 @@
 //! INTERSECT_LIVE_EVAL=1 cargo test -p intersect-cli --test live_llm_eval -- --ignored --nocapture
 //! ```
 
+mod common;
+
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use common::{JsonSession, confidence, run_cli_ok};
 use intersect_domain::{
-    ActiveWorkspaceView, Command, ConfidencePct, DomainEvent, EventEnvelope, HASH_EMBEDDING_DIMS,
-    SemanticSurface, SessionStage, SourceId, SourceKind, TrackPhase, TurnMode, UserSubmission,
+    ActiveWorkspaceView, Command, DomainEvent, EventEnvelope, HASH_EMBEDDING_DIMS, SemanticSurface,
+    SessionStage, SourceId, SourceKind, TrackPhase, TurnMode, UserSubmission,
     is_front_or_back_matter,
 };
 use intersect_engine::{SessionState, validate_single_question};
@@ -29,7 +30,6 @@ use intersect_memory::{EmbeddingConfig, VaultStore, chunk_source_path};
 use serde_json::Value;
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_intersect");
 const LIVE_FLAG: &str = "INTERSECT_LIVE_EVAL";
 const DEFAULT_PROVIDER: &str = "claude-code";
 const DEFAULT_MODEL: &str = "sonnet";
@@ -167,10 +167,6 @@ fn env_or(name: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
-fn confidence(pct: u8) -> ConfidencePct {
-    ConfidencePct::new(pct).unwrap()
-}
-
 /// Writes a vault config that embeds retrieval queries with the offline hash embedder, matching
 /// the chunks ingested with `--embedder hash`. No API key is involved.
 fn write_hash_embedding_config(vault: &Path) {
@@ -184,112 +180,11 @@ fn write_hash_embedding_config(vault: &Path) {
     store.save_config(&config).unwrap();
 }
 
-fn run_cli(vault: &Path, args: &[&str]) -> Output {
-    Process::new(BIN)
-        .arg("--vault")
-        .arg(vault)
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn run_cli_ok(vault: &Path, args: &[&str]) -> Value {
-    let output = run_cli(vault, args);
-    assert!(
-        output.status.success(),
-        "`intersect {}` failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "`intersect {}` did not print one JSON value: {err}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout)
-        )
-    })
-}
-
-/// One `--json` frame printed by the CLI.
-struct Frame {
-    session_id: Option<String>,
-    view: ActiveWorkspaceView,
-}
-
-impl Frame {
-    fn parse(line: &str) -> Self {
-        let raw: Value = serde_json::from_str(line.trim())
-            .unwrap_or_else(|err| panic!("frame is not JSON ({err}): {line:?}"));
-        assert!(raw.get("error").is_none(), "engine error frame: {raw}");
-        let session_id = raw["session_id"].as_str().map(str::to_owned);
-        let view = serde_json::from_value(raw["view"].clone())
-            .unwrap_or_else(|err| panic!("frame has no view ({err}): {raw}"));
-        Self { session_id, view }
-    }
-}
-
-/// A live `intersect --provider <provider> --model <model> --embedded --json` session.
-struct LiveSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    reader: BufReader<ChildStdout>,
-    first: Frame,
-}
-
-impl LiveSession {
-    fn spawn(vault: &Path, provider: &str, model: &str, args: &[&str]) -> Self {
-        let mut child = Process::new(BIN)
-            .arg("--vault")
-            .arg(vault)
-            .args([
-                "--provider",
-                provider,
-                "--model",
-                model,
-                "--embedded",
-                "--json",
-            ])
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).unwrap();
-        assert!(
-            n > 0,
-            "intersect closed stdout before its first frame: {}",
-            args.join(" ")
-        );
-        Self {
-            child,
-            stdin,
-            reader,
-            first: Frame::parse(&line),
-        }
-    }
-
-    /// Sends one command, returning the settled view and how long the turn took.
-    fn send(&mut self, command: &Command) -> (Frame, Duration) {
-        let started = Instant::now();
-        let stdin = self.stdin.as_mut().expect("session already closed");
-        writeln!(stdin, "{}", serde_json::to_string(command).unwrap()).unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line).unwrap();
-        assert!(n > 0, "intersect exited before answering {command:?}");
-        let frame = Frame::parse(&line);
-        (frame, started.elapsed())
-    }
-
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "intersect exited with {status}");
-    }
+/// Spawns a live `intersect --provider <provider> --model <model> --embedded --json` session.
+fn spawn_live(vault: &Path, provider: &str, model: &str, args: &[&str]) -> JsonSession {
+    let mut full = vec!["--provider", provider, "--model", model];
+    full.extend_from_slice(args);
+    JsonSession::spawn_with_args(vault, &full)
 }
 
 struct Answer {
@@ -721,7 +616,7 @@ fn live_book_socratic_eval() {
     );
 
     // 3. Fresh session on the unmapped chapter: curriculum mapping then placement diagnostic.
-    let mut session = LiveSession::spawn(
+    let mut session = spawn_live(
         &vault,
         &provider,
         &model,
@@ -729,8 +624,7 @@ fn live_book_socratic_eval() {
     );
     let session_id = session
         .first
-        .session_id
-        .clone()
+        .session_id_opt()
         .expect("first frame has no session_id");
     let first_view = session.first.view.clone();
     assert_no_code_surface(&first_view, "first frame");
@@ -779,7 +673,7 @@ fn live_book_socratic_eval() {
             "diagnostic did not reach placement review in a bounded number of turns"
         );
         let answer = &diagnostic_answers[diagnostic_turns.min(diagnostic_answers.len() - 1)];
-        let (next, latency) = session.send(&answer.submission());
+        let (next, latency) = session.send_timed(&answer.submission());
         let turn = log_turn(
             format!("diagnostic {}", diagnostic_turns + 1),
             &view,
@@ -797,7 +691,7 @@ fn live_book_socratic_eval() {
     );
 
     // 5. Confirm placement and prove the vault persisted it.
-    let (placed, latency) = session.send(&Command::ConfirmPlacement {
+    let (placed, latency) = session.send_timed(&Command::ConfirmPlacement {
         override_focus: None,
     });
     let turn = log_turn("confirm placement", &view, latency);
@@ -885,7 +779,7 @@ fn live_book_socratic_eval() {
 
                 if frontier_turns == 2 && !ran_just_tell_me {
                     ran_just_tell_me = true;
-                    let (next, latency) = session.send(&Command::JustTellMe);
+                    let (next, latency) = session.send_timed(&Command::JustTellMe);
                     let turn = log_turn(
                         format!("frontier {} (just_tell_me)", frontier_turns + 1),
                         &view,
@@ -913,7 +807,7 @@ fn live_book_socratic_eval() {
                 }
                 let answer = &frontier_answers[answer_idx.min(frontier_answers.len() - 1)];
                 answer_idx += 1;
-                let (next, latency) = session.send(&answer.submission());
+                let (next, latency) = session.send_timed(&answer.submission());
                 let turn = log_turn(format!("frontier {}", frontier_turns + 1), &view, latency);
                 print_turn(&turn);
                 turns.push(turn);
@@ -931,7 +825,7 @@ fn live_book_socratic_eval() {
                 );
                 let answer = &frontier_answers[answer_idx.min(frontier_answers.len() - 1)];
                 answer_idx += 1;
-                let (next, latency) = session.send(&Command::SubmitAnswer {
+                let (next, latency) = session.send_timed(&Command::SubmitAnswer {
                     submission: UserSubmission::TeachBack {
                         structured_explanation: answer.final_answer.clone(),
                         confidence_pct: confidence(answer.confidence),
@@ -959,7 +853,7 @@ fn live_book_socratic_eval() {
                 saw_excerpt = true;
                 let answer = &frontier_answers[answer_idx.min(frontier_answers.len() - 1)];
                 answer_idx += 1;
-                let (next, latency) = session.send(&Command::SubmitAnswer {
+                let (next, latency) = session.send_timed(&Command::SubmitAnswer {
                     submission: UserSubmission::ExcerptInterrogation {
                         reasoning_scratchpad: answer.scratchpad.clone(),
                         final_answer: answer.final_answer.clone(),
@@ -981,14 +875,14 @@ fn live_book_socratic_eval() {
                 placement_review: false,
                 ..
             } => {
-                let (next, latency) = session.send(&Command::ReturnToStudy);
+                let (next, latency) = session.send_timed(&Command::ReturnToStudy);
                 let turn = log_turn("return to study", &view, latency);
                 print_turn(&turn);
                 turns.push(turn);
                 view = next.view;
             }
             SemanticSurface::SessionDebriefSurface { .. } => {
-                let (next, latency) = session.send(&Command::StartNextBlock);
+                let (next, latency) = session.send_timed(&Command::StartNextBlock);
                 let turn = log_turn("start next block", &view, latency);
                 print_turn(&turn);
                 turns.push(turn);
@@ -1022,7 +916,7 @@ fn live_book_socratic_eval() {
         saw_mode_switch,
         "live eval must exercise at least one specialized mode switch; observed: {mode_pairs:?}"
     );
-    let reentry = LiveSession::spawn(
+    let reentry = spawn_live(
         &vault,
         &provider,
         &model,

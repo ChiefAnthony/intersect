@@ -16,6 +16,20 @@ use rune_kit::Kit;
 
 use crate::app::UiAppState;
 use crate::components::shell::SurfaceLayout;
+use crate::theme::layout;
+
+/// The answer card's inner width: `CARD_WIDTH` at most, and narrower where the window leaves
+/// less room beside the sidebar.
+pub(super) fn card_inner_width(s: &UiAppState, cx: &Cx<UiAppState>) -> f32 {
+    let (window, _) = cx.window_size();
+    let sidebar = if s.sidebar_open {
+        layout::SIDEBAR_WIDTH
+    } else {
+        0.0
+    };
+    let dock = (window - sidebar - 2.0 * layout::SPACE_6).max(0.0);
+    dock.min(layout::CARD_WIDTH) - 2.0 * layout::SPACE_5
+}
 
 /// Exhaustive single-surface projection (never a scrolling chat log).
 pub fn view_surface(s: &UiAppState, k: &Kit, cx: &mut Cx<UiAppState>) -> SurfaceLayout {

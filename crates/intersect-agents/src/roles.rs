@@ -10,14 +10,9 @@ use intersect_domain::{
 };
 
 use crate::prompt::{
-    GroundingPolicy, TutorPromptParams,
-    assemble_architect_prompt_with_rendered_sources_with_language,
-    assemble_author_prompt_with_grounding_and_feedback_and_language,
-    assemble_excerpt_author_prompt_with_feedback_and_language,
-    assemble_extractor_prompt_with_language,
-    assemble_final_exam_prompt_with_grounding_and_language,
-    assemble_sandbox_author_prompt_with_grounding_and_feedback_and_language,
-    assemble_tutor_prompt_with_language,
+    GroundingPolicy, TutorPromptParams, assemble_architect_prompt, assemble_author_prompt,
+    assemble_excerpt_author_prompt, assemble_extractor_prompt, assemble_final_exam_prompt,
+    assemble_sandbox_author_prompt, assemble_tutor_prompt,
 };
 use crate::provider::{AgentError, CompletionRequest, LlmProvider};
 
@@ -34,72 +29,28 @@ pub fn format_chunk_excerpt_markdown(chunk: &SourceChunk) -> String {
     else {
         return content.to_owned();
     };
-    if !is_code_extension(&extension) {
+    let Some(lang) = code_language(&extension) else {
         return content.to_owned();
-    }
-    format!("```{}\n{content}\n```", code_language(&extension))
+    };
+    format!("```{lang}\n{content}\n```")
 }
 
-fn is_code_extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "rs" | "py"
-            | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "go"
-            | "java"
-            | "kt"
-            | "kts"
-            | "c"
-            | "h"
-            | "cc"
-            | "cpp"
-            | "cxx"
-            | "hpp"
-            | "hxx"
-            | "cs"
-            | "rb"
-            | "php"
-            | "swift"
-            | "scala"
-            | "lua"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "sql"
-            | "toml"
-            | "yaml"
-            | "yml"
-            | "json"
-            | "ex"
-            | "exs"
-            | "hs"
-            | "ml"
-            | "clj"
-            | "zig"
-    )
-}
-
-fn code_language(extension: &str) -> &str {
-    match extension {
+fn code_language(extension: &str) -> Option<&str> {
+    Some(match extension {
         "rs" => "rust",
         "py" => "python",
         "ts" => "typescript",
-        "tsx" => "tsx",
         "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "jsx",
         "kt" | "kts" => "kotlin",
         "cs" => "csharp",
         "cc" | "cpp" | "cxx" | "hpp" | "hxx" => "cpp",
         "c" | "h" => "c",
         "sh" | "bash" | "zsh" => "bash",
         "yml" => "yaml",
-        other => other,
-    }
+        "tsx" | "jsx" | "go" | "java" | "rb" | "php" | "swift" | "scala" | "lua" | "sql"
+        | "toml" | "yaml" | "json" | "ex" | "exs" | "hs" | "ml" | "clj" | "zig" => extension,
+        _ => return None,
+    })
 }
 
 /// The first complete JSON object in a model's reply, with its LaTeX escapes repaired.
@@ -225,22 +176,15 @@ const LATEX_N_COMMANDS: &[&str] = &[
     "nu",
 ];
 
-pub struct CurriculumArchitect<'a> {
+struct RoleClient<'a> {
     provider: &'a dyn LlmProvider,
     model: String,
     effort: Option<String>,
     study_language: StudyLanguage,
 }
 
-impl<'a> CurriculumArchitect<'a> {
-    /// Reasoning effort for every call this role makes; blank leaves the provider default.
-    pub fn with_effort(mut self, effort: &str) -> Self {
-        let effort = effort.trim();
-        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
-        self
-    }
-
-    pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
+impl<'a> RoleClient<'a> {
+    fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
         Self {
             provider,
             model: model.into(),
@@ -249,50 +193,79 @@ impl<'a> CurriculumArchitect<'a> {
         }
     }
 
-    pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
-        self.study_language = study_language;
-        self
+    fn set_effort(&mut self, effort: &str) {
+        let effort = effort.trim();
+        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
     }
 
-    pub async fn map_curriculum(
+    async fn complete_json<T: serde::de::DeserializeOwned>(
         &self,
-        topic_id: &TopicId,
-        topic_prompt: &str,
-        target_level: MasteryLevel,
-        validation_feedback: Option<&str>,
-    ) -> Result<MappedCurriculum, AgentError> {
-        self.map_curriculum_with_grounding(
-            topic_id,
-            topic_prompt,
-            target_level,
-            GroundingPolicy::Unsourced,
-            validation_feedback,
-        )
-        .await
+        static_system_prefix: String,
+        dynamic_prompt: String,
+        max_tokens: u32,
+        label: &str,
+    ) -> Result<T, AgentError> {
+        let resp = self
+            .provider
+            .complete(&CompletionRequest {
+                model: self.model.clone(),
+                static_system_prefix,
+                dynamic_prompt,
+                max_tokens,
+                effort: self.effort.clone(),
+            })
+            .await?;
+        let cleaned = strip_json_fence(&resp.content);
+        serde_json::from_str(&cleaned)
+            .map_err(|e| AgentError::Parse(format!("invalid {label} JSON: {e} (raw: {cleaned})")))
     }
+}
 
-    /// Maps the curriculum while grounding every subskill in the retrieved source excerpts.
-    /// An empty excerpt list fails closed instead of degrading to pretrained knowledge.
-    pub async fn map_curriculum_with_sources(
-        &self,
-        topic_id: &TopicId,
-        topic_prompt: &str,
-        target_level: MasteryLevel,
-        source_excerpts: &[SourceChunk],
-        validation_feedback: Option<&str>,
-    ) -> Result<MappedCurriculum, AgentError> {
-        self.map_curriculum_with_grounding(
-            topic_id,
-            topic_prompt,
-            target_level,
-            GroundingPolicy::ClosedSource {
-                passages: source_excerpts,
-            },
-            validation_feedback,
-        )
-        .await
+fn closed_source_passages<'a>(
+    grounding: GroundingPolicy<'a>,
+    context: &str,
+) -> Result<&'a [SourceChunk], AgentError> {
+    match grounding {
+        GroundingPolicy::Unsourced => Ok(&[]),
+        GroundingPolicy::ClosedSource { passages: [] } => Err(AgentError::Config(format!(
+            "closed-source {context} requires at least one verified source passage"
+        ))),
+        GroundingPolicy::ClosedSource { passages } => Ok(passages),
     }
+}
 
+macro_rules! define_role {
+    ($name:ident) => {
+        pub struct $name<'a> {
+            client: RoleClient<'a>,
+        }
+
+        impl<'a> $name<'a> {
+            pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
+                Self {
+                    client: RoleClient::new(provider, model),
+                }
+            }
+
+            /// Reasoning effort for every call this role makes; blank leaves the provider default.
+            pub fn with_effort(mut self, effort: &str) -> Self {
+                self.client.set_effort(effort);
+                self
+            }
+
+            pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
+                self.client.study_language = study_language;
+                self
+            }
+        }
+    };
+}
+
+define_role!(CurriculumArchitect);
+
+impl<'a> CurriculumArchitect<'a> {
+    /// Maps a curriculum, optionally grounding every subskill in verified source excerpts.
+    /// An empty `ClosedSource` slice fails closed instead of degrading to pretrained knowledge.
     pub async fn map_curriculum_with_grounding(
         &self,
         topic_id: &TopicId,
@@ -301,43 +274,24 @@ impl<'a> CurriculumArchitect<'a> {
         grounding: GroundingPolicy<'_>,
         validation_feedback: Option<&str>,
     ) -> Result<MappedCurriculum, AgentError> {
-        let source_excerpts = match grounding {
-            GroundingPolicy::Unsourced => &[][..],
-            GroundingPolicy::ClosedSource { passages } => {
-                if passages.is_empty() {
-                    return Err(AgentError::Config(
-                        "closed-source curriculum mapping requires at least one verified source passage"
-                            .into(),
-                    ));
-                }
-                passages
-            }
-        };
-        let (static_system_prefix, dynamic_prompt, rendered_excerpts) =
-            assemble_architect_prompt_with_rendered_sources_with_language(
-                topic_id,
-                topic_prompt,
-                target_level,
-                source_excerpts,
-                validation_feedback,
-                self.study_language,
-            );
-        let resp = self
-            .provider
-            .complete(&CompletionRequest {
-                model: self.model.clone(),
+        let source_excerpts = closed_source_passages(grounding, "curriculum mapping")?;
+        let (static_system_prefix, dynamic_prompt, rendered_excerpts) = assemble_architect_prompt(
+            topic_id,
+            topic_prompt,
+            target_level,
+            source_excerpts,
+            validation_feedback,
+            self.client.study_language,
+        );
+        let curriculum: MappedCurriculum = self
+            .client
+            .complete_json(
                 static_system_prefix,
                 dynamic_prompt,
-                max_tokens: 2048,
-                effort: self.effort.clone(),
-            })
+                2048,
+                "MappedCurriculum",
+            )
             .await?;
-        let cleaned = strip_json_fence(&resp.content);
-        let curriculum: MappedCurriculum = serde_json::from_str(&cleaned).map_err(|e| {
-            AgentError::Parse(format!(
-                "invalid MappedCurriculum JSON: {e} (raw: {cleaned})"
-            ))
-        })?;
         if source_excerpts.is_empty() {
             return Ok(curriculum);
         }
@@ -348,82 +302,24 @@ impl<'a> CurriculumArchitect<'a> {
         })
     }
 
-    pub async fn generate_final_exam(
-        &self,
-        topic_id: &TopicId,
-        subskills: &[SubskillId],
-    ) -> Result<FinalExamPlan, AgentError> {
-        self.generate_final_exam_with_grounding(topic_id, subskills, GroundingPolicy::Unsourced)
-            .await
-    }
-
     pub async fn generate_final_exam_with_grounding(
         &self,
         topic_id: &TopicId,
         subskills: &[SubskillId],
         grounding: GroundingPolicy<'_>,
     ) -> Result<FinalExamPlan, AgentError> {
-        if let GroundingPolicy::ClosedSource { passages } = grounding
-            && passages.is_empty()
-        {
-            return Err(AgentError::Config(
-                "closed-source final exam generation requires at least one verified source passage"
-                    .into(),
-            ));
-        }
+        closed_source_passages(grounding, "final exam generation")?;
         let (static_system_prefix, dynamic_prompt) =
-            assemble_final_exam_prompt_with_grounding_and_language(
-                topic_id,
-                subskills,
-                grounding,
-                self.study_language,
-            );
-        let resp = self
-            .provider
-            .complete(&CompletionRequest {
-                model: self.model.clone(),
-                static_system_prefix,
-                dynamic_prompt,
-                max_tokens: 2048,
-                effort: self.effort.clone(),
-            })
-            .await?;
-        let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(&cleaned).map_err(|e| {
-            AgentError::Parse(format!("invalid FinalExamPlan JSON: {e} (raw: {cleaned})"))
-        })
+            assemble_final_exam_prompt(topic_id, subskills, grounding, self.client.study_language);
+        self.client
+            .complete_json(static_system_prefix, dynamic_prompt, 2048, "FinalExamPlan")
+            .await
     }
 }
 
-pub struct LiveSocraticTutor<'a> {
-    provider: &'a dyn LlmProvider,
-    model: String,
-    effort: Option<String>,
-    study_language: StudyLanguage,
-}
+define_role!(LiveSocraticTutor);
 
 impl<'a> LiveSocraticTutor<'a> {
-    /// Reasoning effort for every call this role makes; blank leaves the provider default.
-    pub fn with_effort(mut self, effort: &str) -> Self {
-        let effort = effort.trim();
-        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
-        self
-    }
-
-    pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
-        Self {
-            provider,
-            model: model.into(),
-            effort: None,
-            study_language: StudyLanguage::English,
-        }
-    }
-
-    pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
-        self.study_language = study_language;
-        self
-    }
-
     pub async fn next_turn(
         &self,
         dag: &SkillDag,
@@ -431,36 +327,17 @@ impl<'a> LiveSocraticTutor<'a> {
         exchanges: &VecDeque<TurnExchange>,
         params: &TutorPromptParams<'_>,
     ) -> Result<TutorTurnOutput, AgentError> {
-        if let GroundingPolicy::ClosedSource { passages } = params.grounding
-            && passages.is_empty()
-        {
-            return Err(AgentError::Config(
-                "closed-source tutoring requires at least one verified source passage".into(),
-            ));
-        }
-        let (static_system_prefix, dynamic_prompt) = assemble_tutor_prompt_with_language(
-            dag,
-            beliefs,
-            exchanges,
-            params,
-            self.study_language,
-        );
-        let resp = self
-            .provider
-            .complete(&CompletionRequest {
-                model: self.model.clone(),
+        closed_source_passages(params.grounding, "tutoring")?;
+        let (static_system_prefix, dynamic_prompt) =
+            assemble_tutor_prompt(dag, beliefs, exchanges, params, self.client.study_language);
+        self.client
+            .complete_json(
                 static_system_prefix,
                 dynamic_prompt,
-                max_tokens: 1024,
-                effort: self.effort.clone(),
-            })
-            .await?;
-        let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(&cleaned).map_err(|e| {
-            AgentError::Parse(format!(
-                "invalid TutorTurnOutput JSON: {e} (raw: {cleaned})"
-            ))
-        })
+                1024,
+                "TutorTurnOutput",
+            )
+            .await
     }
 }
 
@@ -481,35 +358,9 @@ pub struct BeliefExtraction {
     pub resolves: Vec<BeliefId>,
 }
 
-pub struct MemoryBeliefExtractor<'a> {
-    provider: &'a dyn LlmProvider,
-    model: String,
-    effort: Option<String>,
-    study_language: StudyLanguage,
-}
+define_role!(MemoryBeliefExtractor);
 
 impl<'a> MemoryBeliefExtractor<'a> {
-    /// Reasoning effort for every call this role makes; blank leaves the provider default.
-    pub fn with_effort(mut self, effort: &str) -> Self {
-        let effort = effort.trim();
-        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
-        self
-    }
-
-    pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
-        Self {
-            provider,
-            model: model.into(),
-            effort: None,
-            study_language: StudyLanguage::English,
-        }
-    }
-
-    pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
-        self.study_language = study_language;
-        self
-    }
-
     pub async fn extract(
         &self,
         subskill_id: &SubskillId,
@@ -519,31 +370,24 @@ impl<'a> MemoryBeliefExtractor<'a> {
         verdict_misconceptions: &[String],
         existing_beliefs: &[BeliefRecord],
     ) -> Result<BeliefExtraction, AgentError> {
-        let (static_system_prefix, dynamic_prompt) = assemble_extractor_prompt_with_language(
+        let (static_system_prefix, dynamic_prompt) = assemble_extractor_prompt(
             subskill_id,
             question,
             scratchpad,
             final_answer,
             verdict_misconceptions,
             existing_beliefs,
-            self.study_language,
+            self.client.study_language,
         );
-        let resp = self
-            .provider
-            .complete(&CompletionRequest {
-                model: self.model.clone(),
+        let mut extraction: BeliefExtraction = self
+            .client
+            .complete_json(
                 static_system_prefix,
                 dynamic_prompt,
-                max_tokens: 1024,
-                effort: self.effort.clone(),
-            })
+                1024,
+                "BeliefExtraction",
+            )
             .await?;
-        let cleaned = strip_json_fence(&resp.content);
-        let mut extraction: BeliefExtraction = serde_json::from_str(&cleaned).map_err(|e| {
-            AgentError::Parse(format!(
-                "invalid BeliefExtraction JSON: {e} (raw: {cleaned})"
-            ))
-        })?;
         let known: BTreeSet<&BeliefId> = existing_beliefs.iter().map(|b| &b.id).collect();
         extraction.resolves.retain(|id| known.contains(id));
         extraction.resolves.dedup();
@@ -551,80 +395,10 @@ impl<'a> MemoryBeliefExtractor<'a> {
     }
 }
 
-pub struct ExerciseAuthor<'a> {
-    provider: &'a dyn LlmProvider,
-    model: String,
-    effort: Option<String>,
-    study_language: StudyLanguage,
-}
+define_role!(ExerciseAuthor);
 
 impl<'a> ExerciseAuthor<'a> {
-    /// Reasoning effort for every call this role makes; blank leaves the provider default.
-    pub fn with_effort(mut self, effort: &str) -> Self {
-        let effort = effort.trim();
-        self.effort = (!effort.is_empty()).then(|| effort.to_owned());
-        self
-    }
-
-    pub fn new(provider: &'a dyn LlmProvider, model: impl Into<String>) -> Self {
-        Self {
-            provider,
-            model: model.into(),
-            effort: None,
-            study_language: StudyLanguage::English,
-        }
-    }
-
-    pub fn with_study_language(mut self, study_language: StudyLanguage) -> Self {
-        self.study_language = study_language;
-        self
-    }
-
     /// Authors one artifact. Does not validate it; callers retry using [`intersect_domain::validate_flaw_artifact`].
-    pub async fn author_flaw_spotter(
-        &self,
-        dag: &SkillDag,
-        subskill_id: &SubskillId,
-        difficulty: DifficultyBias,
-    ) -> Result<FlawSpotterArtifact, AgentError> {
-        self.author_flaw_spotter_with_feedback(dag, subskill_id, difficulty, None)
-            .await
-    }
-
-    pub async fn author_flaw_spotter_with_feedback(
-        &self,
-        dag: &SkillDag,
-        subskill_id: &SubskillId,
-        difficulty: DifficultyBias,
-        validation_feedback: Option<&str>,
-    ) -> Result<FlawSpotterArtifact, AgentError> {
-        self.author_flaw_spotter_with_grounding_and_feedback(
-            dag,
-            subskill_id,
-            difficulty,
-            GroundingPolicy::Unsourced,
-            validation_feedback,
-        )
-        .await
-    }
-
-    pub async fn author_flaw_spotter_with_grounding(
-        &self,
-        dag: &SkillDag,
-        subskill_id: &SubskillId,
-        difficulty: DifficultyBias,
-        grounding: GroundingPolicy<'_>,
-    ) -> Result<FlawSpotterArtifact, AgentError> {
-        self.author_flaw_spotter_with_grounding_and_feedback(
-            dag,
-            subskill_id,
-            difficulty,
-            grounding,
-            None,
-        )
-        .await
-    }
-
     pub async fn author_flaw_spotter_with_grounding_and_feedback(
         &self,
         dag: &SkillDag,
@@ -633,86 +407,26 @@ impl<'a> ExerciseAuthor<'a> {
         grounding: GroundingPolicy<'_>,
         validation_feedback: Option<&str>,
     ) -> Result<FlawSpotterArtifact, AgentError> {
-        if let GroundingPolicy::ClosedSource { passages } = grounding
-            && passages.is_empty()
-        {
-            return Err(AgentError::Config(
-                "closed-source FlawSpotter authoring requires at least one verified source passage"
-                    .into(),
-            ));
-        }
-        let (static_system_prefix, dynamic_prompt) =
-            assemble_author_prompt_with_grounding_and_feedback_and_language(
-                dag,
-                subskill_id,
-                difficulty,
-                grounding,
-                validation_feedback,
-                self.study_language,
-            );
-        let resp = self
-            .provider
-            .complete(&CompletionRequest {
-                model: self.model.clone(),
-                static_system_prefix,
-                dynamic_prompt,
-                max_tokens: 2048,
-                effort: self.effort.clone(),
-            })
-            .await?;
-        let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(&cleaned).map_err(|e| {
-            AgentError::Parse(format!(
-                "invalid FlawSpotterArtifact JSON: {e} (raw: {cleaned})"
-            ))
-        })
-    }
-
-    /// Authors one sandbox exercise. Callers validate with [`intersect_domain::validate_sandbox_artifact`].
-    pub async fn author_sandbox_exercise(
-        &self,
-        dag: &SkillDag,
-        subskill_id: &SubskillId,
-        difficulty: DifficultyBias,
-    ) -> Result<SandboxExerciseArtifact, AgentError> {
-        self.author_sandbox_exercise_with_feedback(dag, subskill_id, difficulty, None)
-            .await
-    }
-
-    pub async fn author_sandbox_exercise_with_feedback(
-        &self,
-        dag: &SkillDag,
-        subskill_id: &SubskillId,
-        difficulty: DifficultyBias,
-        validation_feedback: Option<&str>,
-    ) -> Result<SandboxExerciseArtifact, AgentError> {
-        self.author_sandbox_exercise_with_grounding_and_feedback(
-            dag,
-            subskill_id,
-            difficulty,
-            GroundingPolicy::Unsourced,
-            validation_feedback,
-        )
-        .await
-    }
-
-    pub async fn author_sandbox_exercise_with_grounding(
-        &self,
-        dag: &SkillDag,
-        subskill_id: &SubskillId,
-        difficulty: DifficultyBias,
-        grounding: GroundingPolicy<'_>,
-    ) -> Result<SandboxExerciseArtifact, AgentError> {
-        self.author_sandbox_exercise_with_grounding_and_feedback(
+        closed_source_passages(grounding, "FlawSpotter authoring")?;
+        let (static_system_prefix, dynamic_prompt) = assemble_author_prompt(
             dag,
             subskill_id,
             difficulty,
             grounding,
-            None,
-        )
-        .await
+            validation_feedback,
+            self.client.study_language,
+        );
+        self.client
+            .complete_json(
+                static_system_prefix,
+                dynamic_prompt,
+                2048,
+                "FlawSpotterArtifact",
+            )
+            .await
     }
 
+    /// Authors one sandbox exercise. Callers validate with [`intersect_domain::validate_sandbox_artifact`].
     pub async fn author_sandbox_exercise_with_grounding_and_feedback(
         &self,
         dag: &SkillDag,
@@ -721,57 +435,23 @@ impl<'a> ExerciseAuthor<'a> {
         grounding: GroundingPolicy<'_>,
         validation_feedback: Option<&str>,
     ) -> Result<SandboxExerciseArtifact, AgentError> {
-        if let GroundingPolicy::ClosedSource { passages } = grounding
-            && passages.is_empty()
-        {
-            return Err(AgentError::Config(
-                "closed-source sandbox authoring requires at least one verified source passage"
-                    .into(),
-            ));
-        }
-        let (static_system_prefix, dynamic_prompt) =
-            assemble_sandbox_author_prompt_with_grounding_and_feedback_and_language(
-                dag,
-                subskill_id,
-                difficulty,
-                grounding,
-                validation_feedback,
-                self.study_language,
-            );
-        let resp = self
-            .provider
-            .complete(&CompletionRequest {
-                model: self.model.clone(),
-                static_system_prefix,
-                dynamic_prompt,
-                max_tokens: 2048,
-                effort: self.effort.clone(),
-            })
-            .await?;
-        let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(&cleaned).map_err(|e| {
-            AgentError::Parse(format!(
-                "invalid SandboxExerciseArtifact JSON: {e} (raw: {cleaned})"
-            ))
-        })
-    }
-
-    /// Authors one excerpt interrogation against the supplied authoritative chunks.
-    pub async fn author_excerpt_interrogation(
-        &self,
-        topic_id: &TopicId,
-        subskill_id: &SubskillId,
-        difficulty: DifficultyBias,
-        candidates: &[SourceChunk],
-    ) -> Result<ExcerptInterrogationArtifact, AgentError> {
-        self.author_excerpt_interrogation_with_feedback(
-            topic_id,
+        closed_source_passages(grounding, "sandbox authoring")?;
+        let (static_system_prefix, dynamic_prompt) = assemble_sandbox_author_prompt(
+            dag,
             subskill_id,
             difficulty,
-            candidates,
-            None,
-        )
-        .await
+            grounding,
+            validation_feedback,
+            self.client.study_language,
+        );
+        self.client
+            .complete_json(
+                static_system_prefix,
+                dynamic_prompt,
+                2048,
+                "SandboxExerciseArtifact",
+            )
+            .await
     }
 
     /// The LLM picks a candidate and writes the anchor, question, and rubric. Rust then stamps
@@ -790,31 +470,23 @@ impl<'a> ExerciseAuthor<'a> {
                 "cannot author an ExcerptInterrogation without candidate source chunks".into(),
             ));
         }
-        let (static_system_prefix, dynamic_prompt) =
-            assemble_excerpt_author_prompt_with_feedback_and_language(
-                topic_id,
-                subskill_id,
-                difficulty,
-                candidates,
-                validation_feedback,
-                self.study_language,
-            );
-        let resp = self
-            .provider
-            .complete(&CompletionRequest {
-                model: self.model.clone(),
+        let (static_system_prefix, dynamic_prompt) = assemble_excerpt_author_prompt(
+            topic_id,
+            subskill_id,
+            difficulty,
+            candidates,
+            validation_feedback,
+            self.client.study_language,
+        );
+        let proposal: ExcerptAuthorProposal = self
+            .client
+            .complete_json(
                 static_system_prefix,
                 dynamic_prompt,
-                max_tokens: 1024,
-                effort: self.effort.clone(),
-            })
+                1024,
+                "ExcerptInterrogation proposal",
+            )
             .await?;
-        let cleaned = strip_json_fence(&resp.content);
-        let proposal: ExcerptAuthorProposal = serde_json::from_str(&cleaned).map_err(|e| {
-            AgentError::Parse(format!(
-                "invalid ExcerptInterrogation proposal JSON: {e} (raw: {cleaned})"
-            ))
-        })?;
         let chunk = {
             let mut matches = candidates.iter().filter(|chunk| {
                 chunk.chunk_index == proposal.chunk_index

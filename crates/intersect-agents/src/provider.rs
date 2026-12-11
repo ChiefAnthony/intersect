@@ -73,6 +73,18 @@ pub(crate) fn http_client() -> Client {
         .expect("reqwest client with static configuration")
 }
 
+pub(crate) async fn read_http_body(resp: reqwest::Response) -> Result<String, AgentError> {
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(AgentError::ProviderHttp {
+            status: status.as_u16(),
+            body: text,
+        });
+    }
+    Ok(text)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionRequest {
     pub model: String,
@@ -185,14 +197,7 @@ impl LlmProvider for AnthropicClient {
                 builder = builder.header("x-api-key", &self.api_key);
             }
             let resp = builder.send().await?;
-            let status = resp.status();
-            let text = resp.text().await?;
-            if !status.is_success() {
-                return Err(AgentError::ProviderHttp {
-                    status: status.as_u16(),
-                    body: text,
-                });
-            }
+            let text = read_http_body(resp).await?;
             let parsed: Value = serde_json::from_str(&text)?;
             let content = parsed
                 .get("content")
@@ -265,14 +270,7 @@ impl LlmProvider for OpenAiCompatibleClient {
                 .json(&body)
                 .send()
                 .await?;
-            let status = resp.status();
-            let text = resp.text().await?;
-            if !status.is_success() {
-                return Err(AgentError::ProviderHttp {
-                    status: status.as_u16(),
-                    body: text,
-                });
-            }
+            let text = read_http_body(resp).await?;
             let parsed: Value = serde_json::from_str(&text)?;
             let content = parsed
                 .pointer("/choices/0/message/content")
@@ -637,18 +635,10 @@ impl ProviderRegistry {
         })
     }
 
-    /// Like [`Self::build_client`], but shareable across tokio tasks.
     pub fn build_shared_client(
         config: &VaultConfig,
         provider_override: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>, AgentError> {
-        Self::build_client(config, provider_override).map(Arc::from)
-    }
-
-    pub fn build_client(
-        config: &VaultConfig,
-        provider_override: Option<&str>,
-    ) -> Result<Box<dyn LlmProvider>, AgentError> {
         let resolved = Self::resolve_config(config, provider_override)?;
         match resolved.config.protocol {
             WireProtocol::CliHarness => {
@@ -656,32 +646,23 @@ impl ProviderRegistry {
                     .config
                     .harness
                     .ok_or_else(|| AgentError::MissingHarnessKind(resolved.name.clone()))?;
-                let default_bin = match harness {
-                    HarnessKind::Opencode => "opencode",
-                    HarnessKind::Agy => "agy",
-                    HarnessKind::ClaudeCode => "claude",
-                    HarnessKind::Codex => "codex",
-                    HarnessKind::Pi => "pi",
-                };
-                let binary = resolved
-                    .config
-                    .binary
-                    .unwrap_or_else(|| default_bin.to_owned());
+                let binary = intersect_memory::provider_binary(&resolved.config)
+                    .ok_or_else(|| AgentError::MissingHarnessKind(resolved.name.clone()))?;
                 if harness == HarnessKind::Pi {
-                    return Ok(Box::new(crate::pi::PiRpcClient::new(binary)));
+                    return Ok(Arc::new(crate::pi::PiRpcClient::new(binary)));
                 }
-                Ok(Box::new(CliHarnessClient::new(harness, binary)))
+                Ok(Arc::new(CliHarnessClient::new(harness, binary)))
             }
             WireProtocol::Anthropic => {
                 let api_key = provider_api_key(&resolved.config)?;
-                Ok(Box::new(AnthropicClient::new(
+                Ok(Arc::new(AnthropicClient::new(
                     resolved.config.base_url,
                     api_key,
                 )))
             }
             WireProtocol::OpenAiCompatible => {
                 let api_key = provider_api_key(&resolved.config)?;
-                Ok(Box::new(OpenAiCompatibleClient::new(
+                Ok(Arc::new(OpenAiCompatibleClient::new(
                     resolved.config.base_url,
                     api_key,
                 )))
@@ -734,6 +715,19 @@ impl MockLlmProvider {
             .is_some_and(|l| l.trim() == format!("ROLE={role}"))
     }
 
+    /// Parses `[chunk_index=N] source_id=... citation=...` headers emitted in grounded prompts.
+    fn parse_chunk_header(line: &str) -> Option<(SourceId, u32)> {
+        let rest = line.trim().strip_prefix("[chunk_index=")?;
+        let (index, tail) = rest.split_once(']')?;
+        let chunk_index = index.parse::<u32>().ok()?;
+        let tail = tail.trim_start().strip_prefix("source_id=")?;
+        let (source_id, tail) = tail.split_once(char::is_whitespace)?;
+        let source_id = SourceId::new(source_id).ok()?;
+        tail.trim_start()
+            .starts_with("citation=")
+            .then_some((source_id, chunk_index))
+    }
+
     /// Returns `(source_id, chunk_index, formatted body)` for the first candidate in an
     /// `ROLE=excerpt_author` prompt.
     fn first_candidate(prompt: &str) -> Option<(SourceId, u32, String)> {
@@ -750,22 +744,9 @@ impl MockLlmProvider {
             if line.trim() == "END_CANDIDATE_CHUNKS" {
                 return None;
             }
-            let Some(rest) = line.strip_prefix("[chunk_index=") else {
+            let Some((source_id, index)) = Self::parse_chunk_header(line) else {
                 continue;
             };
-            let (index, tail) = rest.split_once(']')?;
-            let Ok(index) = index.parse::<u32>() else {
-                continue;
-            };
-            let tail = tail.trim_start();
-            let Some(tail) = tail.strip_prefix("source_id=") else {
-                continue;
-            };
-            let (source_id, tail) = tail.split_once(char::is_whitespace)?;
-            let source_id = SourceId::new(source_id).ok()?;
-            if !tail.trim_start().starts_with("citation=") {
-                continue;
-            }
             let mut body = Vec::new();
             for next in lines.by_ref() {
                 if next.starts_with("[chunk_index=") || next.trim() == "END_CANDIDATE_CHUNKS" {
@@ -821,28 +802,12 @@ impl MockLlmProvider {
             {
                 break;
             }
-            let Some(rest) = trimmed.strip_prefix("[chunk_index=") else {
-                continue;
-            };
-            let Some((index, tail)) = rest.split_once(']') else {
-                continue;
-            };
-            let Ok(chunk_index) = index.parse::<u32>() else {
-                continue;
-            };
-            let Some(tail) = tail.trim_start().strip_prefix("source_id=") else {
-                continue;
-            };
-            let Some((source_id, _)) = tail.split_once(char::is_whitespace) else {
-                continue;
-            };
-            let Ok(source_id) = SourceId::new(source_id) else {
-                continue;
-            };
-            candidates.push(ProposedSourceAnchor {
-                source_id,
-                chunk_index,
-            });
+            if let Some((source_id, chunk_index)) = Self::parse_chunk_header(trimmed) {
+                candidates.push(ProposedSourceAnchor {
+                    source_id,
+                    chunk_index,
+                });
+            }
         }
         candidates
     }
@@ -918,60 +883,51 @@ impl MockLlmProvider {
                 None => format!("# {topic_title}\n\nStructured mastery DAG.\n"),
             };
             let w = PrerequisiteWeight::new(0.7).unwrap();
-            let s1 = SubskillId::new(format!("{topic_slug}-foundations")).unwrap();
-            let s2 = SubskillId::new(format!("{topic_slug}-mechanics")).unwrap();
-            let s3 = SubskillId::new(format!("{topic_slug}-edge-cases")).unwrap();
-            let s4 = SubskillId::new(format!("{topic_slug}-synthesis")).unwrap();
+            let specs = [
+                ("foundations", "Foundations", "Core mental models for"),
+                (
+                    "mechanics",
+                    "Core Mechanics",
+                    "Primary state transitions in",
+                ),
+                (
+                    "edge-cases",
+                    "Failure Modes",
+                    "Edge cases and invariants in",
+                ),
+                (
+                    "synthesis",
+                    "Integrative Synthesis",
+                    "End-to-end reasoning across",
+                ),
+            ];
+            let mut prev: Option<SubskillId> = None;
+            let subskills = specs
+                .into_iter()
+                .enumerate()
+                .map(|(position, (slug, title_suffix, note_prefix))| {
+                    let id = SubskillId::new(format!("{topic_slug}-{slug}")).unwrap();
+                    let (prerequisites, prerequisite_weights) = match prev.take() {
+                        Some(p) => (vec![p.clone()], BTreeMap::from([(p, w)])),
+                        None => (Vec::new(), BTreeMap::new()),
+                    };
+                    prev = Some(id.clone());
+                    ProposedSubskill {
+                        id,
+                        title: format!("{topic_title} {title_suffix}"),
+                        prerequisites,
+                        prerequisite_weights,
+                        initial_notes: format!("{note_prefix} {topic_title}.{grounding}\n"),
+                        source_anchors: Self::anchor_for(&candidates, position),
+                        resolved_anchors: Vec::new(),
+                    }
+                })
+                .collect();
 
             let curr = MappedCurriculum {
                 topic_id: TopicId::new(topic_slug).unwrap(),
                 title: topic_title.to_owned(),
-                subskills: vec![
-                    ProposedSubskill {
-                        id: s1.clone(),
-                        title: format!("{topic_title} Foundations"),
-                        prerequisites: vec![],
-                        prerequisite_weights: BTreeMap::new(),
-                        initial_notes: format!(
-                            "Core mental models for {topic_title}.{grounding}\n"
-                        ),
-                        source_anchors: Self::anchor_for(&candidates, 0),
-                        resolved_anchors: Vec::new(),
-                    },
-                    ProposedSubskill {
-                        id: s2.clone(),
-                        title: format!("{topic_title} Core Mechanics"),
-                        prerequisites: vec![s1.clone()],
-                        prerequisite_weights: BTreeMap::from([(s1.clone(), w)]),
-                        initial_notes: format!(
-                            "Primary state transitions in {topic_title}.{grounding}\n"
-                        ),
-                        source_anchors: Self::anchor_for(&candidates, 1),
-                        resolved_anchors: Vec::new(),
-                    },
-                    ProposedSubskill {
-                        id: s3.clone(),
-                        title: format!("{topic_title} Failure Modes"),
-                        prerequisites: vec![s2.clone()],
-                        prerequisite_weights: BTreeMap::from([(s2.clone(), w)]),
-                        initial_notes: format!(
-                            "Edge cases and invariants in {topic_title}.{grounding}\n"
-                        ),
-                        source_anchors: Self::anchor_for(&candidates, 2),
-                        resolved_anchors: Vec::new(),
-                    },
-                    ProposedSubskill {
-                        id: s4,
-                        title: format!("{topic_title} Integrative Synthesis"),
-                        prerequisites: vec![s3.clone()],
-                        prerequisite_weights: BTreeMap::from([(s3, w)]),
-                        initial_notes: format!(
-                            "End-to-end reasoning across {topic_title}.{grounding}\n"
-                        ),
-                        source_anchors: Self::anchor_for(&candidates, 3),
-                        resolved_anchors: Vec::new(),
-                    },
-                ],
+                subskills,
                 overview_markdown: overview,
                 sources: Vec::new(),
                 source_scopes: Vec::new(),
@@ -1167,11 +1123,6 @@ pub fn mock_flaw_artifact_json() -> String {
         "answer_explanation": "The range 0..=n is inclusive, so it sums n + 1 elements and can index out of bounds; it should be 0..n."
     })
     .to_string()
-}
-
-/// The deterministic SQL sandbox exercise returned for `ROLE=sandbox_author`.
-pub fn mock_sandbox_artifact_json() -> String {
-    mock_sandbox_artifact_for("core")
 }
 
 fn mock_sandbox_artifact_for(subskill: &str) -> String {

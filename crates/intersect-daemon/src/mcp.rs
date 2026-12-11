@@ -47,36 +47,6 @@ pub trait McpBackend: Send {
     ) -> BoxFuture<'a, Result<OpenSurfaceResult, RpcError>>;
 }
 
-impl<B: McpBackend + ?Sized> McpBackend for &mut B {
-    fn get_knowledge_frontier<'a>(
-        &'a mut self,
-        params: GetKnowledgeFrontierParams,
-    ) -> BoxFuture<'a, Result<GetKnowledgeFrontierResult, RpcError>> {
-        (**self).get_knowledge_frontier(params)
-    }
-
-    fn log_misconception<'a>(
-        &'a mut self,
-        params: LogMisconceptionParams,
-    ) -> BoxFuture<'a, Result<LogMisconceptionResult, RpcError>> {
-        (**self).log_misconception(params)
-    }
-
-    fn create_capture<'a>(
-        &'a mut self,
-        params: CreateCaptureParams,
-    ) -> BoxFuture<'a, Result<CreateCaptureResult, RpcError>> {
-        (**self).create_capture(params)
-    }
-
-    fn open_surface<'a>(
-        &'a mut self,
-        params: OpenSurfaceParams,
-    ) -> BoxFuture<'a, Result<OpenSurfaceResult, RpcError>> {
-        (**self).open_surface(params)
-    }
-}
-
 /// Direct in-process backend over a [`DaemonHandle`], useful for embedded tests.
 pub struct DaemonHandleMcpBackend {
     handle: DaemonHandle,
@@ -119,16 +89,16 @@ impl McpBackend for DaemonHandleMcpBackend {
 }
 
 /// Serves MCP JSON-RPC 2.0 over process stdin and stdout until stdin EOF.
-pub async fn serve_mcp_stdio<B: McpBackend>(backend: B) -> std::io::Result<()> {
+pub async fn serve_mcp_stdio<B: McpBackend + ?Sized>(backend: &mut B) -> std::io::Result<()> {
     serve_mcp_io(tokio::io::stdin(), tokio::io::stdout(), backend).await
 }
 
 /// Serves MCP JSON-RPC 2.0 over arbitrary async byte streams (NDJSON, one message per line).
-pub async fn serve_mcp_io<R, W, B>(reader: R, mut writer: W, mut backend: B) -> std::io::Result<()>
+pub async fn serve_mcp_io<R, W, B>(reader: R, mut writer: W, backend: &mut B) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
-    B: McpBackend,
+    B: McpBackend + ?Sized,
 {
     let mut lines = BufReader::new(reader).lines();
     while let Some(line) = lines.next_line().await? {
@@ -136,7 +106,7 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        let Some(response) = handle_mcp_line(trimmed, &mut backend).await else {
+        let Some(response) = handle_mcp_line(trimmed, backend).await else {
             continue;
         };
         let encoded = serde_json::to_string(&response)
@@ -148,7 +118,7 @@ where
     Ok(())
 }
 
-async fn handle_mcp_line<B: McpBackend>(line: &str, backend: &mut B) -> Option<Value> {
+async fn handle_mcp_line<B: McpBackend + ?Sized>(line: &str, backend: &mut B) -> Option<Value> {
     let msg: Value = match serde_json::from_str(line) {
         Ok(val) => val,
         Err(err) => {
@@ -249,7 +219,7 @@ fn parse_source_str(raw: &str) -> SourceRef {
     }
 }
 
-async fn call_tool<B: McpBackend>(name: &str, args: Value, backend: &mut B) -> Value {
+async fn call_tool<B: McpBackend + ?Sized>(name: &str, args: Value, backend: &mut B) -> Value {
     match name {
         "get_knowledge_frontier" => {
             let params: GetKnowledgeFrontierParams = match serde_json::from_value(args) {

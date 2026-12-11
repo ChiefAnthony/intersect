@@ -2,22 +2,22 @@
 //! closed (or the request refused while a model call is in flight), starting over begins with
 //! the diagnostic without an architect call, and late belief results cannot resurrect anything.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
-use intersect_agents::provider::BoxFuture;
-use intersect_agents::{
-    AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider,
+use common::{
+    Recorded, RpcClient, fast, gated, mock_options as options, skid,
+    start_recorded as start_recorded_with_mock, tid, wait_for_idle,
 };
-use intersect_daemon::{
-    Daemon, DaemonHandle, DaemonOptions, SessionEvent, spawn_duplex_connection,
-};
+use intersect_daemon::{Daemon, DaemonHandle, SessionEvent};
 use intersect_domain::{
-    FsrsState, MasteryLevel, SessionId, SourceId, StudyLanguage, Subskill, SubskillId, Topic,
-    TopicId, TrackPhase, TurnNumber,
+    FsrsState, MasteryLevel, SessionId, SourceId, StudyLanguage, Subskill, Topic, TopicId,
+    TrackPhase, TurnNumber,
 };
 use intersect_memory::VaultStore;
 use intersect_protocol::{
@@ -25,87 +25,22 @@ use intersect_protocol::{
     PreviewRemovalParams, RemovalOperation, RemovalTarget, ResetTopicParams, RpcError, SessionKind,
     StartTrackParams, methods,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-fn tid(raw: &str) -> TopicId {
-    TopicId::new(raw).unwrap()
-}
-fn skid(raw: &str) -> SubskillId {
-    SubskillId::new(raw).unwrap()
+async fn start_recorded(tmp: &TempDir) -> (Daemon, Recorded) {
+    start_recorded_with_mock(tmp, true).await
 }
 
-/// Blocks every model call until the test opens the gate.
-struct GateProvider {
-    inner: MockLlmProvider,
-    gate: Arc<Semaphore>,
-}
-
-impl LlmProvider for GateProvider {
-    fn complete<'a>(
-        &'a self,
-        req: &'a CompletionRequest,
-    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
-        Box::pin(async move {
-            let permit = self
-                .gate
-                .acquire()
-                .await
-                .map_err(|_| AgentError::ProviderHttp {
-                    status: 500,
-                    body: "gate closed".into(),
-                })?;
-            permit.forget();
-            self.inner.complete(req).await
-        })
-    }
-}
-
-fn options(tmp: &TempDir, provider: Arc<dyn LlmProvider>) -> DaemonOptions {
-    let mut options = DaemonOptions::new(tmp.path(), provider);
-    options.socket_path = tmp.path().join("intersect.sock");
-    options.start_watcher = false;
-    options.mock = true;
-    options
-}
-
-async fn start_recorded(tmp: &TempDir) -> (Daemon, Arc<Mutex<Vec<CompletionRequest>>>) {
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let provider = Arc::new(MockLlmProvider::with_recorder(Arc::clone(&recorded)));
-    (
-        Daemon::start(options(tmp, provider)).await.unwrap(),
-        recorded,
-    )
-}
-
-fn architect_calls(recorded: &Arc<Mutex<Vec<CompletionRequest>>>) -> usize {
+fn architect_calls(recorded: &Recorded) -> usize {
     recorded
         .lock()
         .unwrap()
         .iter()
         .filter(|r| r.dynamic_prompt.starts_with("ROLE=architect"))
         .count()
-}
-
-async fn wait_for_idle(handle: &DaemonHandle, session_id: &SessionId) {
-    let mut subscription = handle.subscribe(session_id).unwrap();
-    if !subscription.status.busy {
-        return;
-    }
-    loop {
-        match timeout(Duration::from_secs(30), subscription.receiver.recv())
-            .await
-            .expect("session never went idle")
-        {
-            Ok(SessionEvent::Status(status)) if !status.busy => return,
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(err) => panic!("session stream closed: {err}"),
-        }
-    }
 }
 
 fn write_book(dir: &Path) -> std::path::PathBuf {
@@ -258,11 +193,9 @@ async fn a_session_in_a_model_call_is_refused_and_an_idle_one_is_closed_and_anno
     let tmp = TempDir::new().unwrap();
     seed_placed_track(tmp.path());
     let gate = Arc::new(Semaphore::new(0));
-    let provider = Arc::new(GateProvider {
-        inner: MockLlmProvider::new(),
-        gate: Arc::clone(&gate),
-    });
-    let daemon = Daemon::start(options(&tmp, provider)).await.unwrap();
+    let daemon = Daemon::start(options(&tmp, gated(Arc::clone(&gate))))
+        .await
+        .unwrap();
     let handle = daemon.handle();
     let connection = handle.connect();
     let accepted = connection.start_track(track_for(&tid("raft"))).unwrap();
@@ -466,8 +399,7 @@ async fn a_source_in_use_is_refused_naming_its_tracks_then_deletes_once_they_are
 async fn deleting_a_session_and_a_capture_over_json_rpc() {
     let tmp = TempDir::new().unwrap();
     seed_placed_track(tmp.path());
-    let provider = Arc::new(MockLlmProvider::new());
-    let daemon = Daemon::start(options(&tmp, provider)).await.unwrap();
+    let daemon = Daemon::start(options(&tmp, fast())).await.unwrap();
     let handle = daemon.handle();
     let connection = handle.connect();
     let accepted = connection.start_track(track_for(&tid("raft"))).unwrap();
@@ -530,9 +462,7 @@ async fn an_open_review_that_contains_a_removed_skill_is_closed() {
         };
         vault.save_subskill(&sub).unwrap();
     }
-    let daemon = Daemon::start(options(&tmp, Arc::new(MockLlmProvider::new())))
-        .await
-        .unwrap();
+    let daemon = Daemon::start(options(&tmp, fast())).await.unwrap();
     let handle = daemon.handle();
     let connection = handle.connect();
     let review = connection
@@ -593,11 +523,9 @@ async fn a_belief_result_arriving_after_a_delete_or_reset_does_not_come_back() {
     let tmp = TempDir::new().unwrap();
     seed_placed_track(tmp.path());
     let gate = Arc::new(Semaphore::new(0));
-    let provider = Arc::new(GateProvider {
-        inner: MockLlmProvider::new(),
-        gate: Arc::clone(&gate),
-    });
-    let daemon = Daemon::start(options(&tmp, provider)).await.unwrap();
+    let daemon = Daemon::start(options(&tmp, gated(Arc::clone(&gate))))
+        .await
+        .unwrap();
     let handle = daemon.handle();
     let vault = VaultStore::open_without_reconcile(daemon.vault_path()).unwrap();
 
@@ -657,66 +585,4 @@ async fn a_belief_result_arriving_after_a_delete_or_reset_does_not_come_back() {
     assert_eq!(beliefs_about(&vault, "raft-log"), 0);
     assert_eq!(beliefs_about(&vault, "raft-election"), 0);
     assert!(daemon.shutdown().await);
-}
-
-// ---- A small JSON-RPC client for the wire-level checks -----------------------------------
-
-struct RpcClient {
-    reader: BufReader<ReadHalf<DuplexStream>>,
-    writer: WriteHalf<DuplexStream>,
-    next_id: u64,
-}
-
-impl RpcClient {
-    async fn connect(handle: &DaemonHandle) -> Self {
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        spawn_duplex_connection(handle, server);
-        let (reader, writer) = tokio::io::split(client);
-        Self {
-            reader: BufReader::new(reader),
-            writer,
-            next_id: 1,
-        }
-    }
-
-    async fn call(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let mut line = serde_json::to_string(&frame).unwrap();
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await.unwrap();
-        self.writer.flush().await.unwrap();
-        loop {
-            let mut response = String::new();
-            let read = timeout(
-                Duration::from_secs(20),
-                self.reader.read_line(&mut response),
-            )
-            .await
-            .expect("timed out waiting for a daemon frame")
-            .unwrap();
-            assert!(read > 0, "the daemon closed the connection");
-            let value: Value = serde_json::from_str(response.trim()).unwrap();
-            if value.get("id") == Some(&json!(id)) {
-                return value;
-            }
-        }
-    }
-
-    async fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let frame = self.call(method, params).await;
-        if let Some(error) = frame.get("error") {
-            panic!("request `{method}` failed: {error}");
-        }
-        frame["result"].clone()
-    }
-
-    async fn call_error(&mut self, method: &str, params: Value) -> Value {
-        let frame = self.call(method, params).await;
-        frame
-            .get("error")
-            .cloned()
-            .unwrap_or_else(|| panic!("request `{method}` unexpectedly succeeded: {frame}"))
-    }
 }

@@ -14,12 +14,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::JsonRpcNotification;
 
-/// Serde helper: an absent optional field deserializes to `None` without requiring the
-/// payload type to implement `Default`.
-fn none<T>() -> Option<T> {
-    None
-}
-
 // ---------------------------------------------------------------------------------------------
 // hello
 // ---------------------------------------------------------------------------------------------
@@ -60,7 +54,7 @@ pub enum DispatchCommandParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DispatchCommandEnvelope {
     pub command: Command,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_seq: Option<u64>,
 }
 
@@ -115,13 +109,13 @@ pub type AttachSessionResult = SessionAccepted;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartTrackParams {
     /// Topic prompt, matching `intersect start "<topic>"`.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
     /// Pending capture to start from, matching `intersect start --capture <id>`.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_id: Option<CaptureId>,
     /// Falls back to the vault's `default_target_level` when omitted.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_level: Option<MasteryLevel>,
     /// Trigger the Intent Guard disambiguation before mapping, matching `start --ambiguous`.
     #[serde(default)]
@@ -130,13 +124,13 @@ pub struct StartTrackParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_ids: Vec<SourceId>,
     /// Existing topic to launch by exact id instead of deriving one from the prompt.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<TopicId>,
     /// Revision-pinned chapter or page scopes that ground this track.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_scopes: Vec<SourceScope>,
     /// Parent book container for a planned chapter topic.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_topic: Option<TopicId>,
 }
 
@@ -144,7 +138,7 @@ pub struct StartTrackParams {
 pub struct ResumeSessionParams {
     /// Omitted resumes the latest open study session, matching `intersect resume`.
     /// Review sessions (`rev-…`) must be named explicitly.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
 }
 
@@ -186,7 +180,7 @@ pub struct TopicSummary {
     pub title: String,
     pub target_level: MasteryLevel,
     pub subskill_count: usize,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_topic: Option<TopicId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceId>,
@@ -230,7 +224,7 @@ pub struct ListCapturesResult {
 pub struct InspectWorkspaceParams {
     /// Omitted inspects the connection's attached session. A named session is read-only and
     /// does not change the attachment.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
 }
 
@@ -255,7 +249,7 @@ pub struct InspectWorkspaceResult {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetKnowledgeFrontierParams {
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<TopicId>,
 }
 
@@ -301,7 +295,7 @@ pub struct LogMisconceptionResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateCaptureParams {
     pub concept: String,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceRef>,
 }
 
@@ -312,12 +306,12 @@ pub struct CreateCaptureResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenSurfaceParams {
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
     pub surface: SemanticSurface,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_artifact: Option<SandboxExerciseArtifact>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flaw_artifact: Option<FlawSpotterArtifact>,
 }
 
@@ -349,11 +343,11 @@ pub const AUTO_EMBEDDER: &str = "auto";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestSourceParams {
     pub path: String,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<SourceId>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedder: Option<String>,
 }
 
@@ -390,15 +384,15 @@ pub struct GetSourceOutlineResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanBookParams {
     pub source_id: SourceId,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_level: Option<MasteryLevel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub section_indices: Vec<u32>,
     /// `en` or `sv`: the language this book's topics are studied in. Omitted keeps the
     /// vault's `study_language` setting, then the language detected at ingest.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub study_language: Option<String>,
 }
 
@@ -433,7 +427,7 @@ pub struct SessionStatusParams {
     pub view_seq: u64,
     /// Why the last cascade failed, in words for the learner. Absent while busy and after a
     /// cascade that finished. `resume_session` retries the step.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -468,23 +462,23 @@ pub struct ProviderInfo {
     /// CLI harness: the binary resolves on PATH or a known install dir. HTTP: `api_key_env`
     /// is set and non-empty.
     pub available: bool,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
     #[serde(default)]
     pub suggested_models: Vec<String>,
     /// The tutor-strong, helpers-cheap split worth applying for this provider. Absent when the
     /// provider has no known models.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_models: Option<RoleModelsWire>,
     /// The reasoning effort worth setting per job. Absent when the provider takes no effort.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_efforts: Option<RoleEffortsWire>,
     /// Effort levels the provider accepts, weakest first; empty when it takes none. Any other
     /// value is refused as `InvalidParams`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effort_levels: Vec<String>,
     /// Absent for a provider that takes no API key, and from older daemons.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<ApiKeyStatus>,
 }
 
@@ -510,7 +504,7 @@ pub struct ListModelsResult {
     pub provider: String,
     pub models: Vec<ModelInfo>,
     /// Why the provider could not be asked; `models` then holds only the built-in presets.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -569,44 +563,44 @@ pub struct SettingsResult {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialRoleModels {
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tutor: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub architect: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extractor: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingestion: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialRoleEfforts {
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tutor: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub architect: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extractor: Option<String>,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSettingsParams {
     /// Must name a configured provider, else `InvalidParams`.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
     /// Sets all five roles to this model.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Per-role overrides, applied after `model`.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<PartialRoleModels>,
     /// Per-role effort; each value must be one of the provider's `effort_levels`, or empty for
     /// the provider default.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<PartialRoleEfforts>,
 }
 
@@ -633,7 +627,7 @@ pub struct RebuildVaultResult {
 pub struct BackfillEmbeddingsParams {
     /// Embedding provider override; the vault's `[embeddings]` config (default `hash`)
     /// applies when omitted.
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedder: Option<String>,
 }
 

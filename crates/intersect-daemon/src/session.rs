@@ -13,8 +13,8 @@ use intersect_agents::{
 use intersect_domain::{
     ActiveWorkspaceView, BeliefRecord, BeliefStatus, CaptureItem, CaptureStatus, Command, Effect,
     FlawSpotterArtifact, SandboxExerciseArtifact, SchedulerConfig, SemanticSurface, SessionId,
-    SkillDag, SourceId, SourceRecord, SourceScope, SourceSection, StudyLanguage, SubskillId, Topic,
-    TopicId, plan_book_chapters, slugify,
+    SkillDag, SourceId, SourceScope, SourceSection, StudyLanguage, SubskillId, Topic, TopicId,
+    plan_book_chapters, slugify,
 };
 use intersect_engine::{fsrs::retrievability, pacer::is_due, review_queue};
 use intersect_memory::index::IndexError;
@@ -32,21 +32,20 @@ use intersect_protocol::{
     InspectWorkspaceParams, InspectWorkspaceResult, ListCapturesResult, ListModelsParams,
     ListModelsResult, ListSessionsResult, ListSourcesResult, ListTopicsResult,
     LogMisconceptionParams, LogMisconceptionResult, ModelInfo, OpenSurfaceParams,
-    OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult, PreviewRemovalParams,
-    RebuildVaultResult, RemovalPreview, RemovalResult, RemovalTarget, ResetTopicParams,
-    ResumeSessionParams, RpcError, SessionAccepted, SessionClosedParams, SessionKind,
-    SessionStatusParams, SessionSummary, SetApiKeyParams, SettingsResult, SourceSummary,
-    StartReviewParams, StartTrackParams, TopicFrontierSummary, TopicSummary, UpdateSettingsParams,
-    ViewUpdatedParams,
+    OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult, RebuildVaultResult,
+    RemovalResult, RemovalTarget, ResetTopicParams, ResumeSessionParams, RpcError, SessionAccepted,
+    SessionClosedParams, SessionKind, SessionStatusParams, SessionSummary, SetApiKeyParams,
+    SettingsResult, StartReviewParams, StartTrackParams, TopicFrontierSummary, TopicSummary,
+    UpdateSettingsParams, ViewUpdatedParams,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::beliefs::{BeliefWorker, DRAIN_TIMEOUT};
-use crate::core::{Core, ViewObserver};
+use crate::core::{Core, ViewObserver, merge_and_pin_source_scopes};
 use crate::failure::learner_message;
-use crate::ingestion::{IngestionError, SourceIngestionWorker};
+use crate::ingestion::{IngestionError, SourceIngestionWorker, source_summary};
 use crate::lock::{VaultDaemonLock, VaultLockError};
 use crate::review::ReviewRuntime;
 use crate::runtime::{RuntimeError, SessionRuntime, StartTrackInput, derive_allow_code_exercises};
@@ -209,7 +208,7 @@ impl Daemon {
 
     /// Stops every actor, drains the one belief worker, and releases the vault lock.
     pub async fn shutdown(self) -> bool {
-        self.inner.shutdown().await
+        self.handle().shutdown().await
     }
 }
 
@@ -227,166 +226,49 @@ impl DaemonHandle {
         }
     }
 
-    pub fn socket_path(&self) -> &Path {
-        &self.inner.socket_path
-    }
-
-    pub fn vault_path(&self) -> &Path {
-        self.inner.vault.root()
-    }
-
-    pub fn hello(&self, params: HelloParams) -> Result<HelloResult, RpcError> {
-        self.inner.hello(params)
-    }
-
-    pub fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
-        self.inner.list_topics()
-    }
-
-    pub fn get_settings(&self) -> Result<SettingsResult, RpcError> {
-        self.inner.get_settings()
-    }
-
-    pub async fn list_models(
-        &self,
-        params: ListModelsParams,
-    ) -> Result<ListModelsResult, RpcError> {
-        self.inner.list_models(params).await
-    }
-
-    pub fn set_api_key(&self, params: SetApiKeyParams) -> Result<SettingsResult, RpcError> {
-        self.inner.set_api_key(params)
-    }
-
-    pub fn update_settings(
-        &self,
-        params: UpdateSettingsParams,
-    ) -> Result<SettingsResult, RpcError> {
-        self.inner.update_settings(params)
-    }
-
-    pub fn get_source_outline(
-        &self,
-        params: GetSourceOutlineParams,
-    ) -> Result<GetSourceOutlineResult, RpcError> {
-        self.inner.get_source_outline(params)
-    }
-
-    pub fn plan_book(&self, params: PlanBookParams) -> Result<PlanBookResult, RpcError> {
-        self.inner.plan_book(params)
-    }
-
-    pub async fn rebuild_vault(&self) -> Result<RebuildVaultResult, RpcError> {
-        self.inner.rebuild_vault().await
-    }
-
-    pub async fn backfill_embeddings(
-        &self,
-        params: BackfillEmbeddingsParams,
-    ) -> Result<BackfillEmbeddingsResult, RpcError> {
-        self.inner.backfill_embeddings(params).await
-    }
-
-    pub fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
-        self.inner.list_sessions()
-    }
-
-    /// What deleting or starting over would change, counted by the same plan that runs it.
-    pub fn preview_removal(
-        &self,
-        params: PreviewRemovalParams,
-    ) -> Result<RemovalPreview, RpcError> {
-        self.inner.preview_removal(&params.target)
-    }
-
     pub async fn delete_topic(&self, params: DeleteTopicParams) -> Result<RemovalResult, RpcError> {
-        self.inner
-            .remove(RemovalTarget::Topic {
-                topic_id: params.topic_id,
-                delete_sources: params.delete_sources,
-            })
-            .await
+        self.remove(RemovalTarget::Topic {
+            topic_id: params.topic_id,
+            delete_sources: params.delete_sources,
+        })
+        .await
     }
 
     pub async fn reset_topic(&self, params: ResetTopicParams) -> Result<RemovalResult, RpcError> {
-        self.inner
-            .remove(RemovalTarget::ResetTopic {
-                topic_id: params.topic_id,
-            })
-            .await
+        self.remove(RemovalTarget::ResetTopic {
+            topic_id: params.topic_id,
+        })
+        .await
     }
 
     pub async fn delete_session(
         &self,
         params: intersect_protocol::DeleteSessionParams,
     ) -> Result<RemovalResult, RpcError> {
-        self.inner
-            .remove(RemovalTarget::Session {
-                session_id: params.session_id,
-            })
-            .await
+        self.remove(RemovalTarget::Session {
+            session_id: params.session_id,
+        })
+        .await
     }
 
     pub async fn delete_source(
         &self,
         params: DeleteSourceParams,
     ) -> Result<RemovalResult, RpcError> {
-        self.inner
-            .remove(RemovalTarget::Source {
-                source_id: params.source_id,
-            })
-            .await
+        self.remove(RemovalTarget::Source {
+            source_id: params.source_id,
+        })
+        .await
     }
 
     pub async fn delete_capture(
         &self,
         params: intersect_protocol::DeleteCaptureParams,
     ) -> Result<RemovalResult, RpcError> {
-        self.inner
-            .remove(RemovalTarget::Capture {
-                capture_id: params.capture_id,
-            })
-            .await
-    }
-
-    pub fn list_captures(&self) -> Result<ListCapturesResult, RpcError> {
-        self.inner.list_captures()
-    }
-
-    pub fn subscribe(&self, session_id: &SessionId) -> Result<SessionSubscription, RpcError> {
-        self.inner.subscribe(session_id)
-    }
-
-    pub fn inspect(&self, session_id: &SessionId) -> Result<InspectWorkspaceResult, RpcError> {
-        self.inner.inspect(session_id)
-    }
-
-    pub fn get_knowledge_frontier(
-        &self,
-        params: GetKnowledgeFrontierParams,
-    ) -> Result<GetKnowledgeFrontierResult, RpcError> {
-        self.inner.get_knowledge_frontier(params)
-    }
-
-    pub async fn log_misconception(
-        &self,
-        params: LogMisconceptionParams,
-    ) -> Result<LogMisconceptionResult, RpcError> {
-        self.inner.log_misconception(params).await
-    }
-
-    pub fn create_capture(
-        &self,
-        params: CreateCaptureParams,
-    ) -> Result<CreateCaptureResult, RpcError> {
-        self.inner.create_capture(params)
-    }
-
-    pub async fn open_surface(
-        &self,
-        params: OpenSurfaceParams,
-    ) -> Result<OpenSurfaceResult, RpcError> {
-        self.inner.open_surface(params).await
+        self.remove(RemovalTarget::Capture {
+            capture_id: params.capture_id,
+        })
+        .await
     }
 
     /// The one belief worker shared by every session. Exposed for diagnostics and tests.
@@ -460,7 +342,7 @@ impl Connection {
     }
 
     pub fn start_track(&self, params: StartTrackParams) -> Result<SessionAccepted, RpcError> {
-        let handle = self.daemon.inner.spawn_study(params)?;
+        let handle = self.daemon.spawn_study(params)?;
         let accepted = SessionAccepted {
             session_id: handle.id.clone(),
             view_seq: handle.view_seq(),
@@ -473,11 +355,11 @@ impl Connection {
         &self,
         params: IngestSourceParams,
     ) -> Result<IngestSourceResult, RpcError> {
-        self.daemon.inner.ingest_source(params).await
+        self.daemon.ingest_source(params).await
     }
 
     pub async fn list_sources(&self) -> Result<ListSourcesResult, RpcError> {
-        self.daemon.inner.list_sources().await
+        self.daemon.list_sources().await
     }
 
     /// Binds the connection to a session, reopening it from disk when it is not in memory.
@@ -487,9 +369,9 @@ impl Connection {
         &self,
         params: ResumeSessionParams,
     ) -> Result<(SessionAccepted, SessionSubscription), RpcError> {
-        let handle = self.daemon.inner.spawn_resume(params)?;
-        self.daemon.inner.ensure_resumed(&handle).await?;
-        let subscription = self.daemon.inner.subscribe(&handle.id)?;
+        let handle = self.daemon.spawn_resume(params)?;
+        self.daemon.ensure_resumed(&handle).await?;
+        let subscription = self.daemon.subscribe(&handle.id)?;
         let accepted = SessionAccepted {
             session_id: handle.id.clone(),
             view_seq: subscription.view.view_seq,
@@ -499,7 +381,7 @@ impl Connection {
     }
 
     pub fn start_review(&self, params: StartReviewParams) -> Result<SessionAccepted, RpcError> {
-        let handle = self.daemon.inner.spawn_review(params)?;
+        let handle = self.daemon.spawn_review(params)?;
         let accepted = SessionAccepted {
             session_id: handle.id.clone(),
             view_seq: handle.view_seq(),
@@ -514,7 +396,7 @@ impl Connection {
         &self,
         params: AttachSessionParams,
     ) -> Result<(SessionAccepted, SessionSubscription), RpcError> {
-        let subscription = self.daemon.inner.subscribe(&params.session_id)?;
+        let subscription = self.daemon.subscribe(&params.session_id)?;
         let accepted = SessionAccepted {
             session_id: params.session_id.clone(),
             view_seq: subscription.view.view_seq,
@@ -541,7 +423,7 @@ impl Connection {
     ) -> Result<DispatchCommandResult, RpcError> {
         let (command, expected_seq) = params.into_parts();
         let session_id = self.bound()?;
-        let handle = self.daemon.inner.session(&session_id)?;
+        let handle = self.daemon.session(&session_id)?;
 
         if let Some(expected) = expected_seq {
             let current = handle.view_seq();
@@ -587,7 +469,7 @@ impl Connection {
             Some(session_id) => session_id,
             None => self.bound()?,
         };
-        self.daemon.inner.inspect(&session_id)
+        self.daemon.inspect(&session_id)
     }
 
     fn bind(&self, session_id: SessionId) {
@@ -645,18 +527,6 @@ fn topic_summary(dag: &SkillDag, topic: &Topic) -> TopicSummary {
     }
 }
 
-fn source_summary(record: &SourceRecord) -> SourceSummary {
-    SourceSummary {
-        source_id: record.id.clone(),
-        title: record.title.clone(),
-        kind: record.kind,
-        origin_path: record.origin_path.clone(),
-        chunk_count: record.chunk_count,
-        ingested_at: record.ingested_at,
-        topics: record.topics.clone(),
-    }
-}
-
 fn pluralize(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
@@ -669,18 +539,6 @@ fn map_source_error(err: VaultError, source_id: &SourceId) -> RpcError {
         other => RpcError::Internal {
             message: other.to_string(),
         },
-    }
-}
-
-fn push_source_id(ids: &mut Vec<SourceId>, seen: &mut BTreeSet<SourceId>, id: &SourceId) {
-    if seen.insert(id.clone()) {
-        ids.push(id.clone());
-    }
-}
-
-fn push_scope(scopes: &mut Vec<SourceScope>, scope: &SourceScope) {
-    if !scopes.contains(scope) {
-        scopes.push(scope.clone());
     }
 }
 
@@ -822,13 +680,14 @@ fn enrich_skill_map_misconceptions(vault: &VaultStore, view: &mut ActiveWorkspac
     }
 }
 
-impl DaemonInner {
+impl DaemonHandle {
     fn enrich_skill_map_misconceptions(&self, view: &mut ActiveWorkspaceView) {
-        enrich_skill_map_misconceptions(&self.vault, view);
+        enrich_skill_map_misconceptions(&self.inner.vault, view);
     }
 
     async fn shutdown(&self) -> bool {
         let handles: Vec<Arc<SessionHandle>> = self
+            .inner
             .sessions
             .lock()
             .map(|mut sessions| sessions.drain().map(|(_, handle)| handle).collect())
@@ -845,6 +704,7 @@ impl DaemonInner {
             }
         }
         let watcher = self
+            .inner
             .watcher
             .lock()
             .ok()
@@ -852,12 +712,12 @@ impl DaemonInner {
         if let Some(mut watcher) = watcher {
             watcher.stop();
         }
-        let beliefs_ok = self.beliefs.shutdown(DRAIN_TIMEOUT).await;
-        let ingestion_ok = self.ingestion.shutdown_default().await;
+        let beliefs_ok = self.inner.beliefs.shutdown(DRAIN_TIMEOUT).await;
+        let ingestion_ok = self.inner.ingestion.shutdown_default().await;
         beliefs_ok && ingestion_ok
     }
 
-    fn hello(&self, params: HelloParams) -> Result<HelloResult, RpcError> {
+    pub fn hello(&self, params: HelloParams) -> Result<HelloResult, RpcError> {
         if params.protocol_version != PROTOCOL_VERSION {
             return Err(RpcError::ProtocolMismatch {
                 client_version: params.protocol_version,
@@ -867,36 +727,43 @@ impl DaemonInner {
         Ok(HelloResult {
             protocol_version: PROTOCOL_VERSION,
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-            vault: self.vault.root().display().to_string(),
+            vault: self.inner.vault.root().display().to_string(),
         })
     }
 
     fn live_models(&self) -> RoleModels {
-        self.models
+        self.inner
+            .models
             .read()
             .map(|models| models.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
     fn live_efforts(&self) -> RoleEfforts {
-        self.efforts
+        self.inner
+            .efforts
             .read()
             .map(|efforts| efforts.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
     fn live_provider_id(&self) -> String {
-        self.active_provider
+        self.inner
+            .active_provider
             .lock()
             .map(|id| id.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
-    fn get_settings(&self) -> Result<SettingsResult, RpcError> {
+    pub fn get_settings(&self) -> Result<SettingsResult, RpcError> {
         // Re-read the file so providers added or edited on disk show up without a restart.
-        let config = self.vault.load_config().map_err(|err| RpcError::Internal {
-            message: err.to_string(),
-        })?;
+        let config = self
+            .inner
+            .vault
+            .load_config()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
         Ok(settings_result(
             &config,
             &self.live_provider_id(),
@@ -906,9 +773,13 @@ impl DaemonInner {
     }
 
     fn configured_provider(&self, id: &str) -> Result<(VaultConfig, ProviderConfig), RpcError> {
-        let config = self.vault.load_config().map_err(|err| RpcError::Internal {
-            message: err.to_string(),
-        })?;
+        let config = self
+            .inner
+            .vault
+            .load_config()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
         let provider =
             config
                 .providers
@@ -922,7 +793,10 @@ impl DaemonInner {
 
     /// Asks the provider which models it offers. A provider that cannot answer is not an
     /// error: the presets stand in and `error` says why.
-    async fn list_models(&self, params: ListModelsParams) -> Result<ListModelsResult, RpcError> {
+    pub async fn list_models(
+        &self,
+        params: ListModelsParams,
+    ) -> Result<ListModelsResult, RpcError> {
         let ListModelsParams { provider: id } = params;
         let (_, provider) = self.configured_provider(&id)?;
         let (options, error) = match models::list_models(&id, &provider).await {
@@ -945,20 +819,24 @@ impl DaemonInner {
 
     /// Stores (or, with an empty key, removes) a provider's API key. When that provider is the
     /// one in use, its client is rebuilt so the next call uses the change.
-    fn set_api_key(&self, params: SetApiKeyParams) -> Result<SettingsResult, RpcError> {
-        let _serial = self.settings_lock.lock().map_err(|_| RpcError::Internal {
-            message: "settings lock is poisoned".into(),
-        })?;
+    pub fn set_api_key(&self, params: SetApiKeyParams) -> Result<SettingsResult, RpcError> {
+        let _serial = self
+            .inner
+            .settings_lock
+            .lock()
+            .map_err(|_| RpcError::Internal {
+                message: "settings lock is poisoned".into(),
+            })?;
         let (config, provider) = self.configured_provider(&params.provider)?;
         let key = params.key.trim();
         validate_api_key(&params.provider, &provider, key)?;
         store_api_key(provider.api_key_env.trim(), key).map_err(|err| RpcError::Internal {
             message: format!("the API key could not be saved: {err}"),
         })?;
-        if !self.mock && params.provider == self.live_provider_id() {
+        if !self.inner.mock && params.provider == self.live_provider_id() {
             let next = ProviderRegistry::build_shared_client(&config, Some(&params.provider))
                 .unwrap_or_else(|err| Arc::new(UnavailableProvider::new(err.to_string())));
-            self.swappable.swap(next);
+            self.inner.swappable.swap(next);
         }
         self.get_settings()
     }
@@ -966,10 +844,17 @@ impl DaemonInner {
     /// Validates, writes `config.toml` atomically, then swaps the shared provider and the live
     /// models. Open sessions pick both up on their next LLM call; a call already in flight
     /// finishes on the old client.
-    fn update_settings(&self, params: UpdateSettingsParams) -> Result<SettingsResult, RpcError> {
-        let _serial = self.settings_lock.lock().map_err(|_| RpcError::Internal {
-            message: "settings lock is poisoned".into(),
-        })?;
+    pub fn update_settings(
+        &self,
+        params: UpdateSettingsParams,
+    ) -> Result<SettingsResult, RpcError> {
+        let _serial = self
+            .inner
+            .settings_lock
+            .lock()
+            .map_err(|_| RpcError::Internal {
+                message: "settings lock is poisoned".into(),
+            })?;
         // Model names and efforts belong to one provider: a switch must not carry the old
         // provider's across, so unnamed roles take the new one's recommendation or default.
         let update = settings_update(params).with_provider_defaults(&self.live_provider_id());
@@ -982,6 +867,7 @@ impl DaemonInner {
             .unwrap_or_else(|| self.live_provider_id());
         validate_efforts(&update, &provider_after)?;
         let plan = self
+            .inner
             .vault
             .plan_settings_update(&update)
             .map_err(|err| match err {
@@ -996,7 +882,7 @@ impl DaemonInner {
         // Build the replacement before writing, so a provider that cannot start (for example a
         // missing API key) is refused and leaves both the file and the live daemon untouched.
         let next_provider = match &update.default_provider {
-            Some(id) if !self.mock && *id != self.live_provider_id() => Some(
+            Some(id) if !self.inner.mock && *id != self.live_provider_id() => Some(
                 ProviderRegistry::build_shared_client(&plan.config, Some(id)).map_err(|err| {
                     RpcError::InvalidParams {
                         message: format!("provider `{id}` cannot be used: {err}"),
@@ -1006,22 +892,24 @@ impl DaemonInner {
             _ => None,
         };
 
-        self.vault
+        self.inner
+            .vault
             .commit_settings_plan(&plan)
             .map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
 
         if let Some(next) = next_provider {
-            self.swappable.swap(next);
+            self.inner.swappable.swap(next);
         }
         if let Some(id) = &update.default_provider
-            && let Ok(mut active) = self.active_provider.lock()
+            && let Ok(mut active) = self.inner.active_provider.lock()
         {
             *active = id.clone();
         }
         let extractor = {
             let mut models = self
+                .inner
                 .models
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1030,13 +918,14 @@ impl DaemonInner {
         };
         let extractor_effort = {
             let mut efforts = self
+                .inner
                 .efforts
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             efforts.apply(&update);
             efforts.extractor.clone()
         };
-        self.beliefs.set_target(extractor, extractor_effort);
+        self.inner.beliefs.set_target(extractor, extractor_effort);
 
         Ok(settings_result(
             &plan.config,
@@ -1046,10 +935,14 @@ impl DaemonInner {
         ))
     }
 
-    fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
-        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
-            message: err.to_string(),
-        })?;
+    pub fn list_topics(&self) -> Result<ListTopicsResult, RpcError> {
+        let dag = self
+            .inner
+            .vault
+            .load_dag()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
         let topics = dag
             .topics
             .values()
@@ -1058,16 +951,17 @@ impl DaemonInner {
         Ok(ListTopicsResult { topics })
     }
 
-    fn get_source_outline(
+    pub fn get_source_outline(
         &self,
         params: GetSourceOutlineParams,
     ) -> Result<GetSourceOutlineResult, RpcError> {
         let source = self
+            .inner
             .vault
             .load_source(&params.source_id)
             .map_err(|err| map_source_error(err, &params.source_id))?;
         let index =
-            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+            SqliteIndex::open_or_rebuild(&self.inner.vault).map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
         let sections = index
@@ -1081,8 +975,9 @@ impl DaemonInner {
         })
     }
 
-    fn plan_book(&self, params: PlanBookParams) -> Result<PlanBookResult, RpcError> {
+    pub fn plan_book(&self, params: PlanBookParams) -> Result<PlanBookResult, RpcError> {
         let source = self
+            .inner
             .vault
             .load_source(&params.source_id)
             .map_err(|err| map_source_error(err, &params.source_id))?;
@@ -1093,12 +988,13 @@ impl DaemonInner {
                 })?
             }
             _ => self
+                .inner
                 .config
                 .study_language
                 .unwrap_or(source.detected_language),
         };
         let mut index =
-            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+            SqliteIndex::open_or_rebuild(&self.inner.vault).map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
         let sections = index
@@ -1136,15 +1032,19 @@ impl DaemonInner {
             .unwrap_or_else(|| source.title.clone());
         let target_level = params
             .target_level
-            .unwrap_or(self.config.default_target_level);
+            .unwrap_or(self.inner.config.default_target_level);
         let parent_id = TopicId::from_title(&book_title)
             .or_else(|_| TopicId::new(source.id.as_str()))
             .map_err(|err| RpcError::InvalidParams {
                 message: format!("could not derive book topic id: {err}"),
             })?;
-        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
-            message: err.to_string(),
-        })?;
+        let dag = self
+            .inner
+            .vault
+            .load_dag()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
         if let Some(existing) = dag.topics.get(&parent_id) {
             if !existing.subskills.is_empty() {
                 return Err(RpcError::InvalidParams {
@@ -1237,6 +1137,7 @@ impl DaemonInner {
 
         // One write lock: preserve concurrently mapped subskills and update the source atomically.
         let (saved_parent, saved_chapters, saved_source) = self
+            .inner
             .vault
             .save_planned_book(&parent, &chapter_topics, &source.id)
             .map_err(|err| RpcError::Internal {
@@ -1255,9 +1156,13 @@ impl DaemonInner {
                 message: err.to_string(),
             })?;
 
-        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
-            message: err.to_string(),
-        })?;
+        let dag = self
+            .inner
+            .vault
+            .load_dag()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
         let parent_topic = dag
             .topics
             .get(&saved_parent.id)
@@ -1276,8 +1181,9 @@ impl DaemonInner {
         })
     }
 
-    fn list_captures(&self) -> Result<ListCapturesResult, RpcError> {
+    pub fn list_captures(&self) -> Result<ListCapturesResult, RpcError> {
         let captures = self
+            .inner
             .vault
             .list_captures()
             .map_err(|err| RpcError::Internal {
@@ -1286,17 +1192,21 @@ impl DaemonInner {
         Ok(ListCapturesResult { captures })
     }
 
-    fn get_knowledge_frontier(
+    pub fn get_knowledge_frontier(
         &self,
         params: GetKnowledgeFrontierParams,
     ) -> Result<GetKnowledgeFrontierResult, RpcError> {
-        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
-            message: err.to_string(),
-        })?;
-        let beliefs = self.vault.load_beliefs().unwrap_or_default();
+        let dag = self
+            .inner
+            .vault
+            .load_dag()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
+        let beliefs = self.inner.vault.load_beliefs().unwrap_or_default();
         let now = Utc::now();
         let cfg = SchedulerConfig {
-            desired_retention: self.config.desired_retention,
+            desired_retention: self.inner.config.desired_retention,
             ..SchedulerConfig::default()
         };
 
@@ -1349,7 +1259,7 @@ impl DaemonInner {
         Ok(GetKnowledgeFrontierResult { topics })
     }
 
-    async fn log_misconception(
+    pub async fn log_misconception(
         &self,
         params: LogMisconceptionParams,
     ) -> Result<LogMisconceptionResult, RpcError> {
@@ -1366,6 +1276,7 @@ impl DaemonInner {
             });
         }
         let belief = self
+            .inner
             .beliefs
             .record_belief(
                 params.subskill_id,
@@ -1378,7 +1289,10 @@ impl DaemonInner {
         Ok(LogMisconceptionResult { belief })
     }
 
-    fn create_capture(&self, params: CreateCaptureParams) -> Result<CreateCaptureResult, RpcError> {
+    pub fn create_capture(
+        &self,
+        params: CreateCaptureParams,
+    ) -> Result<CreateCaptureResult, RpcError> {
         let concept = params.concept.trim().to_owned();
         if concept.is_empty() {
             return Err(RpcError::InvalidParams {
@@ -1388,7 +1302,7 @@ impl DaemonInner {
         let now = Utc::now();
         let mut id = new_capture_id(&concept, now);
         let mut bump = 0;
-        while self.vault.capture_path(&id).exists() {
+        while self.inner.vault.capture_path(&id).exists() {
             bump += 1;
             id = new_capture_id(&concept, now + Duration::seconds(bump));
         }
@@ -1399,13 +1313,14 @@ impl DaemonInner {
             captured_at: now,
             status: CaptureStatus::Pending,
         };
-        self.vault
+        self.inner
+            .vault
             .save_capture(&capture)
             .map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
         let mut index =
-            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+            SqliteIndex::open_or_rebuild(&self.inner.vault).map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
         index
@@ -1416,11 +1331,15 @@ impl DaemonInner {
         Ok(CreateCaptureResult { capture })
     }
 
-    async fn open_surface(&self, params: OpenSurfaceParams) -> Result<OpenSurfaceResult, RpcError> {
+    pub async fn open_surface(
+        &self,
+        params: OpenSurfaceParams,
+    ) -> Result<OpenSurfaceResult, RpcError> {
         let handle = match params.session_id {
             Some(ref session_id) => self.session(session_id)?,
             None => {
                 let study_handles: Vec<Arc<SessionHandle>> = self
+                    .inner
                     .sessions
                     .lock()
                     .map_err(|_| RpcError::Internal {
@@ -1478,8 +1397,9 @@ impl DaemonInner {
         }
     }
 
-    fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
+    pub fn list_sessions(&self) -> Result<ListSessionsResult, RpcError> {
         let handles: Vec<Arc<SessionHandle>> = self
+            .inner
             .sessions
             .lock()
             .map(|sessions| sessions.values().cloned().collect())
@@ -1511,7 +1431,7 @@ impl DaemonInner {
         Ok(ListSessionsResult { sessions })
     }
 
-    fn inspect(&self, session_id: &SessionId) -> Result<InspectWorkspaceResult, RpcError> {
+    pub fn inspect(&self, session_id: &SessionId) -> Result<InspectWorkspaceResult, RpcError> {
         let handle = self.session(session_id)?;
         let (mut view, view_seq, busy) = {
             let shared = handle.shared.lock().map_err(|_| RpcError::Internal {
@@ -1534,7 +1454,7 @@ impl DaemonInner {
         })
     }
 
-    fn subscribe(&self, session_id: &SessionId) -> Result<SessionSubscription, RpcError> {
+    pub fn subscribe(&self, session_id: &SessionId) -> Result<SessionSubscription, RpcError> {
         let handle = self.session(session_id)?;
         // Subscribe before reading the snapshot: the client can ignore frames whose view_seq
         // does not exceed the snapshot it received.
@@ -1570,7 +1490,8 @@ impl DaemonInner {
     }
 
     fn session(&self, session_id: &SessionId) -> Result<Arc<SessionHandle>, RpcError> {
-        self.sessions
+        self.inner
+            .sessions
             .lock()
             .ok()
             .and_then(|sessions| sessions.get(session_id).cloned())
@@ -1580,7 +1501,8 @@ impl DaemonInner {
     }
 
     fn attached_count(&self, session_id: &SessionId) -> usize {
-        self.bindings
+        self.inner
+            .bindings
             .lock()
             .map(|bindings| {
                 bindings
@@ -1592,9 +1514,13 @@ impl DaemonInner {
     }
 
     fn spawn_study(&self, params: StartTrackParams) -> Result<Arc<SessionHandle>, RpcError> {
-        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
-            message: err.to_string(),
-        })?;
+        let dag = self
+            .inner
+            .vault
+            .load_dag()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
         let explicit = params
             .topic_id
             .as_ref()
@@ -1612,7 +1538,8 @@ impl DaemonInner {
             (Some(topic), _) => (topic.clone(), None),
             (None, Some(capture_id)) => {
                 let capture =
-                    self.vault
+                    self.inner
+                        .vault
                         .load_capture(capture_id)
                         .map_err(|_| RpcError::NotFound {
                             what: format!("capture {capture_id}"),
@@ -1655,77 +1582,41 @@ impl DaemonInner {
             });
         }
 
-        let mut effective_source_ids = Vec::new();
-        let mut seen_ids = BTreeSet::new();
-        let mut referenced_source_ids = Vec::new();
-        let mut referenced_seen = BTreeSet::new();
-        let mut effective_scopes = Vec::new();
-        for id in &params.source_ids {
-            push_source_id(&mut effective_source_ids, &mut seen_ids, id);
-            push_source_id(&mut referenced_source_ids, &mut referenced_seen, id);
-        }
-        for scope in &params.source_scopes {
-            push_source_id(&mut effective_source_ids, &mut seen_ids, &scope.source_id);
-            push_scope(&mut effective_scopes, scope);
-        }
-        if let Some(existing) = &existing {
-            for id in &existing.sources {
-                push_source_id(&mut effective_source_ids, &mut seen_ids, id);
-                push_source_id(&mut referenced_source_ids, &mut referenced_seen, id);
-            }
-            for scope in &existing.source_scopes {
-                push_source_id(&mut effective_source_ids, &mut seen_ids, &scope.source_id);
-                push_scope(&mut effective_scopes, scope);
-            }
-        }
-
-        for id in &referenced_source_ids {
-            self.vault.load_source(id).map_err(|_| RpcError::NotFound {
-                what: format!("source {id}"),
-            })?;
+        for id in params
+            .source_ids
+            .iter()
+            .chain(existing.iter().flat_map(|topic| topic.sources.iter()))
+        {
+            self.inner
+                .vault
+                .load_source(id)
+                .map_err(|_| RpcError::NotFound {
+                    what: format!("source {id}"),
+                })?;
         }
 
         let index =
-            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+            SqliteIndex::open_or_rebuild(&self.inner.vault).map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
-        for scope in &mut effective_scopes {
-            if scope.source_content_hash.is_empty() {
-                scope.source_content_hash = index
-                    .source_content_hash(&scope.source_id)
-                    .map_err(|err| RpcError::Internal {
-                        message: err.to_string(),
-                    })?
-                    .ok_or_else(|| RpcError::InvalidParams {
-                        message: format!("source `{}` is not indexed", scope.source_id),
-                    })?;
-            }
-        }
-        for id in &effective_source_ids {
-            if effective_scopes.iter().any(|scope| &scope.source_id == id) {
-                continue;
-            }
-            let hash = index
-                .source_content_hash(id)
-                .map_err(|err| RpcError::Internal {
-                    message: err.to_string(),
-                })?
-                .ok_or_else(|| RpcError::InvalidParams {
-                    message: format!("source `{id}` is not indexed"),
-                })?;
-            effective_scopes.push(SourceScope {
-                source_id: id.clone(),
-                source_content_hash: hash,
-                section_indices: Vec::new(),
-                page_start: None,
-                page_end: None,
-            });
-        }
-        index
-            .verify_source_scopes(&effective_scopes)
-            .map_err(|err| RpcError::InvalidParams {
+        let effective_scopes = merge_and_pin_source_scopes(
+            &index,
+            &dag,
+            existing.as_ref().map(|topic| &topic.id),
+            &params.source_ids,
+            &params.source_scopes,
+        )
+        .map_err(|err| match err {
+            IndexError::SourceMissing(_)
+            | IndexError::SourceDrift { .. }
+            | IndexError::ChunkMissing { .. }
+            | IndexError::ChunkDrift { .. } => RpcError::InvalidParams {
                 message: err.to_string(),
-            })?;
+            },
+            other => RpcError::Internal {
+                message: other.to_string(),
+            },
+        })?;
         if !effective_scopes.is_empty() {
             let matching = index
                 .list_scoped_chunks(&effective_scopes, 1)
@@ -1738,14 +1629,21 @@ impl DaemonInner {
                 });
             }
         }
+        let mut effective_source_ids = Vec::new();
+        for scope in &effective_scopes {
+            if !effective_source_ids.contains(&scope.source_id) {
+                effective_source_ids.push(scope.source_id.clone());
+            }
+        }
 
         let parent_topic = params.parent_topic.clone().or_else(|| {
             existing
                 .as_ref()
                 .and_then(|topic| topic.parent_topic.clone())
         });
-        let allow_code_exercises = derive_allow_code_exercises(&self.vault, &effective_source_ids)
-            .map_err(|err| self.map_runtime_error(err))?;
+        let allow_code_exercises =
+            derive_allow_code_exercises(&self.inner.vault, &effective_source_ids)
+                .map_err(|err| self.map_runtime_error(err))?;
         let core = self.core_for_actor()?;
         let (mut runtime, effects) = SessionRuntime::start_track_pending(
             core,
@@ -1776,7 +1674,7 @@ impl DaemonInner {
     fn spawn_resume(&self, params: ResumeSessionParams) -> Result<Arc<SessionHandle>, RpcError> {
         let session_id = match params.session_id {
             Some(session_id) => session_id,
-            None => SessionRuntime::find_latest_session(&self.vault, None).map_err(|_| {
+            None => SessionRuntime::find_latest_session(&self.inner.vault, None).map_err(|_| {
                 RpcError::NotFound {
                     what: "open study session".into(),
                 }
@@ -1865,16 +1763,21 @@ impl DaemonInner {
     }
 
     fn open_session(&self, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
-        self.sessions
+        self.inner
+            .sessions
             .lock()
             .ok()
             .and_then(|sessions| sessions.get(session_id).cloned())
     }
 
     fn spawn_review(&self, params: StartReviewParams) -> Result<Arc<SessionHandle>, RpcError> {
-        let dag = self.vault.load_dag().map_err(|err| RpcError::Internal {
-            message: err.to_string(),
-        })?;
+        let dag = self
+            .inner
+            .vault
+            .load_dag()
+            .map_err(|err| RpcError::Internal {
+                message: err.to_string(),
+            })?;
         if review_queue(&dag, params.quick, Utc::now()).is_empty() {
             return Err(RpcError::NothingDue);
         }
@@ -1914,11 +1817,11 @@ impl DaemonInner {
             shared: Arc::clone(&shared),
             tx,
             broadcast: broadcast.clone(),
-            beliefs: Arc::clone(&self.beliefs),
+            beliefs: Arc::clone(&self.inner.beliefs),
             task: Mutex::new(None),
         });
         {
-            let mut sessions = self.sessions.lock().map_err(|_| RpcError::Internal {
+            let mut sessions = self.inner.sessions.lock().map_err(|_| RpcError::Internal {
                 message: "session table is poisoned".into(),
             })?;
             if sessions.contains_key(&session_id) {
@@ -1928,14 +1831,14 @@ impl DaemonInner {
             }
             sessions.insert(session_id, Arc::clone(&handle));
         }
-        runtime.set_view_observer(make_observer(Arc::clone(&handle), self.vault.clone()));
+        runtime.set_view_observer(make_observer(Arc::clone(&handle), self.inner.vault.clone()));
         // Bracket the cascade before the actor task can finish it.
         handle.set_busy(true);
         let task = spawn_actor(
             runtime,
             initial,
             Arc::clone(&handle),
-            self.vault.clone(),
+            self.inner.vault.clone(),
             rx,
         );
         if let Ok(mut slot) = handle.task.lock() {
@@ -1946,26 +1849,27 @@ impl DaemonInner {
 
     fn core_for_actor(&self) -> Result<Core, RpcError> {
         let index =
-            SqliteIndex::open_or_rebuild(&self.vault).map_err(|err| RpcError::Internal {
+            SqliteIndex::open_or_rebuild(&self.inner.vault).map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
         Ok(Core::from_shared(
-            self.vault.clone(),
+            self.inner.vault.clone(),
             index,
-            Arc::clone(&self.provider),
-            self.config.clone(),
-            Arc::clone(&self.beliefs),
-            self.mock,
+            Arc::clone(&self.inner.provider),
+            self.inner.config.clone(),
+            Arc::clone(&self.inner.beliefs),
+            self.inner.mock,
         )
-        .with_live_models(Arc::clone(&self.models))
-        .with_live_efforts(Arc::clone(&self.efforts)))
+        .with_live_models(Arc::clone(&self.inner.models))
+        .with_live_efforts(Arc::clone(&self.inner.efforts)))
     }
 
     async fn ingest_source(
         &self,
         params: IngestSourceParams,
     ) -> Result<IngestSourceResult, RpcError> {
-        self.ingestion
+        self.inner
+            .ingestion
             .ingest_source(params)
             .await
             .map_err(map_ingestion_error)
@@ -1973,8 +1877,9 @@ impl DaemonInner {
 
     /// Rebuilds the index from the vault's files. The rebuild reconciles every session log, so it
     /// is refused while a session is mid-turn or a client is attached to one.
-    async fn rebuild_vault(&self) -> Result<RebuildVaultResult, RpcError> {
+    pub async fn rebuild_vault(&self) -> Result<RebuildVaultResult, RpcError> {
         let handles: Vec<Arc<SessionHandle>> = self
+            .inner
             .sessions
             .lock()
             .map(|sessions| sessions.values().cloned().collect())
@@ -1993,14 +1898,19 @@ impl DaemonInner {
                 });
             }
         }
-        self.ingestion.rebuild().await.map_err(map_ingestion_error)
+        self.inner
+            .ingestion
+            .rebuild()
+            .await
+            .map_err(map_ingestion_error)
     }
 
-    async fn backfill_embeddings(
+    pub async fn backfill_embeddings(
         &self,
         params: BackfillEmbeddingsParams,
     ) -> Result<BackfillEmbeddingsResult, RpcError> {
-        self.ingestion
+        self.inner
+            .ingestion
             .backfill(params.embedder)
             .await
             .map_err(map_ingestion_error)
@@ -2009,6 +1919,7 @@ impl DaemonInner {
     async fn list_sources(&self) -> Result<ListSourcesResult, RpcError> {
         Ok(ListSourcesResult {
             sources: self
+                .inner
                 .ingestion
                 .list_sources()
                 .await
@@ -2019,8 +1930,8 @@ impl DaemonInner {
     fn map_runtime_error(&self, err: RuntimeError) -> RpcError {
         match err {
             RuntimeError::Vault(VaultError::SessionLocked(_)) => RpcError::SessionHeld {
-                socket_path: crate::lock::daemon_lock_socket(self.vault.root())
-                    .unwrap_or_else(|| self.socket_path.display().to_string()),
+                socket_path: crate::lock::daemon_lock_socket(self.inner.vault.root())
+                    .unwrap_or_else(|| self.inner.socket_path.display().to_string()),
             },
             RuntimeError::Vault(err) => RpcError::Internal {
                 message: err.to_string(),

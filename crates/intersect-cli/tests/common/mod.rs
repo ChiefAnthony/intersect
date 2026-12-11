@@ -1,9 +1,11 @@
 //! Helpers shared by the M2 integration tests. Each test binary uses a different subset.
 #![allow(dead_code)]
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Output, Stdio};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::Duration;
 use intersect_domain::{
@@ -11,6 +13,8 @@ use intersect_domain::{
     TrackPhase, UserSubmission,
 };
 use intersect_memory::VaultStore;
+use pdf_extract::content::{Content, Operation};
+use pdf_extract::{Document, Object, ObjectId, Stream, dictionary};
 use serde_json::Value;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_intersect");
@@ -106,6 +110,10 @@ pub struct Frame {
 
 impl Frame {
     fn parse(line: &str) -> Self {
+        assert!(
+            !line.contains("grounding_rubric"),
+            "rubric leaked into the JSON stream: {line}"
+        );
         let raw: Value = serde_json::from_str(line.trim())
             .unwrap_or_else(|e| panic!("frame is not JSON ({e}): {line:?}"));
         assert!(raw.get("error").is_none(), "engine error frame: {raw}");
@@ -116,6 +124,10 @@ impl Frame {
 
     pub fn session_id(&self) -> String {
         self.raw["session_id"].as_str().unwrap().to_owned()
+    }
+
+    pub fn session_id_opt(&self) -> Option<String> {
+        self.raw["session_id"].as_str().map(str::to_owned)
     }
 }
 
@@ -128,12 +140,19 @@ pub struct JsonSession {
 }
 
 impl JsonSession {
-    /// Runs `intersect --vault <vault> --mock --json <args>` and reads its first frame.
+    /// Runs `intersect --vault <vault> --mock --json --embedded <args>` and reads its first frame.
     pub fn spawn(vault: &Path, args: &[&str]) -> Self {
+        let mut full = vec!["--mock"];
+        full.extend_from_slice(args);
+        Self::spawn_with_args(vault, &full)
+    }
+
+    /// Runs `intersect --vault <vault> --embedded --json <args>` and reads its first frame.
+    pub fn spawn_with_args(vault: &Path, args: &[&str]) -> Self {
         let mut child = Process::new(BIN)
             .arg("--vault")
             .arg(vault)
-            .args(["--mock", "--json", "--embedded"])
+            .args(["--embedded", "--json"])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -143,7 +162,12 @@ impl JsonSession {
         let stdin = child.stdin.take();
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(
+            n > 0,
+            "intersect closed stdout before its first frame: {}",
+            args.join(" ")
+        );
         let first = Frame::parse(&line);
         Self {
             child,
@@ -155,13 +179,19 @@ impl JsonSession {
 
     /// Sends one command and reads the frame it produces.
     pub fn send(&mut self, cmd: &Command) -> Frame {
+        self.send_timed(cmd).0
+    }
+
+    /// Sends one command, returning the settled frame and how long the turn took.
+    pub fn send_timed(&mut self, cmd: &Command) -> (Frame, StdDuration) {
+        let started = Instant::now();
         let stdin = self.stdin.as_mut().expect("session already closed");
         writeln!(stdin, "{}", serde_json::to_string(cmd).unwrap()).unwrap();
         stdin.flush().unwrap();
         let mut line = String::new();
         let n = self.reader.read_line(&mut line).unwrap();
         assert!(n > 0, "intersect exited before answering {cmd:?}");
-        Frame::parse(&line)
+        (Frame::parse(&line), started.elapsed())
     }
 
     /// Closes stdin and waits for a clean exit.
@@ -170,6 +200,143 @@ impl JsonSession {
         let status = self.child.wait().unwrap();
         assert!(status.success(), "intersect exited with {status}");
     }
+}
+
+pub fn run_cli(vault: &Path, args: &[&str]) -> Output {
+    Process::new(BIN)
+        .arg("--vault")
+        .arg(vault)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+pub fn parse_json_output(output: &Output, label: &str) -> Value {
+    assert!(
+        output.status.success(),
+        "`{label}` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "`{label}` did not print one JSON value: {err}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+pub fn run_cli_ok(vault: &Path, args: &[&str]) -> Value {
+    let output = run_cli(vault, args);
+    parse_json_output(&output, &format!("intersect {}", args.join(" ")))
+}
+
+pub fn delete_index(vault: &VaultStore) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = vault.index_path().into_os_string();
+        path.push(suffix);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to delete index file: {err}"),
+        }
+    }
+}
+
+pub fn page_stream(text: &str) -> Stream {
+    let content = Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
+            Operation::new("Td", vec![72.into(), 720.into()]),
+            Operation::new("Tj", vec![Object::string_literal(text.as_bytes().to_vec())]),
+            Operation::new("ET", vec![]),
+        ],
+    };
+    Stream::new(dictionary! {}, content.encode().unwrap())
+}
+
+pub fn base_pdf_document(pages: &[&str]) -> (Document, ObjectId, Vec<ObjectId>) {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let mut page_ids = Vec::new();
+    for text in pages {
+        let content_id = doc.add_object(page_stream(text));
+        page_ids.push(doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        }));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_ids.iter().map(|id| Object::from(*id)).collect::<Vec<_>>(),
+            "Count" => pages.len() as i64,
+        }),
+    );
+    (doc, pages_id, page_ids)
+}
+
+pub fn build_pdf(pages: &[&str]) -> Vec<u8> {
+    let (mut doc, pages_id, _) = base_pdf_document(pages);
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+pub fn wait_for_socket(path: &Path) {
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon socket never appeared at {}",
+            path.display()
+        );
+        std::thread::sleep(StdDuration::from_millis(50));
+    }
+    // The listener is bound just before the file is visible.
+    std::thread::sleep(StdDuration::from_millis(100));
+}
+
+pub fn spawn_daemon(vault: &Path, socket: &Path) -> Child {
+    let child = Process::new(BIN)
+        .args([
+            "daemon",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--mock",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    wait_for_socket(socket);
+    child
+}
+
+pub fn kill_daemon(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Drives a session until its next block debrief (or completion), collecting every frame.

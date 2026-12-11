@@ -13,17 +13,16 @@ use intersect_domain::{
     ActiveWorkspaceView, CaptureItem, CaptureStatus, Command, SessionId, SourceId,
 };
 use intersect_protocol::{
-    AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DetachSessionParams,
-    DetachSessionResult, DispatchCommandEnvelope, DispatchCommandParams, DispatchCommandResult,
-    GetKnowledgeFrontierParams, GetKnowledgeFrontierResult, GetSettingsParams,
-    GetSourceOutlineParams, GetSourceOutlineResult, HelloParams, HelloResult, IngestSourceParams,
-    IngestSourceResult, InspectWorkspaceParams, InspectWorkspaceResult, JsonRpcRequest,
-    ListCapturesResult, ListParams, ListSessionsResult, ListSourcesResult, ListTopicsResult,
-    LogMisconceptionParams, LogMisconceptionResult, OpenSurfaceParams, OpenSurfaceResult,
-    PROTOCOL_VERSION, PlanBookParams, PlanBookResult, PreviewRemovalParams, RemovalPreview,
-    RemovalResult, RemovalTarget, ResumeSessionParams, RpcError, SessionAccepted,
-    SessionStatusParams, SettingsResult, StartReviewParams, StartTrackParams, UpdateSettingsParams,
-    ViewUpdatedParams, methods,
+    AttachSessionParams, CreateCaptureParams, CreateCaptureResult, DispatchCommandEnvelope,
+    DispatchCommandParams, DispatchCommandResult, GetKnowledgeFrontierParams,
+    GetKnowledgeFrontierResult, GetSettingsParams, GetSourceOutlineParams, GetSourceOutlineResult,
+    HelloParams, HelloResult, IngestSourceParams, IngestSourceResult, InspectWorkspaceParams,
+    InspectWorkspaceResult, JsonRpcRequest, ListCapturesResult, ListParams, ListSessionsResult,
+    ListSourcesResult, ListTopicsResult, LogMisconceptionParams, LogMisconceptionResult,
+    OpenSurfaceParams, OpenSurfaceResult, PROTOCOL_VERSION, PlanBookParams, PlanBookResult,
+    PreviewRemovalParams, RemovalPreview, RemovalResult, RemovalTarget, ResumeSessionParams,
+    RpcError, SessionAccepted, SessionStatusParams, SettingsResult, StartReviewParams,
+    StartTrackParams, UpdateSettingsParams, ViewUpdatedParams, methods,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -222,17 +221,7 @@ impl DaemonClient {
         &mut self,
         params: StartTrackParams,
     ) -> Result<SessionAccepted, ClientError> {
-        self.busy = true;
-        let accepted: SessionAccepted = match self.request(methods::START_TRACK, params).await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                self.busy = false;
-                return Err(error);
-            }
-        };
-        self.bind(accepted.session_id.clone(), accepted.view_seq);
-        self.hydrate(&accepted.session_id).await?;
-        Ok(accepted)
+        self.open_session(methods::START_TRACK, params).await
     }
 
     pub async fn ingest_source(
@@ -338,45 +327,31 @@ impl DaemonClient {
         &mut self,
         params: ResumeSessionParams,
     ) -> Result<SessionAccepted, ClientError> {
-        self.busy = true;
-        let accepted: SessionAccepted = match self.request(methods::RESUME_SESSION, params).await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                self.busy = false;
-                return Err(error);
-            }
-        };
-        self.bind(accepted.session_id.clone(), accepted.view_seq);
-        self.hydrate(&accepted.session_id).await?;
-        Ok(accepted)
+        self.open_session(methods::RESUME_SESSION, params).await
     }
 
     pub async fn start_review(
         &mut self,
         params: StartReviewParams,
     ) -> Result<SessionAccepted, ClientError> {
-        self.busy = true;
-        let accepted: SessionAccepted = match self.request(methods::START_REVIEW, params).await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                self.busy = false;
-                return Err(error);
-            }
-        };
-        self.bind(accepted.session_id.clone(), accepted.view_seq);
-        self.hydrate(&accepted.session_id).await?;
-        Ok(accepted)
+        self.open_session(methods::START_REVIEW, params).await
     }
 
     pub async fn attach_session(
         &mut self,
         session_id: SessionId,
     ) -> Result<SessionAccepted, ClientError> {
-        self.busy = true;
-        let accepted: SessionAccepted = match self
-            .request(methods::ATTACH_SESSION, AttachSessionParams { session_id })
+        self.open_session(methods::ATTACH_SESSION, AttachSessionParams { session_id })
             .await
-        {
+    }
+
+    async fn open_session<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: P,
+    ) -> Result<SessionAccepted, ClientError> {
+        self.busy = true;
+        let accepted: SessionAccepted = match self.request(method, params).await {
             Ok(accepted) => accepted,
             Err(error) => {
                 self.busy = false;
@@ -446,43 +421,6 @@ impl DaemonClient {
         self.request(methods::INSPECT_WORKSPACE, params).await
     }
 
-    pub async fn get_knowledge_frontier(
-        &mut self,
-        params: GetKnowledgeFrontierParams,
-    ) -> Result<GetKnowledgeFrontierResult, ClientError> {
-        self.request(methods::GET_KNOWLEDGE_FRONTIER, params).await
-    }
-
-    pub async fn log_misconception(
-        &mut self,
-        params: LogMisconceptionParams,
-    ) -> Result<LogMisconceptionResult, ClientError> {
-        self.request(methods::LOG_MISCONCEPTION, params).await
-    }
-
-    pub async fn create_capture(
-        &mut self,
-        params: CreateCaptureParams,
-    ) -> Result<CreateCaptureResult, ClientError> {
-        self.request(methods::CREATE_CAPTURE, params).await
-    }
-
-    pub async fn open_surface(
-        &mut self,
-        params: OpenSurfaceParams,
-    ) -> Result<OpenSurfaceResult, ClientError> {
-        self.request(methods::OPEN_SURFACE, params).await
-    }
-
-    pub async fn detach(&mut self) -> Result<DetachSessionResult, ClientError> {
-        let result = self
-            .request(methods::DETACH_SESSION, DetachSessionParams {})
-            .await?;
-        self.binding = None;
-        self.busy = false;
-        Ok(result)
-    }
-
     pub async fn pending_captures(&mut self) -> Result<Vec<CaptureItem>, ClientError> {
         let captures = self.list_captures().await?;
         Ok(captures
@@ -502,10 +440,6 @@ impl DaemonClient {
 
     pub fn view_seq(&self) -> u64 {
         self.view_seq
-    }
-
-    pub fn is_busy(&self) -> bool {
-        self.busy
     }
 
     pub fn is_finished(&self) -> bool {
@@ -538,10 +472,10 @@ impl DaemonClient {
         let mut saw_status = false;
         while !(saw_view && saw_status) {
             let frame = self.read_frame().await?;
-            if is_view_for(&frame, session_id) {
+            if is_notification_for(&frame, methods::VIEW_UPDATED, session_id) {
                 saw_view = true;
             }
-            if is_status_for(&frame, session_id) {
+            if is_notification_for(&frame, methods::SESSION_STATUS, session_id) {
                 saw_status = true;
             }
         }
@@ -664,59 +598,56 @@ fn client_err_to_rpc(err: ClientError) -> RpcError {
     }
 }
 
+impl DaemonClient {
+    fn mcp_request<'a, P, R>(
+        &'a mut self,
+        method: &'static str,
+        params: P,
+    ) -> intersect_daemon::mcp::BoxFuture<'a, Result<R, RpcError>>
+    where
+        P: Serialize + Send + 'a,
+        R: DeserializeOwned + 'a,
+    {
+        Box::pin(async move {
+            self.request(method, params)
+                .await
+                .map_err(client_err_to_rpc)
+        })
+    }
+}
+
 impl McpBackend for DaemonClient {
     fn get_knowledge_frontier<'a>(
         &'a mut self,
         params: GetKnowledgeFrontierParams,
     ) -> intersect_daemon::mcp::BoxFuture<'a, Result<GetKnowledgeFrontierResult, RpcError>> {
-        Box::pin(async move {
-            DaemonClient::get_knowledge_frontier(self, params)
-                .await
-                .map_err(client_err_to_rpc)
-        })
+        self.mcp_request(methods::GET_KNOWLEDGE_FRONTIER, params)
     }
 
     fn log_misconception<'a>(
         &'a mut self,
         params: LogMisconceptionParams,
     ) -> intersect_daemon::mcp::BoxFuture<'a, Result<LogMisconceptionResult, RpcError>> {
-        Box::pin(async move {
-            DaemonClient::log_misconception(self, params)
-                .await
-                .map_err(client_err_to_rpc)
-        })
+        self.mcp_request(methods::LOG_MISCONCEPTION, params)
     }
 
     fn create_capture<'a>(
         &'a mut self,
         params: CreateCaptureParams,
     ) -> intersect_daemon::mcp::BoxFuture<'a, Result<CreateCaptureResult, RpcError>> {
-        Box::pin(async move {
-            DaemonClient::create_capture(self, params)
-                .await
-                .map_err(client_err_to_rpc)
-        })
+        self.mcp_request(methods::CREATE_CAPTURE, params)
     }
 
     fn open_surface<'a>(
         &'a mut self,
         params: OpenSurfaceParams,
     ) -> intersect_daemon::mcp::BoxFuture<'a, Result<OpenSurfaceResult, RpcError>> {
-        Box::pin(async move {
-            DaemonClient::open_surface(self, params)
-                .await
-                .map_err(client_err_to_rpc)
-        })
+        self.mcp_request(methods::OPEN_SURFACE, params)
     }
 }
 
-fn is_view_for(frame: &Value, session_id: &SessionId) -> bool {
-    frame.get("method").and_then(Value::as_str) == Some(methods::VIEW_UPDATED)
-        && frame["params"]["session_id"] == serde_json::json!(session_id.as_str())
-}
-
-fn is_status_for(frame: &Value, session_id: &SessionId) -> bool {
-    frame.get("method").and_then(Value::as_str) == Some(methods::SESSION_STATUS)
+fn is_notification_for(frame: &Value, method: &str, session_id: &SessionId) -> bool {
+    frame.get("method").and_then(Value::as_str) == Some(method)
         && frame["params"]["session_id"] == serde_json::json!(session_id.as_str())
 }
 

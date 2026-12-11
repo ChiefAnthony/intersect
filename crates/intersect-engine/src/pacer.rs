@@ -252,52 +252,36 @@ pub fn surprise_candidate(
         .next()
 }
 
+fn surface_due(enabled: bool, level: MasteryLevel, since: u8, min: u8, o1: u8, o2: u8) -> bool {
+    enabled
+        && level >= MasteryLevel::GUIDED
+        && since >= min
+        && o1 >= AUTHORED_SURFACE_COOLDOWN
+        && o2 >= AUTHORED_SURFACE_COOLDOWN
+}
+
 /// A FlawSpotter is scheduled once the focus reached Guided, enough turns have passed, and no
 /// other authored surface ran inside the cooldown. Code exercises are prose-book gated.
-pub fn flaw_spotter_due(
-    allow_code_exercises: bool,
-    focus_level: MasteryLevel,
-    turns_since_flaw_spotter: u8,
-    turns_since_sandbox: u8,
-    turns_since_excerpt: u8,
-) -> bool {
-    allow_code_exercises
-        && focus_level >= MasteryLevel::GUIDED
-        && turns_since_flaw_spotter >= FLAW_SPOTTER_MIN_TURNS
-        && turns_since_sandbox >= AUTHORED_SURFACE_COOLDOWN
-        && turns_since_excerpt >= AUTHORED_SURFACE_COOLDOWN
+pub fn flaw_spotter_due(code: bool, level: MasteryLevel, flaw: u8, sbox: u8, exc: u8) -> bool {
+    surface_due(code, level, flaw, FLAW_SPOTTER_MIN_TURNS, sbox, exc)
 }
 
 /// A SandboxExercise is scheduled once the focus reached Guided, enough turns have passed, and
 /// no other authored surface ran inside the cooldown. Code exercises are prose-book gated.
-pub fn sandbox_exercise_due(
-    allow_code_exercises: bool,
-    focus_level: MasteryLevel,
-    turns_since_sandbox: u8,
-    turns_since_flaw_spotter: u8,
-    turns_since_excerpt: u8,
-) -> bool {
-    allow_code_exercises
-        && focus_level >= MasteryLevel::GUIDED
-        && turns_since_sandbox >= SANDBOX_EXERCISE_MIN_TURNS
-        && turns_since_flaw_spotter >= AUTHORED_SURFACE_COOLDOWN
-        && turns_since_excerpt >= AUTHORED_SURFACE_COOLDOWN
+pub fn sandbox_exercise_due(code: bool, level: MasteryLevel, sbox: u8, flaw: u8, exc: u8) -> bool {
+    surface_due(code, level, sbox, SANDBOX_EXERCISE_MIN_TURNS, flaw, exc)
 }
 
 /// An ExcerptInterrogation is scheduled only for sourced sessions, once the focus reached
 /// Guided, enough turns have passed, and no other authored surface ran inside the cooldown.
 pub fn excerpt_interrogation_due(
-    has_sources: bool,
-    focus_level: MasteryLevel,
-    turns_since_excerpt: u8,
-    turns_since_flaw_spotter: u8,
-    turns_since_sandbox: u8,
+    src: bool,
+    level: MasteryLevel,
+    exc: u8,
+    flaw: u8,
+    sbox: u8,
 ) -> bool {
-    has_sources
-        && focus_level >= MasteryLevel::GUIDED
-        && turns_since_excerpt >= EXCERPT_INTERROGATION_MIN_TURNS
-        && turns_since_flaw_spotter >= AUTHORED_SURFACE_COOLDOWN
-        && turns_since_sandbox >= AUTHORED_SURFACE_COOLDOWN
+    surface_due(src, level, exc, EXCERPT_INTERROGATION_MIN_TURNS, flaw, sbox)
 }
 
 /// Whether any selected line range touches any flaw range (inclusive on both ends).

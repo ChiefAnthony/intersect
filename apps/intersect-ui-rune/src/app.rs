@@ -316,6 +316,34 @@ pub struct SkillSnapshot {
     pub nodes: Vec<SkillMapNode>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingSubmission {
+    /// A final `SubmitAnswer` is awaiting its RPC response. If a non-header `ViewUpdated`
+    /// arrives first, hold `displaced_text` until `Response` confirms acceptance or failure.
+    InFlight {
+        id: RequestId,
+        view_advanced: bool,
+        displaced_text: Option<String>,
+    },
+    /// The daemon accepted the final `SubmitAnswer` (`Response { error: None }`); waiting for
+    /// the resulting non-header `ViewUpdated` so the submitted draft is not kept as unsent.
+    Accepted,
+}
+
+fn is_final_submission(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::SubmitAnswer { submission }
+            if !matches!(
+                submission,
+                UserSubmission::SandboxExercise {
+                    submit_final: false,
+                    ..
+                }
+            )
+    )
+}
+
 pub struct UiAppState {
     pub active_view: Option<ActiveWorkspaceView>,
     pub view_revision: u64,
@@ -323,6 +351,7 @@ pub struct UiAppState {
     pub draft: SurfaceDraft,
     pub unsent_answer: Option<UnsentAnswer>,
     pub pending_request: Option<RequestId>,
+    pending_submission: Option<PendingSubmission>,
     pub session_busy: bool,
     /// Whole seconds the session has been busy, as shown beside the thinking label.
     pub busy_secs: u64,
@@ -374,6 +403,7 @@ impl UiAppState {
             draft: SurfaceDraft::None,
             unsent_answer: None,
             pending_request: None,
+            pending_submission: None,
             session_busy: false,
             busy_secs: 0,
             busy_since: None,
@@ -424,6 +454,7 @@ impl UiAppState {
         self.last_error = None;
         self.validation_error = None;
         self.unsent_answer = None;
+        self.pending_submission = None;
         self.show_shortcut_help = false;
         self.settings.open = false;
         self.settings.error = None;
@@ -790,7 +821,10 @@ impl UiAppState {
     }
 
     pub(crate) fn show_launcher(&mut self) {
-        self.keep_draft_as_note();
+        if !matches!(self.pending_submission, Some(PendingSubmission::Accepted)) {
+            self.keep_draft_as_note();
+        }
+        self.clear_pending_submission();
         self.active_view = None;
         self.last_view_seq = None;
         self.draft = SurfaceDraft::None;
@@ -926,7 +960,27 @@ impl UiAppState {
                     self.launcher.notice = None;
                     return;
                 }
-                self.keep_draft_as_note();
+                match &mut self.pending_submission {
+                    Some(PendingSubmission::Accepted) => {
+                        self.pending_submission = None;
+                    }
+                    Some(PendingSubmission::InFlight {
+                        view_advanced,
+                        displaced_text,
+                        ..
+                    }) => {
+                        *view_advanced = true;
+                        if displaced_text.is_none() {
+                            let text = draft_text(&self.draft);
+                            if !text.is_empty() {
+                                *displaced_text = Some(text);
+                            }
+                        }
+                    }
+                    None => {
+                        self.keep_draft_as_note();
+                    }
+                }
                 self.view_revision = self.view_revision.wrapping_add(1);
                 self.scratchpad_open = false;
                 self.draft = seed_draft_for_surface(&view.surface);
@@ -937,13 +991,44 @@ impl UiAppState {
             }
             TransportEvent::SessionStatus { busy, error, .. } => {
                 self.session_busy = busy;
+                if !busy
+                    && error.is_some()
+                    && matches!(self.pending_submission, Some(PendingSubmission::Accepted))
+                {
+                    self.pending_submission = None;
+                }
                 self.session_error = error;
             }
             TransportEvent::Response { id, error } => {
                 if self.pending_request.as_ref() == Some(&id) {
                     self.pending_request = None;
-                    if let Some(error) = error {
-                        self.apply_response_error(error);
+                    let submitted = match &self.pending_submission {
+                        Some(PendingSubmission::InFlight { id: req_id, .. }) if req_id == &id => {
+                            self.pending_submission.take()
+                        }
+                        _ => None,
+                    };
+                    match (error, submitted) {
+                        (
+                            None,
+                            Some(PendingSubmission::InFlight {
+                                view_advanced: false,
+                                ..
+                            }),
+                        ) => {
+                            self.pending_submission = Some(PendingSubmission::Accepted);
+                        }
+                        (None, _) => {}
+                        (Some(error), submitted) => {
+                            self.apply_response_error(error);
+                            if let Some(PendingSubmission::InFlight {
+                                displaced_text: Some(text),
+                                ..
+                            }) = submitted
+                            {
+                                self.unsent_answer = Some(UnsentAnswer { text });
+                            }
+                        }
                     }
                 }
             }
@@ -1024,6 +1109,7 @@ impl UiAppState {
                 server_version,
             } => {
                 self.pending_request = None;
+                self.clear_pending_submission();
                 self.session_busy = false;
                 self.protocol_mismatch = Some(ProtocolMismatchInfo {
                     client_version,
@@ -1032,18 +1118,13 @@ impl UiAppState {
             }
             TransportEvent::ConnectionChanged(status) => {
                 match &status {
-                    ConnectionStatus::Disconnected { .. } => {
+                    ConnectionStatus::Disconnected { .. }
+                    | ConnectionStatus::Reconnecting { .. } => {
                         self.pending_request = None;
+                        self.clear_pending_submission();
                         self.session_busy = false;
                         self.launcher.binding = false;
                         // The connection indicator carries the calm status; the raw reason is logged.
-                        self.last_error = None;
-                        self.clear_launcher_outline_requests();
-                    }
-                    ConnectionStatus::Reconnecting { .. } => {
-                        self.pending_request = None;
-                        self.session_busy = false;
-                        self.launcher.binding = false;
                         self.last_error = None;
                         self.clear_launcher_outline_requests();
                     }
@@ -1113,6 +1194,16 @@ impl UiAppState {
         }
     }
 
+    fn clear_pending_submission(&mut self) {
+        if let Some(PendingSubmission::InFlight {
+            displaced_text: Some(text),
+            ..
+        }) = self.pending_submission.take()
+        {
+            self.unsent_answer = Some(UnsentAnswer { text });
+        }
+    }
+
     /// Dispatch a domain `Command` to the active transport without computing pedagogy.
     pub fn dispatch_command(&mut self, cmd: Command) {
         if self.protocol_mismatch.is_some() {
@@ -1125,10 +1216,19 @@ impl UiAppState {
         }
         self.last_error = None;
         self.validation_error = None;
+        let final_submission = is_final_submission(&cmd);
         match self.transport.dispatch(cmd) {
-            Ok(id) => self.pending_request = Some(id),
+            Ok(id) => {
+                self.pending_request = Some(id.clone());
+                self.pending_submission = final_submission.then_some(PendingSubmission::InFlight {
+                    id,
+                    view_advanced: false,
+                    displaced_text: None,
+                });
+            }
             Err(err) => {
                 self.pending_request = None;
+                self.pending_submission = None;
                 self.last_error = Some(err.to_string());
                 return;
             }
@@ -1189,7 +1289,7 @@ impl UiAppState {
         }
         let SurfaceDraft::SandboxExercise {
             artifact_draft,
-            confidence_pct,
+            confidence_pct: pct,
         } = &self.draft
         else {
             return;
@@ -1199,12 +1299,10 @@ impl UiAppState {
                 Some("Artifact code cannot be empty before running tests.".to_owned());
             return;
         }
-        let confidence = ConfidencePct::new((*confidence_pct).min(100))
-            .expect("clamped confidence_pct is always <= 100");
         let submission = UserSubmission::SandboxExercise {
             submitted_artifact: artifact_draft.text.clone(),
             submit_final: false,
-            confidence_pct: confidence,
+            confidence_pct: confidence_pct(*pct),
         };
         self.dispatch_command(Command::SubmitAnswer { submission });
     }
@@ -1309,13 +1407,13 @@ impl UiAppState {
         let Some(view) = &self.active_view else {
             return;
         };
-        match (&view.surface, &self.draft) {
+        let submission = match (&view.surface, &self.draft) {
             (
                 SemanticSurface::PromptAndReasonSurface { .. },
                 SurfaceDraft::PromptAndReason {
                     scratchpad,
                     final_answer,
-                    confidence_pct,
+                    confidence_pct: pct,
                     ..
                 },
             ) => {
@@ -1324,21 +1422,18 @@ impl UiAppState {
                         Some("Enter a final answer before submitting.".to_owned());
                     return;
                 }
-                let confidence = ConfidencePct::new((*confidence_pct).min(100))
-                    .expect("clamped confidence_pct is always <= 100");
-                let submission = UserSubmission::PromptAndReason {
+                UserSubmission::PromptAndReason {
                     reasoning_scratchpad: scratchpad.text.clone(),
                     final_answer: final_answer.text.clone(),
-                    confidence_pct: confidence,
-                };
-                self.dispatch_command(Command::SubmitAnswer { submission });
+                    confidence_pct: confidence_pct(*pct),
+                }
             }
             (
                 SemanticSurface::FlawSpotterSurface { .. },
                 SurfaceDraft::FlawSpotter {
                     selected_lines,
                     explanation,
-                    confidence_pct,
+                    confidence_pct: pct,
                     ..
                 },
             ) => {
@@ -1353,20 +1448,17 @@ impl UiAppState {
                     );
                     return;
                 }
-                let confidence = ConfidencePct::new((*confidence_pct).min(100))
-                    .expect("clamped confidence_pct is always <= 100");
-                let submission = UserSubmission::FlawSpotter {
+                UserSubmission::FlawSpotter {
                     selected_spans: coalesce_line_spans(selected_lines),
                     explanation: explanation.text.clone(),
-                    confidence_pct: confidence,
-                };
-                self.dispatch_command(Command::SubmitAnswer { submission });
+                    confidence_pct: confidence_pct(*pct),
+                }
             }
             (
                 SemanticSurface::TeachBackSurface { .. },
                 SurfaceDraft::TeachBack {
                     structured_explanation,
-                    confidence_pct,
+                    confidence_pct: pct,
                 },
             ) => {
                 if structured_explanation.text.trim().is_empty() {
@@ -1374,19 +1466,16 @@ impl UiAppState {
                         Some("Write your structured explanation before submitting.".to_owned());
                     return;
                 }
-                let confidence = ConfidencePct::new((*confidence_pct).min(100))
-                    .expect("clamped confidence_pct is always <= 100");
-                let submission = UserSubmission::TeachBack {
+                UserSubmission::TeachBack {
                     structured_explanation: structured_explanation.text.clone(),
-                    confidence_pct: confidence,
-                };
-                self.dispatch_command(Command::SubmitAnswer { submission });
+                    confidence_pct: confidence_pct(*pct),
+                }
             }
             (
                 SemanticSurface::SandboxExerciseSurface { .. },
                 SurfaceDraft::SandboxExercise {
                     artifact_draft,
-                    confidence_pct,
+                    confidence_pct: pct,
                 },
             ) => {
                 if artifact_draft.text.trim().is_empty() {
@@ -1394,21 +1483,18 @@ impl UiAppState {
                         Some("Write your solution before submitting.".to_owned());
                     return;
                 }
-                let confidence = ConfidencePct::new((*confidence_pct).min(100))
-                    .expect("clamped confidence_pct is always <= 100");
-                let submission = UserSubmission::SandboxExercise {
+                UserSubmission::SandboxExercise {
                     submitted_artifact: artifact_draft.text.clone(),
                     submit_final: submit_final_for_sandbox,
-                    confidence_pct: confidence,
-                };
-                self.dispatch_command(Command::SubmitAnswer { submission });
+                    confidence_pct: confidence_pct(*pct),
+                }
             }
             (
                 SemanticSurface::ExcerptInterrogationSurface { .. },
                 SurfaceDraft::ExcerptInterrogation {
                     scratchpad,
                     final_answer,
-                    confidence_pct,
+                    confidence_pct: pct,
                 },
             ) => {
                 if final_answer.text.trim().is_empty() {
@@ -1416,17 +1502,15 @@ impl UiAppState {
                         Some("Enter a final answer before submitting.".to_owned());
                     return;
                 }
-                let confidence = ConfidencePct::new((*confidence_pct).min(100))
-                    .expect("clamped confidence_pct is always <= 100");
-                let submission = UserSubmission::ExcerptInterrogation {
+                UserSubmission::ExcerptInterrogation {
                     reasoning_scratchpad: scratchpad.text.clone(),
                     final_answer: final_answer.text.clone(),
-                    confidence_pct: confidence,
-                };
-                self.dispatch_command(Command::SubmitAnswer { submission });
+                    confidence_pct: confidence_pct(*pct),
+                }
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        self.dispatch_command(Command::SubmitAnswer { submission });
     }
 
     pub(crate) fn has_draft(&self) -> bool {
@@ -1479,6 +1563,10 @@ impl UiAppState {
 
         changed
     }
+}
+
+fn confidence_pct(pct: u8) -> ConfidencePct {
+    ConfidencePct::new(pct.min(100)).expect("clamped confidence_pct is always <= 100")
 }
 
 /// Coalesce a sorted set of 1-indexed line numbers into contiguous `CodeSpan` ranges.

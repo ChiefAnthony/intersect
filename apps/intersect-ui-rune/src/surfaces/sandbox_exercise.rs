@@ -7,6 +7,7 @@ use crate::app::{SurfaceDraft, UiAppState};
 use crate::components::ds::{CodeBlock, QuietButton};
 use crate::components::markdown_view::{markdown_title, markdown_view};
 use crate::components::shell::SurfaceLayout;
+use crate::sentence_case;
 use crate::theme::{self, layout};
 
 /// Used when the exercise prompt carries no heading of its own.
@@ -104,7 +105,7 @@ pub fn view_sandbox_exercise(
 
     SurfaceLayout {
         title: Some(heading.unwrap_or_else(|| DEFAULT_TITLE.to_owned())),
-        status: status_items(s, Some(display_language(language))),
+        status: status_items(s, Some(sentence_case(language))),
         status_right: None,
         body,
         card: Some(answer_card(
@@ -120,7 +121,6 @@ pub fn view_sandbox_exercise(
             s,
             k,
         )),
-        wide: false,
     }
 }
 
@@ -140,13 +140,4 @@ fn spec_line(spec: &TestSpec, k: &Kit) -> rune::El {
     .w_full()
     .font(style)
     .color(theme::ink_secondary())
-}
-
-/// The language as a status-line word: "rust" reads "Rust".
-fn display_language(language: &str) -> String {
-    let mut chars = language.trim().chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
 }

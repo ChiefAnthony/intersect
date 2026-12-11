@@ -11,12 +11,12 @@ use intersect_memory::{
     SqliteIndex, VaultError,
 };
 use intersect_protocol::{
-    RemovalOperation, RemovalPreview, RemovalResult, RemovalTarget, RpcError, SessionClosedParams,
-    TopicRef,
+    PreviewRemovalParams, RemovalOperation, RemovalPreview, RemovalResult, RemovalTarget, RpcError,
+    SessionClosedParams, TopicRef,
 };
 use tokio::sync::oneshot;
 
-use super::{ActorCommand, DaemonInner, SessionEvent, SessionHandle, SessionKind};
+use super::{ActorCommand, DaemonHandle, SessionEvent, SessionHandle, SessionKind};
 use crate::beliefs::DRAIN_TIMEOUT;
 
 /// How long a removal waits for an extraction already in flight before relying on the
@@ -107,14 +107,16 @@ fn map_removal_error(err: VaultError) -> RpcError {
     }
 }
 
-impl DaemonInner {
-    pub(super) fn preview_removal(
+impl DaemonHandle {
+    /// What deleting or starting over would change, counted by the same plan that runs it.
+    pub fn preview_removal(
         &self,
-        target: &RemovalTarget,
+        params: PreviewRemovalParams,
     ) -> Result<RemovalPreview, RpcError> {
         let preview = self
+            .inner
             .vault
-            .preview_removal(&to_memory_target(target))
+            .preview_removal(&to_memory_target(&params.target))
             .map_err(map_removal_error)?;
         Ok(wire_preview(&preview))
     }
@@ -123,6 +125,7 @@ impl DaemonInner {
     /// review whose queue holds a skill it deletes or resets.
     fn sessions_in_the_way(&self, preview: &MemPreview) -> Vec<Arc<SessionHandle>> {
         let open: Vec<Arc<SessionHandle>> = self
+            .inner
             .sessions
             .lock()
             .map(|sessions| sessions.values().cloned().collect())
@@ -142,7 +145,7 @@ impl DaemonInner {
     }
 
     fn review_queue(&self, id: &intersect_domain::SessionId) -> Vec<SubskillId> {
-        let Ok(events) = self.vault.load_session_events(id) else {
+        let Ok(events) = self.inner.vault.load_session_events(id) else {
             return Vec::new();
         };
         match events.first().map(|envelope| &envelope.event) {
@@ -153,10 +156,10 @@ impl DaemonInner {
 
     /// Stops one session actor, releases its lock, unbinds its clients and tells them why.
     async fn close_session(&self, handle: &Arc<SessionHandle>, reason: &str) {
-        if let Ok(mut sessions) = self.sessions.lock() {
+        if let Ok(mut sessions) = self.inner.sessions.lock() {
             sessions.remove(&handle.id);
         }
-        if let Ok(mut bindings) = self.bindings.lock() {
+        if let Ok(mut bindings) = self.inner.bindings.lock() {
             bindings.retain(|_, bound| bound != &handle.id);
         }
         let _ = handle
@@ -180,9 +183,10 @@ impl DaemonInner {
 
     pub(super) async fn remove(&self, target: RemovalTarget) -> Result<RemovalResult, RpcError> {
         // One removal at a time: each reads the vault, closes sessions, then rewrites files.
-        let _gate = self.removal_gate.lock().await;
+        let _gate = self.inner.removal_gate.lock().await;
         let memory_target = to_memory_target(&target);
         let preview = self
+            .inner
             .vault
             .preview_removal(&memory_target)
             .map_err(map_removal_error)?;
@@ -230,10 +234,10 @@ impl DaemonInner {
         }
         // Late belief results about these sessions are dropped; one already being written
         // finishes first so the removal below sweeps it up.
-        self.beliefs.revoke_sessions(revoked);
-        let _ = tokio::time::timeout(BELIEF_FLUSH_TIMEOUT, self.beliefs.flush()).await;
+        self.inner.beliefs.revoke_sessions(revoked);
+        let _ = tokio::time::timeout(BELIEF_FLUSH_TIMEOUT, self.inner.beliefs.flush()).await;
 
-        let vault = self.vault.clone();
+        let vault = self.inner.vault.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let outcome = vault.apply_removal(&memory_target)?;
             let mut index = SqliteIndex::open_or_rebuild(&vault).map_err(|err| {

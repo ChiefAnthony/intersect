@@ -90,31 +90,18 @@ fn sandbox_artifact_and_run_result_round_trip() {
 fn validate_sandbox_artifact_rejects_empty_required_fields() {
     assert!(validate_sandbox_artifact(&valid_sql_artifact()).is_ok());
 
-    let mut bad = valid_sql_artifact();
-    bad.starter_artifact = "   ".into();
-    assert!(validate_sandbox_artifact(&bad).is_err());
-
-    let mut bad = valid_sql_artifact();
-    bad.exercise_prompt = "\n".into();
-    assert!(validate_sandbox_artifact(&bad).is_err());
-
-    let mut bad = valid_sql_artifact();
-    bad.test_specs.clear();
-    assert!(validate_sandbox_artifact(&bad).is_err());
-
-    let mut bad = valid_sql_artifact();
-    bad.test_specs[0].name = " ".into();
-    assert!(validate_sandbox_artifact(&bad).is_err());
-
-    let mut bad = valid_sql_artifact();
-    bad.test_specs[0].description = "".into();
-    assert!(validate_sandbox_artifact(&bad).is_err());
-
-    let mut bad = valid_sql_artifact();
-    bad.test_code = "".into();
-    assert!(validate_sandbox_artifact(&bad).is_err());
-
-    let mut bad = valid_sql_artifact();
-    bad.reference_solution = " \t ".into();
-    assert!(validate_sandbox_artifact(&bad).is_err());
+    let mutations: [fn(&mut SandboxExerciseArtifact); 7] = [
+        |a| a.starter_artifact = "   ".into(),
+        |a| a.exercise_prompt = "\n".into(),
+        |a| a.test_specs.clear(),
+        |a| a.test_specs[0].name = " ".into(),
+        |a| a.test_specs[0].description = String::new(),
+        |a| a.test_code = String::new(),
+        |a| a.reference_solution = " \t ".into(),
+    ];
+    for mutate in mutations {
+        let mut bad = valid_sql_artifact();
+        mutate(&mut bad);
+        assert!(validate_sandbox_artifact(&bad).is_err());
+    }
 }

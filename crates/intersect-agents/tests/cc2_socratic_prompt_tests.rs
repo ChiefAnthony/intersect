@@ -1,104 +1,55 @@
-use std::collections::VecDeque;
+mod common;
 
-use intersect_agents::prompt::assemble_architect_prompt_with_rendered_sources;
+use common::{
+    assemble_en, chunk as make_chunk, completion_req, make_dag, make_subskill, make_topic, sub,
+    tid, tutor_params,
+};
 use intersect_agents::{
-    CLOSED_SOURCE_RULE, CompletionRequest, GroundingPolicy, LlmProvider, MockLlmProvider,
-    TutorPromptParams, assemble_tutor_prompt,
+    CLOSED_SOURCE_RULE, GroundingPolicy, LlmProvider, MockLlmProvider, TutorPromptParams,
+    assemble_architect_prompt,
 };
 use intersect_domain::{
-    DifficultyBias, MasteryLevel, SessionStage, SkillDag, SourceChunk, SourceId, Subskill,
-    SubskillId, Topic, TopicId, TrackPhase, TurnMode,
+    DifficultyBias, MasteryLevel, SkillDag, SourceChunk, StudyLanguage, Subskill, SubskillId,
+    TopicId, TrackPhase, TurnMode,
 };
 
-fn sub(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
-
 fn topic_id() -> TopicId {
-    TopicId::new("raft-consensus").unwrap()
+    tid("raft-consensus")
 }
 
 fn subskill(id: &str, title: &str, notes: &str) -> Subskill {
-    Subskill {
-        id: sub(id),
-        title: title.into(),
-        topics: vec![topic_id()],
-        mastery_level: MasteryLevel::NOVICE,
-        target_level: MasteryLevel::DEVELOPING,
-        prerequisites: vec![],
-        prerequisite_weights: Default::default(),
-        fsrs: Default::default(),
-        evidence_at_current_level: vec![],
-        last_applied_events: Default::default(),
-        notes_markdown: notes.into(),
-        source_anchors: vec![],
-    }
+    make_subskill(
+        id,
+        title,
+        "raft-consensus",
+        MasteryLevel::NOVICE,
+        MasteryLevel::DEVELOPING,
+        vec![],
+        notes,
+    )
 }
 
 fn dag() -> SkillDag {
-    let mut dag = SkillDag::new();
-    dag.topics.insert(
-        topic_id(),
-        Topic {
-            id: topic_id(),
-            title: "Raft Consensus".into(),
-            target_level: MasteryLevel::DEVELOPING,
-            subskills: vec![sub("raft-elections"), sub("log-replication")],
-            parent_topic: None,
-            overview_markdown: String::new(),
-            sources: vec![],
-            source_scopes: vec![],
-            placement_completed: false,
-            study_language: Default::default(),
-        },
-    );
-    dag.subskills.insert(
-        sub("raft-elections"),
-        subskill(
-            "raft-elections",
-            "Leader Election",
-            "Randomized timeouts break split votes.\nElection terms increase monotonically.",
+    make_dag(
+        make_topic(
+            "raft-consensus",
+            "Raft Consensus",
+            MasteryLevel::DEVELOPING,
+            vec![sub("raft-elections"), sub("log-replication")],
         ),
-    );
-    dag.subskills.insert(
-        sub("log-replication"),
-        subskill(
-            "log-replication",
-            "Log Replication",
-            "A leader appends entries locally before replicating them to followers.",
-        ),
-    );
-    dag
-}
-
-fn params<'a>(
-    topic: &'a TopicId,
-    focus: &'a SubskillId,
-    phase: TrackPhase,
-    mode: TurnMode,
-    difficulty: DifficultyBias,
-    next: Option<&'a SubskillId>,
-) -> TutorPromptParams<'a> {
-    TutorPromptParams {
-        topic_id: topic,
-        subskill_id: Some(focus),
-        phase,
-        turn_mode: mode,
-        difficulty,
-        failed_attempts: 0,
-        reveal_threshold: 3,
-        scaffolds_used: 0,
-        latest_submission: None,
-        validation_feedback: None,
-        stage: SessionStage::FrontierClimb,
-        synthesis_targets: &[],
-        flaw_key: None,
-        sandbox_result: None,
-        excerpt_context: None,
-        current_question: None,
-        next_subskill: next,
-        grounding: GroundingPolicy::Unsourced,
-    }
+        vec![
+            subskill(
+                "raft-elections",
+                "Leader Election",
+                "Randomized timeouts break split votes.\nElection terms increase monotonically.",
+            ),
+            subskill(
+                "log-replication",
+                "Log Replication",
+                "A leader appends entries locally before replicating them to followers.",
+            ),
+        ],
+    )
 }
 
 fn prompt_for(
@@ -110,28 +61,25 @@ fn prompt_for(
     next: Option<&SubskillId>,
 ) -> (String, String) {
     let topic = topic_id();
-    assemble_tutor_prompt(
+    assemble_en(
         dag,
-        &[],
-        &VecDeque::new(),
-        &params(&topic, focus, phase, mode, difficulty, next),
+        &TutorPromptParams {
+            phase,
+            turn_mode: mode,
+            difficulty,
+            next_subskill: next,
+            ..tutor_params(&topic, Some(focus))
+        },
     )
 }
 
 fn chunk(index: u32, content: String) -> SourceChunk {
-    SourceChunk {
-        source_id: SourceId::new("ddia").unwrap(),
-        chunk_index: index,
-        citation: format!("ddia.pdf:p.{}", index + 1),
-        file_path: None,
-        start_line: None,
-        end_line: None,
-        page: None,
-        heading: None,
-        content,
-        content_hash: format!("hash-{index}"),
-        section_index: Some(0),
-    }
+    make_chunk(
+        "ddia",
+        index,
+        &format!("ddia.pdf:p.{}", index + 1),
+        &content,
+    )
 }
 
 #[test]
@@ -332,12 +280,13 @@ fn architect_renders_all_sixteen_sampled_chunks_under_the_shared_budget() {
     let chunks: Vec<SourceChunk> = (0..16)
         .map(|index| chunk(index, "x".repeat(1_200)))
         .collect();
-    let (_, prompt, rendered) = assemble_architect_prompt_with_rendered_sources(
+    let (_, prompt, rendered) = assemble_architect_prompt(
         &topic_id(),
         "DDIA Chapter 5",
         MasteryLevel::DEVELOPING,
         &chunks,
         None,
+        StudyLanguage::English,
     );
     assert_eq!(rendered.len(), 16, "expected all sampled chunks to render");
     for index in 0..16 {
@@ -360,22 +309,13 @@ fn tutor_grounding_gives_all_five_passages_equal_room() {
         .map(|index| chunk(index, "y".repeat(4_000)))
         .collect();
     let topic = topic_id();
-    let (_, dynamic) = assemble_tutor_prompt(
+    let (_, dynamic) = assemble_en(
         &dag,
-        &[],
-        &VecDeque::new(),
         &TutorPromptParams {
             grounding: GroundingPolicy::ClosedSource {
                 passages: &passages,
             },
-            ..params(
-                &topic,
-                &focus,
-                TrackPhase::DeepStudySession,
-                TurnMode::Normal,
-                DifficultyBias::Standard,
-                None,
-            )
+            ..tutor_params(&topic, Some(&focus))
         },
     );
     let (_, block) = dynamic.split_once("GROUNDING_PASSAGES:\n").unwrap();
@@ -395,14 +335,13 @@ fn tutor_grounding_gives_all_five_passages_equal_room() {
 #[tokio::test]
 async fn mock_diagnostic_question_targets_next_subskill_when_present() {
     let mock = MockLlmProvider::new();
-    let request = CompletionRequest {
-        model: "mock".into(),
-        static_system_prefix: String::new(),
-        dynamic_prompt: "ROLE=tutor\nPHASE=diagnostic\nMODE=normal\nSUBSKILL=current-skill\nNEXT_SUBSKILL=next-skill\nHAS_SUBMISSION=true\n"
-            .into(),
-        max_tokens: 512,
-        effort: None,
-    };
+    let request = completion_req(
+        "mock",
+        "",
+        "ROLE=tutor\nPHASE=diagnostic\nMODE=normal\nSUBSKILL=current-skill\nNEXT_SUBSKILL=next-skill\nHAS_SUBMISSION=true\n",
+        512,
+        None,
+    );
     let response = mock.complete(&request).await.unwrap();
     assert!(
         response.content.contains("on `next-skill`"),

@@ -15,21 +15,14 @@ impl VaultStore {
 
     pub fn save_capture(&self, capture: &CaptureItem) -> Result<(), VaultError> {
         let path = self.capture_path(&capture.id);
-        let yaml = serde_yaml_ng::to_string(capture).map_err(|e| VaultError::Yaml {
-            path: path.clone(),
-            source: e,
-        })?;
-        let mut doc = format!("---\n{yaml}");
-        if !yaml.ends_with('\n') {
-            doc.push('\n');
-        }
-        doc.push_str(&format!("---\n# {}\n", capture.concept));
+        let mut body = format!("# {}\n", capture.concept);
         if let Some(src) = &capture.source {
             match src.line {
-                Some(line) => doc.push_str(&format!("\nSource: {}:{line}\n", src.path)),
-                None => doc.push_str(&format!("\nSource: {}\n", src.path)),
+                Some(line) => body.push_str(&format!("\nSource: {}:{line}\n", src.path)),
+                None => body.push_str(&format!("\nSource: {}\n", src.path)),
             }
         }
+        let doc = render_frontmatter_doc(capture, &body, &path)?;
         atomic_write(&path, doc.as_bytes())
     }
 
@@ -40,19 +33,8 @@ impl VaultStore {
     /// All captures, oldest first (ties broken by id).
     pub fn list_captures(&self) -> Result<Vec<CaptureItem>, VaultError> {
         let mut out = Vec::new();
-        for entry in fs::read_dir(self.captures_dir()).map_err(|e| VaultError::Io {
-            path: self.captures_dir(),
-            source: e,
-        })? {
-            let path = entry
-                .map_err(|e| VaultError::Io {
-                    path: self.captures_dir(),
-                    source: e,
-                })?
-                .path();
-            if path.extension().and_then(|e| e.to_str()) == Some("md")
-                && let Ok(item) = Self::parse_capture_file(&path)
-            {
+        for path in list_md_files(&self.captures_dir())? {
+            if let Ok(item) = Self::parse_capture_file(&path) {
                 out.push(item);
             }
         }

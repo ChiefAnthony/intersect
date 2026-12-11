@@ -5,9 +5,8 @@ use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{Kit, shell};
 
 use super::{
-    Chip, CodeBlock, IconButton, PrimaryButton, QuietButton, Severity, SkillRow, SwitchRow,
-    glass_card, level_name, mastery_bar, notice, notice_busy, progress_ring, progress_ring_label,
-    status_line,
+    Chip, CodeBlock, IconButton, PrimaryButton, QuietButton, Severity, SkillRow, glass_card,
+    level_name, mastery_bar, notice, notice_busy, progress_ring, progress_ring_label, status_line,
 };
 use crate::app::UiAppState;
 use crate::components::confidence::confidence_slider;
@@ -73,11 +72,6 @@ fn controls(k: &Kit) -> El {
         .child(Chip::new("Show hint").expanded(false).build(k))
         .child(Chip::new("Hide hint").expanded(true).build(k));
 
-    let switches = col()
-        .w(SIDEBAR_GROUP_WIDTH)
-        .child(SwitchRow::new("A switch", false).build(k))
-        .child(SwitchRow::new("A switch", true).build(k));
-
     let notices = col()
         .w(SIDEBAR_GROUP_WIDTH + layout::SPACE_8)
         .gap(layout::SPACE_3)
@@ -99,7 +93,6 @@ fn controls(k: &Kit) -> El {
         .gap(layout::SPACE_6)
         .child(section("Buttons", buttons, k))
         .child(section("Chips", chips, k))
-        .child(section("Switch rows", switches, k))
         .child(section("Notices", notices, k))
 }
 
@@ -129,15 +122,10 @@ fn mastery(k: &Kit) -> El {
 
     let skills = col()
         .w(SIDEBAR_GROUP_WIDTH)
-        .child(
-            SkillRow::new("Ownership basics", MasteryLevel::INDEPENDENT)
-                .on_press(|_: &mut UiAppState| {})
-                .build(k),
-        )
+        .child(SkillRow::new("Ownership basics", MasteryLevel::INDEPENDENT).build(k))
         .child(
             SkillRow::new("Borrowing and moves", MasteryLevel::DEVELOPING)
                 .selected(true)
-                .on_press(|_: &mut UiAppState| {})
                 .build(k),
         )
         .child(SkillRow::new("Lifetimes in structs", MasteryLevel::UNSEEN).build(k))

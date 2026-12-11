@@ -308,6 +308,44 @@ pub(crate) fn format_id_wikilink(id: &str) -> String {
     format!("[[{id}]]")
 }
 
+pub(super) fn render_frontmatter_doc<T: Serialize>(
+    fm: &T,
+    body: &str,
+    path: &Path,
+) -> Result<String, VaultError> {
+    let yaml = serde_yaml_ng::to_string(fm).map_err(|e| VaultError::Yaml {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let mut doc = format!("---\n{yaml}");
+    if !yaml.ends_with('\n') {
+        doc.push('\n');
+    }
+    doc.push_str("---\n");
+    doc.push_str(body);
+    Ok(doc)
+}
+
+pub(super) fn list_md_files(dir: &Path) -> Result<Vec<PathBuf>, VaultError> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| VaultError::Io {
+        path: dir.to_path_buf(),
+        source: e,
+    })? {
+        let path = entry
+            .map_err(|e| VaultError::Io {
+                path: dir.to_path_buf(),
+                source: e,
+            })?
+            .path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 fn split_frontmatter<'a>(content: &'a str, path: &Path) -> Result<(&'a str, &'a str), VaultError> {
     let normalized = content.strip_prefix('\u{feff}').unwrap_or(content);
     let rest = normalized
@@ -867,19 +905,9 @@ impl VaultStore {
             last_applied_events: subskill.last_applied_events.clone(),
             source_anchors: subskill.source_anchors.clone(),
         };
-        let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
-            path: self.subskill_path(&subskill.id),
-            source: e,
-        })?;
-        let mut doc = String::new();
-        doc.push_str("---\n");
-        doc.push_str(&yaml);
-        if !yaml.ends_with('\n') {
-            doc.push('\n');
-        }
-        doc.push_str("---\n");
-        doc.push_str(&subskill.notes_markdown);
-        atomic_write(&self.subskill_path(&subskill.id), doc.as_bytes())
+        let path = self.subskill_path(&subskill.id);
+        let doc = render_frontmatter_doc(&fm, &subskill.notes_markdown, &path)?;
+        atomic_write(&path, doc.as_bytes())
     }
 
     pub fn load_topic(&self, id: &TopicId) -> Result<Topic, VaultError> {
@@ -932,19 +960,9 @@ impl VaultStore {
             placement_completed: topic.placement_completed,
             study_language: topic.study_language,
         };
-        let yaml = serde_yaml_ng::to_string(&fm).map_err(|e| VaultError::Yaml {
-            path: self.topic_path(&topic.id),
-            source: e,
-        })?;
-        let mut doc = String::new();
-        doc.push_str("---\n");
-        doc.push_str(&yaml);
-        if !yaml.ends_with('\n') {
-            doc.push('\n');
-        }
-        doc.push_str("---\n");
-        doc.push_str(&topic.overview_markdown);
-        atomic_write(&self.topic_path(&topic.id), doc.as_bytes())
+        let path = self.topic_path(&topic.id);
+        let doc = render_frontmatter_doc(&fm, &topic.overview_markdown, &path)?;
+        atomic_write(&path, doc.as_bytes())
     }
 
     /// Loads the DAG, ignoring notes that fail to parse. Use `load_dag_report` to see which.
@@ -960,17 +978,8 @@ impl VaultStore {
         let mut dag = SkillDag::new();
         let mut skipped = Vec::new();
 
-        for entry in fs::read_dir(self.topics_dir()).map_err(|e| VaultError::Io {
-            path: self.topics_dir(),
-            source: e,
-        })? {
-            let entry = entry.map_err(|e| VaultError::Io {
-                path: self.topics_dir(),
-                source: e,
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("md")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        for path in list_md_files(&self.topics_dir())? {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(id) = TopicId::new(stem)
             {
                 let Some(topic) = skip_if_unparseable(self.load_topic(&id), &path, &mut skipped)?
@@ -987,17 +996,8 @@ impl VaultStore {
             }
         }
 
-        for entry in fs::read_dir(self.subskills_dir()).map_err(|e| VaultError::Io {
-            path: self.subskills_dir(),
-            source: e,
-        })? {
-            let entry = entry.map_err(|e| VaultError::Io {
-                path: self.subskills_dir(),
-                source: e,
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("md")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        for path in list_md_files(&self.subskills_dir())? {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(id) = SubskillId::new(stem)
             {
                 let Some(sub) = skip_if_unparseable(self.load_subskill(&id), &path, &mut skipped)?

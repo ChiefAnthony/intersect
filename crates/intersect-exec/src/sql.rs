@@ -33,12 +33,6 @@ fn default_true() -> bool {
 #[derive(Debug, Default)]
 pub struct SqlEvaluator;
 
-impl SqlEvaluator {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 impl Evaluator for SqlEvaluator {
     fn language(&self) -> SandboxLanguage {
         SandboxLanguage::Sql
@@ -295,8 +289,6 @@ fn execute_submitted_statements(
     let mut last_rows: Option<Vec<Vec<Value>>> = None;
     while !rest.trim().is_empty() {
         let mut stmt = conn.prepare(rest)?;
-        let tail_offset = stmt.column_count();
-        let _ = tail_offset;
         // rusqlite::Connection::prepare only compiles the first statement in `rest`; check if
         // there is a remaining tail by splitting at the prepared statement's SQL length.
         let compiled_len = stmt

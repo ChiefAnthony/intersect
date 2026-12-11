@@ -60,6 +60,5 @@ pub fn view_mapping(
         status_right: None,
         body,
         card: None,
-        wide: false,
     }
 }

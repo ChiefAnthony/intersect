@@ -42,16 +42,6 @@ impl PythonEvaluator {
             python_bin: "python3".into(),
         }
     }
-
-    pub fn with_binary(
-        isolation: Arc<dyn IsolationBackend>,
-        python_bin: impl Into<String>,
-    ) -> Self {
-        Self {
-            isolation,
-            python_bin: python_bin.into(),
-        }
-    }
 }
 
 impl Evaluator for PythonEvaluator {

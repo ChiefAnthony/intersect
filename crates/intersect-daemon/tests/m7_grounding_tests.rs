@@ -1,142 +1,30 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Duration, Utc};
-use intersect_agents::provider::BoxFuture;
-use intersect_agents::{
-    AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider,
+use common::{
+    SpyProvider, build_pdf, chunk_ref as anchor_for, complete_diagnostic_connection,
+    daemon_options, finish_diagnostic_runtime as complete_diagnostic, hash_config,
+    submit_runtime as submit, wait_until,
 };
-use intersect_daemon::{ReviewRuntime, RuntimeError, SessionRuntime};
+use intersect_daemon::{Daemon, ReviewRuntime, RuntimeError, SessionRuntime};
 use intersect_domain::{
-    Command, ConfidencePct, FsrsState, MasteryLevel, SemanticSurface, SourceChunk, SourceChunkRef,
-    SourceId, SourceKind, SourceRecord, SourceScope, Subskill, SubskillId, Topic, TopicId,
-    TrackPhase, UserSubmission,
+    Command, ConfidencePct, FsrsState, MasteryLevel, SemanticSurface, SourceChunkRef, SourceId,
+    SourceKind, SourceRecord, SourceScope, Subskill, SubskillId, Topic, TopicId, TrackPhase,
+    UserSubmission,
 };
 use intersect_memory::{
-    ChunkedSource, PdfExtractorMode, VaultConfig, VaultStore, chunk_source_path_with_mode,
-    source_id_for,
+    ChunkedSource, PdfExtractorMode, VaultStore, chunk_source_path_with_mode, source_id_for,
 };
-use pdf_extract::content::{Content, Operation};
-use pdf_extract::{Document, Object, Stream, dictionary};
+use intersect_protocol::{
+    DispatchCommandParams, IngestSourceParams, InspectWorkspaceParams, StartTrackParams,
+};
 use tempfile::TempDir;
-
-struct SpyProvider {
-    inner: MockLlmProvider,
-    calls: AtomicUsize,
-    requests: Mutex<Vec<CompletionRequest>>,
-}
-
-impl SpyProvider {
-    fn new() -> Self {
-        Self {
-            inner: MockLlmProvider::new(),
-            calls: AtomicUsize::new(0),
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-
-    fn requests(&self) -> Vec<CompletionRequest> {
-        self.requests.lock().unwrap().clone()
-    }
-
-    fn prompts_for_role(&self, role: &str) -> Vec<String> {
-        let marker = format!("ROLE={role}");
-        self.requests()
-            .into_iter()
-            .filter(|request| {
-                request
-                    .dynamic_prompt
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.trim() == marker)
-            })
-            .map(|request| request.dynamic_prompt)
-            .collect()
-    }
-}
-
-impl LlmProvider for SpyProvider {
-    fn complete<'a>(
-        &'a self,
-        req: &'a CompletionRequest,
-    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
-        Box::pin(async move {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.requests.lock().unwrap().push(req.clone());
-            self.inner.complete(req).await
-        })
-    }
-}
-
-fn page_stream(text: &str) -> Stream {
-    let content = Content {
-        operations: vec![
-            Operation::new("BT", vec![]),
-            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
-            Operation::new("Td", vec![72.into(), 720.into()]),
-            Operation::new("Tj", vec![Object::string_literal(text.as_bytes().to_vec())]),
-            Operation::new("ET", vec![]),
-        ],
-    };
-    Stream::new(dictionary! {}, content.encode().unwrap())
-}
-
-fn build_pdf(pages: &[&str]) -> Vec<u8> {
-    let mut doc = Document::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let font_id = doc.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-        "Encoding" => "WinAnsiEncoding",
-    });
-    let resources_id = doc.add_object(dictionary! {
-        "Font" => dictionary! { "F1" => font_id },
-    });
-    let mut kids = Vec::new();
-    for text in pages {
-        let content_id = doc.add_object(page_stream(text));
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-            "Resources" => resources_id,
-            "Contents" => content_id,
-        });
-        kids.push(page_id.into());
-    }
-    doc.objects.insert(
-        pages_id,
-        Object::Dictionary(dictionary! {
-            "Type" => "Pages",
-            "Kids" => kids,
-            "Count" => pages.len() as i64,
-        }),
-    );
-    let catalog_id = doc.add_object(dictionary! {
-        "Type" => "Catalog",
-        "Pages" => pages_id,
-    });
-    doc.trailer.set("Root", catalog_id);
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).unwrap();
-    bytes
-}
-
-fn hash_config() -> VaultConfig {
-    let mut config = VaultConfig::default();
-    config.embeddings.provider = "hash".into();
-    config.embeddings.model = "hash".into();
-    config.embeddings.dimensions = intersect_domain::HASH_EMBEDDING_DIMS;
-    config
-}
 
 fn seed_source(
     vault: &VaultStore,
@@ -234,15 +122,6 @@ fn save_subskill(
         .unwrap();
 }
 
-fn anchor_for(chunk: &SourceChunk) -> SourceChunkRef {
-    SourceChunkRef {
-        source_id: chunk.source_id.clone(),
-        chunk_index: chunk.chunk_index,
-        citation: chunk.citation.clone(),
-        content_hash: chunk.content_hash.clone(),
-    }
-}
-
 fn due_fsrs() -> FsrsState {
     let last = Utc::now() - Duration::days(2);
     FsrsState {
@@ -251,31 +130,6 @@ fn due_fsrs() -> FsrsState {
         last_reviewed: Some(last),
         due: Some(last + Duration::days(1)),
     }
-}
-
-async fn submit(rt: &mut SessionRuntime, submission: UserSubmission) {
-    rt.dispatch(Command::SubmitAnswer { submission })
-        .await
-        .unwrap();
-}
-
-async fn complete_diagnostic(rt: &mut SessionRuntime) {
-    while rt.state().phase == TrackPhase::Diagnostic {
-        submit(
-            rt,
-            UserSubmission::PromptAndReason {
-                reasoning_scratchpad: "not sure".into(),
-                final_answer: "idk".into(),
-                confidence_pct: ConfidencePct::new(20).unwrap(),
-            },
-        )
-        .await;
-    }
-    rt.dispatch(Command::ConfirmPlacement {
-        override_focus: None,
-    })
-    .await
-    .unwrap();
 }
 
 fn grounded_tutor_prompts(provider: &SpyProvider) -> Vec<String> {
@@ -931,4 +785,126 @@ async fn whole_source_curriculum_ranks_excerpts_by_topic_not_filename_order() {
         "expected most curriculum excerpts to be about Raft, got {raft_excerpts}/{}: {headers:?}",
         headers.len()
     );
+}
+
+#[tokio::test]
+async fn live_daemon_mid_session_hash_drift_fails_closed() {
+    let drift_dir = TempDir::new().unwrap();
+    let vault = VaultStore::open(drift_dir.path()).unwrap();
+    vault.save_config(&hash_config()).unwrap();
+    let pdf = drift_dir.path().join("drift.pdf");
+    fs::write(&pdf, build_pdf(&["original drift passage", "second page"])).unwrap();
+    let provider = Arc::new(SpyProvider::new());
+    let daemon = Daemon::start(daemon_options(
+        drift_dir.path(),
+        Arc::clone(&provider) as Arc<dyn intersect_agents::LlmProvider>,
+        true,
+    ))
+    .await
+    .unwrap();
+    let connection = daemon.handle().connect();
+    let accepted = connection
+        .ingest_source(IngestSourceParams {
+            path: pdf.to_string_lossy().into_owned(),
+            source_id: None,
+            title: None,
+            embedder: None,
+        })
+        .await
+        .unwrap();
+    let source_id = accepted.source.source_id;
+    let _session = connection
+        .start_track(StartTrackParams {
+            topic: Some("Drift Book".into()),
+            capture_id: None,
+            target_level: Some(MasteryLevel::INDEPENDENT),
+            ambiguous: false,
+            source_ids: vec![source_id.clone()],
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .unwrap();
+    wait_until(&connection, "diagnostic", |result| {
+        result.phase == TrackPhase::Diagnostic
+    })
+    .await;
+    complete_diagnostic_connection(&connection).await;
+    let focus = connection
+        .inspect_workspace(InspectWorkspaceParams { session_id: None })
+        .unwrap()
+        .view
+        .header
+        .visible_focus
+        .unwrap();
+    let before_turn = vault.load_subskill(&focus).unwrap();
+    let calls_before = provider.calls();
+    let topic = TopicId::new("drift-book").unwrap();
+    let pinned = vault.load_topic(&topic).unwrap().source_scopes;
+    assert!(!pinned.is_empty());
+    let pinned_hash = pinned[0].source_content_hash.clone();
+
+    fs::write(
+        &pdf,
+        build_pdf(&["edited drift passage", "second page edited"]),
+    )
+    .unwrap();
+    let reingested = connection
+        .ingest_source(IngestSourceParams {
+            path: pdf.to_string_lossy().into_owned(),
+            source_id: Some(source_id.clone()),
+            title: None,
+            embedder: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reingested.source.source_id, source_id);
+    let drifted = vault.load_source(&source_id).unwrap();
+    assert_ne!(
+        drifted.content_hash, pinned_hash,
+        "re-ingest must publish a new content hash"
+    );
+
+    let accepted = connection
+        .dispatch_command(DispatchCommandParams::Bare(Command::SubmitAnswer {
+            submission: UserSubmission::PromptAndReason {
+                reasoning_scratchpad: "grounded reasoning".into(),
+                final_answer: "a majority agrees".into(),
+                confidence_pct: ConfidencePct::new(90).unwrap(),
+            },
+        }))
+        .await
+        .unwrap();
+    assert!(accepted.accepted);
+    // The actor runs the effect cascade after accepting, so wait for it to finish and prove the
+    // failed grounding committed no turn.
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    let deadline = Instant::now() + StdDuration::from_secs(8);
+    while daemon.handle().has_in_flight_work() {
+        assert!(
+            Instant::now() < deadline,
+            "grounding cascade did not finish"
+        );
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+    let after_failure = connection
+        .inspect_workspace(InspectWorkspaceParams { session_id: None })
+        .unwrap();
+    assert_eq!(
+        after_failure.view_seq, accepted.view_seq,
+        "a failed grounding turn must not commit a new step"
+    );
+    assert_eq!(
+        provider.calls(),
+        calls_before,
+        "drift must fail before any new provider call"
+    );
+    assert_eq!(
+        vault.load_subskill(&focus).unwrap(),
+        before_turn,
+        "drift must not mutate mastery or FSRS"
+    );
+
+    assert!(!provider.requests().is_empty());
+    assert!(daemon.shutdown().await);
 }

@@ -317,12 +317,30 @@ fn strip_belief_skills(
     Some(false)
 }
 
-fn render_markdown(yaml: &serde_yaml_ng::Value, body: &str) -> Option<String> {
-    let mut text = serde_yaml_ng::to_string(yaml).ok()?;
-    if !text.ends_with('\n') {
-        text.push('\n');
+/// Partitions skills touched by `affected` topics into those owned exclusively by `affected`
+/// and a count of shared skills that another surviving topic also owns.
+fn partition_topic_skills(
+    dag: &SkillDag,
+    affected: &BTreeSet<TopicId>,
+) -> (BTreeSet<SubskillId>, usize) {
+    let mut exclusive = BTreeSet::new();
+    let mut shared = 0usize;
+    for (skill, owners) in skill_owners(dag) {
+        if owners.is_disjoint(affected) {
+            // Skills no topic in `affected` owns are left alone: they are not this track's.
+            continue;
+        }
+        if owners.is_subset(affected) {
+            exclusive.insert(skill);
+        } else {
+            shared += 1;
+        }
     }
-    Some(format!("---\n{text}---\n{body}"))
+    (exclusive, shared)
+}
+
+fn render_markdown(yaml: &serde_yaml_ng::Value, body: &str) -> Option<String> {
+    render_frontmatter_doc(yaml, body, Path::new("")).ok()
 }
 
 impl VaultStore {
@@ -457,24 +475,7 @@ impl VaultStore {
         if skills.is_empty() {
             return Ok(plan);
         }
-        let dir = self.beliefs_dir();
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(|e| VaultError::Io {
-            path: dir.clone(),
-            source: e,
-        })? {
-            let path = entry
-                .map_err(|e| VaultError::Io {
-                    path: dir.clone(),
-                    source: e,
-                })?
-                .path();
-            if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        for path in paths {
+        for path in list_md_files(&self.beliefs_dir())? {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -589,22 +590,9 @@ impl VaultStore {
         );
         Self::describe_topic(&mut plan, &dag, &topic, &removed);
 
-        let owners = skill_owners(&dag);
-        let mut deleted: BTreeSet<SubskillId> = BTreeSet::new();
-        let mut shared: BTreeSet<SubskillId> = BTreeSet::new();
-        for (skill, skill_owners) in &owners {
-            if skill_owners.is_disjoint(&removed) {
-                // Skills no topic owns at all are left alone: they are not this track's.
-                continue;
-            }
-            if skill_owners.is_subset(&removed) {
-                deleted.insert(skill.clone());
-            } else {
-                shared.insert(skill.clone());
-            }
-        }
+        let (deleted, shared) = partition_topic_skills(&dag, &removed);
         plan.preview.skills = deleted.len();
-        plan.preview.shared_skills_kept = shared.len();
+        plan.preview.shared_skills_kept = shared;
         plan.preview.skill_ids = deleted.iter().cloned().collect();
 
         // Sessions.
@@ -724,19 +712,7 @@ impl VaultStore {
         );
         Self::describe_topic(&mut plan, &dag, &topic, &affected);
 
-        let owners = skill_owners(&dag);
-        let mut reset: BTreeSet<SubskillId> = BTreeSet::new();
-        let mut shared = 0usize;
-        for (skill, skill_owners) in &owners {
-            if skill_owners.is_disjoint(&affected) {
-                continue;
-            }
-            if skill_owners.is_subset(&affected) {
-                reset.insert(skill.clone());
-            } else {
-                shared += 1;
-            }
-        }
+        let (reset, shared) = partition_topic_skills(&dag, &affected);
         plan.preview.skills = reset.len();
         plan.preview.shared_skills_kept = shared;
         plan.preview.skill_ids = reset.iter().cloned().collect();

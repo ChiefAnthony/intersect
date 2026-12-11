@@ -14,10 +14,6 @@ fn hex(code: &str) -> Color {
 
 /// Layout constants: spacing on a 4px grid, radii by role, and the shell's fixed sizes.
 pub mod layout {
-    pub const MAX_SURFACE_WIDTH: f32 = 1040.0;
-    pub const SECTION_GAP: f32 = SPACE_4;
-    pub const CARD_PADDING: f32 = SPACE_4;
-    pub const CARD_RADIUS: f32 = RADIUS_MD;
     pub const BORDER_WIDTH: f32 = 1.0;
     /// Vertical padding on inline micro badges (e.g., Strong model pill).
     pub const MICRO_BADGE_PAD_Y: f32 = 1.0;
@@ -40,9 +36,6 @@ pub mod layout {
     pub const CARD_WIDTH: f32 = 760.0;
     /// Width of the pause and shortcut-sheet cards.
     pub const OVERLAY_WIDTH: f32 = 440.0;
-    /// The confidence slider's width where it shares a row with other controls; in the
-    /// answer card it takes the card's inner width instead.
-    pub const CONFIDENCE_WIDTH: f32 = 320.0;
 
     pub const SPACE_1: f32 = 4.0;
     pub const SPACE_2: f32 = 8.0;
@@ -189,11 +182,6 @@ pub fn ink_muted() -> Color {
     hex("#8a8a8d")
 }
 
-/// Placeholders only.
-pub fn ink_placeholder() -> Color {
-    hex("#7d7d80")
-}
-
 /// Code line numbers only; never words.
 pub fn ink_decor() -> Color {
     hex("#5f5f63")
@@ -258,43 +246,11 @@ pub fn freshness_color(retrievability: f64) -> Color {
 
 // Type: one sans family, mono for code only, sentence case everywhere.
 
-/// `lesson-title`: one per screen.
-pub fn title_style(k: &Kit) -> TextStyle {
-    TextStyle {
-        size: 25.0,
-        ..k.ty.ui_medium
-    }
-}
-
 /// `session-name` / section headings.
 pub fn heading_style(k: &Kit) -> TextStyle {
     TextStyle {
         size: 16.0,
         ..k.ty.ui_medium
-    }
-}
-
-/// `lesson-body`.
-pub fn body_style(k: &Kit) -> TextStyle {
-    TextStyle {
-        size: 15.0,
-        ..k.ty.ui
-    }
-}
-
-/// `label`: field labels, meta, status line.
-pub fn caption_style(k: &Kit) -> TextStyle {
-    TextStyle {
-        size: 12.0,
-        ..k.ty.small
-    }
-}
-
-/// `code-block`.
-pub fn mono_style(k: &Kit) -> TextStyle {
-    TextStyle {
-        size: 12.5,
-        ..k.ty.mono
     }
 }
 

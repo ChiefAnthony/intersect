@@ -1,87 +1,52 @@
 //! Placed topics enter DeepStudySession directly; unplaced or mid-diagnostic topics still map
 //! and diagnose. Replay must reconstruct the same state from the emitted log.
 
-use std::collections::BTreeMap;
+mod common;
 
-use chrono::{Duration, TimeZone, Utc};
+use chrono::Duration;
+use common::{make_subskill, make_topic, sid as sub, start_track_command, t0 as at, tid};
 use intersect_domain::{
-    Command, DomainEvent, Effect, FsrsState, MasteryLevel, SchedulerConfig, SessionId, SkillDag,
-    Subskill, SubskillId, Topic, TopicId, TrackPhase,
+    Command, DomainEvent, Effect, FsrsState, MasteryLevel, SkillDag, TopicId, TrackPhase,
 };
 use intersect_engine::{EngineInput, SessionState, reduce};
 
-fn at() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap()
-}
-
 fn topic_id() -> TopicId {
-    TopicId::new("designing-data-intensive-applications").unwrap()
-}
-
-fn sub(slug: &str) -> SubskillId {
-    SubskillId::new(slug).unwrap()
+    tid("designing-data-intensive-applications")
 }
 
 fn dag(placement_completed: bool, mastery: MasteryLevel, fsrs: FsrsState) -> SkillDag {
     let mut dag = SkillDag::new();
     let topic = topic_id();
-    dag.topics.insert(
-        topic.clone(),
-        Topic {
-            id: topic.clone(),
-            title: "Designing Data-Intensive Applications".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            subskills: vec![sub("reliability"), sub("scalability")],
-            parent_topic: None,
-            overview_markdown: String::new(),
-            sources: Vec::new(),
-            source_scopes: Vec::new(),
-            placement_completed,
-            study_language: Default::default(),
-        },
+    let mut t = make_topic(
+        topic.as_str(),
+        "Designing Data-Intensive Applications",
+        MasteryLevel::INDEPENDENT,
+        vec![sub("reliability"), sub("scalability")],
     );
+    t.placement_completed = placement_completed;
+    dag.topics.insert(topic.clone(), t);
     for slug in ["reliability", "scalability"] {
         dag.subskills.insert(
             sub(slug),
-            Subskill {
-                id: sub(slug),
-                title: slug.into(),
-                topics: vec![topic.clone()],
-                mastery_level: mastery,
-                target_level: MasteryLevel::INDEPENDENT,
-                prerequisites: Vec::new(),
-                prerequisite_weights: BTreeMap::new(),
-                fsrs: fsrs.clone(),
-                evidence_at_current_level: Vec::new(),
-                last_applied_events: BTreeMap::new(),
-                notes_markdown: String::new(),
-                source_anchors: Vec::new(),
-            },
+            make_subskill(
+                slug,
+                slug,
+                vec![topic.clone()],
+                mastery,
+                MasteryLevel::INDEPENDENT,
+                fsrs.clone(),
+            ),
         );
     }
     dag
 }
 
 fn start(dag: &SkillDag) -> intersect_engine::ReduceOutput {
-    reduce(
-        None,
-        dag,
-        EngineInput::Command(Command::StartTrack {
-            session_id: SessionId::new("sess-placed").unwrap(),
-            topic_prompt: "Designing Data-Intensive Applications".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            reveal_threshold: 2,
-            ambiguous_intent: false,
-            allow_code_exercises: true,
-            scheduler: SchedulerConfig::default(),
-            source_ids: Vec::new(),
-            topic_id: Some(topic_id()),
-            source_scopes: Vec::new(),
-            parent_topic: None,
-        }),
-        at(),
-    )
-    .unwrap()
+    let mut cmd = start_track_command("sess-placed", "Designing Data-Intensive Applications");
+    if let Command::StartTrack { topic_id: t, .. } = &mut cmd {
+        *t = Some(topic_id());
+    }
+    reduce(None, dag, EngineInput::Command(cmd), at()).unwrap()
 }
 
 fn assert_direct_deep_study(

@@ -6,6 +6,7 @@ use intersect_domain::{CaptureId, SessionId, SourceId, TopicId};
 use intersect_protocol::{RemovalOperation, RemovalPreview, RemovalResult, RemovalTarget};
 
 use crate::app::UiAppState;
+use crate::plural;
 use crate::settings::error_text;
 use crate::transport::ResponseError;
 
@@ -287,10 +288,6 @@ pub fn done_notice(item: &RemovalItem, action: RemovalAction, result: &RemovalRe
         item.name(),
         result.trash_path
     )
-}
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 fn join_words(parts: &[String]) -> String {

@@ -4,35 +4,29 @@
 //! callback generically, so they work with any app state, `UiAppState` in this crate.
 //! Plain functions cover the components with no callbacks.
 
+mod button;
 mod chip;
 mod code_block;
-mod danger_button;
 mod gallery;
 mod glass_card;
 mod icon_button;
 mod mastery_bar;
 mod notice;
-mod primary_button;
 mod progress_ring;
-mod quiet_button;
 mod skill_row;
 mod status_line;
-mod switch_row;
 
+pub use button::{DangerButton, PrimaryButton, QuietButton};
 pub use chip::Chip;
 pub use code_block::CodeBlock;
-pub use danger_button::DangerButton;
 pub use gallery::{gallery, markdown_gallery};
 pub use glass_card::glass_card;
 pub use icon_button::IconButton;
 pub use mastery_bar::{level_name, mastery_bar};
 pub use notice::{Severity, notice, notice_busy};
-pub use primary_button::PrimaryButton;
 pub use progress_ring::{progress_ring, progress_ring_label};
-pub use quiet_button::QuietButton;
 pub use skill_row::SkillRow;
 pub use status_line::status_line;
-pub use switch_row::SwitchRow;
 
 use rune::El;
 

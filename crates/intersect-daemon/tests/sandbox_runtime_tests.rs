@@ -1,5 +1,8 @@
+mod common;
+
 use std::sync::Arc;
 
+use common::finish_diagnostic_runtime;
 use intersect_agents::MockLlmProvider;
 use intersect_daemon::SessionRuntime;
 use intersect_domain::{
@@ -24,22 +27,7 @@ async fn daemon_executes_real_sql_before_tutor_and_keeps_hidden_tests_off_wire()
     .unwrap();
 
     // Complete diagnostic with low-confidence answers -> PlacementReview -> DeepStudy.
-    while rt.state().phase == intersect_domain::TrackPhase::Diagnostic {
-        rt.dispatch(Command::SubmitAnswer {
-            submission: UserSubmission::PromptAndReason {
-                reasoning_scratchpad: "not sure".into(),
-                final_answer: "idk".into(),
-                confidence_pct: ConfidencePct::new(20).unwrap(),
-            },
-        })
-        .await
-        .unwrap();
-    }
-    rt.dispatch(Command::ConfirmPlacement {
-        override_focus: None,
-    })
-    .await
-    .unwrap();
+    finish_diagnostic_runtime(&mut rt).await;
 
     // Advance frontier climb turns until the pacer schedules a SandboxExerciseSurface.
     let mut saw_sandbox = false;

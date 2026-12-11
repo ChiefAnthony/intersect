@@ -8,7 +8,6 @@ pub(super) fn handle_final_assessment_turn(
     state: &SessionState,
     dag: &SkillDag,
     output: TutorTurnOutput,
-    now: DateTime<Utc>,
     eb: &mut EventBuilder,
     effects: &mut Vec<Effect>,
 ) -> Result<(), EngineError> {
@@ -39,18 +38,7 @@ pub(super) fn handle_final_assessment_turn(
         let rating = rating_for(verdict.verdict, submission.confidence_pct(), true, false);
         let mut work = dag.clone();
         for target in pacer::schedule_order(&work, &item.target_subskills) {
-            let before = eb.events.len();
-            record_fsrs_review(state, &work, &target, rating, now, eb, effects);
-            // Later targets in the same item must see the reviews just recorded.
-            for env in &eb.events[before..] {
-                if let DomainEvent::FsrsUpdated {
-                    subskill_id, after, ..
-                } = &env.event
-                    && let Some(sub) = work.subskills.get_mut(subskill_id)
-                {
-                    sub.fsrs = after.clone();
-                }
-            }
+            eb.apply_fsrs(effects, &mut work, &target, rating);
         }
     }
 
@@ -103,14 +91,13 @@ pub(super) fn handle_final_assessment_turn(
         let mut header = header_from(state);
         header.phase = TrackPhase::Completed;
         header.stage = SessionStage::Debrief;
-        let view = ActiveWorkspaceView {
+        let view = surface_view(
             header,
-            surface: SemanticSurface::SessionDebriefSurface {
+            SemanticSurface::SessionDebriefSurface {
                 debrief: debrief.clone(),
                 track_completed: true,
             },
-            last_feedback: None,
-        };
+        );
         eb.push(DomainEvent::TrackCompleted {
             debrief: debrief.clone(),
             view: view.clone(),
@@ -125,25 +112,8 @@ pub(super) fn handle_final_assessment_turn(
     } else {
         for missed_id in &all_missed {
             if let Some(sub) = dag.subskills.get(missed_id) {
-                let (before, after, cleared) = demote_subskill(sub);
-                let seq = eb.push(DomainEvent::MasteryUpdated {
-                    subskill_id: missed_id.clone(),
-                    before_level: before,
-                    after_level: after,
-                    evidence_added: None,
-                    evidence_cleared: cleared,
-                });
-                effects.push(Effect::PersistVaultMutation {
-                    mutation: VaultMutation::ApplyMasteryUpdate {
-                        session_id: state.session_id.clone(),
-                        seq,
-                        subskill_id: missed_id.clone(),
-                        before_level: before,
-                        after_level: after,
-                        evidence_added: None,
-                        evidence_cleared: cleared,
-                    },
-                });
+                let (before, after) = demote_subskill(sub);
+                eb.emit_mastery(effects, missed_id, before, after, None, true);
             }
         }
         let repair_focus = all_missed[0].clone();

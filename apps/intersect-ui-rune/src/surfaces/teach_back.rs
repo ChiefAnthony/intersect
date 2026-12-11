@@ -35,7 +35,6 @@ pub(super) fn loading(s: &UiAppState, key: &str) -> SurfaceLayout {
         status_right: None,
         body: col().key(key).w_full(),
         card: None,
-        wide: false,
     }
 }
 
@@ -215,6 +214,5 @@ pub fn view_teach_back(
             s,
             k,
         )),
-        wide: false,
     }
 }

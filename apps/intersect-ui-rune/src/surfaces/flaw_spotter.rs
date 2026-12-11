@@ -2,11 +2,14 @@ use intersect_domain::{CodeSpan, Command};
 use rune::{Cx, col, row, spacer, text};
 use rune_kit::{Kit, TextArea};
 
+use super::card_inner_width;
+use super::teach_back::{loading, section_label};
 use crate::app::{SurfaceDraft, UiAppState, coalesce_line_spans};
 use crate::components::confidence::confidence_slider;
 use crate::components::ds::{CodeBlock, PrimaryButton, QuietButton};
 use crate::components::markdown_view::{inline_markdown, markdown_title, markdown_view};
 use crate::components::shell::SurfaceLayout;
+use crate::plural;
 use crate::theme::{self, layout};
 
 pub fn strip_line_number_prefix(line: &str, line_no: u32) -> &str {
@@ -48,18 +51,6 @@ fn display_code(numbered_artifact: &str) -> String {
         .join("\n")
 }
 
-/// Width the answer card's content gets: the card's width in the main area, less its padding.
-fn card_inner_width(s: &UiAppState, cx: &Cx<UiAppState>) -> f32 {
-    let (window_width, _) = cx.window_size();
-    let sidebar = if s.sidebar_open {
-        layout::SIDEBAR_WIDTH
-    } else {
-        0.0
-    };
-    let card = (window_width - sidebar - 2.0 * layout::SPACE_6).min(layout::CARD_WIDTH);
-    card - 2.0 * layout::SPACE_5
-}
-
 pub fn view_flaw_spotter(
     s: &UiAppState,
     k: &Kit,
@@ -76,14 +67,7 @@ pub fn view_flaw_spotter(
         ..
     } = &s.draft
     else {
-        return SurfaceLayout {
-            title: None,
-            status: Vec::new(),
-            status_right: None,
-            body: col().key("flaw-spotter-loading").w_full().min_h(0.0),
-            card: None,
-            wide: false,
-        };
+        return loading(s, "flaw-spotter-loading");
     };
 
     let spans = coalesce_line_spans(selected_lines);
@@ -123,10 +107,7 @@ pub fn view_flaw_spotter(
 
     let status = vec![
         language_or_domain.to_owned(),
-        match line_count {
-            1 => "1 line".to_owned(),
-            n => format!("{n} lines"),
-        },
+        plural(line_count, "line", "lines"),
     ];
 
     let width = card_inner_width(s, cx);
@@ -136,18 +117,9 @@ pub fn view_flaw_spotter(
             .w_full()
             .gap(layout::SPACE_2)
             .center_y()
-            .child(
-                text("Your answer")
-                    .font(theme::label_style(k))
-                    .color(theme::ink_muted()),
-            )
+            .child(section_label("Your answer", k))
             .child(spacer())
-            .child(
-                text(selection_summary(&spans))
-                    .key("flaw-selected-spans")
-                    .font(theme::label_style(k))
-                    .color(theme::ink_muted()),
-            ),
+            .child(section_label(&selection_summary(&spans), k).key("flaw-selected-spans")),
     );
     card = card.child(
         TextArea::new(explanation)
@@ -220,6 +192,5 @@ pub fn view_flaw_spotter(
         status_right: None,
         body,
         card: Some(card),
-        wide: false,
     }
 }

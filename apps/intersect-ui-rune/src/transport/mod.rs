@@ -45,14 +45,6 @@ impl ConnectionStatus {
             Self::Disconnected { .. } => "Study daemon not reachable".to_owned(),
         }
     }
-
-    /// Raw transport detail for a log or a future "details" affordance. Never rendered by default.
-    pub fn detail(&self) -> Option<&str> {
-        match self {
-            Self::Disconnected { reason } => Some(reason),
-            _ => None,
-        }
-    }
 }
 
 fn human_delay(delay_ms: u64) -> String {
