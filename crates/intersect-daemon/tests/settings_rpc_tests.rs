@@ -34,6 +34,12 @@ protocol = "open_ai_compatible"
 base_url = "http://localhost:9/v1"
 api_key_env = "INTERSECT_SETTINGS_TEST_KEY_NEVER_SET"
 
+# Only the key test touches this one: keys are shared by every test in the process.
+[providers.keyed]
+protocol = "open_ai_compatible"
+base_url = "http://localhost:9/v1"
+api_key_env = "INTERSECT_SETTINGS_TEST_KEY_STORED"
+
 [models]
 tutor = "old-tutor"
 architect = "old-architect"
@@ -694,13 +700,13 @@ async fn an_api_key_is_saved_outside_the_vault_and_never_returned() {
 
     let before = daemon.handle().get_settings().unwrap();
     assert_eq!(
-        provider_named(&before, "keyless").api_key,
+        provider_named(&before, "keyed").api_key,
         Some(ApiKeyStatus::Missing)
     );
     assert_eq!(provider_named(&before, "claude-code").api_key, None);
 
-    let saved = set("keyless", "  sk-test-secret\n").unwrap();
-    let keyless = provider_named(&saved, "keyless");
+    let saved = set("keyed", "  sk-test-secret\n").unwrap();
+    let keyless = provider_named(&saved, "keyed");
     assert!(keyless.available);
     assert_eq!(keyless.api_key, Some(ApiKeyStatus::Stored));
     assert!(
@@ -720,14 +726,14 @@ async fn an_api_key_is_saved_outside_the_vault_and_never_returned() {
     update(
         &daemon.handle(),
         UpdateSettingsParams {
-            default_provider: Some("keyless".into()),
+            default_provider: Some("keyed".into()),
             ..UpdateSettingsParams::default()
         },
     )
     .unwrap();
 
     for (provider, key) in [
-        ("keyless", "two sk-words"),
+        ("keyed", "two sk-words"),
         ("claude-code", "sk-x"),
         ("nope", "sk-x"),
     ] {
@@ -737,9 +743,9 @@ async fn an_api_key_is_saved_outside_the_vault_and_never_returned() {
         }
     }
 
-    let removed = set("keyless", "").unwrap();
+    let removed = set("keyed", "").unwrap();
     assert_eq!(
-        provider_named(&removed, "keyless").api_key,
+        provider_named(&removed, "keyed").api_key,
         Some(ApiKeyStatus::Missing)
     );
     assert!(daemon.shutdown().await);

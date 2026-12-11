@@ -10,6 +10,7 @@ pub mod shortcuts;
 pub mod surfaces;
 pub mod theme;
 pub mod transport;
+pub mod update;
 
 pub use app::{
     SurfaceDraft, UiAppState, app_spec, coalesce_line_spans, configure_initial_transport,

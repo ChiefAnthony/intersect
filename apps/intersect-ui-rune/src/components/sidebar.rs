@@ -11,6 +11,7 @@ use crate::app::UiAppState;
 use crate::surfaces;
 use crate::theme::{self, layout};
 use crate::transport::ConnectionStatus;
+use crate::update::UpdatePhase;
 
 const ROW_HEIGHT: f32 = 28.0;
 const ICON_SIZE: f32 = 16.0;
@@ -283,6 +284,38 @@ fn connection_row(state: &UiAppState, k: &Kit) -> El {
         )
 }
 
+/// A newer version of the app, and the one press that gets it. Nothing to show otherwise.
+fn update_row(state: &UiAppState, k: &Kit) -> Option<El> {
+    if !state.update.supported {
+        return None;
+    }
+    let link = |label: &str, hint: &str| {
+        focusable(
+            link_row(label, Some(hint.to_owned()), None, k).key("btn-update"),
+            true,
+        )
+    };
+    Some(match &state.update.phase {
+        // A build made from unpublished work is never nudged back to the published one.
+        UpdatePhase::Available(changes) if !changes.is_empty() => {
+            link("Update available", "Update").on_press(|s: &mut UiAppState| s.update.install())
+        }
+        UpdatePhase::Ready => link("Update ready", "Restart")
+            .on_press_tx(|_: &mut UiAppState, tx: &mut rune::Tx| tx.relaunch()),
+        UpdatePhase::Failed(_) => {
+            link("Update failed", "Retry").on_press(|s: &mut UiAppState| s.update.install())
+        }
+        UpdatePhase::Installing => row()
+            .key("update-installing")
+            .w_full()
+            .h(ROW_HEIGHT)
+            .px(layout::SPACE_2)
+            .center_y()
+            .child(ds::notice_busy("Updating…", k)),
+        _ => return None,
+    })
+}
+
 /// Pinned to the bottom: Difficulty controls, Shortcuts, and the connection.
 fn footer(state: &UiAppState, k: &Kit) -> El {
     let shortcuts = focusable(
@@ -296,6 +329,7 @@ fn footer(state: &UiAppState, k: &Kit) -> El {
         .px(layout::SPACE_2)
         .pb(layout::SPACE_3)
         .gap(layout::SPACE_1)
+        .children(update_row(state, k))
         .child(
             SwitchRow::new("Difficulty controls", state.difficulty_controls)
                 .on_toggle(|s: &mut UiAppState| s.difficulty_controls = !s.difficulty_controls)

@@ -26,6 +26,7 @@ use crate::transport::fixture::{
 use crate::transport::{
     ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport,
 };
+use crate::update::{UpdatePhase, UpdateState};
 
 static INITIAL_TRANSPORT: Mutex<Option<Arc<dyn WorkspaceTransport>>> = Mutex::new(None);
 
@@ -336,6 +337,8 @@ pub struct UiAppState {
     pub library: LibraryState,
     /// The open "…" row menu and the delete or start-over confirm card.
     pub removal: RemovalState,
+    /// Newer versions of the installed app.
+    pub update: UpdateState,
     pub bound_session: Option<SessionId>,
     pub connection: ConnectionStatus,
     pub last_error: Option<String>,
@@ -382,6 +385,7 @@ impl UiAppState {
             settings: SettingsState::default(),
             library: LibraryState::default(),
             removal: RemovalState::default(),
+            update: UpdateState::default(),
             bound_session: None,
             connection,
             last_error: None,
@@ -430,6 +434,7 @@ impl UiAppState {
         self.settings.picker = None;
         self.settings.key_entry = Default::default();
         self.removal = RemovalState::default();
+        self.update = UpdateState::default();
         self.sidebar_open = true;
         self.difficulty_controls = false;
         self.scratchpad_open = false;
@@ -1419,8 +1424,12 @@ impl UiAppState {
         }
     }
 
+    pub(crate) fn has_draft(&self) -> bool {
+        !draft_text(&self.draft).is_empty()
+    }
+
     pub fn poll_frame(&mut self, clock: f64, tx: &mut Tx) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_update(tx);
         while let Some(ev) = self.transport.try_recv() {
             self.apply_transport_event(ev);
             changed = true;
@@ -1750,6 +1759,25 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                 s.open_settings();
                 s.settings.error = Some("unknown provider `codex-2`".to_owned());
             }),
+            ("update_available", |s| {
+                s.set_scene("prompt_reason");
+                s.update.supported = true;
+                s.update.phase = UpdatePhase::Available(vec!["Show math".to_owned()]);
+            }),
+            ("update_settings", |s| {
+                s.set_scene("launcher");
+                s.open_settings();
+                s.update.supported = true;
+                s.update.phase = UpdatePhase::Available(vec![
+                    "Write lesson math as LaTeX and show when the tutor is thinking".to_owned(),
+                    "Install Intersect as a Mac app with the owl icon".to_owned(),
+                ]);
+            }),
+            ("update_installing", |s| {
+                s.set_scene("prompt_reason");
+                s.update.supported = true;
+                s.update.phase = UpdatePhase::Installing;
+            }),
             ("prompt_reason_collapsed", |s| {
                 s.set_scene("prompt_reason");
                 s.sidebar_open = false;
@@ -1765,6 +1793,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
         ],
         setup: Some(|s: &mut UiAppState, waker: rune::Waker| {
             s.math.set_waker(waker.clone());
+            s.update.start(waker.clone());
             s.transport.set_waker(waker);
         }),
         poll: Some(|s: &mut UiAppState, clock: f64, tx: &mut Tx| {
