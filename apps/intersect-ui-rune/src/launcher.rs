@@ -4,6 +4,7 @@
 //! policy is testable without a real `intersect` binary, a live socket, or a sleep.
 
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,6 +29,8 @@ pub struct LaunchEnv {
     pub vault: Option<PathBuf>,
     pub socket: Option<PathBuf>,
     pub intersect_bin: Option<PathBuf>,
+    /// The daemon shipped inside the Mac app this process runs from.
+    pub bundled_bin: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub xdg_runtime_dir: Option<PathBuf>,
 }
@@ -38,6 +41,10 @@ impl LaunchEnv {
             vault: non_empty_env("INTERSECT_VAULT").map(PathBuf::from),
             socket: non_empty_env("INTERSECT_SOCKET").map(PathBuf::from),
             intersect_bin: non_empty_env("INTERSECT_BIN").map(PathBuf::from),
+            bundled_bin: std::env::current_exe()
+                .ok()
+                .and_then(|exe| bundled_daemon(&exe))
+                .filter(|bin| bin.is_file()),
             home: std::env::var_os("HOME").map(PathBuf::from),
             xdg_runtime_dir: non_empty_env("XDG_RUNTIME_DIR").map(PathBuf::from),
         }
@@ -118,7 +125,52 @@ pub fn resolve_vault(flags: &LaunchFlags, env: &LaunchEnv) -> PathBuf {
 pub fn daemon_binary(env: &LaunchEnv) -> PathBuf {
     env.intersect_bin
         .clone()
+        .or_else(|| env.bundled_bin.clone())
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_PROGRAM))
+}
+
+/// Where the daemon sits if `exe` runs from inside a Mac app.
+fn bundled_daemon(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    dir.ends_with("Contents/MacOS")
+        .then(|| dir.join(DEFAULT_DAEMON_PROGRAM))
+}
+
+const PATH_MARKER: &str = "__INTERSECT_PATH__";
+const SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `PATH` a terminal would have. An app opened from Finder gets a bare one, without the
+/// folders the model CLIs (and the `node` some of them run on) live in.
+fn login_shell_path() -> Option<OsString> {
+    let shell = non_empty_env("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+    let mut child = std::process::Command::new(shell)
+        .arg("-ilc")
+        .arg(format!("/usr/bin/printf '\\n{PATH_MARKER}%s\\n' \"$PATH\""))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // A startup file may hang or leave a child holding the pipe, so stop at the marker line.
+    std::thread::spawn(move || {
+        let found = BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| marked_path(&line));
+        let _ = tx.send(found);
+    });
+    let path = rx.recv_timeout(SHELL_PATH_TIMEOUT).ok().flatten();
+    let _ = child.kill();
+    let _ = child.wait();
+    path.map(OsString::from)
+}
+
+fn marked_path(line: &str) -> Option<String> {
+    line.strip_prefix(PATH_MARKER)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +259,13 @@ impl DaemonSystem for ProcessDaemonSystem {
     }
 
     fn spawn(&self, command: &DaemonCommand) -> Result<(), String> {
-        let mut child = std::process::Command::new(&command.program)
+        let mut process = std::process::Command::new(&command.program);
+        if bundled_daemon(&command.program).is_some()
+            && let Some(path) = login_shell_path()
+        {
+            process.env("PATH", path);
+        }
+        let mut child = process
             .args(&command.args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -493,6 +551,40 @@ mod tests {
         fn sleep(&self, _duration: Duration) {
             self.sleeps.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn a_mac_app_runs_its_own_daemon_unless_told_otherwise() {
+        let bundled = bundled_daemon(Path::new(
+            "/Applications/Intersect.app/Contents/MacOS/intersect-ui",
+        ));
+        assert_eq!(
+            bundled.as_deref(),
+            Some(Path::new(
+                "/Applications/Intersect.app/Contents/MacOS/intersect"
+            ))
+        );
+        assert_eq!(
+            bundled_daemon(Path::new("/Users/me/.local/bin/intersect-ui")),
+            None
+        );
+        let mut env = LaunchEnv {
+            bundled_bin: bundled.clone(),
+            ..LaunchEnv::default()
+        };
+        assert_eq!(Some(daemon_binary(&env)), bundled);
+        env.intersect_bin = Some("/tmp/other".into());
+        assert_eq!(daemon_binary(&env), PathBuf::from("/tmp/other"));
+    }
+
+    #[test]
+    fn the_shell_path_is_read_past_startup_noise() {
+        assert_eq!(marked_path("Welcome back!"), None);
+        assert_eq!(marked_path("__INTERSECT_PATH__"), None);
+        assert_eq!(
+            marked_path("__INTERSECT_PATH__/opt/bin:/bin").as_deref(),
+            Some("/opt/bin:/bin")
+        );
     }
 
     fn command() -> DaemonCommand {
