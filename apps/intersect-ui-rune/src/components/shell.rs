@@ -5,10 +5,11 @@ use intersect_domain::{
     Command, DifficultyBias, DifficultyDirection, SessionStage, TrackPhase, TurnFeedback,
     VerdictKind,
 };
-use rune::{Align, Color, El, ScrollSpec, Span, col, el, rich, row, spacer, text};
-use rune_kit::Kit;
+use rune::{Align, Color, El, ScrollSpec, col, el, row, spacer, text};
+use rune_kit::{Kit, Spinner};
 
 use super::ds::{self, QuietButton, Severity};
+use super::markdown_view::inline_markdown;
 use super::{overlays, sidebar};
 use crate::app::UiAppState;
 use crate::theme::{self, layout};
@@ -76,7 +77,7 @@ pub fn evaluating_label(phase: TrackPhase) -> Option<&'static str> {
 }
 
 /// The one notice under the status line, most severe first: protocol mismatch, daemon not
-/// reachable, failed step, unsent answer, error, evaluating, tutor thinking.
+/// reachable, failed step, unsent answer, error. Thinking has its own pill (`thinking_pill`).
 fn active_notice(state: &UiAppState, k: &Kit) -> Option<El> {
     if let Some(mismatch) = state.protocol_mismatch {
         return Some(
@@ -151,17 +152,65 @@ fn active_notice(state: &UiAppState, k: &Kit) -> Option<El> {
     if let Some(err) = &state.last_error {
         return Some(ds::notice(Severity::Danger, err, "", k).key("status-error"));
     }
-    if state.session_busy {
-        if let Some(view) = &state.active_view
-            && let Some(label) = evaluating_label(view.header.phase)
-        {
-            return Some(
-                ds::notice_busy(&format!("{label} Your draft is kept."), k).key("evaluating-strip"),
-            );
-        }
-        return Some(ds::notice_busy("Tutor is thinking…", k).key("status-awaiting"));
-    }
     None
+}
+
+/// What the tutor is doing, while a model is working on this session.
+pub fn thinking_label(state: &UiAppState) -> Option<&'static str> {
+    let view = state.active_view.as_ref()?;
+    if !state.session_busy || !state.transport_ready() || state.session_error.is_some() {
+        return None;
+    }
+    Some(match view.header.phase {
+        TrackPhase::CurriculumMapping => "Mapping your topic…",
+        phase => evaluating_label(phase).unwrap_or("Tutor is thinking…"),
+    })
+}
+
+/// The time shown beside the thinking label, once the wait is long enough to wonder about.
+pub fn thinking_time(secs: u64) -> Option<String> {
+    (secs >= 3).then(|| format!("{}:{:02}", secs / 60, secs % 60))
+}
+
+/// The floating pill that says a model is working: it stays in view however far the lesson
+/// is scrolled.
+fn thinking_pill(state: &UiAppState, k: &Kit) -> Option<El> {
+    let label = thinking_label(state)?;
+    let font = theme::ui_medium_style(k);
+    let mut line = row()
+        .h(layout::SPACE_8 + layout::SPACE_1)
+        .px(layout::SPACE_4)
+        .gap(layout::SPACE_2)
+        .center_y()
+        .child(
+            Spinner::new()
+                .size(layout::SPACE_4)
+                .color(theme::ink_strong())
+                .build(k)
+                .a11y_hidden(),
+        )
+        .child(
+            text(label)
+                .font(font)
+                .color(theme::ink_strong())
+                .a11y_hidden(),
+        );
+    if let Some(time) = thinking_time(state.busy_secs) {
+        line = line.child(
+            text(time)
+                .font(font)
+                .color(theme::ink_muted())
+                .a11y_hidden(),
+        );
+    }
+    Some(
+        ds::glass_card()
+            .key("thinking-pill")
+            .role("status")
+            .label(label)
+            .radius(layout::RADIUS_FULL)
+            .child(line),
+    )
 }
 
 /// The status line. With the sidebar's Difficulty controls on during a study block, the
@@ -234,15 +283,23 @@ fn feedback_line(feedback: &TurnFeedback, k: &Kit) -> El {
     };
     let font = theme::ui_small_style(k);
     let content = format!("{verdict}. {}", feedback.summary);
-    let words = rich(
-        content.clone(),
-        vec![Span::new(0, verdict.len()).color(color)],
-    )
-    .font(font)
-    .color(theme::ink_secondary())
-    .grow(1.0)
-    .min_w(0.0)
-    .a11y_hidden();
+    let words = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(layout::SPACE_2)
+        .items_start()
+        .child(
+            text(format!("{verdict}."))
+                .font(font)
+                .color(color)
+                .a11y_hidden(),
+        )
+        .child(col().grow(1.0).min_w(0.0).child(inline_markdown(
+            &feedback.summary,
+            font,
+            theme::ink_body(),
+            k,
+        )));
     let dot = el()
         .size(DOT, DOT)
         .radius(layout::RADIUS_FULL)
@@ -325,6 +382,10 @@ fn main_area(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_inset
         layout::CARD_HEIGHT_ESTIMATE + layout::SPACE_6
     } else {
         layout::SPACE_12
+    } + if thinking_label(state).is_some() {
+        layout::SPACE_12
+    } else {
+        0.0
     };
     // The room under the column is a real child, not padding: a scroll container's bottom
     // padding does not extend how far it scrolls, so the card would cover the last rows.
@@ -348,23 +409,29 @@ fn main_area(state: &UiAppState, surface: SurfaceLayout, k: &Kit, titlebar_inset
         .fill(theme::surface())
         .child(scroller);
 
-    if let Some(card) = card {
-        area = area.child(
-            col()
-                .key("answer-card-dock")
-                .pin(Some(0.0), None, Some(0.0), Some(layout::SPACE_6))
-                .px(layout::SPACE_6)
-                .items_center()
-                .child(
-                    ds::glass_card()
-                        .key("answer-card")
-                        .w_full()
-                        .max_w(layout::CARD_WIDTH)
-                        .px(layout::SPACE_5)
-                        .py(layout::SPACE_4)
-                        .child(card),
-                ),
-        );
+    let pill = thinking_pill(state, k);
+    if card.is_some() || pill.is_some() {
+        let mut dock = col()
+            .key("answer-card-dock")
+            .pin(Some(0.0), None, Some(0.0), Some(layout::SPACE_6))
+            .px(layout::SPACE_6)
+            .gap(layout::SPACE_3)
+            .items_center();
+        if let Some(pill) = pill {
+            dock = dock.child(pill);
+        }
+        if let Some(card) = card {
+            dock = dock.child(
+                ds::glass_card()
+                    .key("answer-card")
+                    .w_full()
+                    .max_w(layout::CARD_WIDTH)
+                    .px(layout::SPACE_5)
+                    .py(layout::SPACE_4)
+                    .child(card),
+            );
+        }
+        area = area.child(dock);
     }
 
     if state.shows_launcher() {

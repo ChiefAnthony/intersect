@@ -1,5 +1,5 @@
 use rune::{Color, El, Span, el, rich, row, text};
-use rune_kit::Kit;
+use rune_kit::{Kit, Loader};
 
 use crate::theme::{self, layout};
 
@@ -55,12 +55,25 @@ pub fn notice(severity: Severity, key: &str, rest: &str, k: &Kit) -> El {
         .child(words)
 }
 
-/// The busy variant: plain `ink_muted` text with no dot ("Tutor is thinking…").
+/// The busy variant: a turning loader and `ink_muted` text.
 pub fn notice_busy(label: &str, k: &Kit) -> El {
-    row().role("status").label(label).w_full().child(
-        text(label)
-            .font(theme::ui_small_style(k))
-            .color(theme::ink_muted())
-            .a11y_hidden(),
-    )
+    row()
+        .role("status")
+        .label(label)
+        .w_full()
+        .gap(layout::SPACE_2)
+        .center_y()
+        .child(
+            Loader::new()
+                .size(12.0)
+                .color(theme::ink_muted())
+                .build(k)
+                .a11y_hidden(),
+        )
+        .child(
+            text(label)
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_muted())
+                .a11y_hidden(),
+        )
 }

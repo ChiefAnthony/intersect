@@ -1,5 +1,5 @@
 use rune::{Cx, col, text};
-use rune_kit::{Kit, Spinner};
+use rune_kit::Kit;
 
 use crate::app::UiAppState;
 use crate::components::shell::SurfaceLayout;
@@ -7,8 +7,7 @@ use crate::surfaces::prompt_reason::status_items;
 use crate::theme::{self, layout};
 
 /// Calm state for `CurriculumMapping`, where the daemon is decomposing the topic and no
-/// learner input is possible yet: the title, a quiet status line with a neutral spinner at its
-/// right end, and no card.
+/// learner input is possible yet: the title and a quiet status line, with no card.
 pub fn view_mapping(
     s: &UiAppState,
     k: &Kit,
@@ -46,14 +45,6 @@ pub fn view_mapping(
             .color(theme::ink_secondary()),
         );
 
-    let spinner = busy.then(|| {
-        Spinner::new()
-            .size(layout::SPACE_4)
-            .color(theme::ink_muted())
-            .build(k)
-            .key("mapping-spinner")
-    });
-
     SurfaceLayout {
         title: Some(
             if failed {
@@ -66,7 +57,7 @@ pub fn view_mapping(
             .to_owned(),
         ),
         status: status_items(s),
-        status_right: spinner,
+        status_right: None,
         body,
         card: None,
         wide: false,

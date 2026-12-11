@@ -10,7 +10,7 @@ pub use embedder::{
     batch_texts,
 };
 pub use prompt::{
-    CLOSED_SOURCE_RULE, GroundingPolicy, LANGUAGE_RULE, TutorPromptParams,
+    CLOSED_SOURCE_RULE, GroundingPolicy, LANGUAGE_RULE, MATH_RULE, TutorPromptParams,
     assemble_architect_prompt, assemble_architect_prompt_with_sources, assemble_author_prompt,
     assemble_author_prompt_with_feedback, assemble_author_prompt_with_grounding,
     assemble_author_prompt_with_grounding_and_feedback,
