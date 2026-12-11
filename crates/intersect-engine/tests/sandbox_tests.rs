@@ -421,4 +421,16 @@ fn nonfinal_runs_clear_pending_submission_preserve_turn_and_replay_cleanly() {
     assert!(out.state.pending_sandbox_exercise.is_none());
     assert!(out.state.pending_sandbox_result.is_none());
     assert!(out.state.pending_submission.is_none());
+    log.extend(out.events);
+
+    // Every persisted SandboxExercisePresented / SandboxRunRecorded event must survive JSONL
+    // round-tripping and replay to the exact live state.
+    let round_tripped: Vec<intersect_domain::EventEnvelope> = log
+        .iter()
+        .map(|env| {
+            let line = serde_json::to_string(env).unwrap();
+            serde_json::from_str(&line).unwrap()
+        })
+        .collect();
+    assert_eq!(SessionState::replay(&round_tripped).unwrap(), out.state);
 }

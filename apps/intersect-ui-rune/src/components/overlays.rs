@@ -362,7 +362,7 @@ fn job_card(state: &UiAppState, job: Job, k: &Kit) -> El {
                 .font(theme::micro_style(k))
                 .color(theme::on_accent())
                 .px(layout::SPACE_2)
-                .py(1.0)
+                .py(layout::MICRO_BADGE_PAD_Y)
                 .fill(theme::accent_color())
                 .radius(layout::RADIUS_FULL)
                 .key("settings-tutor-badge"),

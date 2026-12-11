@@ -14,7 +14,6 @@ clap.workspace = true
 intersect-agents = { path = "../intersect-agents" }
 intersect-daemon = { path = "../intersect-daemon" }
 intersect-domain = { path = "../intersect-domain" }
-intersect-engine = { path = "../intersect-engine" }
 intersect-memory = { path = "../intersect-memory" }
 intersect-protocol = { path = "../intersect-protocol" }
 serde.workspace = true
@@ -23,5 +22,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
+intersect-engine = { path = "../intersect-engine" }
 pdf-extract.workspace = true
 tempfile.workspace = true

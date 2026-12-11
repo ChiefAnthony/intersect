@@ -2623,3 +2623,41 @@ proptest! {
         prop_assert!(h.state.repair_stack.len() <= intersect_engine::MAX_REPAIR_DEPTH);
     }
 }
+
+#[test]
+fn study_block_is_turn_based_and_ignores_wall_clock_jumps() {
+    let mut h = Harness::start(
+        MasteryLevel::INDEPENDENT,
+        sched(|c| {
+            c.frontier_turn_budget = 6;
+            c.surprise_interval_min = 40;
+            c.surprise_interval_max = 40;
+        }),
+        |dag| {
+            seed(dag, TERMS, 4, Some((2.0, 10)));
+            seed(dag, ELECTION, 2, None);
+            seed(dag, REPLICATION, 1, None);
+        },
+    );
+    // Confirm placement and advance past ColdRecall into DeepStudySession::FrontierClimb.
+    for _ in 0..8 {
+        if h.state.phase == TrackPhase::DeepStudySession
+            && h.state.stage == SessionStage::FrontierClimb
+        {
+            break;
+        }
+        assert!(advance(&mut h, VerdictKind::Correct, 80));
+    }
+    assert_eq!(h.state.phase, TrackPhase::DeepStudySession);
+    assert_eq!(h.state.stage, SessionStage::FrontierClimb);
+
+    // Jump wall clock by 12 hours (more than any wall-clock block timer) and take a single
+    // partial turn; the block must stay in FrontierClimb because the turn budget is not spent.
+    h.now += chrono::Duration::hours(12);
+    assert!(advance(&mut h, VerdictKind::Partial, 60));
+    assert_eq!(
+        h.state.stage,
+        SessionStage::FrontierClimb,
+        "a wall-clock jump must not advance a turn-based study block"
+    );
+}

@@ -1,9 +1,7 @@
 //! Intersect design tokens: the Rune side of the Intersect Design System.
 //!
 //! Dark only, neutral near-black (no hue tint), white accent. Colour is reserved for mastery
-//! levels and for warnings and errors. Token names follow the design system's `tokens.json`;
-//! the older role names (`desk_bg`, `panel_bg`, …) stay as aliases until the surfaces move
-//! onto the new layout.
+//! levels and for warnings and errors. Token names follow the design system's `tokens.json`.
 
 use intersect_domain::MasteryLevel;
 use rune::{Color, Shadow, TextStyle};
@@ -16,13 +14,13 @@ fn hex(code: &str) -> Color {
 
 /// Layout constants: spacing on a 4px grid, radii by role, and the shell's fixed sizes.
 pub mod layout {
-    pub const HEADER_HEIGHT: f32 = 52.0;
-    pub const STATUS_BAR_HEIGHT: f32 = 34.0;
     pub const MAX_SURFACE_WIDTH: f32 = 1040.0;
     pub const SECTION_GAP: f32 = SPACE_4;
     pub const CARD_PADDING: f32 = SPACE_4;
     pub const CARD_RADIUS: f32 = RADIUS_MD;
     pub const BORDER_WIDTH: f32 = 1.0;
+    /// Vertical padding on inline micro badges (e.g., Strong model pill).
+    pub const MICRO_BADGE_PAD_Y: f32 = 1.0;
 
     /// Gap the window's own titlebar controls need past `cx.titlebar_inset()`.
     pub const TITLEBAR_CLEARANCE: f32 = SPACE_3;
@@ -224,40 +222,6 @@ pub fn warning_color() -> Color {
 
 pub fn danger_color() -> Color {
     hex("#ef6b5a")
-}
-
-// Role aliases kept for the current surfaces.
-
-pub fn desk_bg() -> Color {
-    surface()
-}
-
-pub fn panel_bg() -> Color {
-    surface()
-}
-
-pub fn elevated_bg() -> Color {
-    hex("#1f1f22")
-}
-
-pub fn code_bg() -> Color {
-    surface_sunken()
-}
-
-pub fn border_subtle() -> Color {
-    line()
-}
-
-pub fn text_primary() -> Color {
-    ink()
-}
-
-pub fn text_secondary() -> Color {
-    ink_secondary()
-}
-
-pub fn text_muted() -> Color {
-    ink_muted()
 }
 
 /// Unfilled step of a mastery bar.
