@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use fs4::fs_std::FileExt;
@@ -156,9 +156,24 @@ pub struct ReconcileReport {
     pub conflicts: Vec<ReconcileConflict>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AppendTail {
+    expected_seq: EventSeq,
+    file_len: u64,
+    ends_with_newline: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionLogHint {
+    pub topic_id: TopicId,
+    pub completed: bool,
+    pub last_at: DateTime<Utc>,
+}
+
 pub struct SessionLock {
     pub session_id: SessionId,
     _file: File,
+    tail: Mutex<Option<AppendTail>>,
 }
 
 impl Drop for SessionLock {
@@ -381,6 +396,13 @@ enum CachedParse<T> {
 struct DagCache {
     topics: HashMap<PathBuf, (FileStamp, CachedParse<Topic>)>,
     subskills: HashMap<PathBuf, (FileStamp, CachedParse<Subskill>)>,
+}
+
+pub(super) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 pub(super) fn list_md_files(dir: &Path) -> Result<Vec<PathBuf>, VaultError> {
@@ -734,6 +756,7 @@ impl VaultStore {
         Ok(SessionLock {
             session_id: session_id.clone(),
             _file: file,
+            tail: Mutex::new(None),
         })
     }
 
@@ -762,13 +785,34 @@ impl VaultStore {
         if envelopes.is_empty() {
             return Ok(());
         }
-        let (existing, valid_len) = self.read_session_events(&lock.session_id)?;
-        let mut expected_seq = existing
-            .last()
-            .map(|e| e.seq.next())
-            .unwrap_or_else(|| EventSeq::new(1));
-
         let path = self.session_events_path(&lock.session_id);
+        let io_err = |e| VaultError::Io {
+            path: path.clone(),
+            source: e,
+        };
+
+        let cached_tail = lock
+            .tail
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .filter(|tail| fs::metadata(&path).map(|m| m.len()).ok() == Some(tail.file_len));
+
+        let (mut expected_seq, valid_len, known_newline, needs_truncate) = match cached_tail {
+            Some(tail) => (
+                tail.expected_seq,
+                tail.file_len as usize,
+                Some(tail.ends_with_newline),
+                false,
+            ),
+            None => {
+                let (existing, valid_len) = self.read_session_events(&lock.session_id)?;
+                let seq = existing
+                    .last()
+                    .map(|e| e.seq.next())
+                    .unwrap_or_else(|| EventSeq::new(1));
+                (seq, valid_len, None, true)
+            }
+        };
 
         // Validate and serialize the whole batch before touching the file so a rejected batch
         // persists nothing.
@@ -788,24 +832,32 @@ impl VaultStore {
             expected_seq = expected_seq.next();
         }
 
-        let io_err = |e| VaultError::Io {
-            path: path.clone(),
-            source: e,
-        };
-        let newly_created = !path.exists();
+        let newly_created = cached_tail.is_none() && !path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(io_err)?;
-        // Only the lock holder may repair a torn trailing line: lock-free readers never write.
-        if file.metadata().map_err(io_err)?.len() > valid_len as u64 {
-            file.set_len(valid_len as u64).map_err(io_err)?;
-            file.sync_all().map_err(io_err)?;
-        }
+        let current_len = if needs_truncate {
+            let len = file.metadata().map_err(io_err)?.len();
+            if len > valid_len as u64 {
+                file.set_len(valid_len as u64).map_err(io_err)?;
+                file.sync_all().map_err(io_err)?;
+                valid_len as u64
+            } else {
+                len
+            }
+        } else {
+            valid_len as u64
+        };
         // A crash can leave the last line complete but without its '\n'; terminate it so the
         // next event does not get glued onto it.
-        if !ends_with_newline_or_empty(&path)? {
+        let needs_leading_newline = match known_newline {
+            Some(true) => false,
+            Some(false) => true,
+            None => !ends_with_newline_or_empty(&path)?,
+        };
+        if needs_leading_newline {
             buf.insert(0, b'\n');
         }
         file.write_all(&buf).map_err(io_err)?;
@@ -813,7 +865,75 @@ impl VaultStore {
         if newly_created && let Some(parent) = path.parent() {
             sync_dir(parent)?;
         }
+        *lock.tail.lock().unwrap_or_else(|p| p.into_inner()) = Some(AppendTail {
+            expected_seq,
+            file_len: current_len + buf.len() as u64,
+            ends_with_newline: true,
+        });
         Ok(())
+    }
+
+    /// Reads just the first and last valid lines of a session log to determine its topic,
+    /// completion status, and latest activity timestamp without deserializing intermediate turns.
+    pub fn session_log_hint(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionLogHint>, VaultError> {
+        let path = self.session_events_path(session_id);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(VaultError::Io { path, source: e }),
+        };
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+
+        // Parse the first non-empty line to check for `session_started` and its `topic_id`.
+        let first_line = bytes
+            .split(|&b| b == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+            .find(|l| !l.is_empty());
+        let Some(first_line) = first_line else {
+            return Ok(None);
+        };
+        let Ok(first_str) = std::str::from_utf8(first_line) else {
+            return Ok(None);
+        };
+        let Ok(first_env) = serde_json::from_str::<EventEnvelope>(first_str) else {
+            return Ok(None);
+        };
+        let topic_id = match first_env.event {
+            DomainEvent::SessionStarted { topic_id, .. } => topic_id,
+            _ => return Ok(None),
+        };
+
+        // Scan backwards for the last valid envelope timestamp (ignoring a torn trailing line).
+        let mut last_at = first_env.at;
+        let mut seen_last = false;
+        for line in bytes.rsplit(|&b| b == b'\n') {
+            let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(trimmed)
+                && let Ok(env) = serde_json::from_str::<EventEnvelope>(s)
+            {
+                last_at = env.at;
+                break;
+            }
+            if seen_last {
+                break;
+            }
+            seen_last = true;
+        }
+
+        let completed = contains_subslice(&bytes, b"\"track_completed\"");
+        Ok(Some(SessionLogHint {
+            topic_id,
+            completed,
+            last_at,
+        }))
     }
 
     /// Loads session events. Read-only: a single torn trailing line (a crash, or a live writer

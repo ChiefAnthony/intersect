@@ -303,26 +303,31 @@ impl SessionRuntime {
         let ids = vault.list_session_ids()?;
         let mut candidates: Vec<(chrono::DateTime<Utc>, SessionId)> = Vec::new();
         for sid in ids {
-            let events = vault.load_session_events(&sid)?;
-            // Standalone review logs fail replay here and are skipped.
-            if let Ok(state) = SessionState::replay(&events) {
-                if state.phase == TrackPhase::Completed {
-                    continue;
-                }
-                if let Some(filter) = topic_filter
-                    && &state.topic_id != filter
-                {
-                    continue;
-                }
-                let ts = events.last().map(|e| e.at).unwrap_or_else(Utc::now);
-                candidates.push((ts, sid));
+            let Some(hint) = vault.session_log_hint(&sid)? else {
+                continue;
+            };
+            if hint.completed {
+                continue;
             }
+            if let Some(filter) = topic_filter
+                && &hint.topic_id != filter
+            {
+                continue;
+            }
+            candidates.push((hint.last_at, sid));
         }
         candidates.sort_by_key(|(ts, _)| *ts);
-        candidates
-            .pop()
-            .map(|(_, id)| id)
-            .ok_or(RuntimeError::NoSessionsFound)
+        while let Some((_, sid)) = candidates.pop() {
+            let events = vault.load_session_events(&sid)?;
+            // Confirm via replay so malformed or review logs still fall through cleanly.
+            if let Ok(state) = SessionState::replay(&events)
+                && state.phase != TrackPhase::Completed
+                && topic_filter.is_none_or(|filter| &state.topic_id == filter)
+            {
+                return Ok(sid);
+            }
+        }
+        Err(RuntimeError::NoSessionsFound)
     }
 
     pub fn session_id(&self) -> &SessionId {

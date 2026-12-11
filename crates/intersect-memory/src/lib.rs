@@ -21,7 +21,7 @@ pub use credentials::{ApiKey, ApiKeySource, api_key, store_api_key, use_credenti
 pub use index::{FtsHit, IndexError, SqliteIndex};
 pub use vault::{
     ConflictKind, ReconcileConflict, ReconcileReport, RemovalOperation, RemovalOutcome,
-    RemovalPreview, RemovalTarget, SessionLock, SettingsError, SettingsPlan, TopicRef, VaultError,
-    VaultStore, belief_id_for, new_capture_id, source_id_for,
+    RemovalPreview, RemovalTarget, SessionLock, SessionLogHint, SettingsError, SettingsPlan,
+    TopicRef, VaultError, VaultStore, belief_id_for, new_capture_id, source_id_for,
 };
 pub use watcher::{SyncOutcome, VaultWatcher, WatcherHandle, sync_path};
