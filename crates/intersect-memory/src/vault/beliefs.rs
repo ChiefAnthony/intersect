@@ -33,7 +33,11 @@ impl VaultStore {
             if let Some(snap) = &cache.beliefs_snapshot
                 && files.len() == cache.beliefs.len()
                 && files.iter().all(|(p, s)| {
-                    s.is_some_and(|st| cache.beliefs.get(p).is_some_and(|(cs, _)| *cs == st))
+                    s.is_some_and(|st| {
+                        p.file_name()
+                            .and_then(|n| cache.beliefs.get(n))
+                            .is_some_and(|(cs, _)| *cs == st)
+                    })
                 })
             {
                 return Ok(Arc::clone(&snap.records));
@@ -41,17 +45,17 @@ impl VaultStore {
         }
 
         let mut by_id: BTreeMap<BeliefId, (bool, BeliefRecord)> = BTreeMap::new();
-        let mut updates: Vec<(PathBuf, FileStamp, BeliefFileEntries)> = Vec::new();
+        let mut updates: Vec<(OsString, FileStamp, BeliefFileEntries)> = Vec::new();
         {
             let cache = self
                 .dag_cache
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (path, stamp) in &files {
+                let fname = path.file_name();
                 let cached = stamp.and_then(|s| {
-                    cache
-                        .beliefs
-                        .get(path)
+                    fname
+                        .and_then(|n| cache.beliefs.get(n))
                         .filter(|(cs, _)| *cs == s)
                         .map(|(_, entry)| entry)
                 });
@@ -60,14 +64,14 @@ impl VaultStore {
                     Some(None) => continue,
                     None => match Self::parse_belief_file(path) {
                         Ok(entries) => {
-                            if let Some(s) = *stamp {
-                                updates.push((path.clone(), s, Some(entries.clone())));
+                            if let (Some(s), Some(n)) = (*stamp, fname) {
+                                updates.push((n.to_os_string(), s, Some(entries.clone())));
                             }
                             entries
                         }
                         Err(_) => {
-                            if let Some(s) = *stamp {
-                                updates.push((path.clone(), s, None));
+                            if let (Some(s), Some(n)) = (*stamp, fname) {
+                                updates.push((n.to_os_string(), s, None));
                             }
                             continue;
                         }
@@ -90,12 +94,13 @@ impl VaultStore {
             .dag_cache
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (path, stamp, entry) in updates {
-            cache.beliefs.insert(path, (stamp, entry));
+        for (name, stamp, entry) in updates {
+            cache.beliefs.insert(name, (stamp, entry));
         }
         if cache.beliefs.len() > files.len() {
-            let live: BTreeSet<&PathBuf> = files.iter().map(|(p, _)| p).collect();
-            cache.beliefs.retain(|p, _| live.contains(p));
+            let live: BTreeSet<&std::ffi::OsStr> =
+                files.iter().filter_map(|(p, _)| p.file_name()).collect();
+            cache.beliefs.retain(|n, _| live.contains(n.as_os_str()));
         }
         if all_stamped
             && cache.beliefs.len() == files.len()
@@ -149,15 +154,26 @@ impl VaultStore {
         );
         let doc = render_frontmatter_doc(belief, &body, &path)?;
         atomic_write(&path, doc.as_bytes())?;
-        if let Ok(mut cache) = self.dag_cache.write() {
+        if let Some(key) = path.file_name().map(OsString::from)
+            && let Ok(mut cache) = self.dag_cache.write()
+        {
             if let Some(stamp) = FileStamp::of_path(&path) {
                 cache
                     .beliefs
-                    .insert(path, (stamp, Some(vec![(true, belief.clone())])));
+                    .insert(key, (stamp, Some(vec![(true, belief.clone())])));
+                let dir_stamp = FileStamp::of_path(&self.beliefs_dir());
+                if let Some(ref mut snap) = cache.beliefs_snapshot {
+                    let list = Arc::make_mut(&mut snap.records);
+                    match list.binary_search_by(|b| b.id.cmp(&belief.id)) {
+                        Ok(idx) => list[idx] = belief.clone(),
+                        Err(idx) => list.insert(idx, belief.clone()),
+                    }
+                    snap.beliefs_dir = dir_stamp;
+                }
             } else {
-                cache.beliefs.remove(&path);
+                cache.beliefs.remove(&key);
+                cache.beliefs_snapshot = None;
             }
-            cache.beliefs_snapshot = None;
         }
         Ok(())
     }

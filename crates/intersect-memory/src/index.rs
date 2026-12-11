@@ -1277,13 +1277,24 @@ impl SqliteIndex {
         limit: usize,
     ) -> Result<Vec<SourceChunk>, IndexError> {
         self.verify_source_scopes(scopes)?;
-        if scopes.is_empty() {
+        if scopes.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let k = limit.saturating_mul(32).max(64);
-        let rows = self.query_source_chunks_vec(query_embedding, k, limit, |sql, values| {
-            push_scope_filter(scopes, sql, values);
-        })?;
+        // `vec0` maintains a top-k array with O(N * k) scan; try a tight k first and only widen
+        // if scoped filtering leaves fewer than `limit` matches.
+        let tight_k = limit.saturating_mul(4).max(16);
+        let wide_k = limit.saturating_mul(32).max(64);
+        let rows =
+            self.query_source_chunks_vec(query_embedding, tight_k, limit, |sql, values| {
+                push_scope_filter(scopes, sql, values);
+            })?;
+        if rows.len() >= limit || tight_k >= wide_k {
+            return Ok(rows.into_iter().map(|(chunk, _)| chunk).collect());
+        }
+        let rows =
+            self.query_source_chunks_vec(query_embedding, wide_k, limit, |sql, values| {
+                push_scope_filter(scopes, sql, values);
+            })?;
         Ok(rows.into_iter().map(|(chunk, _)| chunk).collect())
     }
 

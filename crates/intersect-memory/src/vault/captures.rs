@@ -24,11 +24,13 @@ impl VaultStore {
         }
         let doc = render_frontmatter_doc(capture, &body, &path)?;
         atomic_write(&path, doc.as_bytes())?;
-        if let Ok(mut cache) = self.dag_cache.write() {
+        if let Some(key) = path.file_name().map(OsString::from)
+            && let Ok(mut cache) = self.dag_cache.write()
+        {
             if let Some(stamp) = FileStamp::of_path(&path) {
-                cache.captures.insert(path, (stamp, Some(capture.clone())));
+                cache.captures.insert(key, (stamp, Some(capture.clone())));
             } else {
-                cache.captures.remove(&path);
+                cache.captures.remove(&key);
             }
         }
         Ok(())
@@ -42,17 +44,17 @@ impl VaultStore {
     pub fn list_captures(&self) -> Result<Vec<CaptureItem>, VaultError> {
         let files = list_md_files_with_stamps(&self.captures_dir())?;
         let mut out = Vec::with_capacity(files.len());
-        let mut updates: Vec<(PathBuf, FileStamp, Option<CaptureItem>)> = Vec::new();
+        let mut updates: Vec<(OsString, FileStamp, Option<CaptureItem>)> = Vec::new();
         {
             let cache = self
                 .dag_cache
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (path, stamp) in &files {
+                let fname = path.file_name();
                 let cached = stamp.and_then(|s| {
-                    cache
-                        .captures
-                        .get(path)
+                    fname
+                        .and_then(|n| cache.captures.get(n))
                         .filter(|(cs, _)| *cs == s)
                         .map(|(_, entry)| entry)
                 });
@@ -61,14 +63,14 @@ impl VaultStore {
                     Some(None) => {}
                     None => match Self::parse_capture_file(path) {
                         Ok(item) => {
-                            if let Some(s) = *stamp {
-                                updates.push((path.clone(), s, Some(item.clone())));
+                            if let (Some(s), Some(n)) = (*stamp, fname) {
+                                updates.push((n.to_os_string(), s, Some(item.clone())));
                             }
                             out.push(item);
                         }
                         Err(_) => {
-                            if let Some(s) = *stamp {
-                                updates.push((path.clone(), s, None));
+                            if let (Some(s), Some(n)) = (*stamp, fname) {
+                                updates.push((n.to_os_string(), s, None));
                             }
                         }
                     },
@@ -80,12 +82,13 @@ impl VaultStore {
                 .dag_cache
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (path, stamp, entry) in updates {
-                cache.captures.insert(path, (stamp, entry));
+            for (name, stamp, entry) in updates {
+                cache.captures.insert(name, (stamp, entry));
             }
             if cache.captures.len() > files.len() {
-                let live: BTreeSet<&PathBuf> = files.iter().map(|(p, _)| p).collect();
-                cache.captures.retain(|p, _| live.contains(p));
+                let live: BTreeSet<&std::ffi::OsStr> =
+                    files.iter().filter_map(|(p, _)| p.file_name()).collect();
+                cache.captures.retain(|n, _| live.contains(n.as_os_str()));
             }
         }
         out.sort_by(|a, b| (a.captured_at, &a.id).cmp(&(b.captured_at, &b.id)));

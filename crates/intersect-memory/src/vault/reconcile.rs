@@ -29,14 +29,15 @@ impl VaultStore {
     pub fn reconcile_session(&self, session_id: &SessionId) -> Result<ReconcileReport, VaultError> {
         let mut report = ReconcileReport::default();
         let path = self.session_events_path(session_id);
+        let key = path.file_name().map(OsString::from);
         let session_stamp = FileStamp::of_path(&path);
         let subskills_dir_stamp = FileStamp::of_path(&self.subskills_dir());
-        if let Some(st) = session_stamp
+        if let (Some(key), Some(st)) = (&key, session_stamp)
             && self.watcher_attached.load(Ordering::Acquire)
             && let Ok(cache) = self.dag_cache.read()
             && cache
                 .reconciled_clean
-                .get(&path)
+                .get(key)
                 .is_some_and(|(s, d)| *s == st && *d == subskills_dir_stamp)
         {
             return Ok(report);
@@ -50,12 +51,12 @@ impl VaultStore {
         if !contains_subslice(&bytes, b"\"mastery_updated\"")
             && !contains_subslice(&bytes, b"\"fsrs_updated\"")
         {
-            if let Some(st) = session_stamp
+            if let (Some(key), Some(st)) = (key, session_stamp)
                 && let Ok(mut cache) = self.dag_cache.write()
             {
                 cache
                     .reconciled_clean
-                    .insert(path, (st, subskills_dir_stamp));
+                    .insert(key, (st, subskills_dir_stamp));
             }
             return Ok(report);
         }
@@ -197,12 +198,12 @@ impl VaultStore {
 
         if report.reapplied == 0
             && report.conflicts.is_empty()
-            && let Some(st) = session_stamp
+            && let (Some(key), Some(st)) = (key, session_stamp)
             && let Ok(mut cache) = self.dag_cache.write()
         {
             cache
                 .reconciled_clean
-                .insert(path, (st, subskills_dir_stamp));
+                .insert(key, (st, subskills_dir_stamp));
         }
         Ok(report)
     }
