@@ -15,7 +15,7 @@ use crate::config::{PdfExtractorMode, VaultConfig};
 use crate::vault::{RemovalOutcome, VaultError, VaultStore};
 use crate::vec_ext::{embedding_to_blob, register_vec0};
 
-const INDEX_SCHEMA_VERSION: i64 = 4;
+const INDEX_SCHEMA_VERSION: i64 = 5;
 
 const SOURCE_CHUNK_COLUMNS: &str = "sc.source_id, sc.chunk_index, sc.citation, sc.file_path, \
      sc.start_line, sc.end_line, sc.page, sc.heading, sc.section_index, sc.content, sc.content_hash";
@@ -92,10 +92,16 @@ fn is_busy_error(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// Puts the index in WAL mode so the watcher's connection can read and write alongside the session's.
+/// Puts the rebuildable SQLite index in WAL mode with fast crash-safe settings so the
+/// watcher and session connections can read and write concurrently without per-commit fsyncs.
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )?;
     Ok(())
 }
 
@@ -173,6 +179,51 @@ fn kind_text(kind: SourceKind) -> &'static str {
     }
 }
 
+/// Fast-path extractor for canonical `EventEnvelope` JSONL lines written by `serde_json`
+/// (`{"schema_version":1,"seq":N,"at":"...","event":{...}}`). Returns `None` on any unexpected
+/// key order or malformed suffix so the caller falls back to full typed JSON parsing.
+fn parse_canonical_event_line(line: &str) -> Option<(i64, i64, &str, &str)> {
+    let s = line.trim();
+    let s = s.strip_prefix('{')?.strip_suffix('}')?.trim_start();
+    let s = s
+        .strip_prefix("\"schema_version\"")?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let comma = s.find(',')?;
+    let schema_version: i64 = s[..comma].trim().parse().ok()?;
+    let s = s[comma + 1..].trim_start();
+    let s = s
+        .strip_prefix("\"seq\"")?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let comma = s.find(',')?;
+    let seq: i64 = s[..comma].trim().parse().ok()?;
+    let s = s[comma + 1..].trim_start();
+    let s = s
+        .strip_prefix("\"at\"")?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let s = s.strip_prefix('"')?;
+    let end_quote = s.find('"')?;
+    let at = &s[..end_quote];
+    let s = s[end_quote + 1..]
+        .trim_start()
+        .strip_prefix(',')?
+        .trim_start();
+    let s = s
+        .strip_prefix("\"event\"")?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim();
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return None;
+    }
+    Some((schema_version, seq, at, s))
+}
+
 fn chunk_fts_id(chunk: &SourceChunk) -> String {
     format!("{}:{}", chunk.source_id.as_str(), chunk.chunk_index)
 }
@@ -206,31 +257,66 @@ fn chunk_from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<SourceChunk>
 }
 
 fn insert_chunk(tx: &rusqlite::Transaction<'_>, chunk: &SourceChunk) -> Result<i64, IndexError> {
-    tx.execute(
+    let mut chunk_stmt = tx.prepare_cached(
         "INSERT INTO source_chunks
              (source_id, chunk_index, citation, file_path, start_line, end_line, page, heading,
               section_index, content, content_hash)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-            chunk.source_id.as_str(),
-            chunk.chunk_index as i64,
-            chunk.citation,
-            chunk.file_path,
-            chunk.start_line.map(i64::from),
-            chunk.end_line.map(i64::from),
-            chunk.page.map(i64::from),
-            chunk.heading,
-            chunk.section_index.map(i64::from),
-            chunk.content,
-            chunk.content_hash,
-        ],
     )?;
+    chunk_stmt.execute(params![
+        chunk.source_id.as_str(),
+        chunk.chunk_index as i64,
+        chunk.citation,
+        chunk.file_path,
+        chunk.start_line.map(i64::from),
+        chunk.end_line.map(i64::from),
+        chunk.page.map(i64::from),
+        chunk.heading,
+        chunk.section_index.map(i64::from),
+        chunk.content,
+        chunk.content_hash,
+    ])?;
     let chunk_id = tx.last_insert_rowid();
-    tx.execute(
-        "INSERT INTO vault_fts (kind, id, title, content) VALUES ('source_chunk', ?1, ?2, ?3)",
-        params![chunk_fts_id(chunk), chunk.citation, chunk.content],
-    )?;
+    let fts_id = chunk_fts_id(chunk);
+    insert_fts(tx, "source_chunk", &fts_id, &chunk.citation, &chunk.content)?;
     Ok(chunk_id)
+}
+
+fn insert_fts(
+    tx: &rusqlite::Transaction<'_>,
+    kind: &str,
+    id: &str,
+    title: &str,
+    content: &str,
+) -> Result<(), IndexError> {
+    let mut fts_stmt = tx.prepare_cached(
+        "INSERT INTO vault_fts (kind, id, title, content) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    fts_stmt.execute(params![kind, id, title, content])?;
+    let fts_rowid = tx.last_insert_rowid();
+    let mut map_stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO vault_fts_ids (kind, id, fts_rowid) VALUES (?1, ?2, ?3)",
+    )?;
+    map_stmt.execute(params![kind, id, fts_rowid])?;
+    Ok(())
+}
+
+fn delete_fts(tx: &rusqlite::Transaction<'_>, kind: &str, id: &str) -> Result<(), IndexError> {
+    let mut lookup =
+        tx.prepare_cached("SELECT fts_rowid FROM vault_fts_ids WHERE kind = ?1 AND id = ?2")?;
+    let existing: Option<i64> = match lookup.query_row(params![kind, id], |r| r.get(0)) {
+        Ok(rowid) => Some(rowid),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(rowid) = existing {
+        let mut del_fts = tx.prepare_cached("DELETE FROM vault_fts WHERE rowid = ?1")?;
+        del_fts.execute(params![rowid])?;
+        let mut del_map =
+            tx.prepare_cached("DELETE FROM vault_fts_ids WHERE kind = ?1 AND id = ?2")?;
+        del_map.execute(params![kind, id])?;
+    }
+    Ok(())
 }
 
 fn replace_fts(
@@ -240,15 +326,8 @@ fn replace_fts(
     title: &str,
     content: &str,
 ) -> Result<(), IndexError> {
-    tx.execute(
-        "DELETE FROM vault_fts WHERE kind = ?1 AND id = ?2",
-        params![kind, id],
-    )?;
-    tx.execute(
-        "INSERT INTO vault_fts (kind, id, title, content) VALUES (?1, ?2, ?3, ?4)",
-        params![kind, id, title, content],
-    )?;
-    Ok(())
+    delete_fts(tx, kind, id)?;
+    insert_fts(tx, kind, id, title, content)
 }
 
 fn delete_source_rows(tx: &rusqlite::Transaction<'_>, id: &SourceId) -> Result<(), IndexError> {
@@ -272,14 +351,26 @@ fn delete_source_rows(tx: &rusqlite::Transaction<'_>, id: &SourceId) -> Result<(
         params![id.as_str()],
     )?;
     tx.execute("DELETE FROM sources WHERE id = ?1", params![id.as_str()])?;
-    tx.execute(
-        "DELETE FROM vault_fts WHERE kind = 'source' AND id = ?1",
-        params![id.as_str()],
+    delete_fts(tx, "source", id.as_str())?;
+    let prefix_lo = format!("{}:", id.as_str());
+    let prefix_hi = format!("{};", id.as_str());
+    let mut stmt = tx.prepare_cached(
+        "SELECT fts_rowid FROM vault_fts_ids
+         WHERE kind = 'source_chunk' AND id >= ?1 AND id < ?2",
     )?;
-    tx.execute(
-        "DELETE FROM vault_fts WHERE kind = 'source_chunk' AND id LIKE ?1",
-        params![format!("{}:%", id.as_str())],
-    )?;
+    let rowids = stmt
+        .query_map(params![prefix_lo, prefix_hi], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !rowids.is_empty() {
+        let mut del_fts = tx.prepare_cached("DELETE FROM vault_fts WHERE rowid = ?1")?;
+        for rowid in rowids {
+            del_fts.execute(params![rowid])?;
+        }
+        let mut del_map = tx.prepare_cached(
+            "DELETE FROM vault_fts_ids WHERE kind = 'source_chunk' AND id >= ?1 AND id < ?2",
+        )?;
+        del_map.execute(params![prefix_lo, prefix_hi])?;
+    }
     Ok(())
 }
 
@@ -290,33 +381,31 @@ fn write_source_metadata(
     chunk_count: usize,
     replace_topics: bool,
 ) -> Result<(), IndexError> {
-    tx.execute(
+    let mut stmt = tx.prepare_cached(
         "INSERT OR REPLACE INTO sources
              (id, title, kind, origin_path, content_hash, ingested_at, chunk_count,
               summary_markdown)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            record.id.as_str(),
-            record.title,
-            kind_text(record.kind),
-            record.origin_path,
-            content_hash,
-            record.ingested_at.to_rfc3339(),
-            chunk_count as i64,
-            record.summary_markdown,
-        ],
     )?;
+    stmt.execute(params![
+        record.id.as_str(),
+        record.title,
+        kind_text(record.kind),
+        record.origin_path,
+        content_hash,
+        record.ingested_at.to_rfc3339(),
+        chunk_count as i64,
+        record.summary_markdown,
+    ])?;
     if replace_topics {
-        tx.execute(
-            "DELETE FROM source_topics WHERE source_id = ?1",
-            params![record.id.as_str()],
-        )?;
+        let mut del = tx.prepare_cached("DELETE FROM source_topics WHERE source_id = ?1")?;
+        del.execute(params![record.id.as_str()])?;
     }
+    let mut topic_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
+    )?;
     for topic_id in &record.topics {
-        tx.execute(
-            "INSERT OR IGNORE INTO source_topics (source_id, topic_id) VALUES (?1, ?2)",
-            params![record.id.as_str(), topic_id.as_str()],
-        )?;
+        topic_stmt.execute(params![record.id.as_str(), topic_id.as_str()])?;
     }
     replace_fts(
         tx,
@@ -340,10 +429,10 @@ fn write_source(
     for (index, chunk) in chunks.iter().enumerate() {
         let chunk_id = insert_chunk(tx, chunk)?;
         if let Some((_, _, vectors)) = embeddings {
-            tx.execute(
+            let mut vec_stmt = tx.prepare_cached(
                 "INSERT OR REPLACE INTO source_chunk_vecs (chunk_id, embedding) VALUES (?1, ?2)",
-                params![chunk_id, embedding_to_blob(&vectors[index])],
             )?;
+            vec_stmt.execute(params![chunk_id, embedding_to_blob(&vectors[index])])?;
         }
     }
     Ok(())
@@ -572,9 +661,11 @@ impl SqliteIndex {
                 // The index is always rebuildable: discard an unreadable or outdated file.
                 idx.discard_files()?;
             }
+            configure_connection(&idx.conn)?;
             idx.rebuild_from_vault(vault)?;
+        } else {
+            configure_connection(&idx.conn)?;
         }
-        configure_connection(&idx.conn)?;
         Ok(idx)
     }
 
@@ -638,6 +729,7 @@ impl SqliteIndex {
             DROP TABLE IF EXISTS session_events;
             DROP TABLE IF EXISTS subskills;
             DROP TABLE IF EXISTS topics;
+            DROP TABLE IF EXISTS vault_fts_ids;
             DROP TABLE IF EXISTS vault_fts;
             DROP TABLE IF EXISTS source_chunk_vecs;
             DROP TABLE IF EXISTS source_sections;
@@ -708,6 +800,14 @@ impl SqliteIndex {
                 title,
                 content
             );
+            CREATE TABLE vault_fts_ids (
+                kind TEXT NOT NULL,
+                id TEXT NOT NULL,
+                fts_rowid INTEGER NOT NULL,
+                PRIMARY KEY (kind, id)
+            );
+            CREATE INDEX topic_subskills_by_subskill ON topic_subskills (subskill_id);
+            CREATE INDEX dag_edges_by_dependent ON dag_edges (dependent_id);
             CREATE TABLE sources (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -723,6 +823,7 @@ impl SqliteIndex {
                 topic_id TEXT NOT NULL,
                 PRIMARY KEY (source_id, topic_id)
             );
+            CREATE INDEX source_topics_by_topic ON source_topics (topic_id);
             CREATE TABLE source_chunks (
                 chunk_id INTEGER PRIMARY KEY,
                 source_id TEXT NOT NULL,
@@ -738,7 +839,6 @@ impl SqliteIndex {
                 content_hash TEXT NOT NULL,
                 UNIQUE (source_id, chunk_index)
             );
-            CREATE INDEX source_chunks_by_source ON source_chunks (source_id, chunk_index);
             CREATE TABLE source_sections (
                 source_id TEXT NOT NULL,
                 section_index INTEGER NOT NULL,
@@ -784,8 +884,7 @@ impl SqliteIndex {
         }
 
         for sid in &session_ids {
-            let events = vault.load_session_events(sid)?;
-            Self::write_events(&tx, sid, &events)?;
+            Self::write_session_events_from_vault(&tx, vault, sid)?;
             let debrief_path = vault.session_debrief_path(sid);
             if debrief_path.exists()
                 && let Ok(content) = fs::read_to_string(&debrief_path)
@@ -835,11 +934,11 @@ impl SqliteIndex {
                 let chunk_id = insert_chunk(&tx, chunk)?;
                 if use_hash_embeddings {
                     let vector = hash_embed(&chunk.content, embedding_dims);
-                    tx.execute(
+                    let mut vec_stmt = tx.prepare_cached(
                         "INSERT OR REPLACE INTO source_chunk_vecs (chunk_id, embedding)
                          VALUES (?1, ?2)",
-                        params![chunk_id, embedding_to_blob(&vector)],
                     )?;
+                    vec_stmt.execute(params![chunk_id, embedding_to_blob(&vector)])?;
                 }
             }
         }
@@ -1012,7 +1111,8 @@ impl SqliteIndex {
             "SELECT {SOURCE_CHUNK_COLUMNS}
              FROM vault_fts
              JOIN source_chunks sc
-               ON sc.source_id || ':' || sc.chunk_index = vault_fts.id
+               ON sc.source_id = substr(vault_fts.id, 1, instr(vault_fts.id, ':') - 1)
+              AND sc.chunk_index = CAST(substr(vault_fts.id, instr(vault_fts.id, ':') + 1) AS INTEGER)
              WHERE vault_fts MATCH ?1 AND vault_fts.kind = 'source_chunk'"
         );
         let mut values = vec![rusqlite::types::Value::Text(query.to_owned())];
@@ -1359,21 +1459,76 @@ impl SqliteIndex {
         session_id: &SessionId,
         envelopes: &[EventEnvelope],
     ) -> Result<(), IndexError> {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO session_events (session_id, seq, schema_version, at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
         for env in envelopes {
             let payload = serde_json::to_string(&env.event)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO session_events (session_id, seq, schema_version, at, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    session_id.as_str(),
-                    env.seq.as_u64() as i64,
-                    env.schema_version as i64,
-                    env.at.to_rfc3339(),
-                    payload,
-                ],
-            )?;
+            stmt.execute(params![
+                session_id.as_str(),
+                env.seq.as_u64() as i64,
+                env.schema_version as i64,
+                env.at.to_rfc3339(),
+                payload,
+            ])?;
         }
         Ok(())
+    }
+
+    /// Streams canonical JSONL session events directly into `session_events` without
+    /// deserializing and re-serializing every `DomainEvent`, falling back to full typed loading
+    /// if a line has non-canonical formatting or a torn trailing record.
+    fn write_session_events_from_vault(
+        tx: &rusqlite::Transaction<'_>,
+        vault: &VaultStore,
+        session_id: &SessionId,
+    ) -> Result<(), IndexError> {
+        let path = vault.session_events_path(session_id);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(VaultError::Io { path, source: e }.into()),
+        };
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let mut parsed_rows: Vec<(i64, i64, &str, &str)> = Vec::new();
+            let mut expected_seq = 1i64;
+            let mut ok = true;
+            for raw_line in text.lines() {
+                let line = raw_line.trim_end_matches('\r');
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some((schema_version, seq, at, payload)) = parse_canonical_event_line(line)
+                    && schema_version == intersect_domain::EVENT_SCHEMA_VERSION as i64
+                    && seq == expected_seq
+                {
+                    parsed_rows.push((seq, schema_version, at, payload));
+                    expected_seq += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO session_events (session_id, seq, schema_version, at, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (seq, schema_version, at, payload) in parsed_rows {
+                    stmt.execute(params![
+                        session_id.as_str(),
+                        seq,
+                        schema_version,
+                        at,
+                        payload,
+                    ])?;
+                }
+                return Ok(());
+            }
+        }
+        let events = vault.load_session_events(session_id)?;
+        Self::write_events(tx, session_id, &events)
     }
 
     pub fn upsert_events(
@@ -1523,10 +1678,7 @@ impl SqliteIndex {
     pub fn delete_belief(&mut self, id: &BeliefId) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM beliefs WHERE id = ?1", params![id.as_str()])?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'belief' AND id = ?1",
-            params![id.as_str()],
-        )?;
+        delete_fts(&tx, "belief", id.as_str())?;
         tx.commit()?;
         Ok(())
     }
@@ -1563,10 +1715,7 @@ impl SqliteIndex {
     pub fn delete_capture(&mut self, id: &CaptureId) -> Result<(), IndexError> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM captures WHERE id = ?1", params![id.as_str()])?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'capture' AND id = ?1",
-            params![id.as_str()],
-        )?;
+        delete_fts(&tx, "capture", id.as_str())?;
         tx.commit()?;
         Ok(())
     }
@@ -1588,10 +1737,7 @@ impl SqliteIndex {
             "DELETE FROM dag_edges WHERE dependent_id = ?1 OR prereq_id = ?1",
             params![id.as_str()],
         )?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'subskill' AND id = ?1",
-            params![id.as_str()],
-        )?;
+        delete_fts(&tx, "subskill", id.as_str())?;
         tx.commit()?;
         Ok(())
     }
@@ -1607,10 +1753,7 @@ impl SqliteIndex {
             "DELETE FROM source_topics WHERE topic_id = ?1",
             params![id.as_str()],
         )?;
-        tx.execute(
-            "DELETE FROM vault_fts WHERE kind = 'topic' AND id = ?1",
-            params![id.as_str()],
-        )?;
+        delete_fts(&tx, "topic", id.as_str())?;
         tx.commit()?;
         Ok(())
     }
