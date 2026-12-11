@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -394,13 +394,28 @@ enum CachedParse<T> {
 
 type BeliefFileEntries = Option<Vec<(bool, BeliefRecord)>>;
 
+#[derive(Debug, Clone)]
+struct DagSnapshot {
+    topics_dir: Option<FileStamp>,
+    subskills_dir: Option<FileStamp>,
+    generation: u64,
+    load: Arc<DagLoad>,
+}
+
+#[derive(Debug, Clone)]
+struct BeliefsSnapshot {
+    beliefs_dir: Option<FileStamp>,
+    generation: u64,
+    records: Arc<Vec<BeliefRecord>>,
+}
+
 #[derive(Debug, Default)]
 struct DagCache {
     topics: HashMap<PathBuf, (FileStamp, CachedParse<Topic>)>,
     subskills: HashMap<PathBuf, (FileStamp, CachedParse<Subskill>)>,
-    dag_snapshot: Option<Arc<DagLoad>>,
+    dag_snapshot: Option<DagSnapshot>,
     beliefs: HashMap<PathBuf, (FileStamp, BeliefFileEntries)>,
-    beliefs_snapshot: Option<Arc<Vec<BeliefRecord>>>,
+    beliefs_snapshot: Option<BeliefsSnapshot>,
     captures: HashMap<PathBuf, (FileStamp, Option<CaptureItem>)>,
 }
 
@@ -564,6 +579,10 @@ pub struct VaultStore {
     root: PathBuf,
     /// Set when reconcile at open changed vault state the SQLite index has not seen.
     index_stale: Arc<AtomicBool>,
+    /// True while a `VaultWatcher` is actively invalidating this store on external edits.
+    watcher_attached: Arc<AtomicBool>,
+    /// Bumped whenever an external filesystem event invalidates cached directory snapshots.
+    external_generation: Arc<AtomicU64>,
     /// Stamp-validated parsed topic/subskill cache shared across clones of this store.
     dag_cache: Arc<RwLock<DagCache>>,
 }
@@ -582,10 +601,40 @@ impl VaultStore {
         let store = Self {
             root: root.into(),
             index_stale: Arc::new(AtomicBool::new(false)),
+            watcher_attached: Arc::new(AtomicBool::new(false)),
+            external_generation: Arc::new(AtomicU64::new(0)),
             dag_cache: Arc::new(RwLock::new(DagCache::default())),
         };
         store.ensure_layout()?;
         Ok(store)
+    }
+
+    pub(crate) fn set_watcher_attached(&self, attached: bool) {
+        self.watcher_attached.store(attached, Ordering::Release);
+    }
+
+    /// Invalidates cached directory snapshots so the next read re-validates on-disk files.
+    pub fn invalidate_caches(&self) {
+        self.external_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut cache) = self.dag_cache.write() {
+            cache.dag_snapshot = None;
+            cache.beliefs_snapshot = None;
+        }
+    }
+
+    /// Returns `true` when `path` is a Markdown note whose current on-disk stamp matches the
+    /// entry this `VaultStore` already parsed or wrote, letting the watcher skip self-writes.
+    pub(crate) fn matches_cached_stamp(&self, path: &Path) -> bool {
+        let Some(stamp) = FileStamp::of_path(path) else {
+            return false;
+        };
+        let Ok(cache) = self.dag_cache.read() else {
+            return false;
+        };
+        cache.subskills.get(path).is_some_and(|(s, _)| *s == stamp)
+            || cache.topics.get(path).is_some_and(|(s, _)| *s == stamp)
+            || cache.beliefs.get(path).is_some_and(|(s, _)| *s == stamp)
+            || cache.captures.get(path).is_some_and(|(s, _)| *s == stamp)
     }
 
     /// Returns whether reconcile at open changed vault state, clearing the flag.
@@ -1167,10 +1216,18 @@ impl VaultStore {
                 cache
                     .subskills
                     .insert(path, (stamp, CachedParse::Parsed(subskill.clone())));
+                let sub_dir_stamp = FileStamp::of_path(&self.subskills_dir());
+                if let Some(ref mut snap) = cache.dag_snapshot {
+                    Arc::make_mut(&mut snap.load)
+                        .dag
+                        .subskills
+                        .insert(subskill.id.clone(), subskill.clone());
+                    snap.subskills_dir = sub_dir_stamp;
+                }
             } else {
                 cache.subskills.remove(&path);
+                cache.dag_snapshot = None;
             }
-            cache.dag_snapshot = None;
         }
         Ok(())
     }
@@ -1253,10 +1310,18 @@ impl VaultStore {
                 cache
                     .topics
                     .insert(path, (stamp, CachedParse::Parsed(topic.clone())));
+                let topic_dir_stamp = FileStamp::of_path(&self.topics_dir());
+                if let Some(ref mut snap) = cache.dag_snapshot {
+                    Arc::make_mut(&mut snap.load)
+                        .dag
+                        .topics
+                        .insert(topic.id.clone(), topic.clone());
+                    snap.topics_dir = topic_dir_stamp;
+                }
             } else {
                 cache.topics.remove(&path);
+                cache.dag_snapshot = None;
             }
-            cache.dag_snapshot = None;
         }
         Ok(())
     }
@@ -1269,17 +1334,36 @@ impl VaultStore {
     /// Loads the DAG as a shared `Arc<DagLoad>`, reusing the cached snapshot without cloning
     /// topics or subskills when no file stamps changed on disk.
     pub fn load_dag_report_arc(&self) -> Result<Arc<DagLoad>, VaultError> {
+        let gen_before = self.external_generation.load(Ordering::Acquire);
+        let topics_dir_stamp = FileStamp::of_path(&self.topics_dir());
+        let subskills_dir_stamp = FileStamp::of_path(&self.subskills_dir());
+
+        // Watcher-backed O(1) fast path: when `VaultWatcher` invalidates on external edits,
+        // matching directory stamps + generation prove no topic or subskill changed on disk.
+        if self.watcher_attached.load(Ordering::Acquire) {
+            let cache = self
+                .dag_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(snap) = &cache.dag_snapshot
+                && snap.generation == gen_before
+                && snap.topics_dir == topics_dir_stamp
+                && snap.subskills_dir == subskills_dir_stamp
+            {
+                return Ok(Arc::clone(&snap.load));
+            }
+        }
+
         let topic_files = list_md_files_with_stamps(&self.topics_dir())?;
         let subskill_files = list_md_files_with_stamps(&self.subskills_dir())?;
 
-        // Fast path: if a snapshot exists and every file path and stamp still matches, return
-        // the Arc directly with zero Topic/Subskill cloning or BTreeMap rebuild.
+        // Non-watcher fast path: verify every file stamp without cloning or rebuilding BTreeMaps.
         {
             let cache = self
                 .dag_cache
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(snapshot) = &cache.dag_snapshot {
+            if let Some(snap) = &cache.dag_snapshot {
                 let topics_match = topic_files.len() == cache.topics.len()
                     && topic_files.iter().all(|(p, s)| {
                         s.is_some_and(|st| cache.topics.get(p).is_some_and(|(cs, _)| *cs == st))
@@ -1290,7 +1374,7 @@ impl VaultStore {
                         s.is_some_and(|st| cache.subskills.get(p).is_some_and(|(cs, _)| *cs == st))
                     });
                 if subskills_match {
-                    return Ok(Arc::clone(snapshot));
+                    return Ok(Arc::clone(&snap.load));
                 }
             }
         }
@@ -1463,8 +1547,14 @@ impl VaultStore {
         if all_stamped
             && cache.topics.len() == topic_files.len()
             && cache.subskills.len() == subskill_files.len()
+            && self.external_generation.load(Ordering::Acquire) == gen_before
         {
-            cache.dag_snapshot = Some(Arc::clone(&load));
+            cache.dag_snapshot = Some(DagSnapshot {
+                topics_dir: topics_dir_stamp,
+                subskills_dir: subskills_dir_stamp,
+                generation: gen_before,
+                load: Arc::clone(&load),
+            });
         } else {
             cache.dag_snapshot = None;
         }

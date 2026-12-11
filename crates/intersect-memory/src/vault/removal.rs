@@ -423,6 +423,7 @@ impl VaultStore {
             ));
         }
         let outcome = self.execute_plan(target, plan, stop_after)?;
+        self.invalidate_caches();
         drop(session_locks);
         Ok(outcome)
     }

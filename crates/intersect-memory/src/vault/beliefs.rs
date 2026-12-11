@@ -9,19 +9,34 @@ impl VaultStore {
     }
 
     pub fn load_beliefs_arc(&self) -> Result<Arc<Vec<BeliefRecord>>, VaultError> {
+        let gen_before = self.external_generation.load(Ordering::Acquire);
+        let dir_stamp = FileStamp::of_path(&self.beliefs_dir());
+        if self.watcher_attached.load(Ordering::Acquire) {
+            let cache = self
+                .dag_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(snap) = &cache.beliefs_snapshot
+                && snap.generation == gen_before
+                && snap.beliefs_dir == dir_stamp
+            {
+                return Ok(Arc::clone(&snap.records));
+            }
+        }
+
         let files = list_md_files_with_stamps(&self.beliefs_dir())?;
         {
             let cache = self
                 .dag_cache
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(snapshot) = &cache.beliefs_snapshot
+            if let Some(snap) = &cache.beliefs_snapshot
                 && files.len() == cache.beliefs.len()
                 && files.iter().all(|(p, s)| {
                     s.is_some_and(|st| cache.beliefs.get(p).is_some_and(|(cs, _)| *cs == st))
                 })
             {
-                return Ok(Arc::clone(snapshot));
+                return Ok(Arc::clone(&snap.records));
             }
         }
 
@@ -82,8 +97,15 @@ impl VaultStore {
             let live: BTreeSet<&PathBuf> = files.iter().map(|(p, _)| p).collect();
             cache.beliefs.retain(|p, _| live.contains(p));
         }
-        if all_stamped && cache.beliefs.len() == files.len() {
-            cache.beliefs_snapshot = Some(Arc::clone(&records));
+        if all_stamped
+            && cache.beliefs.len() == files.len()
+            && self.external_generation.load(Ordering::Acquire) == gen_before
+        {
+            cache.beliefs_snapshot = Some(BeliefsSnapshot {
+                beliefs_dir: dir_stamp,
+                generation: gen_before,
+                records: Arc::clone(&records),
+            });
         } else {
             cache.beliefs_snapshot = None;
         }
