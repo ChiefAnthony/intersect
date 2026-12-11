@@ -24,7 +24,6 @@ const ROW_BLEED: f32 = layout::SPACE_2;
 pub struct CodeBlock {
     code: String,
     key_prefix: Option<String>,
-    first_line: u32,
     selected: Vec<u32>,
     disabled: bool,
     language: Option<String>,
@@ -35,7 +34,6 @@ impl CodeBlock {
         Self {
             code: code.into(),
             key_prefix: None,
-            first_line: 1,
             selected: Vec::new(),
             disabled: false,
             language: None,
@@ -45,12 +43,6 @@ impl CodeBlock {
     /// Keys each row `"{prefix}-{line}"`; without it rows are unkeyed.
     pub fn key_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.key_prefix = Some(prefix.into());
-        self
-    }
-
-    /// The number shown for the first line (default 1).
-    pub fn first_line(mut self, first_line: u32) -> Self {
-        self.first_line = first_line;
         self
     }
 
@@ -91,7 +83,7 @@ impl CodeBlock {
     ) -> El {
         let on_select = on_select.map(Rc::new);
         let lines: Vec<&str> = self.code.lines().collect();
-        let last_number = self.first_line + lines.len().saturating_sub(1) as u32;
+        let last_number = lines.len().max(1) as u32;
         let gutter = last_number.to_string().len() as f32 * DIGIT_WIDTH;
         let font = theme::code_style(k);
         let line_spans = line_highlights(&self.code, self.language.as_deref(), k);
@@ -105,7 +97,7 @@ impl CodeBlock {
             .border(layout::BORDER_WIDTH, theme::line());
 
         for (index, line) in lines.iter().enumerate() {
-            let number = self.first_line + index as u32;
+            let number = 1 + index as u32;
             let selected = self.selected.contains(&number);
             let mut line_row = row()
                 .w_full()

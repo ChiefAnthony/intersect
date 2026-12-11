@@ -109,6 +109,14 @@ impl StubDaemon {
         }
     }
 
+    fn attaches(&self) -> Vec<SessionId> {
+        self.state
+            .attaches
+            .lock()
+            .expect("attach list lock")
+            .clone()
+    }
+
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for stream in self
@@ -423,303 +431,6 @@ fn pump(state: &mut UiAppState, transport: &DaemonRpcTransport) {
     }
 }
 
-#[test]
-fn reconnect_re_hellos_re_attaches_and_keeps_the_draft() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("daemon.sock");
-    let session_id = SessionId::new("sess-00000001").expect("valid session id");
-    let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
-
-    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
-        path: path.clone(),
-        command: None,
-    }));
-    let mut state = UiAppState::new(Arc::clone(&transport) as Arc<dyn WorkspaceTransport>);
-
-    wait_until(|| {
-        pump(&mut state, &transport);
-        transport.status() == ConnectionStatus::Connected
-    });
-    assert_eq!(daemon.state.hellos.load(Ordering::Relaxed), 1);
-
-    transport
-        .attach_session(session_id.clone())
-        .expect("attach the stub session");
-    wait_until(|| {
-        pump(&mut state, &transport);
-        state.active_view.is_some()
-    });
-    assert_eq!(
-        daemon
-            .state
-            .attaches
-            .lock()
-            .expect("attach list lock")
-            .len(),
-        1
-    );
-
-    let SurfaceDraft::PromptAndReason { final_answer, .. } = &mut state.draft else {
-        panic!("expected the fixture's PromptAndReason draft");
-    };
-    *final_answer = TextEdit::new("survive the reconnect");
-    let revision = state.view_revision;
-
-    daemon.stop();
-    wait_until(|| {
-        pump(&mut state, &transport);
-        !matches!(transport.status(), ConnectionStatus::Connected)
-    });
-    assert!(
-        transport.dispatch(Command::PauseSession).is_err(),
-        "dispatch must be refused while the daemon is gone"
-    );
-
-    let restarted = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
-    let mut hydrated = false;
-    wait_until(|| {
-        while let Some(event) = transport.try_recv() {
-            if let TransportEvent::ViewUpdated { view_seq, .. } = &event
-                && *view_seq == 7
-            {
-                hydrated = true;
-            }
-            state.apply_transport_event(event);
-        }
-        hydrated
-            && restarted.state.hellos.load(Ordering::Relaxed) >= 1
-            && !restarted
-                .state
-                .attaches
-                .lock()
-                .expect("attach list lock")
-                .is_empty()
-    });
-
-    assert_eq!(daemon.state.hellos.load(Ordering::Relaxed), 1);
-    assert!(restarted.state.hellos.load(Ordering::Relaxed) >= 1);
-    assert_eq!(
-        restarted
-            .state
-            .attaches
-            .lock()
-            .expect("attach list lock")
-            .as_slice(),
-        &[session_id]
-    );
-    assert_eq!(state.view_revision, revision);
-    let SurfaceDraft::PromptAndReason { final_answer, .. } = &state.draft else {
-        panic!("the re-attach hydration must keep the PromptAndReason draft");
-    };
-    assert_eq!(final_answer.text, "survive the reconnect");
-    assert_eq!(
-        restarted.state.dispatches.load(Ordering::Relaxed),
-        0,
-        "the refused dispatch must never reach the restarted daemon"
-    );
-}
-
-fn wait_connected(transport: &DaemonRpcTransport) {
-    wait_until(|| transport.status() == ConnectionStatus::Connected);
-}
-
-fn wait_for_bound(transport: &DaemonRpcTransport) -> SessionAccepted {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        while let Some(event) = transport.try_recv() {
-            if let TransportEvent::SessionBound(accepted) = event {
-                return accepted;
-            }
-        }
-        if Instant::now() > deadline {
-            panic!("timed out waiting for SessionBound");
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn wait_for_detached(transport: &DaemonRpcTransport) -> SessionId {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        while let Some(event) = transport.try_recv() {
-            if let TransportEvent::SessionDetached(session) = event {
-                return session;
-            }
-        }
-        if Instant::now() > deadline {
-            panic!("timed out waiting for SessionDetached");
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-#[test]
-fn start_track_resume_and_review_feed_the_reconnect_session() {
-    let session_id = SessionId::new("sess-00000001").expect("valid session id");
-    let cases = [
-        (
-            "start_track",
-            SessionId::new("sess-stub-track").expect("valid session id"),
-        ),
-        (
-            "resume_session",
-            SessionId::new("rev-00000002").expect("valid review id"),
-        ),
-        (
-            "start_review",
-            SessionId::new("rev-stub-review").expect("valid review id"),
-        ),
-    ];
-
-    for (method, expected) in cases {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("daemon.sock");
-        let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
-        let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
-            path: path.clone(),
-            command: None,
-        }));
-        wait_connected(&transport);
-
-        match method {
-            "start_track" => {
-                transport
-                    .start_track(StartTrackParams {
-                        topic: Some("Raft Consensus".to_owned()),
-                        capture_id: None,
-                        target_level: None,
-                        ambiguous: false,
-                        source_ids: Vec::new(),
-                        topic_id: None,
-                        source_scopes: Vec::new(),
-                        parent_topic: None,
-                    })
-                    .expect("start_track request");
-            }
-            "resume_session" => {
-                transport
-                    .resume_session(Some(expected.clone()))
-                    .expect("resume_session request");
-            }
-            "start_review" => {
-                transport.start_review(true).expect("start_review request");
-            }
-            other => panic!("unknown case {other}"),
-        }
-
-        let bound = wait_for_bound(&transport);
-        assert_eq!(
-            bound.session_id, expected,
-            "{method} bound the wrong session"
-        );
-
-        daemon.stop();
-        wait_until(|| !matches!(transport.status(), ConnectionStatus::Connected));
-
-        let restarted = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
-        wait_until(|| {
-            restarted
-                .state
-                .attaches
-                .lock()
-                .expect("attach list lock")
-                .contains(&expected)
-        });
-    }
-}
-
-#[test]
-fn list_sources_decodes_and_start_track_carries_source_ids() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("daemon.sock");
-    let session_id = SessionId::new("sess-00000001").expect("valid session id");
-    let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
-    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
-        path: path.clone(),
-        command: None,
-    }));
-    wait_connected(&transport);
-
-    transport.list_sources().expect("list_sources request");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut sources = None;
-    while Instant::now() < deadline {
-        if let Some(event) = transport.try_recv() {
-            if let TransportEvent::SourcesListed(listed) = event {
-                sources = Some(listed.sources);
-                break;
-            }
-        } else {
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let sources = sources.expect("list_sources response");
-    assert_eq!(sources.len(), 2);
-    assert_eq!(sources[0].title, "Raft consensus paper");
-
-    let selected = SourceId::new("intersect-core").expect("valid source id");
-    transport
-        .start_track(StartTrackParams {
-            topic: Some("Raft Consensus".to_owned()),
-            capture_id: None,
-            target_level: None,
-            ambiguous: false,
-            source_ids: vec![selected.clone()],
-            topic_id: None,
-            source_scopes: Vec::new(),
-            parent_topic: None,
-        })
-        .expect("start_track request");
-    let bound = wait_for_bound(&transport);
-    assert_eq!(
-        bound.session_id,
-        SessionId::new("sess-stub-track").expect("valid session id")
-    );
-    let recorded = daemon.state.start_tracks.lock().expect("start track lock");
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].source_ids, vec![selected]);
-    drop(recorded);
-
-    daemon.stop();
-}
-
-#[test]
-fn get_source_outline_decodes_sections() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("daemon.sock");
-    let session_id = SessionId::new("sess-00000001").expect("valid session id");
-    let mut daemon = StubDaemon::start(path.clone(), session_id, golden_view(), 7);
-    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
-        path,
-        command: None,
-    }));
-    wait_connected(&transport);
-
-    let source_id = SourceId::new("raft-consensus-paper").expect("valid source id");
-    transport
-        .get_source_outline(source_id.clone())
-        .expect("get_source_outline request");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut outline = None;
-    while Instant::now() < deadline {
-        if let Some(event) = transport.try_recv() {
-            if let TransportEvent::SourceOutlineLoaded(loaded) = event {
-                outline = Some(loaded);
-                break;
-            }
-        } else {
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let outline = outline.expect("get_source_outline response");
-    assert_eq!(outline.source.source_id, source_id);
-    assert_eq!(outline.sections.len(), 3);
-    assert_eq!(outline.sections[1].section_index, 1);
-    assert_eq!(outline.sections[1].title, "Chapter 2");
-
-    daemon.stop();
-}
-
 fn wait_for_event<T>(
     transport: &DaemonRpcTransport,
     mut pick: impl FnMut(TransportEvent) -> Option<T>,
@@ -738,19 +449,250 @@ fn wait_for_event<T>(
     panic!("the expected transport event never arrived");
 }
 
+fn wait_for_bound(transport: &DaemonRpcTransport) -> SessionAccepted {
+    wait_for_event(transport, |event| match event {
+        TransportEvent::SessionBound(accepted) => Some(accepted),
+        _ => None,
+    })
+}
+
+fn wait_for_detached(transport: &DaemonRpcTransport) -> SessionId {
+    wait_for_event(transport, |event| match event {
+        TransportEvent::SessionDetached(session) => Some(session),
+        _ => None,
+    })
+}
+
+struct StubClient {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    session_id: SessionId,
+    daemon: StubDaemon,
+    transport: Arc<DaemonRpcTransport>,
+}
+
+impl StubClient {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.sock");
+        let session_id = SessionId::new("sess-00000001").expect("valid session id");
+        let daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+        let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
+            path: path.clone(),
+            command: None,
+        }));
+        Self {
+            _dir: dir,
+            path,
+            session_id,
+            daemon,
+            transport,
+        }
+    }
+
+    fn connect() -> Self {
+        let stub = Self::start();
+        wait_until(|| stub.transport.status() == ConnectionStatus::Connected);
+        stub
+    }
+
+    fn restart(&self) -> StubDaemon {
+        StubDaemon::start(self.path.clone(), self.session_id.clone(), golden_view(), 7)
+    }
+}
+
+#[test]
+fn reconnect_re_hellos_re_attaches_and_keeps_the_draft() {
+    let mut stub = StubClient::start();
+    let mut state = UiAppState::new(Arc::clone(&stub.transport) as Arc<dyn WorkspaceTransport>);
+
+    wait_until(|| {
+        pump(&mut state, &stub.transport);
+        stub.transport.status() == ConnectionStatus::Connected
+    });
+    assert_eq!(stub.daemon.state.hellos.load(Ordering::Relaxed), 1);
+
+    stub.transport
+        .attach_session(stub.session_id.clone())
+        .expect("attach the stub session");
+    wait_until(|| {
+        pump(&mut state, &stub.transport);
+        state.active_view.is_some()
+    });
+    assert_eq!(stub.daemon.attaches().len(), 1);
+
+    let SurfaceDraft::PromptAndReason { final_answer, .. } = &mut state.draft else {
+        panic!("expected the fixture's PromptAndReason draft");
+    };
+    *final_answer = TextEdit::new("survive the reconnect");
+    let revision = state.view_revision;
+
+    stub.daemon.stop();
+    wait_until(|| {
+        pump(&mut state, &stub.transport);
+        !matches!(stub.transport.status(), ConnectionStatus::Connected)
+    });
+    assert!(
+        stub.transport.dispatch(Command::PauseSession).is_err(),
+        "dispatch must be refused while the daemon is gone"
+    );
+
+    let restarted = stub.restart();
+    let mut hydrated = false;
+    wait_until(|| {
+        while let Some(event) = stub.transport.try_recv() {
+            if let TransportEvent::ViewUpdated { view_seq, .. } = &event
+                && *view_seq == 7
+            {
+                hydrated = true;
+            }
+            state.apply_transport_event(event);
+        }
+        hydrated
+            && restarted.state.hellos.load(Ordering::Relaxed) >= 1
+            && !restarted.attaches().is_empty()
+    });
+
+    assert_eq!(stub.daemon.state.hellos.load(Ordering::Relaxed), 1);
+    assert!(restarted.state.hellos.load(Ordering::Relaxed) >= 1);
+    assert_eq!(restarted.attaches(), [stub.session_id.clone()]);
+    assert_eq!(state.view_revision, revision);
+    let SurfaceDraft::PromptAndReason { final_answer, .. } = &state.draft else {
+        panic!("the re-attach hydration must keep the PromptAndReason draft");
+    };
+    assert_eq!(final_answer.text, "survive the reconnect");
+    assert_eq!(
+        restarted.state.dispatches.load(Ordering::Relaxed),
+        0,
+        "the refused dispatch must never reach the restarted daemon"
+    );
+}
+
+#[test]
+fn start_track_resume_and_review_feed_the_reconnect_session() {
+    let cases = [
+        (
+            "start_track",
+            SessionId::new("sess-stub-track").expect("valid session id"),
+        ),
+        (
+            "resume_session",
+            SessionId::new("rev-00000002").expect("valid review id"),
+        ),
+        (
+            "start_review",
+            SessionId::new("rev-stub-review").expect("valid review id"),
+        ),
+    ];
+
+    for (method, expected) in cases {
+        let mut stub = StubClient::connect();
+
+        match method {
+            "start_track" => {
+                stub.transport
+                    .start_track(StartTrackParams {
+                        topic: Some("Raft Consensus".to_owned()),
+                        capture_id: None,
+                        target_level: None,
+                        ambiguous: false,
+                        source_ids: Vec::new(),
+                        topic_id: None,
+                        source_scopes: Vec::new(),
+                        parent_topic: None,
+                    })
+                    .expect("start_track request");
+            }
+            "resume_session" => {
+                stub.transport
+                    .resume_session(Some(expected.clone()))
+                    .expect("resume_session request");
+            }
+            "start_review" => {
+                stub.transport
+                    .start_review(true)
+                    .expect("start_review request");
+            }
+            other => panic!("unknown case {other}"),
+        }
+
+        let bound = wait_for_bound(&stub.transport);
+        assert_eq!(
+            bound.session_id, expected,
+            "{method} bound the wrong session"
+        );
+
+        stub.daemon.stop();
+        wait_until(|| !matches!(stub.transport.status(), ConnectionStatus::Connected));
+
+        let restarted = stub.restart();
+        wait_until(|| restarted.attaches().contains(&expected));
+    }
+}
+
+#[test]
+fn list_sources_decodes_and_start_track_carries_source_ids() {
+    let stub = StubClient::connect();
+
+    stub.transport.list_sources().expect("list_sources request");
+    let sources = wait_for_event(&stub.transport, |event| match event {
+        TransportEvent::SourcesListed(listed) => Some(listed.sources),
+        _ => None,
+    });
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].title, "Raft consensus paper");
+
+    let selected = SourceId::new("intersect-core").expect("valid source id");
+    stub.transport
+        .start_track(StartTrackParams {
+            topic: Some("Raft Consensus".to_owned()),
+            capture_id: None,
+            target_level: None,
+            ambiguous: false,
+            source_ids: vec![selected.clone()],
+            topic_id: None,
+            source_scopes: Vec::new(),
+            parent_topic: None,
+        })
+        .expect("start_track request");
+    let bound = wait_for_bound(&stub.transport);
+    assert_eq!(
+        bound.session_id,
+        SessionId::new("sess-stub-track").expect("valid session id")
+    );
+    let recorded = stub
+        .daemon
+        .state
+        .start_tracks
+        .lock()
+        .expect("start track lock");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].source_ids, vec![selected]);
+}
+
+#[test]
+fn get_source_outline_decodes_sections() {
+    let stub = StubClient::connect();
+
+    let source_id = SourceId::new("raft-consensus-paper").expect("valid source id");
+    stub.transport
+        .get_source_outline(source_id.clone())
+        .expect("get_source_outline request");
+    let outline = wait_for_event(&stub.transport, |event| match event {
+        TransportEvent::SourceOutlineLoaded(loaded) => Some(loaded),
+        _ => None,
+    });
+    assert_eq!(outline.source.source_id, source_id);
+    assert_eq!(outline.sections.len(), 3);
+    assert_eq!(outline.sections[1].section_index, 1);
+    assert_eq!(outline.sections[1].title, "Chapter 2");
+}
+
 #[test]
 fn update_settings_round_trips_and_a_rejection_arrives_as_its_own_event() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("daemon.sock");
-    let session_id = SessionId::new("sess-00000001").expect("valid session id");
-    let mut daemon = StubDaemon::start(path.clone(), session_id, golden_view(), 7);
-    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
-        path,
-        command: None,
-    }));
-    wait_connected(&transport);
+    let stub = StubClient::connect();
 
-    transport
+    stub.transport
         .update_settings(UpdateSettingsParams {
             default_provider: Some("opencode-cli".to_owned()),
             model: Some("opus".to_owned()),
@@ -758,7 +700,7 @@ fn update_settings_round_trips_and_a_rejection_arrives_as_its_own_event() {
             efforts: None,
         })
         .expect("update_settings request");
-    let updated = wait_for_event(&transport, |event| match event {
+    let updated = wait_for_event(&stub.transport, |event| match event {
         TransportEvent::SettingsUpdated(result) => Some(result),
         _ => None,
     });
@@ -766,78 +708,56 @@ fn update_settings_round_trips_and_a_rejection_arrives_as_its_own_event() {
     assert_eq!(updated.models.tutor, "opus");
     assert!(updated.providers.iter().any(|p| !p.available));
 
-    transport
+    stub.transport
         .update_settings(UpdateSettingsParams {
             default_provider: Some("bad".to_owned()),
             ..UpdateSettingsParams::default()
         })
         .expect("update_settings request");
-    wait_for_event(&transport, |event| match event {
+    wait_for_event(&stub.transport, |event| match event {
         TransportEvent::SettingsUpdateFailed(_) => Some(()),
         _ => None,
     });
 
     // The stub has no `get_settings`: an older daemon, so the Study Desk shows no line.
-    transport.get_settings().expect("get_settings request");
-    wait_for_event(&transport, |event| match event {
+    stub.transport.get_settings().expect("get_settings request");
+    wait_for_event(&stub.transport, |event| match event {
         TransportEvent::SettingsUnavailable => Some(()),
         _ => None,
     });
-
-    daemon.stop();
 }
 
 #[test]
 fn detach_clears_the_bound_session_and_prevents_reattach() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("daemon.sock");
-    let session_id = SessionId::new("sess-00000001").expect("valid session id");
-    let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
-    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
-        path: path.clone(),
-        command: None,
-    }));
-    wait_connected(&transport);
+    let mut stub = StubClient::connect();
 
-    transport
-        .attach_session(session_id.clone())
+    stub.transport
+        .attach_session(stub.session_id.clone())
         .expect("attach request");
-    assert_eq!(wait_for_bound(&transport).session_id, session_id);
+    assert_eq!(wait_for_bound(&stub.transport).session_id, stub.session_id);
 
-    transport.detach_session().expect("detach request");
-    assert_eq!(wait_for_detached(&transport), session_id);
+    stub.transport.detach_session().expect("detach request");
+    assert_eq!(wait_for_detached(&stub.transport), stub.session_id);
 
-    daemon.stop();
-    wait_until(|| !matches!(transport.status(), ConnectionStatus::Connected));
+    stub.daemon.stop();
+    wait_until(|| !matches!(stub.transport.status(), ConnectionStatus::Connected));
 
-    let restarted = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
+    let restarted = stub.restart();
     wait_until(|| restarted.state.hellos.load(Ordering::Relaxed) >= 1);
     thread::sleep(Duration::from_millis(400));
     assert!(
-        restarted
-            .state
-            .attaches
-            .lock()
-            .expect("attach list lock")
-            .is_empty(),
+        restarted.attaches().is_empty(),
         "a detached session must not be re-attached after reconnect"
     );
 }
 
 #[test]
 fn ui_launcher_starts_a_track_and_reconnects_to_it() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("daemon.sock");
-    let session_id = SessionId::new("sess-00000001").expect("valid session id");
-    let mut daemon = StubDaemon::start(path.clone(), session_id.clone(), golden_view(), 7);
-    let transport = Arc::new(DaemonRpcTransport::connect(DaemonEndpoint::UnixSocket {
-        path: path.clone(),
-        command: None,
-    }));
-    let mut state = UiAppState::new(Arc::clone(&transport) as Arc<dyn WorkspaceTransport>);
+    let mut stub = StubClient::start();
+    let mut state = UiAppState::new(Arc::clone(&stub.transport) as Arc<dyn WorkspaceTransport>);
 
     wait_until(|| {
-        pump(&mut state, &transport);
+        pump(&mut state, &stub.transport);
         !state.launcher.sessions.is_empty()
     });
     assert!(state.shows_launcher());
@@ -845,26 +765,21 @@ fn ui_launcher_starts_a_track_and_reconnects_to_it() {
     state.launcher.topic_input = TextEdit::new("Raft Consensus");
     state.start_track_from_form();
     wait_until(|| {
-        pump(&mut state, &transport);
+        pump(&mut state, &stub.transport);
         state.bound_session.is_some()
     });
     let bound = SessionId::new("sess-stub-track").expect("valid session id");
     assert_eq!(state.bound_session, Some(bound.clone()));
 
-    daemon.stop();
+    stub.daemon.stop();
     wait_until(|| {
-        pump(&mut state, &transport);
-        !matches!(transport.status(), ConnectionStatus::Connected)
+        pump(&mut state, &stub.transport);
+        !matches!(stub.transport.status(), ConnectionStatus::Connected)
     });
 
-    let restarted = StubDaemon::start(path.clone(), session_id, golden_view(), 7);
+    let restarted = stub.restart();
     wait_until(|| {
-        pump(&mut state, &transport);
-        restarted
-            .state
-            .attaches
-            .lock()
-            .expect("attach list lock")
-            .contains(&bound)
+        pump(&mut state, &stub.transport);
+        restarted.attaches().contains(&bound)
     });
 }

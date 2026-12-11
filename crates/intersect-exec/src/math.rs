@@ -29,12 +29,6 @@ fn default_tolerance() -> f64 {
 #[derive(Debug, Default)]
 pub struct MathEvaluator;
 
-impl MathEvaluator {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 impl Evaluator for MathEvaluator {
     fn language(&self) -> SandboxLanguage {
         SandboxLanguage::Math

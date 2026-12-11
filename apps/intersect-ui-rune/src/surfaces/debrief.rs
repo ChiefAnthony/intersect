@@ -6,8 +6,8 @@ use crate::app::{DebriefMode, UiAppState, debrief_mode};
 use crate::components::ds::{self, PrimaryButton, QuietButton, Severity};
 use crate::components::markdown_view::markdown_view;
 use crate::components::shell::SurfaceLayout;
-use crate::surfaces::skill_map::slug_name;
 use crate::theme::{self, layout};
+use crate::{humanise_id, sentence_case};
 
 const TITLE: &str = "Session debrief";
 
@@ -37,15 +37,6 @@ fn level_in(text: &str) -> Option<MasteryLevel> {
     .map(|(_, level)| level)
 }
 
-/// Sentence case for an outcome word the engine writes in lower case ("passed").
-fn sentence(text: &str) -> String {
-    let mut chars = text.trim().chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
 /// A frontier-gain line, `id: Developing -> Independent` (or `id: passed`), as a result row.
 fn parse_gain(gain: &str) -> SkillResult {
     let Some((id, rest)) = gain.split_once(": ") else {
@@ -55,7 +46,7 @@ fn parse_gain(gain: &str) -> SkillResult {
             reached: None,
         };
     };
-    let name = slug_name(id.trim());
+    let name = humanise_id(id.trim());
     if let Some((from, to)) = rest.split_once("->")
         && let (Some(from), Some(to)) = (level_in(from), level_in(to))
     {
@@ -67,7 +58,7 @@ fn parse_gain(gain: &str) -> SkillResult {
     }
     SkillResult {
         name,
-        change: sentence(rest),
+        change: sentence_case(rest),
         reached: None,
     }
 }
@@ -172,7 +163,7 @@ pub fn view_debrief(
         let names = debrief
             .implicit_fire_refreshes
             .iter()
-            .map(|id| slug_name(id.as_str()))
+            .map(|id| humanise_id(id.as_str()))
             .collect::<Vec<_>>()
             .join(", ");
         body = body.child(
@@ -265,6 +256,5 @@ pub fn view_debrief(
         status_right: None,
         body,
         card: None,
-        wide: false,
     }
 }

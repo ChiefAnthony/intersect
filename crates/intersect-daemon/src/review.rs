@@ -3,12 +3,11 @@
 //! session.
 
 use std::collections::VecDeque;
-use std::time::Duration;
 
 use chrono::Utc;
 use intersect_agents::GroundingPolicy;
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureItem, Command, Effect, EventEnvelope, MasteryLevel, RuntimeEvent,
+    ActiveWorkspaceView, Command, Effect, EventEnvelope, MasteryLevel, RuntimeEvent,
     SchedulerConfig, SessionId, SourceId, SourceScope, SubskillId,
 };
 use intersect_engine::{EngineInput, ReviewReduceOutput, ReviewSessionState, reduce_review};
@@ -124,14 +123,6 @@ impl ReviewRuntime {
         self.view_observer = Some(observer);
     }
 
-    pub async fn resume(
-        vault: VaultStore,
-        provider: impl IntoSharedProvider,
-        session_id: SessionId,
-    ) -> Result<Self, RuntimeError> {
-        Self::resume_with_model(vault, provider, session_id, None).await
-    }
-
     pub fn session_id(&self) -> &SessionId {
         &self.state.session_id
     }
@@ -150,10 +141,6 @@ impl ReviewRuntime {
 
     pub fn is_complete(&self) -> bool {
         self.state.completed
-    }
-
-    pub fn pending_captures(&self) -> Result<Vec<CaptureItem>, RuntimeError> {
-        self.core.pending_captures()
     }
 
     pub async fn dispatch(&mut self, cmd: Command) -> Result<ActiveWorkspaceView, RuntimeError> {
@@ -200,10 +187,6 @@ impl ReviewRuntime {
 
     pub async fn flush_beliefs(&self) {
         self.core.flush_beliefs().await;
-    }
-
-    pub async fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
-        self.core.shutdown(timeout).await
     }
 
     pub async fn shutdown(&mut self) -> bool {

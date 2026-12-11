@@ -2,7 +2,7 @@
 //! one next action and the notices; the glass card holds the new-track form; the sidebar's
 //! middle lists what is open (Continue, Review, Captured concepts).
 
-use intersect_domain::{MasteryLevel, SessionStage, SourceKind};
+use intersect_domain::{MasteryLevel, SourceKind};
 use intersect_protocol::{SessionKind, SessionSummary, TopicSummary};
 use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, TextInput, glyphs};
@@ -12,7 +12,8 @@ use crate::components::ds::{
     self, Chip, PrimaryButton, QuietButton, Severity, focusable, level_name,
 };
 use crate::components::row_menu::with_row_menu;
-use crate::components::shell::SurfaceLayout;
+use crate::components::shell::{SurfaceLayout, stage_label};
+use crate::plural;
 use crate::removal::{RemovalItem, TopicKind};
 use crate::surfaces::desk_library;
 use crate::theme::{self, layout};
@@ -34,20 +35,6 @@ const CHAPTER_CHOOSER_CLEARANCE: f32 = layout::SPACE_8;
 /// Rows and buttons act only while the daemon answers and no request is in flight.
 fn launcher_ready(s: &UiAppState) -> bool {
     s.transport_ready() && !s.launcher.binding && !s.session_busy
-}
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
-/// The stage in sentence case ("Frontier climb").
-fn stage_words(stage: SessionStage) -> &'static str {
-    match stage {
-        SessionStage::ColdRecall => "Cold recall",
-        SessionStage::FrontierClimb => "Frontier climb",
-        SessionStage::CompressedSynthesis => "Synthesis",
-        SessionStage::Debrief => "Debrief",
-    }
 }
 
 /// The topic's display name from the vault's topic list; sessions with no topic are named by
@@ -140,7 +127,7 @@ pub(crate) fn topic_meta(s: &UiAppState, topic: &TopicSummary) -> String {
     if let Some(summary) = latest {
         items.push(match summary.kind {
             SessionKind::Review => "Review".to_owned(),
-            SessionKind::Study => stage_words(summary.stage).to_owned(),
+            SessionKind::Study => stage_label(summary.stage).to_owned(),
         });
         if summary.paused {
             items.push("Paused".to_owned());
@@ -842,6 +829,5 @@ pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut rune::Cx<UiAppState>) ->
         status_right: settings_line(s, k),
         body,
         card: Some(new_track_card(s, k, ready, form_focused)),
-        wide: false,
     }
 }

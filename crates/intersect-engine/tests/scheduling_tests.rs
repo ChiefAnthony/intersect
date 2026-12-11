@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+mod common;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
+use common::{make_subskill, sid as id, t0};
 use intersect_domain::{
     ConfidencePct, FSRS5_DEFAULT_WEIGHTS, FsrsRating, FsrsState, MasteryLevel, PrerequisiteWeight,
-    ReviewCredit, SchedulerConfig, SkillDag, Subskill, SubskillId, VerdictKind,
+    ReviewCredit, SchedulerConfig, SkillDag, VerdictKind,
 };
 use intersect_engine::{
     fsrs::{DECAY, FACTOR},
@@ -12,14 +13,6 @@ use intersect_engine::{
 };
 
 const EPS: f64 = 1e-9;
-
-fn id(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
-
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap()
-}
 
 fn cfg() -> SchedulerConfig {
     SchedulerConfig::default()
@@ -49,20 +42,14 @@ fn dag(
     for n in nodes {
         d.subskills.insert(
             id(n),
-            Subskill {
-                id: id(n),
-                title: (*n).into(),
-                topics: vec![],
-                mastery_level: MasteryLevel::default(),
-                target_level: MasteryLevel::default(),
-                prerequisites: vec![],
-                prerequisite_weights: BTreeMap::new(),
-                fsrs: FsrsState::default(),
-                evidence_at_current_level: vec![],
-                last_applied_events: BTreeMap::new(),
-                notes_markdown: String::new(),
-                source_anchors: Vec::new(),
-            },
+            make_subskill(
+                n,
+                n,
+                vec![],
+                MasteryLevel::default(),
+                MasteryLevel::default(),
+                FsrsState::default(),
+            ),
         );
     }
     for (node, prereq, w) in edges {

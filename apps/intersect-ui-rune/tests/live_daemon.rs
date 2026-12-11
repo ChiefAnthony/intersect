@@ -66,6 +66,107 @@ impl Drop for DaemonGuard {
     }
 }
 
+struct LiveEnv {
+    bin: PathBuf,
+    tmp: TempDir,
+    vault: PathBuf,
+    socket: PathBuf,
+    daemon: DaemonGuard,
+}
+
+impl LiveEnv {
+    fn start() -> Self {
+        let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
+            panic!(
+                "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
+            )
+        });
+        let bin = PathBuf::from(bin);
+        assert!(
+            bin.is_file(),
+            "INTERSECT_BIN does not point at a file: {}",
+            bin.display()
+        );
+        let tmp = TempDir::new().expect("temp vault");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).expect("vault dir");
+        let socket = tmp.path().join("daemon.sock");
+        let daemon = DaemonGuard::spawn(&bin, &vault, &socket);
+        Self {
+            bin,
+            tmp,
+            vault,
+            socket,
+            daemon,
+        }
+    }
+
+    fn connect(&self) -> Harness {
+        let mut ui = Harness::connect(&self.socket);
+        ui.wait_for("the daemon connection", |s| {
+            s.connection == ConnectionStatus::Connected
+        });
+        ui
+    }
+
+    fn restart(&mut self) {
+        self.daemon = DaemonGuard::spawn(&self.bin, &self.vault, &self.socket);
+    }
+
+    fn run_cli_json(&self, subcommand: &[&str]) -> serde_json::Value {
+        let output = ProcessCommand::new(&self.bin)
+            .args([
+                "--daemon-socket",
+                self.socket.to_str().expect("utf-8 socket path"),
+                "--vault",
+                self.vault.to_str().expect("utf-8 vault path"),
+                "--mock",
+                "--json",
+            ])
+            .args(subcommand)
+            .output()
+            .expect("run intersect CLI");
+        assert!(
+            output.status.success(),
+            "intersect {:?} failed: {}",
+            subcommand,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("CLI JSON output")
+    }
+
+    fn run_external_dispatch(&self, session_id: &SessionId, command: &str) {
+        let payload = self.vault.join(format!("{command}.json"));
+        std::fs::write(&payload, format!("{{\"type\":\"{command}\"}}")).expect("write the payload");
+        let _ = self.run_cli_json(&[
+            "ui",
+            "dispatch",
+            payload.to_str().expect("utf-8 payload path"),
+            "--session",
+            session_id.as_str(),
+        ]);
+    }
+
+    fn ingest_path(&self, path: &Path) -> SourceId {
+        let result = self.run_cli_json(&[
+            "ingest",
+            path.to_str().expect("utf-8 ingest path"),
+            "--embedder",
+            "hash",
+        ]);
+        SourceId::new(
+            result["source"]["source_id"]
+                .as_str()
+                .expect("source_id in ingest result"),
+        )
+        .expect("valid source id")
+    }
+
+    fn plan_book(&self, source_id: &SourceId) -> serde_json::Value {
+        self.run_cli_json(&["book", "plan", source_id.as_str()])
+    }
+}
+
 #[derive(Default)]
 struct PumpReport {
     busy_started: bool,
@@ -167,6 +268,63 @@ impl Harness {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn try_settle(&mut self, what: &str, action: impl FnOnce(&mut UiAppState)) -> bool {
+        let before = self.seq();
+        action(&mut self.state);
+        if self.settle(what, before) {
+            true
+        } else {
+            thread::sleep(Duration::from_millis(50));
+            false
+        }
+    }
+
+    fn retry_settle(
+        &mut self,
+        what: &str,
+        attempts: usize,
+        mut action: impl FnMut(&mut UiAppState),
+    ) {
+        for _ in 0..attempts {
+            if self.try_settle(what, &mut action) {
+                return;
+            }
+        }
+        panic!("never settled {what} after {attempts} attempts");
+    }
+
+    fn step_phase(&mut self, view: &ActiveWorkspaceView) -> bool {
+        match view.header.phase {
+            TrackPhase::IntentGuard => {
+                self.try_settle("intent confirmation", |s| s.confirm_intent(true));
+            }
+            TrackPhase::CurriculumMapping => thread::sleep(Duration::from_millis(10)),
+            TrackPhase::Diagnostic => {
+                self.try_settle("a diagnostic answer", |s| {
+                    assert!(
+                        answer_active_surface(s, true),
+                        "diagnostic surface {} is not answerable",
+                        surface_kind(view)
+                    );
+                });
+            }
+            TrackPhase::PlacementReview => {
+                self.try_settle("placement confirmation", |s| s.confirm_placement());
+            }
+            TrackPhase::DeepStudySession | TrackPhase::FinalAssessment => {
+                self.try_settle("a study turn", |s| {
+                    assert!(
+                        answer_active_surface(s, false),
+                        "surface {} is not answerable",
+                        surface_kind(view)
+                    );
+                });
+            }
+            TrackPhase::Completed | TrackPhase::Review => return false,
+        }
+        true
     }
 
     fn seq(&self) -> u64 {
@@ -275,28 +433,8 @@ fn answer_active_surface(state: &mut UiAppState, diagnostic: bool) -> bool {
 #[test]
 #[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
 fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
-    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
-        panic!(
-            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
-        )
-    });
-    let bin = PathBuf::from(bin);
-    assert!(
-        bin.is_file(),
-        "INTERSECT_BIN does not point at a file: {}",
-        bin.display()
-    );
-
-    let tmp = TempDir::new().expect("temp vault");
-    let vault = tmp.path().join("vault");
-    std::fs::create_dir_all(&vault).expect("vault dir");
-    let socket = tmp.path().join("daemon.sock");
-    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
-
-    let mut ui = Harness::connect(&socket);
-    ui.wait_for("the daemon connection", |s| {
-        s.connection == ConnectionStatus::Connected
-    });
+    let mut env = LiveEnv::start();
+    let mut ui = env.connect();
 
     // A fresh mock vault has nothing due: the launcher stays put with the calm message.
     ui.state.start_review(false);
@@ -337,14 +475,9 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
         "the intent guard asks its question on the answer surface"
     );
 
-    loop {
-        let before = ui.seq();
-        ui.state.confirm_intent(true);
-        if ui.settle("intent confirmation and curriculum mapping", before) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    ui.retry_settle("intent confirmation and curriculum mapping", 40, |s| {
+        s.confirm_intent(true)
+    });
     ui.wait_for("the first diagnostic question", |s| {
         s.active_view
             .as_ref()
@@ -370,77 +503,32 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
             thread::sleep(Duration::from_millis(10));
             continue;
         }
-        match view.header.phase {
-            TrackPhase::IntentGuard => {
-                let before = ui.seq();
-                ui.state.confirm_intent(true);
-                if !ui.settle("intent confirmation", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::CurriculumMapping => thread::sleep(Duration::from_millis(10)),
-            TrackPhase::Diagnostic => {
-                let before = ui.seq();
-                assert!(
-                    answer_active_surface(&mut ui.state, true),
-                    "diagnostic surface {} is not answerable",
-                    surface_kind(&view)
-                );
-                if !ui.settle("a diagnostic answer", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::PlacementReview => {
-                let before = ui.seq();
-                ui.state.confirm_placement();
-                if !ui.settle("placement confirmation", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::DeepStudySession => {
-                if !saw_external_dispatch && surface_kind(&view) != "skill_map" {
-                    ui.wait_for("an idle daemon before the external dispatch", |s| {
-                        !s.session_busy
-                    });
-                    thread::sleep(Duration::from_millis(100));
-                    ui.pump();
-                    run_external_dispatch(&bin, &vault, &socket, &session_id, "show_progress");
-                    ui.wait_for("the external show_progress view", |s| {
-                        s.active_view.as_ref().is_some_and(|v| {
-                            matches!(v.surface, SemanticSurface::SkillMapSurface { .. })
-                        })
-                    });
-                    run_external_dispatch(&bin, &vault, &socket, &session_id, "return_to_study");
-                    ui.wait_for("the external return_to_study view", |s| {
-                        s.active_view.as_ref().is_some_and(|v| {
-                            !matches!(v.surface, SemanticSurface::SkillMapSurface { .. })
-                        })
-                    });
-                    saw_external_dispatch = true;
-                    continue;
-                }
-                let before = ui.seq();
-                assert!(
-                    answer_active_surface(&mut ui.state, false),
-                    "study surface {} is not answerable",
-                    surface_kind(&view)
-                );
-                if !ui.settle("a study turn", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::FinalAssessment => {
-                let before = ui.seq();
-                assert!(
-                    answer_active_surface(&mut ui.state, false),
-                    "final assessment surface {} is not answerable",
-                    surface_kind(&view)
-                );
-                if !ui.settle("a final-assessment turn", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::Completed | TrackPhase::Review => break,
+        if view.header.phase == TrackPhase::DeepStudySession
+            && !saw_external_dispatch
+            && surface_kind(&view) != "skill_map"
+        {
+            ui.wait_for("an idle daemon before the external dispatch", |s| {
+                !s.session_busy
+            });
+            thread::sleep(Duration::from_millis(100));
+            ui.pump();
+            env.run_external_dispatch(&session_id, "show_progress");
+            ui.wait_for("the external show_progress view", |s| {
+                s.active_view
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.surface, SemanticSurface::SkillMapSurface { .. }))
+            });
+            env.run_external_dispatch(&session_id, "return_to_study");
+            ui.wait_for("the external return_to_study view", |s| {
+                s.active_view
+                    .as_ref()
+                    .is_some_and(|v| !matches!(v.surface, SemanticSurface::SkillMapSurface { .. }))
+            });
+            saw_external_dispatch = true;
+            continue;
+        }
+        if !ui.step_phase(&view) {
+            break;
         }
     }
     assert!(saw_external_dispatch, "the external dispatch never ran");
@@ -451,26 +539,15 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
     assert!(ui.busy_transitions.iter().filter(|busy| **busy).count() >= 2);
 
     // A second client on the same session sees the same broadcast sequence.
-    let mut other = Harness::connect(&socket);
-    other.wait_for("the second client", |s| {
-        s.connection == ConnectionStatus::Connected
-    });
+    let mut other = env.connect();
     other
         .transport
         .attach_session(session_id.clone())
         .expect("second client attaches");
     other.wait_for("the second client's view", |s| s.active_view.is_some());
-    let mut paused = false;
-    for _ in 0..20 {
-        let before = other.seq();
-        other.state.dispatch_command(Command::PauseSession);
-        if other.settle("the second client's pause", before) {
-            paused = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert!(paused, "the second client never paused the session");
+    other.retry_settle("the second client's pause", 20, |s| {
+        s.dispatch_command(Command::PauseSession)
+    });
     ui.wait_for("the first client's pause broadcast", |s| s.is_paused());
     assert_eq!(
         ui.seq(),
@@ -503,28 +580,20 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
         s.pending_request.is_none()
     });
 
-    let mut resumed = false;
-    for _ in 0..20 {
-        let before = other.seq();
-        other.state.dispatch_command(Command::ResumeSession);
-        if other.settle("the second client's resume", before) {
-            resumed = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert!(resumed, "the second client never resumed the session");
+    other.retry_settle("the second client's resume", 20, |s| {
+        s.dispatch_command(Command::ResumeSession)
+    });
     ui.wait_for("the first client's resume broadcast", |s| !s.is_paused());
 
     // Kill the daemon mid-session, restart it on the same vault, and prove the client
     // reconnects and reopens the session from its event log (attach NotFound -> resume).
     let events_before_restart = ui.app_events.load(Ordering::Relaxed);
     let app_events = Arc::clone(&ui.app_events);
-    daemon.stop();
+    env.daemon.stop();
     ui.wait_for("the disconnect", |s| {
         !matches!(s.connection, ConnectionStatus::Connected)
     });
-    let _restarted = DaemonGuard::spawn(&bin, &vault, &socket);
+    env.restart();
     ui.wait_for("the reconnect and session reopen", move |s| {
         s.connection == ConnectionStatus::Connected
             && app_events.load(Ordering::Relaxed) > events_before_restart
@@ -533,17 +602,9 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
 
     // The session is drivable again after the restart: End Block pauses the debrief. The
     // resumed actor may still be replaying its log, so a Busy answer is retried.
-    let mut ended = false;
-    for _ in 0..40 {
-        let before = ui.seq();
-        ui.state.dispatch_command(Command::EndBlock);
-        if ui.settle("End Block after the reconnect", before) {
-            ended = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert!(ended, "Open resume must have bound the session");
+    ui.retry_settle("End Block after the reconnect", 40, |s| {
+        s.dispatch_command(Command::EndBlock)
+    });
     assert!(ui.state.is_paused(), "End Block must pause the debrief");
 
     // Return to the desk, then open the paused row. One idempotent resume_session call
@@ -573,91 +634,6 @@ fn live_daemon_drives_a_study_session_and_recovers_from_a_restart() {
     assert_eq!(ui.state.bound_session.as_ref(), Some(&session_id));
 }
 
-fn run_external_dispatch(
-    bin: &Path,
-    vault: &Path,
-    socket: &Path,
-    session_id: &SessionId,
-    command: &str,
-) {
-    let payload = vault.join(format!("{command}.json"));
-    std::fs::write(&payload, format!("{{\"type\":\"{command}\"}}")).expect("write the payload");
-    let output = ProcessCommand::new(bin)
-        .args([
-            "--daemon-socket",
-            socket.to_str().expect("utf-8 socket path"),
-            "--vault",
-            vault.to_str().expect("utf-8 vault path"),
-            "--mock",
-            "--json",
-            "ui",
-            "dispatch",
-            payload.to_str().expect("utf-8 payload path"),
-            "--session",
-            session_id.as_str(),
-        ])
-        .output()
-        .expect("run intersect ui dispatch");
-    assert!(
-        output.status.success(),
-        "intersect ui dispatch {command} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn ingest_path(bin: &Path, vault: &Path, socket: &Path, path: &Path) -> SourceId {
-    let output = ProcessCommand::new(bin)
-        .args([
-            "--daemon-socket",
-            socket.to_str().expect("utf-8 socket path"),
-            "--vault",
-            vault.to_str().expect("utf-8 vault path"),
-            "--mock",
-            "--json",
-            "ingest",
-            path.to_str().expect("utf-8 ingest path"),
-            "--embedder",
-            "hash",
-        ])
-        .output()
-        .expect("run intersect ingest");
-    assert!(
-        output.status.success(),
-        "intersect ingest failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("ingest JSON");
-    SourceId::new(
-        result["source"]["source_id"]
-            .as_str()
-            .expect("source_id in ingest result"),
-    )
-    .expect("valid source id")
-}
-
-fn plan_book(bin: &Path, vault: &Path, socket: &Path, source_id: &SourceId) -> serde_json::Value {
-    let output = ProcessCommand::new(bin)
-        .args([
-            "--daemon-socket",
-            socket.to_str().expect("utf-8 socket path"),
-            "--vault",
-            vault.to_str().expect("utf-8 vault path"),
-            "--mock",
-            "--json",
-            "book",
-            "plan",
-            source_id.as_str(),
-        ])
-        .output()
-        .expect("run intersect book plan");
-    assert!(
-        output.status.success(),
-        "intersect book plan failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("book plan JSON")
-}
-
 fn normalize_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -665,19 +641,8 @@ fn normalize_whitespace(text: &str) -> String {
 #[test]
 #[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
 fn live_daemon_ingests_sources_and_presents_a_verified_excerpt_surface() {
-    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
-        panic!(
-            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
-        )
-    });
-    let bin = PathBuf::from(bin);
-    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
-
-    let tmp = TempDir::new().expect("temp vault");
-    let vault = tmp.path().join("vault");
-    std::fs::create_dir_all(&vault).expect("vault dir");
-    let socket = tmp.path().join("daemon.sock");
-    let repo = tmp.path().join("mini-repo");
+    let env = LiveEnv::start();
+    let repo = env.tmp.path().join("mini-repo");
     std::fs::create_dir_all(repo.join("src")).expect("repo dir");
     std::fs::write(
         repo.join("src/raft.md"),
@@ -690,13 +655,8 @@ fn live_daemon_ingests_sources_and_presents_a_verified_excerpt_surface() {
     )
     .expect("rust source");
 
-    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
-    let source_id = ingest_path(&bin, &vault, &socket, &repo);
-
-    let mut ui = Harness::connect(&socket);
-    ui.wait_for("the daemon connection", |s| {
-        s.connection == ConnectionStatus::Connected
-    });
+    let source_id = env.ingest_path(&repo);
+    let mut ui = env.connect();
     ui.transport.list_sources().expect("list_sources request");
     ui.wait_for("the ingested source on the study desk", |s| {
         s.launcher
@@ -747,66 +707,15 @@ fn live_daemon_ingests_sources_and_presents_a_verified_excerpt_surface() {
             continue;
         }
         if is_block_debrief(&view) {
-            let before = ui.seq();
-            ui.state.dispatch_command(Command::StartNextBlock);
-            if !ui.settle("the next block", before) {
-                thread::sleep(Duration::from_millis(50));
-            }
+            ui.try_settle("the next block", |s| {
+                s.dispatch_command(Command::StartNextBlock)
+            });
             continue;
         }
-        match view.header.phase {
-            TrackPhase::IntentGuard => {
-                let before = ui.seq();
-                ui.state.confirm_intent(true);
-                if !ui.settle("intent confirmation", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::CurriculumMapping => thread::sleep(Duration::from_millis(10)),
-            TrackPhase::Diagnostic => {
-                let before = ui.seq();
-                assert!(
-                    answer_active_surface(&mut ui.state, true),
-                    "diagnostic surface {} is not answerable",
-                    surface_kind(&view)
-                );
-                if !ui.settle("a diagnostic answer", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::PlacementReview => {
-                let before = ui.seq();
-                ui.state.confirm_placement();
-                if !ui.settle("placement confirmation", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::DeepStudySession => {
-                let before = ui.seq();
-                assert!(
-                    answer_active_surface(&mut ui.state, false),
-                    "study surface {} is not answerable",
-                    surface_kind(&view)
-                );
-                if !ui.settle("a study turn", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::FinalAssessment => {
-                let before = ui.seq();
-                assert!(
-                    answer_active_surface(&mut ui.state, false),
-                    "final-assessment surface {} is not answerable",
-                    surface_kind(&view)
-                );
-                if !ui.settle("a final-assessment turn", before) {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-            TrackPhase::Completed | TrackPhase::Review => {
-                panic!("track finished without an ExcerptInterrogationSurface")
-            }
-        }
+        assert!(
+            ui.step_phase(&view),
+            "track finished without an ExcerptInterrogationSurface"
+        );
     }
 
     let (excerpt_source, citation, excerpt_markdown, anchor) =
@@ -842,26 +751,13 @@ fn live_daemon_ingests_sources_and_presents_a_verified_excerpt_surface() {
         ),
         "the graded excerpt must advance to the next surface"
     );
-
-    daemon.stop();
 }
 
 #[test]
 #[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
 fn live_book_outline_plan_and_chapter_launch_through_study_desk() {
-    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
-        panic!(
-            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
-        )
-    });
-    let bin = PathBuf::from(bin);
-    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
-
-    let tmp = TempDir::new().expect("temp vault");
-    let vault = tmp.path().join("vault");
-    std::fs::create_dir_all(&vault).expect("vault dir");
-    let socket = tmp.path().join("daemon.sock");
-    let book_path = tmp.path().join("distributed-systems.md");
+    let env = LiveEnv::start();
+    let book_path = env.tmp.path().join("distributed-systems.md");
     std::fs::write(
         &book_path,
         "# Chapter 1: Foundations\n\nConsensus begins with a shared problem statement.\n\n\
@@ -870,9 +766,8 @@ fn live_book_outline_plan_and_chapter_launch_through_study_desk() {
     )
     .expect("book markdown");
 
-    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
-    let source_id = ingest_path(&bin, &vault, &socket, &book_path);
-    let plan = plan_book(&bin, &vault, &socket, &source_id);
+    let source_id = env.ingest_path(&book_path);
+    let plan = env.plan_book(&source_id);
     let book_id = TopicId::new(
         plan["parent_topic"]["topic_id"]
             .as_str()
@@ -894,10 +789,7 @@ fn live_book_outline_plan_and_chapter_launch_through_study_desk() {
         serde_json::json!(true)
     );
 
-    let mut ui = Harness::connect(&socket);
-    ui.wait_for("the daemon connection", |s| {
-        s.connection == ConnectionStatus::Connected
-    });
+    let mut ui = env.connect();
     ui.wait_for("the planned book on the desk", |s| {
         s.launcher
             .topics
@@ -989,8 +881,6 @@ fn live_book_outline_plan_and_chapter_launch_through_study_desk() {
         !surface_kind(ui.view()).is_empty(),
         "the launched surface must render"
     );
-
-    daemon.stop();
 }
 
 fn vault_files_containing(root: &Path, needle: &str) -> Vec<PathBuf> {
@@ -1015,19 +905,8 @@ fn vault_files_containing(root: &Path, needle: &str) -> Vec<PathBuf> {
 #[test]
 #[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
 fn live_desk_adds_a_source_plans_it_in_swedish_captures_and_maintains_the_vault() {
-    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
-        panic!(
-            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
-        )
-    });
-    let bin = PathBuf::from(bin);
-    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
-
-    let tmp = TempDir::new().expect("temp vault");
-    let vault = tmp.path().join("vault");
-    std::fs::create_dir_all(&vault).expect("vault dir");
-    let socket = tmp.path().join("daemon.sock");
-    let book_path = tmp.path().join("natverk.md");
+    let env = LiveEnv::start();
+    let book_path = env.tmp.path().join("natverk.md");
     std::fs::write(
         &book_path,
         "# Kapitel 1: Grunder\n\nKonsensus handlar om att enas.\n\n\
@@ -1035,11 +914,7 @@ fn live_desk_adds_a_source_plans_it_in_swedish_captures_and_maintains_the_vault(
     )
     .expect("book markdown");
 
-    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
-    let mut ui = Harness::connect(&socket);
-    ui.wait_for("the daemon connection", |s| {
-        s.connection == ConnectionStatus::Connected
-    });
+    let mut ui = env.connect();
 
     // Add a source from the desk. The vault configures no embedder, so the UI's `auto` falls
     // back to the daemon's hash embedder.
@@ -1082,13 +957,13 @@ fn live_desk_adds_a_source_plans_it_in_swedish_captures_and_maintains_the_vault(
             .iter()
             .any(|topic| topic.topic_id == planned.parent_topic.topic_id)
     });
-    let swedish = vault_files_containing(&vault, "study_language: sv");
+    let swedish = vault_files_containing(&env.vault, "study_language: sv");
     assert!(
         swedish.len() >= planned.chapter_topics.len(),
         "every planned topic carries study_language: sv, found in {swedish:?}"
     );
     assert!(
-        vault_files_containing(&vault, "study_language: en").is_empty(),
+        vault_files_containing(&env.vault, "study_language: en").is_empty(),
         "no topic was detected as English"
     );
 
@@ -1129,8 +1004,6 @@ fn live_desk_adds_a_source_plans_it_in_swedish_captures_and_maintains_the_vault(
         "{:?}",
         ui.state.settings.maintenance.error
     );
-
-    daemon.stop();
 }
 
 // ---- Delete and start over -------------------------------------------------------------------
@@ -1193,28 +1066,13 @@ fn remove_from_desk(
 fn live_desk_starts_over_and_deletes_a_chapter_and_a_book_with_its_source() {
     use intersect_ui_rune::removal::{RemovalAction, RemovalItem, TopicKind};
 
-    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
-        panic!(
-            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
-        )
-    });
-    let bin = PathBuf::from(bin);
-    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
-
-    let tmp = TempDir::new().expect("temp vault");
-    let vault = tmp.path().join("vault");
-    std::fs::create_dir_all(&vault).expect("vault dir");
-    let socket = tmp.path().join("daemon.sock");
-    let book_path = tmp.path().join("replication.md");
+    let env = LiveEnv::start();
+    let book_path = env.tmp.path().join("replication.md");
     let original = "# Chapter 1: Leaders\n\nA leader replicates a log to a quorum.\n\n\
                     # Chapter 2: Terms\n\nTerms only move forward.\n";
     std::fs::write(&book_path, original).expect("book markdown");
 
-    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
-    let mut ui = Harness::connect(&socket);
-    ui.wait_for("the daemon connection", |s| {
-        s.connection == ConnectionStatus::Connected
-    });
+    let mut ui = env.connect();
 
     // Add the book and plan it.
     ui.state.add_sources(vec![book_path.clone()]);
@@ -1264,7 +1122,7 @@ fn live_desk_starts_over_and_deletes_a_chapter_and_a_book_with_its_source() {
         "the first start maps the chapter: {:?}",
         ui.phases
     );
-    let skills_before = skill_files(&vault);
+    let skills_before = skill_files(&env.vault);
     assert!(skills_before.len() >= 4, "{skills_before:?}");
     ui.state.return_to_launcher();
     ui.wait_for("the study desk", |s| s.shows_launcher());
@@ -1293,7 +1151,7 @@ fn live_desk_starts_over_and_deletes_a_chapter_and_a_book_with_its_source() {
         "{:?}",
         ui.state.launcher.notice
     );
-    let trash = vault.join(".trash");
+    let trash = env.vault.join(".trash");
     assert!(
         std::fs::read_dir(&trash).expect("a trash folder").count() >= 1,
         "start over copies what it clears to the trash"
@@ -1328,7 +1186,7 @@ fn live_desk_starts_over_and_deletes_a_chapter_and_a_book_with_its_source() {
     // map is the very same one (the daemon tests count the model calls themselves).
     assert!(ui.phases.len() > before);
     assert_eq!(
-        skill_files(&vault),
+        skill_files(&env.vault),
         skills_before,
         "starting over keeps the skill map"
     );
@@ -1383,7 +1241,7 @@ fn live_desk_starts_over_and_deletes_a_chapter_and_a_book_with_its_source() {
     let trashed: Vec<_> = vault_files_containing(&trash, source_id.as_str());
     assert!(!trashed.is_empty(), "the source note is in the trash");
     assert!(
-        std::fs::read_dir(vault.join("topics"))
+        std::fs::read_dir(env.vault.join("topics"))
             .map(|mut entries| entries.next().is_none())
             .unwrap_or(true),
         "no topic file is left in the vault"
@@ -1392,32 +1250,15 @@ fn live_desk_starts_over_and_deletes_a_chapter_and_a_book_with_its_source() {
         let path = entry.expect("entry").path();
         assert!(path.join("manifest.json").is_file(), "{path:?}");
     }
-
-    daemon.stop();
 }
 
 #[test]
 #[ignore = "requires INTERSECT_BIN; scripts/check-all.sh runs it with --ignored"]
 fn live_panel_gives_the_tutor_and_the_note_taker_different_models() {
-    let bin = std::env::var_os("INTERSECT_BIN").unwrap_or_else(|| {
-        panic!(
-            "INTERSECT_BIN must point at the built `intersect` binary (run scripts/check-all.sh)"
-        )
-    });
-    let bin = PathBuf::from(bin);
-    assert!(bin.is_file(), "INTERSECT_BIN does not point at a file");
+    let env = LiveEnv::start();
+    let config_path = env.vault.join("config.toml");
 
-    let tmp = TempDir::new().expect("temp vault");
-    let vault = tmp.path().join("vault");
-    std::fs::create_dir_all(&vault).expect("vault dir");
-    let socket = tmp.path().join("daemon.sock");
-    let config_path = vault.join("config.toml");
-
-    let mut daemon = DaemonGuard::spawn(&bin, &vault, &socket);
-    let mut ui = Harness::connect(&socket);
-    ui.wait_for("the daemon connection", |s| {
-        s.connection == ConnectionStatus::Connected
-    });
+    let mut ui = env.connect();
     ui.state.open_settings();
     ui.wait_for("the daemon's settings", |s| s.settings.current.is_some());
     let in_use = ui
@@ -1478,6 +1319,4 @@ fn live_panel_gives_the_tutor_and_the_note_taker_different_models() {
         !written.contains("[efforts]"),
         "no effort was set, so the file gains no table:\n{written}"
     );
-
-    daemon.stop();
 }

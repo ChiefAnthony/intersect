@@ -6,7 +6,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::provider::{AgentError, BoxFuture, http_client};
+use crate::provider::{AgentError, BoxFuture, http_client, read_http_body};
 
 /// Maximum number of inputs sent in one `/embeddings` request.
 pub const EMBEDDING_BATCH_SIZE: usize = 64;
@@ -199,14 +199,7 @@ impl Embedder for OpenAiCompatibleEmbedder {
                     .json(&body)
                     .send()
                     .await?;
-                let status = resp.status();
-                let text = resp.text().await?;
-                if !status.is_success() {
-                    return Err(AgentError::ProviderHttp {
-                        status: status.as_u16(),
-                        body: text,
-                    });
-                }
+                let text = read_http_body(resp).await?;
                 let mut parsed = Self::parse_response(&text, batch.len(), width)?;
                 if width.is_none() {
                     width = parsed.first().map(Vec::len);

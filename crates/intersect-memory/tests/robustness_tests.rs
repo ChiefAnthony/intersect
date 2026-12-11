@@ -1,24 +1,16 @@
-use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
 
-use intersect_domain::{FsrsState, MasteryLevel, Subskill, SubskillId};
+use common::subskill as base_subskill;
+use intersect_domain::{MasteryLevel, Subskill, SubskillId};
 use intersect_memory::{SqliteIndex, VaultStore};
 use tempfile::TempDir;
 
 fn subskill(id: &str) -> Subskill {
     Subskill {
-        id: SubskillId::new(id).unwrap(),
-        title: id.into(),
-        topics: vec![],
-        mastery_level: MasteryLevel::DEVELOPING,
-        target_level: MasteryLevel::INDEPENDENT,
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
-        fsrs: FsrsState::default(),
-        evidence_at_current_level: vec![],
-        last_applied_events: BTreeMap::new(),
         notes_markdown: "notes\n".into(),
-        source_anchors: Vec::new(),
+        ..base_subskill(id, &[], MasteryLevel::DEVELOPING)
     }
 }
 

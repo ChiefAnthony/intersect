@@ -1,17 +1,18 @@
 //! `get_settings` / `update_settings`: validation, atomic persistence, and how a change reaches
 //! new and already-open sessions.
 
-use std::fs;
-use std::sync::{Arc, Mutex};
+mod common;
 
-use intersect_agents::{CompletionRequest, MockLlmProvider};
-use intersect_daemon::{Daemon, DaemonHandle, DaemonOptions, SessionEvent};
-use intersect_domain::{Command, ConfidencePct, SessionId, UserSubmission};
+use std::fs;
+
+use common::{Recorded, start_recorded, track_params as track, wait_for_idle};
+use intersect_daemon::{Daemon, DaemonHandle, SessionEvent};
+use intersect_domain::{Command, ConfidencePct, UserSubmission};
 use intersect_memory::VaultStore;
 use intersect_protocol::{
     ApiKeyStatus, DispatchCommandEnvelope, DispatchCommandParams, ListModelsParams,
     PartialRoleEfforts, PartialRoleModels, ProviderKind, RpcError, SetApiKeyParams, SettingsResult,
-    StartTrackParams, UpdateSettingsParams,
+    UpdateSettingsParams,
 };
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -53,48 +54,11 @@ model = "hash"
 dimensions = 256
 "#;
 
-type Recorded = Arc<Mutex<Vec<CompletionRequest>>>;
-
 async fn start(tmp: &TempDir) -> (Daemon, Recorded) {
     let vault = VaultStore::open(tmp.path()).unwrap();
     fs::write(vault.config_path(), OLD_CONFIG).unwrap();
     drop(vault);
-    let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
-    let mut options = DaemonOptions::new(
-        tmp.path(),
-        Arc::new(MockLlmProvider::with_recorder(Arc::clone(&recorded))),
-    );
-    options.socket_path = tmp.path().join("intersect.sock");
-    options.start_watcher = false;
-    (Daemon::start(options).await.unwrap(), recorded)
-}
-
-fn track(topic: &str) -> StartTrackParams {
-    StartTrackParams {
-        topic: Some(topic.into()),
-        capture_id: None,
-        target_level: None,
-        ambiguous: false,
-        source_ids: Vec::new(),
-        topic_id: None,
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    }
-}
-
-async fn wait_for_idle(handle: &DaemonHandle, session_id: &SessionId) {
-    let mut subscription = handle.subscribe(session_id).unwrap();
-    if !subscription.status.busy {
-        return;
-    }
-    loop {
-        match subscription.receiver.recv().await {
-            Ok(SessionEvent::Status(status)) if !status.busy => return,
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(err) => panic!("session stream closed: {err}"),
-        }
-    }
+    start_recorded(tmp, false).await
 }
 
 fn models_of(recorded: &Recorded, role: &str) -> Vec<String> {

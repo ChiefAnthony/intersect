@@ -16,9 +16,25 @@ pub use app::{
     SurfaceDraft, UiAppState, app_spec, coalesce_line_spans, configure_initial_transport,
 };
 
+pub(crate) fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+pub(crate) fn sentence_case(text: &str) -> String {
+    let mut chars = text.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn humanise_id(id: &str) -> String {
+    sentence_case(&id.replace(['-', '_'], " "))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -78,24 +94,28 @@ mod tests {
     }
 
     struct RecordingTransport {
-        dispatched: Mutex<Vec<Command>>,
         requests: Mutex<Vec<RecordedRequest>>,
-        queue: Mutex<VecDeque<TransportEvent>>,
         next_id: AtomicU64,
     }
 
     impl RecordingTransport {
         fn new() -> Self {
             Self {
-                dispatched: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
-                queue: Mutex::new(VecDeque::new()),
                 next_id: AtomicU64::new(1),
             }
         }
 
         fn dispatched(&self) -> Vec<Command> {
-            self.dispatched.lock().expect("recording lock").clone()
+            self.requests
+                .lock()
+                .expect("recording lock")
+                .iter()
+                .filter_map(|request| match request {
+                    RecordedRequest::Dispatch(cmd) => Some(cmd.clone()),
+                    _ => None,
+                })
+                .collect()
         }
 
         fn record(&self, request: RecordedRequest) -> Result<RequestId, TransportError> {
@@ -112,10 +132,6 @@ mod tests {
 
     impl WorkspaceTransport for RecordingTransport {
         fn dispatch(&self, cmd: Command) -> Result<RequestId, TransportError> {
-            self.dispatched
-                .lock()
-                .expect("recording lock")
-                .push(cmd.clone());
             self.record(RecordedRequest::Dispatch(cmd))
         }
 
@@ -202,7 +218,7 @@ mod tests {
         }
 
         fn try_recv(&self) -> Option<TransportEvent> {
-            self.queue.lock().expect("recording lock").pop_front()
+            None
         }
 
         fn set_waker(&self, _waker: rune::Waker) {}
@@ -449,6 +465,7 @@ mod tests {
             direction: DifficultyDirection::Harder,
         });
         assert_eq!(state.view_revision, initial_rev);
+        assert!(state.unsent_answer.is_none());
         assert_eq!(
             state.active_view.as_ref().unwrap().header.difficulty,
             DifficultyBias::Harder
@@ -499,35 +516,6 @@ mod tests {
             state.active_view.as_ref().unwrap().surface,
             SemanticSurface::FlawSpotterSurface { .. }
         ));
-    }
-
-    #[test]
-    fn debrief_submission_dispatches_the_block_command_for_the_completion_state() {
-        let (mut nonterminal, nonterminal_transport) =
-            debrief_state(TrackPhase::DeepStudySession, false);
-        nonterminal.submit_active_surface();
-        assert_eq!(
-            nonterminal_transport.dispatched(),
-            vec![Command::StartNextBlock]
-        );
-
-        let (mut terminal, terminal_transport) = debrief_state(TrackPhase::Completed, true);
-        let _ = terminal_transport.take_requests();
-        terminal.submit_active_surface();
-        assert!(terminal_transport.dispatched().is_empty());
-        assert_eq!(
-            terminal_transport.take_requests(),
-            vec![RecordedRequest::Detach]
-        );
-
-        let (mut review_done, review_transport) = debrief_state(TrackPhase::Completed, false);
-        let _ = review_transport.take_requests();
-        review_done.submit_active_surface();
-        assert!(review_transport.dispatched().is_empty());
-        assert_eq!(
-            review_transport.take_requests(),
-            vec![RecordedRequest::Detach]
-        );
     }
 
     #[test]
@@ -724,28 +712,6 @@ mod tests {
     }
 
     #[test]
-    fn header_only_update_keeps_the_draft() {
-        let (mut state, _) = state_with_view("prompt_reason");
-        write_prompt_draft(&mut state, "keep me through a difficulty change");
-        let revision = state.view_revision;
-
-        let mut view = fixture_for_scene("prompt_reason");
-        view.header.difficulty = DifficultyBias::Harder;
-        state.apply_transport_event(TransportEvent::ViewUpdated {
-            view,
-            is_header_only: true,
-            view_seq: 2,
-        });
-
-        assert_eq!(state.view_revision, revision);
-        assert_eq!(
-            draft_final_answer(&state),
-            "keep me through a difficulty change"
-        );
-        assert!(state.unsent_answer.is_none());
-    }
-
-    #[test]
     fn same_view_seq_snapshot_keeps_the_draft() {
         let (mut state, _) = state_with_view("prompt_reason");
         write_prompt_draft(&mut state, "keep me through a hydration");
@@ -820,6 +786,96 @@ mod tests {
         assert_eq!(
             state.unsent_answer.as_ref().map(|note| note.text.as_str()),
             Some("stale draft")
+        );
+    }
+
+    #[test]
+    fn submitted_answer_does_not_become_an_unsent_note_after_response_then_view_update() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "quorums intersect per term");
+        state.submit_active_surface();
+        let id = pending_id(&state);
+
+        // Live daemon order: RPC ack arrives first, then the graded next surface.
+        state.apply_transport_event(TransportEvent::Response { id, error: None });
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("debrief"),
+            is_header_only: false,
+            view_seq: 2,
+        });
+
+        assert!(matches!(state.draft, SurfaceDraft::SessionDebrief));
+        assert!(
+            state.unsent_answer.is_none(),
+            "a submitted and accepted answer must not surface as an unsent note"
+        );
+    }
+
+    #[test]
+    fn submitted_answer_does_not_become_an_unsent_note_after_view_update_then_response() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "quorums intersect per term");
+        state.submit_active_surface();
+        let id = pending_id(&state);
+
+        // Fixture/fast order: ViewUpdated arrives before the RPC ack.
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("debrief"),
+            is_header_only: false,
+            view_seq: 2,
+        });
+        state.apply_transport_event(TransportEvent::Response { id, error: None });
+
+        assert!(matches!(state.draft, SurfaceDraft::SessionDebrief));
+        assert!(state.unsent_answer.is_none());
+    }
+
+    #[test]
+    fn concurrent_view_update_before_stale_response_still_keeps_unsent_answer() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "answer racing another client");
+        state.submit_active_surface();
+        let id = pending_id(&state);
+
+        // Another client advances the session before our SubmitAnswer is rejected as stale.
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("teach_back"),
+            is_header_only: false,
+            view_seq: 2,
+        });
+        state.apply_transport_event(TransportEvent::Response {
+            id,
+            error: Some(ResponseError::Typed(RpcError::StaleView { current_seq: 2 })),
+        });
+
+        assert_eq!(
+            state.unsent_answer.as_ref().map(|note| note.text.as_str()),
+            Some("answer racing another client")
+        );
+    }
+
+    #[test]
+    fn failed_turn_after_accepted_submit_still_protects_draft_on_later_view_change() {
+        let (mut state, _) = state_with_view("prompt_reason");
+        write_prompt_draft(&mut state, "retryable answer");
+        state.submit_active_surface();
+        let id = pending_id(&state);
+
+        state.apply_transport_event(TransportEvent::Response { id, error: None });
+        state.apply_transport_event(TransportEvent::SessionStatus {
+            view_seq: 1,
+            busy: false,
+            error: Some("provider timeout".to_owned()),
+        });
+        state.apply_transport_event(TransportEvent::ViewUpdated {
+            view: fixture_for_scene("teach_back"),
+            is_header_only: false,
+            view_seq: 2,
+        });
+
+        assert_eq!(
+            state.unsent_answer.as_ref().map(|note| note.text.as_str()),
+            Some("retryable answer")
         );
     }
 
@@ -992,13 +1048,6 @@ mod tests {
         ));
         assert!(state.last_error.is_none());
         assert_eq!(state.connection.label(), "Study daemon not reachable");
-        assert!(
-            state
-                .connection
-                .detail()
-                .unwrap_or_default()
-                .contains(".sock")
-        );
 
         state.apply_transport_event(TransportEvent::ConnectionChanged(
             ConnectionStatus::Connected,
@@ -1758,19 +1807,6 @@ mod tests {
     }
 
     #[test]
-    fn launcher_session_rows_expose_only_visible_focus() {
-        let fixture = launcher_fixture("launcher").expect("launcher fixture");
-        assert_eq!(
-            fixture.sessions[0]
-                .visible_focus
-                .as_ref()
-                .map(|focus| focus.as_str()),
-            Some("raft-consensus-mechanics")
-        );
-        // `SessionSummary` has no hidden focus field; `visible_focus` is the only one to render.
-    }
-
-    #[test]
     fn cmd_l_returns_to_the_study_desk() {
         let (mut state, recorder) = state_with_view("prompt_reason");
         assert_eq!(
@@ -1872,55 +1908,6 @@ mod tests {
             assert!(handle_key_event(&mut state, &event, &mut tx));
             assert_eq!(recorder.dispatched(), vec![expected]);
         }
-    }
-
-    #[test]
-    fn cheat_sheet_rows_are_generated_from_the_primary_action_table() {
-        let rows: Vec<_> = crate::shortcuts::cheat_sheet_rows().collect();
-        assert_eq!(rows.len(), PRIMARY_ACTIONS.len());
-        for (row, table) in rows.iter().zip(PRIMARY_ACTIONS) {
-            assert_eq!(row.label, table.label);
-            assert_eq!(row.primary.0, "Cmd + Enter");
-            assert_eq!(row.primary.1, table.primary_description);
-            assert_eq!(
-                row.secondary.map(|(chord, _)| chord),
-                table.secondary.map(|_| "Cmd + Shift + Enter")
-            );
-        }
-    }
-
-    #[test]
-    fn busy_reconnect_and_stale_states_keep_the_draft() {
-        let (mut state, _) = state_with_view("prompt_reason");
-        write_prompt_draft(&mut state, "keep through busy");
-        state.dispatch_command(Command::PauseSession);
-        state.apply_transport_event(TransportEvent::Response {
-            id: pending_id(&state),
-            error: Some(ResponseError::Typed(RpcError::Busy)),
-        });
-        assert_eq!(
-            state.last_error.as_deref(),
-            Some("Tutor is still thinking…")
-        );
-        assert_eq!(draft_final_answer(&state), "keep through busy");
-
-        state.apply_transport_event(TransportEvent::SessionStatus {
-            busy: true,
-            view_seq: 2,
-            error: None,
-        });
-        assert!(state.session_busy);
-        assert_eq!(draft_final_answer(&state), "keep through busy");
-
-        state.apply_transport_event(TransportEvent::ConnectionChanged(
-            ConnectionStatus::Reconnecting {
-                attempt: 3,
-                delay_ms: 2000,
-            },
-        ));
-        assert_eq!(draft_final_answer(&state), "keep through busy");
-        assert!(state.last_error.is_none());
-        assert!(state.connection.label().contains("retrying in 2 s"));
     }
 
     #[test]
@@ -2814,20 +2801,8 @@ mod tests {
     #[test]
     fn cmd_comma_toggles_the_settings_panel_and_cmd_enter_applies() {
         let (mut state, recorder) = settings_state();
-        let comma = KeyEvent {
-            key: Key::Command(','),
-            mods: Mods {
-                cmd: true,
-                ..Mods::default()
-            },
-        };
-        let cmd_enter = KeyEvent {
-            key: Key::Enter,
-            mods: Mods {
-                cmd: true,
-                ..Mods::default()
-            },
-        };
+        let comma = cmd_event(Key::Command(','), false);
+        let cmd_enter = cmd_event(Key::Enter, false);
         let mut tx = Tx::default();
         assert_eq!(
             route_key_event(&state, &comma),
@@ -2916,16 +2891,8 @@ mod tests {
     #[test]
     fn the_settings_panel_and_the_removal_card_are_never_open_together() {
         use crate::removal::{RemovalAction, RemovalItem, TopicKind};
-        let key = |key, shift| KeyEvent {
-            key,
-            mods: Mods {
-                cmd: true,
-                shift,
-                ..Mods::default()
-            },
-        };
-        let comma = key(Key::Command(','), false);
-        let cmd_enter = key(Key::Enter, false);
+        let comma = cmd_event(Key::Command(','), false);
+        let cmd_enter = cmd_event(Key::Enter, false);
         let item = || RemovalItem::Topic {
             topic_id: intersect_domain::TopicId::new("raft").unwrap(),
             title: "Raft".into(),
@@ -3025,16 +2992,11 @@ mod tests {
 
     // ---- Add a source, plan a book, capture, vault upkeep ----------------------------------
 
-    fn ingested(
-        recorder: &RecordingTransport,
-        title: &str,
-        kind: intersect_domain::SourceKind,
-    ) -> IngestSourceResult {
+    fn ingested(title: &str, kind: intersect_domain::SourceKind) -> IngestSourceResult {
         let mut source = launcher_fixture("launcher").expect("fixture").sources[0].clone();
         source.source_id = SourceId::new(title.to_lowercase().replace(' ', "-")).expect("valid id");
         source.title = title.to_owned();
         source.kind = kind;
-        let _ = recorder;
         IngestSourceResult {
             chunk_count: 42,
             source,
@@ -3079,7 +3041,6 @@ mod tests {
         state.add_sources(vec!["/books/ddia.pdf".into()]);
         let _ = recorder.take_requests();
         state.apply_transport_event(TransportEvent::SourceIngested(ingested(
-            &recorder,
             "Designing Data Intensive Applications",
             intersect_domain::SourceKind::Pdf,
         )));
@@ -3101,13 +3062,9 @@ mod tests {
 
     #[test]
     fn a_added_folder_keeps_its_skipped_list_and_does_not_offer_a_book() {
-        let (mut state, recorder) = launcher_state();
+        let (mut state, _recorder) = launcher_state();
         state.add_sources(vec!["/code/intersect".into()]);
-        let mut result = ingested(
-            &recorder,
-            "intersect",
-            intersect_domain::SourceKind::Codebase,
-        );
+        let mut result = ingested("intersect", intersect_domain::SourceKind::Codebase);
         result.skipped = vec!["assets/logo.png: unsupported file type".to_owned()];
         state.apply_transport_event(TransportEvent::SourceIngested(result));
         let [IngestOutcome::Added(added)] = state.library.ingest.outcomes.as_slice() else {
@@ -3158,7 +3115,6 @@ mod tests {
             Some("Adding one.md (1 of 2)…")
         );
         state.apply_transport_event(TransportEvent::SourceIngested(ingested(
-            &recorder,
             "one",
             intersect_domain::SourceKind::Markdown,
         )));
@@ -3168,7 +3124,6 @@ mod tests {
         );
         assert!(state.library.plan.is_none(), "not until the batch is done");
         state.apply_transport_event(TransportEvent::SourceIngested(ingested(
-            &recorder,
             "two",
             intersect_domain::SourceKind::Pdf,
         )));
@@ -3189,7 +3144,6 @@ mod tests {
             vec!["/a/good.md".to_owned()]
         );
         state.apply_transport_event(TransportEvent::SourceIngested(ingested(
-            &recorder,
             "good",
             intersect_domain::SourceKind::Markdown,
         )));

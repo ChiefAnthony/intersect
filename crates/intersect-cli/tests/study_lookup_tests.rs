@@ -4,33 +4,19 @@
 mod common;
 
 use std::path::Path;
-use std::process::{Command as Process, Output};
 
 use clap::Parser;
-use common::JsonSession;
+use common::{JsonSession, run_cli_ok};
 use intersect_cli::input::{Cli, Commands};
 use intersect_domain::{FsrsState, MasteryLevel, Subskill, SubskillId, Topic, TopicId, TrackPhase};
 use intersect_memory::VaultStore;
 use serde_json::Value;
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_intersect");
-
-fn run_cli_ok(vault: &Path, args: &[&str]) -> Value {
-    let output: Output = Process::new(BIN)
-        .arg("--vault")
-        .arg(vault)
-        .args(["--mock", "--json", "--embedded"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "`intersect {}` failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+fn run_embedded_ok(vault: &Path, args: &[&str]) -> Value {
+    let mut full = vec!["--mock", "--json", "--embedded"];
+    full.extend_from_slice(args);
+    run_cli_ok(vault, &full)
 }
 
 fn topic_id() -> TopicId {
@@ -78,7 +64,7 @@ fn seed_placed_topic(vault_path: &Path) {
 }
 
 fn assert_single_placed_topic(vault_path: &Path) {
-    let listed = run_cli_ok(vault_path, &["topics"]);
+    let listed = run_embedded_ok(vault_path, &["topics"]);
     let topics = listed["topics"].as_array().unwrap();
     let matches: Vec<&Value> = topics
         .iter()

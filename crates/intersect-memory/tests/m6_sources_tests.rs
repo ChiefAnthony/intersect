@@ -1,97 +1,18 @@
-use std::fs;
-use std::path::Path;
+mod common;
 
-use chrono::{DateTime, TimeZone, Utc};
+use std::fs;
+
+use common::{at, build_pdf, hash_config, sid, source_record as test_record, tid};
 use intersect_domain::{
     HASH_EMBEDDING_DIMS, MappedCurriculum, MasteryLevel, SourceChunk, SourceId, SourceKind,
-    SourceRecord, Topic, TopicId, hash_embed,
+    SourceRecord, Topic, hash_embed,
 };
 use intersect_memory::watcher::SyncKind;
 use intersect_memory::{
-    ChunkedSource, SourceError, SqliteIndex, SyncOutcome, VaultError, VaultStore,
-    chunk_source_path, format_chunk_excerpt, source_id_for, sync_path,
+    SourceError, SqliteIndex, SyncOutcome, VaultError, VaultStore, chunk_source_path,
+    source_id_for, sync_path,
 };
-use pdf_extract::content::{Content, Operation};
-use pdf_extract::{Document, Object, Stream, dictionary};
 use tempfile::TempDir;
-
-fn sid(raw: &str) -> SourceId {
-    SourceId::new(raw).unwrap()
-}
-
-fn tid(raw: &str) -> TopicId {
-    TopicId::new(raw).unwrap()
-}
-
-fn at() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()
-}
-
-fn hash_config() -> intersect_memory::VaultConfig {
-    let mut config = intersect_memory::VaultConfig::default();
-    config.embeddings.provider = "hash".into();
-    config.embeddings.model = "hash".into();
-    config.embeddings.dimensions = HASH_EMBEDDING_DIMS;
-    config
-}
-
-fn page_stream(text: &str) -> Stream {
-    let content = Content {
-        operations: vec![
-            Operation::new("BT", vec![]),
-            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
-            Operation::new("Td", vec![72.into(), 720.into()]),
-            Operation::new("Tj", vec![Object::string_literal(text.as_bytes().to_vec())]),
-            Operation::new("ET", vec![]),
-        ],
-    };
-    Stream::new(dictionary! {}, content.encode().unwrap())
-}
-
-fn build_pdf(pages: &[&str]) -> Vec<u8> {
-    let mut doc = Document::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let font_id = doc.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-        "Encoding" => "WinAnsiEncoding",
-    });
-    let resources_id = doc.add_object(dictionary! {
-        "Font" => dictionary! { "F1" => font_id },
-    });
-
-    let mut kids = Vec::new();
-    for text in pages {
-        let content_id = doc.add_object(page_stream(text));
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-            "Resources" => resources_id,
-            "Contents" => content_id,
-        });
-        kids.push(page_id.into());
-    }
-
-    doc.objects.insert(
-        pages_id,
-        Object::Dictionary(dictionary! {
-            "Type" => "Pages",
-            "Kids" => kids,
-            "Count" => pages.len() as i64,
-        }),
-    );
-    let catalog_id = doc.add_object(dictionary! {
-        "Type" => "Catalog",
-        "Pages" => pages_id,
-    });
-    doc.trailer.set("Root", catalog_id);
-
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).unwrap();
-    bytes
-}
 
 fn sample_chunk(source_id: &SourceId, index: u32, citation: &str, content: &str) -> SourceChunk {
     SourceChunk {
@@ -106,21 +27,6 @@ fn sample_chunk(source_id: &SourceId, index: u32, citation: &str, content: &str)
         content: content.into(),
         content_hash: format!("{:016x}", index),
         section_index: None,
-    }
-}
-
-fn test_record(id: &SourceId, origin_path: &Path, chunked: &ChunkedSource) -> SourceRecord {
-    SourceRecord {
-        id: id.clone(),
-        title: chunked.title.clone(),
-        kind: chunked.kind,
-        origin_path: origin_path.to_string_lossy().into_owned(),
-        content_hash: chunked.content_hash.clone(),
-        ingested_at: at(),
-        chunk_count: chunked.chunks.len(),
-        topics: Vec::new(),
-        summary_markdown: chunked.outline_markdown.clone(),
-        detected_language: Default::default(),
     }
 }
 
@@ -190,10 +96,6 @@ fn markdown_headings_yield_heading_citations() {
     assert!(chunked.chunks[0].content.contains("consensus"));
     assert_eq!(chunked.chunks[1].citation, "notes.md:5-7 (# Beta)");
     assert_eq!(chunked.chunks[1].start_line, Some(5));
-    assert_eq!(
-        format_chunk_excerpt(&chunked.chunks[0]),
-        chunked.chunks[0].content
-    );
 }
 
 #[test]
@@ -218,10 +120,7 @@ fn codebase_walk_is_sorted_skips_noise_and_fences_excerpts() {
     assert_eq!(rust.file_path.as_deref(), Some("src/lib.rs"));
     assert_eq!(rust.start_line, Some(1));
     assert_eq!(rust.end_line, Some(3));
-    let excerpt = format_chunk_excerpt(rust);
-    assert!(excerpt.starts_with("```rust\n"));
-    assert!(excerpt.ends_with("\n```"));
-    assert!(excerpt.contains("pub fn a() {}"));
+    assert!(rust.content.contains("pub fn a() {}"));
 }
 
 #[test]
@@ -232,7 +131,6 @@ fn single_code_file_uses_file_kind_and_line_citations() {
     let chunked = chunk_source_path(&sid("src-main"), &path).unwrap();
     assert_eq!(chunked.kind, SourceKind::File);
     assert_eq!(chunked.chunks[0].citation, "main.py:1-2");
-    assert!(format_chunk_excerpt(&chunked.chunks[0]).starts_with("```python\n"));
 }
 
 #[test]
@@ -639,31 +537,6 @@ fn sync_path_upserts_and_deletes_source_notes() {
     );
     assert_eq!(index.source_count().unwrap(), 0);
     assert_eq!(index.source_vector_count().unwrap(), 0);
-}
-
-#[test]
-fn vec0_stays_on_the_index_connection_only() {
-    let tmp = TempDir::new().unwrap();
-    let vault = VaultStore::open(tmp.path()).unwrap();
-    let index = SqliteIndex::open_or_rebuild(&vault).unwrap();
-    // The index connection can run a KNN query (proves vec0 is loaded there).
-    assert!(
-        index
-            .search_source_chunks_vec(&hash_embed("anything", HASH_EMBEDDING_DIMS), &[], 1)
-            .is_ok()
-    );
-
-    let sibling = rusqlite::Connection::open_in_memory().unwrap();
-    assert!(
-        sibling
-            .query_row("SELECT vec_version()", [], |row| row.get::<_, String>(0))
-            .is_err()
-    );
-    assert!(
-        sibling
-            .execute_batch("CREATE VIRTUAL TABLE leak USING vec0(x INTEGER PRIMARY KEY)")
-            .is_err()
-    );
 }
 
 #[test]

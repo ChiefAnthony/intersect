@@ -1,7 +1,10 @@
 //! Topic placement round-trips through the vault and survives re-mapping.
 
+mod common;
+
 use std::collections::BTreeMap;
 
+use common::topic as base_topic;
 use intersect_domain::{
     MappedCurriculum, MasteryLevel, ProposedSubskill, SubskillId, Topic, TopicId, VaultMutation,
 };
@@ -10,16 +13,12 @@ use tempfile::TempDir;
 
 fn topic(id: &TopicId, placement_completed: bool) -> Topic {
     Topic {
-        id: id.clone(),
-        title: "Designing Data-Intensive Applications".into(),
-        target_level: MasteryLevel::INDEPENDENT,
-        subskills: vec![SubskillId::new("reliability").unwrap()],
-        parent_topic: None,
-        overview_markdown: String::new(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
         placement_completed,
-        study_language: Default::default(),
+        ..base_topic(
+            id.as_str(),
+            "Designing Data-Intensive Applications",
+            &["reliability"],
+        )
     }
 }
 

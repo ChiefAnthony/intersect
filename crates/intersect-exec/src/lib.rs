@@ -34,8 +34,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum ExecError {
     #[error("unsupported sandbox language `{0}`")]
     UnsupportedLanguage(SandboxLanguage),
-    #[error("invalid sandbox artifact: {0}")]
-    InvalidArtifact(String),
     #[error("invalid test specification: {0}")]
     InvalidTestSpec(String),
     #[error("isolation error: {0}")]
@@ -44,8 +42,6 @@ pub enum ExecError {
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("math evaluation error: {0}")]
-    Math(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,13 +102,10 @@ impl EvaluatorRegistry {
     }
 
     pub fn default_local() -> Self {
-        Self::with_isolation(Arc::new(ProcessIsolation::default()))
-    }
-
-    pub fn with_isolation(isolation: Arc<dyn IsolationBackend>) -> Self {
+        let isolation: Arc<dyn IsolationBackend> = Arc::new(ProcessIsolation::default());
         let mut reg = Self::new();
-        reg.register(Arc::new(SqlEvaluator::new()));
-        reg.register(Arc::new(MathEvaluator::new()));
+        reg.register(Arc::new(SqlEvaluator));
+        reg.register(Arc::new(MathEvaluator));
         reg.register(Arc::new(PythonEvaluator::new(Arc::clone(&isolation))));
         reg.register(Arc::new(RustEvaluator::new(isolation)));
         reg
@@ -138,14 +131,14 @@ impl Default for EvaluatorRegistry {
     }
 }
 
-pub(crate) fn truncate_utf8(bytes: &[u8], cap: usize) -> (String, bool) {
+pub(crate) fn truncate_utf8(bytes: &[u8], cap: usize) -> String {
     if bytes.len() <= cap {
-        return (String::from_utf8_lossy(bytes).into_owned(), false);
+        return String::from_utf8_lossy(bytes).into_owned();
     }
     let slice = &bytes[..cap];
     let mut text = String::from_utf8_lossy(slice).into_owned();
     text.push_str("\n...[truncated]");
-    (text, true)
+    text
 }
 
 pub(crate) fn truncate_str(text: &str, cap: usize) -> String {

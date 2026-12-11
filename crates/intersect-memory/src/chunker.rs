@@ -922,42 +922,44 @@ fn decode_pdf_string(bytes: &[u8]) -> String {
 
 /// ISO 32000-1 Annex D.2 PDFDocEncoding mapping for bytes outside UTF-8.
 fn pdf_doc_encoding_char(byte: u8) -> Option<char> {
+    const TABLE_80_A0: [Option<char>; 33] = [
+        Some('\u{2022}'),
+        Some('\u{2020}'),
+        Some('\u{2021}'),
+        Some('\u{2026}'),
+        Some('\u{2014}'),
+        Some('\u{2013}'),
+        Some('\u{0192}'),
+        Some('\u{2044}'),
+        Some('\u{2039}'),
+        Some('\u{203a}'),
+        Some('\u{2212}'),
+        Some('\u{2030}'),
+        Some('\u{201e}'),
+        Some('\u{201c}'),
+        Some('\u{201d}'),
+        Some('\u{2018}'),
+        Some('\u{2019}'),
+        Some('\u{201a}'),
+        Some('\u{2122}'),
+        Some('\u{fb01}'),
+        Some('\u{fb02}'),
+        Some('\u{0141}'),
+        Some('\u{0152}'),
+        Some('\u{0160}'),
+        Some('\u{0178}'),
+        Some('\u{017d}'),
+        Some('\u{0131}'),
+        Some('\u{0142}'),
+        Some('\u{0153}'),
+        Some('\u{0161}'),
+        Some('\u{017e}'),
+        None,
+        Some('\u{20ac}'),
+    ];
     match byte {
-        0x00..=0x7f => Some(byte as char),
-        0x80 => Some('\u{2022}'), // bullet
-        0x81 => Some('\u{2020}'), // dagger
-        0x82 => Some('\u{2021}'), // double dagger
-        0x83 => Some('\u{2026}'), // ellipsis
-        0x84 => Some('\u{2014}'), // em dash
-        0x85 => Some('\u{2013}'), // en dash
-        0x86 => Some('\u{0192}'), // florin
-        0x87 => Some('\u{2044}'), // fraction slash
-        0x88 => Some('\u{2039}'), // single left guillemet
-        0x89 => Some('\u{203a}'), // single right guillemet
-        0x8a => Some('\u{2212}'), // minus sign
-        0x8b => Some('\u{2030}'), // per mille
-        0x8c => Some('\u{201e}'), // double low-9 quote
-        0x8d => Some('\u{201c}'), // left double quote
-        0x8e => Some('\u{201d}'), // right double quote
-        0x8f => Some('\u{2018}'), // left single quote
-        0x90 => Some('\u{2019}'), // right single quote
-        0x91 => Some('\u{201a}'), // single low-9 quote
-        0x92 => Some('\u{2122}'), // trademark
-        0x93 => Some('\u{fb01}'), // fi ligature
-        0x94 => Some('\u{fb02}'), // fl ligature
-        0x95 => Some('\u{0141}'), // L slash
-        0x96 => Some('\u{0152}'), // OE
-        0x97 => Some('\u{0160}'), // S caron
-        0x98 => Some('\u{0178}'), // Y diaeresis
-        0x99 => Some('\u{017d}'), // Z caron
-        0x9a => Some('\u{0131}'), // dotless i
-        0x9b => Some('\u{0142}'), // l slash
-        0x9c => Some('\u{0153}'), // oe
-        0x9d => Some('\u{0161}'), // s caron
-        0x9e => Some('\u{017e}'), // z caron
-        0x9f => None,
-        0xa0 => Some('\u{20ac}'), // euro
-        0xa1..=0xff => Some(byte as char),
+        0x80..=0xa0 => TABLE_80_A0[(byte - 0x80) as usize],
+        _ => Some(byte as char),
     }
 }
 
@@ -1552,47 +1554,4 @@ fn skip_reason(path: &Path) -> Result<Option<&'static str>, SourceError> {
         return Ok(Some("binary or non-UTF-8"));
     }
     Ok(None)
-}
-
-/// Wraps code chunks in fenced Markdown blocks with a language tag; leaves Markdown and PDF
-/// chunks as written.
-pub fn format_chunk_excerpt(chunk: &SourceChunk) -> String {
-    let Some(file_path) = &chunk.file_path else {
-        return chunk.content.clone();
-    };
-    let extension = Path::new(file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    if is_markdown_ext(extension) {
-        return chunk.content.clone();
-    }
-    match code_language(extension) {
-        Some(language) => {
-            format!("```{language}\n{}\n```", chunk.content.trim_end())
-        }
-        None => chunk.content.clone(),
-    }
-}
-
-fn code_language(extension: &str) -> Option<&'static str> {
-    Some(match extension.to_ascii_lowercase().as_str() {
-        "rs" => "rust",
-        "py" => "python",
-        "js" => "javascript",
-        "jsx" => "jsx",
-        "ts" => "typescript",
-        "tsx" => "tsx",
-        "go" => "go",
-        "java" => "java",
-        "c" => "c",
-        "h" => "c",
-        "cc" | "cpp" | "cxx" | "hpp" => "cpp",
-        "sql" => "sql",
-        "sh" | "bash" | "zsh" => "bash",
-        "toml" => "toml",
-        "yaml" | "yml" => "yaml",
-        "json" => "json",
-        _ => return None,
-    })
 }

@@ -189,8 +189,8 @@ impl ProcessIsolation {
             None => Vec::new(),
         };
 
-        let (stdout, _) = truncate_utf8(&stdout_bytes, max_bytes);
-        let (stderr, _) = truncate_utf8(&stderr_bytes, max_bytes);
+        let stdout = truncate_utf8(&stdout_bytes, max_bytes);
+        let stderr = truncate_utf8(&stderr_bytes, max_bytes);
 
         Ok(RawProcessOutput {
             exit_code,

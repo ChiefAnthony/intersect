@@ -1,38 +1,30 @@
+mod common;
+
 use std::sync::Arc;
 
-use chrono::Utc;
+use common::{belief as make_belief, completion_req, sub};
 use intersect_agents::{
-    BeliefExtraction, CompletionRequest, ExerciseAuthor, LlmProvider, MemoryBeliefExtractor,
-    MockLlmProvider, assemble_author_prompt, assemble_extractor_prompt, validate_flaw_artifact,
+    BeliefExtraction, CompletionRequest, ExerciseAuthor, GroundingPolicy, LlmProvider,
+    MemoryBeliefExtractor, MockLlmProvider, assemble_author_prompt, assemble_extractor_prompt,
+    validate_flaw_artifact,
 };
 use intersect_domain::{
     BeliefId, BeliefRecord, BeliefStatus, CodeSpan, DifficultyBias, FlawSpotterArtifact, SkillDag,
-    SubskillId,
+    StudyLanguage,
 };
 
-fn sub(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
-
 fn belief(id: &str, status: BeliefStatus) -> BeliefRecord {
-    BeliefRecord {
-        id: BeliefId::new(id).unwrap(),
-        subskills: vec![sub("borrowing")],
-        proposition: format!("proposition for {id}"),
-        reasoning_pattern: "pattern".into(),
+    make_belief(
+        id,
+        "borrowing",
+        &format!("proposition for {id}"),
+        "pattern",
         status,
-        updated_at: Utc::now(),
-    }
+    )
 }
 
 fn req(dynamic: &str) -> CompletionRequest {
-    CompletionRequest {
-        model: "m".into(),
-        static_system_prefix: String::new(),
-        dynamic_prompt: dynamic.into(),
-        max_tokens: 256,
-        effort: None,
-    }
+    completion_req("m", "", dynamic, 256, None)
 }
 
 #[test]
@@ -45,6 +37,7 @@ fn extractor_prompt_has_schema_marker_and_static_rules() {
         "answer",
         &["thinks refs own data".to_owned()],
         &existing,
+        StudyLanguage::English,
     );
     assert!(st.contains("\"resolves\"") && st.contains("\"beliefs\""));
     assert!(st.contains("active_misconception") && st.contains("concrete"));
@@ -58,8 +51,14 @@ fn extractor_prompt_has_schema_marker_and_static_rules() {
 
 #[test]
 fn author_prompt_has_schema_marker_and_forbids_hints() {
-    let (st, dy) =
-        assemble_author_prompt(&SkillDag::new(), &sub("borrowing"), DifficultyBias::Harder);
+    let (st, dy) = assemble_author_prompt(
+        &SkillDag::new(),
+        &sub("borrowing"),
+        DifficultyBias::Harder,
+        GroundingPolicy::Unsourced,
+        None,
+        StudyLanguage::English,
+    );
     assert!(st.contains("\"numbered_artifact\"") && st.contains("\"flaw_spans\""));
     assert!(st.contains("NEVER hint"));
     assert!(dy.starts_with("ROLE=author\n"));
@@ -88,7 +87,13 @@ async fn author_tolerates_fences_and_trailing_prose() {
     let raw = intersect_agents::provider::mock_flaw_artifact_json();
     mock.push_response(format!("```json\n{raw}\n```\nThat's the exercise."));
     let art = ExerciseAuthor::new(&mock, "m")
-        .author_flaw_spotter(&SkillDag::new(), &sub("x"), DifficultyBias::Standard)
+        .author_flaw_spotter_with_grounding_and_feedback(
+            &SkillDag::new(),
+            &sub("x"),
+            DifficultyBias::Standard,
+            GroundingPolicy::Unsourced,
+            None,
+        )
         .await
         .unwrap();
     validate_flaw_artifact(&art).unwrap();
@@ -104,7 +109,13 @@ async fn extractor_and_author_report_parse_errors() {
         .await;
     assert!(matches!(e, Err(intersect_agents::AgentError::Parse(_))));
     let a = ExerciseAuthor::new(&mock, "m")
-        .author_flaw_spotter(&SkillDag::new(), &sub("x"), DifficultyBias::Standard)
+        .author_flaw_spotter_with_grounding_and_feedback(
+            &SkillDag::new(),
+            &sub("x"),
+            DifficultyBias::Standard,
+            GroundingPolicy::Unsourced,
+            None,
+        )
         .await;
     assert!(matches!(a, Err(intersect_agents::AgentError::Parse(_))));
 }
@@ -137,10 +148,12 @@ async fn mock_extractor_defaults() {
 async fn mock_author_artifact_validates_and_embedded_marker_does_not_hijack_role() {
     let mock = MockLlmProvider::new();
     let art = ExerciseAuthor::new(&mock, "m")
-        .author_flaw_spotter(
+        .author_flaw_spotter_with_grounding_and_feedback(
             &SkillDag::new(),
             &sub("borrowing"),
             DifficultyBias::Standard,
+            GroundingPolicy::Unsourced,
+            None,
         )
         .await
         .unwrap();

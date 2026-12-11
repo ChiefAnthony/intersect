@@ -1,13 +1,16 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
+use common::{skid as sid, subskill, utc as t};
 use intersect_domain::{
-    BeliefId, BeliefRecord, BeliefStatus, CaptureItem, CaptureStatus, DomainEvent,
-    EVENT_SCHEMA_VERSION, EventEnvelope, EventSeq, FsrsRating, FsrsState, MasteryLevel,
-    ReviewCredit, SessionId, SourceRef, Subskill, SubskillId, TopicId, VaultMutation,
+    BeliefId, BeliefRecord, BeliefStatus, CaptureItem, CaptureStatus, DomainEvent, EventEnvelope,
+    EventSeq, FsrsRating, FsrsState, MasteryLevel, ReviewCredit, SessionId, SourceRef, Subskill,
+    SubskillId, TopicId, VaultMutation,
 };
 use intersect_memory::watcher::SyncKind;
 use intersect_memory::{
@@ -16,33 +19,17 @@ use intersect_memory::{
 };
 use tempfile::TempDir;
 
-fn t(day: u32, hour: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap()
-}
-
-fn sid(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
-
 fn sub(id: &str, due: Option<DateTime<Utc>>) -> Subskill {
     Subskill {
-        id: sid(id),
         title: id.replace('-', " "),
-        topics: vec![TopicId::new("topic-1").unwrap()],
-        mastery_level: MasteryLevel::GUIDED,
-        target_level: MasteryLevel::INDEPENDENT,
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
         fsrs: FsrsState {
             stability: 1.0,
             difficulty: 5.0,
             last_reviewed: due.map(|d| d - chrono::Duration::days(1)),
             due,
         },
-        evidence_at_current_level: vec![],
-        last_applied_events: BTreeMap::new(),
         notes_markdown: "# notes\n".into(),
-        source_anchors: Vec::new(),
+        ..subskill(id, &["topic-1"], MasteryLevel::GUIDED)
     }
 }
 
@@ -97,12 +84,7 @@ fn capture(concept: &str) -> CaptureItem {
 }
 
 fn envelope(seq: u64, event: DomainEvent) -> EventEnvelope {
-    EventEnvelope {
-        schema_version: EVENT_SCHEMA_VERSION,
-        seq: EventSeq::new(seq),
-        at: t(3, 12),
-        event,
-    }
+    common::envelope(seq, t(3, 12), event)
 }
 
 fn write_sub_with_mastery(path: &Path, id: &str, mastery: u8) {

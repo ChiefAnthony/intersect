@@ -9,20 +9,25 @@
 //! - Stealth over weeks: surprise reviews never leak into the visible banner.
 //! - Replay: every simulated session log replays to the final state, also after a JSON round trip.
 
+mod common;
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
+use common::{
+    ELECTION, REPLICATION, StartConfig, StudyHarness, TERMS, apply_mutations, event_name,
+    flaw_artifact as artifact, flaw_submission, make_subskill, make_topic, prompt_submission,
+    prompt_surface_locked, sess_id, sid, verdict as verdict_of,
+};
 use intersect_domain::{
-    AssessmentVerdict, CheckKind, CodeSpan, Command, ConfidencePct, DomainEvent, Effect,
-    EventEnvelope, FlawSpotterArtifact, FsrsRating, FsrsState, MappedCurriculum, MasteryLevel,
-    PrerequisiteWeight, ProposedSubskill, ReviewCredit, RuntimeEvent, SchedulerConfig,
-    SemanticSurface, SessionId, SessionStage, SkillDag, Subskill, SubskillId, Topic, TopicId,
-    TrackPhase, TurnMode, TutorTurnOutput, UserSubmission, VaultMutation, VerdictKind,
+    AssessmentVerdict, Command, DomainEvent, Effect, EventEnvelope, FsrsRating, FsrsState,
+    MasteryLevel, PrerequisiteWeight, ReviewCredit, RuntimeEvent, SchedulerConfig, SessionStage,
+    SkillDag, SubskillId, TrackPhase, TurnMode, TutorTurnOutput, UserSubmission, VerdictKind,
 };
 use intersect_engine::fsrs::with_schedule;
 use intersect_engine::{
-    EngineInput, ReduceOutput, ReviewSessionState, SessionState, implicit_credit, next_state,
-    reduce, reduce_review, retrievability, schedule_outcome,
+    EngineInput, ReduceOutput, ReviewSessionState, implicit_credit, next_state, reduce_review,
+    retrievability, schedule_outcome,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -64,10 +69,6 @@ fn hash_str(s: &str) -> u64 {
 // Shared fixtures
 // ---------------------------------------------------------------------------------------------
 
-fn sid(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
-
 fn t0() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 3, 9, 0, 0).unwrap()
 }
@@ -76,85 +77,43 @@ fn day_start(day: i64) -> DateTime<Utc> {
     t0() + Duration::days(day)
 }
 
-fn prompt_surface(q: &str) -> SemanticSurface {
-    SemanticSurface::PromptAndReasonSurface {
-        prompt_markdown: q.to_owned(),
-        scaffold_card: None,
-        explanation_card: None,
-        timer_seconds: None,
-        hint_locked: true,
-    }
-}
-
-fn verdict_of(kind: VerdictKind) -> AssessmentVerdict {
-    AssessmentVerdict {
-        verdict: kind,
-        check_kind: CheckKind::CausalExplanation,
-        explanation_of_gap: None,
-        suspected_weak_prereq: None,
-        detected_misconceptions: vec![],
-    }
-}
-
 fn tutor_turn(v: Option<AssessmentVerdict>, question: &str) -> TutorTurnOutput {
     TutorTurnOutput {
         verdict: v,
         scaffold_markdown: None,
         explanation_markdown: None,
         question: question.to_owned(),
-        surface: prompt_surface(question),
+        surface: prompt_surface_locked(question),
     }
 }
 
 fn submission(confidence: u8) -> UserSubmission {
-    UserSubmission::PromptAndReason {
-        reasoning_scratchpad: "reasoning".into(),
-        final_answer: "an answer".into(),
-        confidence_pct: ConfidencePct::new(confidence).unwrap(),
-    }
+    prompt_submission("an answer", confidence)
 }
 
 /// Confidence at which the headline learner reports every answer. It sits on the Easy cutoff.
 const CONFIDENCE: u8 = 85;
 
-fn blank_subskill(name: &str, topic: &TopicId, level: u8) -> Subskill {
-    Subskill {
-        id: sid(name),
-        title: format!("Title of {name}"),
-        topics: vec![topic.clone()],
-        mastery_level: MasteryLevel::new(level).unwrap(),
-        target_level: MasteryLevel::new(4).unwrap(),
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
-        fsrs: FsrsState::default(),
-        evidence_at_current_level: vec![],
-        last_applied_events: BTreeMap::new(),
-        notes_markdown: String::new(),
-        source_anchors: Vec::new(),
-    }
-}
-
 /// Builds a one-topic DAG from `(id, [(prereq, weight)])` rows.
 fn build_dag(topic: &str, level: u8, rows: &[(&str, &[(&str, f32)])]) -> SkillDag {
-    let topic_id = TopicId::new(topic).unwrap();
     let mut dag = SkillDag::new();
-    dag.topics.insert(
-        topic_id.clone(),
-        Topic {
-            id: topic_id.clone(),
-            title: topic.to_owned(),
-            target_level: MasteryLevel::new(4).unwrap(),
-            subskills: rows.iter().map(|(n, _)| sid(n)).collect(),
-            parent_topic: None,
-            overview_markdown: String::new(),
-            sources: Vec::new(),
-            source_scopes: Vec::new(),
-            placement_completed: false,
-            study_language: Default::default(),
-        },
+    let t = make_topic(
+        topic,
+        topic,
+        MasteryLevel::INDEPENDENT,
+        rows.iter().map(|(n, _)| sid(n)).collect(),
     );
+    let topic_id = t.id.clone();
+    dag.topics.insert(topic_id.clone(), t);
     for (name, prereqs) in rows {
-        let mut s = blank_subskill(name, &topic_id, level);
+        let mut s = make_subskill(
+            name,
+            &format!("Title of {name}"),
+            vec![topic_id.clone()],
+            MasteryLevel::new(level).unwrap(),
+            MasteryLevel::INDEPENDENT,
+            FsrsState::default(),
+        );
         for (p, w) in *prereqs {
             s.prerequisites.push(sid(p));
             s.prerequisite_weights
@@ -163,39 +122,6 @@ fn build_dag(topic: &str, level: u8, rows: &[(&str, &[(&str, f32)])]) -> SkillDa
         dag.subskills.insert(sid(name), s);
     }
     dag
-}
-
-/// Folds `ApplyFsrsUpdate` and `ApplyMasteryUpdate` mutations into the DAG, the way the vault
-/// does once the runtime persists them.
-fn apply_mutations(dag: &mut SkillDag, effects: &[Effect]) {
-    for effect in effects {
-        let Effect::PersistVaultMutation { mutation } = effect else {
-            continue;
-        };
-        match mutation {
-            VaultMutation::ApplyFsrsUpdate {
-                subskill_id, after, ..
-            } => {
-                dag.subskills.get_mut(subskill_id).unwrap().fsrs = after.clone();
-            }
-            VaultMutation::ApplyMasteryUpdate {
-                subskill_id,
-                after_level,
-                evidence_added,
-                evidence_cleared,
-                ..
-            } => {
-                let sub = dag.subskills.get_mut(subskill_id).unwrap();
-                sub.mastery_level = *after_level;
-                if *evidence_cleared {
-                    sub.evidence_at_current_level.clear();
-                } else if let Some(ev) = evidence_added {
-                    sub.evidence_at_current_level.push(ev.clone());
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 fn mean(xs: &[f64]) -> f64 {
@@ -291,7 +217,7 @@ fn run_review_session(
         now,
         &mut state,
         EngineInput::Command(Command::StartReview {
-            session_id: SessionId::new(session).unwrap(),
+            session_id: sess_id(session),
             quick: false,
             scheduler: cfg.clone(),
         }),
@@ -1032,77 +958,11 @@ fn review_failure_over_weeks_attributes_to_the_decayed_prereq_and_never_demotes_
 // Deep-study driver
 // ---------------------------------------------------------------------------------------------
 
-const TERMS: &str = "terms-and-clocks";
-const ELECTION: &str = "leader-election";
-const REPLICATION: &str = "log-replication";
-const SAFETY: &str = "safety-commit-rule";
-
-fn raft_curriculum() -> MappedCurriculum {
-    let w = PrerequisiteWeight::new(0.7).unwrap();
-    let node = |id: &str, title: &str, prereq: Option<&str>| ProposedSubskill {
-        id: sid(id),
-        title: title.into(),
-        prerequisites: prereq.map(sid).into_iter().collect(),
-        prerequisite_weights: prereq.map(|p| (sid(p), w)).into_iter().collect(),
-        initial_notes: String::new(),
-        source_anchors: Vec::new(),
-        resolved_anchors: Vec::new(),
-    };
-    MappedCurriculum {
-        topic_id: TopicId::new("raft-consensus").unwrap(),
-        title: "Raft Consensus".into(),
-        subskills: vec![
-            node(TERMS, "Terms and Logical Clocks", None),
-            node(ELECTION, "Leader Election", Some(TERMS)),
-            node(REPLICATION, "Log Replication", Some(ELECTION)),
-            node(SAFETY, "Safety Commit Rule", Some(REPLICATION)),
-        ],
-        overview_markdown: "Raft consensus overview".into(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    }
-}
-
-fn raft_dag() -> SkillDag {
-    build_dag(
-        "raft-consensus",
-        0,
-        &[
-            (TERMS, &[]),
-            (ELECTION, &[(TERMS, 0.7)]),
-            (REPLICATION, &[(ELECTION, 0.7)]),
-            (SAFETY, &[(REPLICATION, 0.7)]),
-        ],
-    )
-}
-
 fn seed_skill(dag: &mut SkillDag, id: &str, level: u8, review: Option<(f64, i64)>) {
     let sub = dag.subskills.get_mut(&sid(id)).unwrap();
     sub.mastery_level = MasteryLevel::new(level).unwrap();
     if let Some((stability, days_ago)) = review {
         sub.fsrs = seeded_fsrs(stability, 5.0, t0() - Duration::days(days_ago));
-    }
-}
-
-fn artifact() -> FlawSpotterArtifact {
-    FlawSpotterArtifact {
-        numbered_artifact: "1: fn vote(term: u64, current: &mut u64) {\n2:     *current = term;\n3:     grant();\n4: }".into(),
-        language_or_domain: "rust".into(),
-        prompt_question: "Which lines let a stale candidate win a vote?".into(),
-        flaw_spans: vec![CodeSpan { start_line: 2, end_line: 3 }],
-        answer_explanation: "The term is overwritten before comparing it to the current term.".into(),
-    }
-}
-
-fn flaw_submission() -> UserSubmission {
-    UserSubmission::FlawSpotter {
-        selected_spans: vec![CodeSpan {
-            start_line: 2,
-            end_line: 2,
-        }],
-        explanation: "the term is accepted without comparison".into(),
-        confidence_pct: ConfidencePct::new(85).unwrap(),
     }
 }
 
@@ -1129,85 +989,53 @@ struct SurpriseWindow {
     passed: Option<bool>,
 }
 
-/// Drives `reduce` like the runtime: keeps the log, mirrors vault mutations into the DAG,
-/// moves the clock, records every surprise review, and checks after each step that replaying the
-/// log reproduces the reducer's state.
+/// Drives `reduce` like the runtime: delegates log/DAG/clock/replay to `StudyHarness` and
+/// records every surprise review window across multi-week play.
 struct DeepSim {
-    state: SessionState,
-    dag: SkillDag,
-    log: Vec<EventEnvelope>,
-    now: DateTime<Utc>,
-    last: ReduceOutput,
+    h: StudyHarness,
     windows: Vec<SurpriseWindow>,
     open_window: Option<usize>,
     /// The verdict and confidence the learner chose for the answer awaiting its tutor turn.
     pick: Option<(VerdictKind, u8)>,
 }
 
+impl std::ops::Deref for DeepSim {
+    type Target = StudyHarness;
+    fn deref(&self) -> &Self::Target {
+        &self.h
+    }
+}
+
+impl std::ops::DerefMut for DeepSim {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.h
+    }
+}
+
 impl DeepSim {
     /// Runs the session through the diagnostic and stops in PlacementReview.
     fn start(scheduler: SchedulerConfig, seed_dag: impl FnOnce(&mut SkillDag)) -> Self {
-        let curr = raft_curriculum();
-        let empty = SkillDag::new();
-        let out = reduce(
-            None,
-            &empty,
-            EngineInput::Command(Command::StartTrack {
-                session_id: SessionId::new("sim-session").unwrap(),
-                topic_prompt: "Raft Consensus".into(),
-                target_level: MasteryLevel::INDEPENDENT,
-                reveal_threshold: 2,
-                ambiguous_intent: false,
-                allow_code_exercises: true,
+        let h = StudyHarness::start_with(
+            StartConfig {
+                session_id: "sim-session".into(),
                 scheduler,
-                source_ids: Vec::new(),
-                topic_id: None,
-                source_scopes: Vec::new(),
-                parent_topic: None,
-            }),
-            t0(),
-        )
-        .unwrap();
-        let mut dag = raft_dag();
-        seed_dag(&mut dag);
-        let mut sim = DeepSim {
-            state: out.state.clone(),
-            dag: empty,
-            log: out.events.clone(),
-            now: t0(),
-            last: out,
+                now: t0(),
+                tick_minutes: 1,
+                ..StartConfig::default()
+            },
+            seed_dag,
+        );
+        DeepSim {
+            h,
             windows: Vec::new(),
             open_window: None,
             pick: None,
-        };
-        sim.run(EngineInput::Runtime(RuntimeEvent::CurriculumMapped {
-            curriculum: curr,
-        }));
-        sim.dag = dag;
-        sim.tutor(tutor_turn(None, "What does a Raft term number represent?"));
-        for _ in 0..sim.state.diagnostic_target_turns {
-            sim.submit(30);
-            sim.tutor(tutor_turn(
-                Some(verdict_of(VerdictKind::Incorrect)),
-                "Next diagnostic question?",
-            ));
         }
-        assert_eq!(sim.state.phase, TrackPhase::PlacementReview);
-        sim
     }
 
     fn run(&mut self, input: EngineInput) -> ReduceOutput {
-        self.now += Duration::minutes(1);
-        let out = reduce(Some(&self.state), &self.dag, input, self.now)
-            .expect("reduce must accept the input");
-        self.log.extend(out.events.clone());
-        self.state = out.state.clone();
-        apply_mutations(&mut self.dag, &out.effects);
+        let out = self.h.run(input);
         self.record_surprises(&out);
-        self.last = out.clone();
-
-        let replayed = SessionState::replay(&self.log).expect("log must replay");
-        assert_eq!(replayed, self.state, "replay must equal the reducer state");
         out
     }
 
@@ -1255,10 +1083,6 @@ impl DeepSim {
         }
     }
 
-    fn later(&mut self, days: i64) {
-        self.now += Duration::days(days);
-    }
-
     fn submit(&mut self, confidence: u8) -> ReduceOutput {
         self.run(EngineInput::Command(Command::SubmitAnswer {
             submission: submission(confidence),
@@ -1281,7 +1105,6 @@ impl DeepSim {
         }))
     }
 
-    /// A learner answer then the tutor's verdict. Returns the verdict turn's output.
     fn answer(&mut self, kind: VerdictKind, confidence: u8) -> ReduceOutput {
         self.answer_with(verdict_of(kind), confidence)
     }
@@ -1358,7 +1181,7 @@ impl DeepSim {
             self.opener();
         } else if self.state.pending_flaw_key.is_some() {
             self.run(EngineInput::Command(Command::SubmitAnswer {
-                submission: flaw_submission(),
+                submission: flaw_submission(2, 2),
             }));
         } else {
             // The learner decides the verdict and confidence together when it answers.
@@ -1372,18 +1195,8 @@ impl DeepSim {
         true
     }
 
-    /// Replay from the events as emitted and after a JSON round trip.
     fn assert_replays(&self) {
-        let replayed = SessionState::replay(&self.log).expect("log must replay");
-        assert_eq!(replayed, self.state);
-        let json = serde_json::to_string(&self.log).unwrap();
-        let decoded: Vec<EventEnvelope> = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, self.log, "events survive a JSON round trip");
-        let replayed = SessionState::replay(&decoded).expect("decoded log must replay");
-        assert_eq!(
-            replayed, self.state,
-            "replay after a JSON round trip must equal the reducer state"
-        );
+        self.h.assert_json_replays();
     }
 }
 
@@ -1695,11 +1508,6 @@ fn synthesis_failure_weeks_later_repairs_the_decayed_prereq_and_returns_to_the_o
 // ---------------------------------------------------------------------------------------------
 // 4. Replay
 // ---------------------------------------------------------------------------------------------
-
-fn event_name(env: &EventEnvelope) -> String {
-    let text = format!("{:?}", env.event);
-    text.split([' ', '{']).next().unwrap_or_default().to_owned()
-}
 
 /// Every simulated session log replays to the state the reducer ended in, both from the events
 /// as emitted and after a `serde_json` round trip. `DeepSim::run` additionally compares replay

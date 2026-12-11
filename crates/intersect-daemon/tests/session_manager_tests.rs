@@ -1,15 +1,18 @@
 //! In-process session manager tests: vault lock, shared services, early return, Busy,
 //! optimistic locking, and the single `header_only` rule. No transport is involved.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use common::{fast, gated, options, start_daemon as start, track_params, wait_for_idle};
 use intersect_agents::provider::BoxFuture;
 use intersect_agents::{
     AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider,
 };
 use intersect_daemon::{
-    Connection, Daemon, DaemonError, DaemonHandle, DaemonOptions, SessionEvent, VaultLockError,
+    Connection, Daemon, DaemonError, DaemonHandle, SessionEvent, VaultLockError,
 };
 use intersect_domain::{
     CaptureId, CaptureItem, CaptureStatus, Command, ConfidencePct, DifficultyDirection, FsrsState,
@@ -25,68 +28,6 @@ use intersect_protocol::{
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, broadcast};
 
-/// A provider that blocks every call until the test opens the gate, so a cascade can be held
-/// in flight deterministically.
-struct GateProvider {
-    inner: MockLlmProvider,
-    gate: Arc<Semaphore>,
-}
-
-impl LlmProvider for GateProvider {
-    fn complete<'a>(
-        &'a self,
-        req: &'a CompletionRequest,
-    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
-        Box::pin(async move {
-            let permit = self
-                .gate
-                .acquire()
-                .await
-                .map_err(|_| AgentError::ProviderHttp {
-                    status: 500,
-                    body: "gate closed".into(),
-                })?;
-            permit.forget();
-            self.inner.complete(req).await
-        })
-    }
-}
-
-fn fast() -> Arc<dyn LlmProvider> {
-    Arc::new(MockLlmProvider::new())
-}
-
-fn gated(gate: Arc<Semaphore>) -> Arc<dyn LlmProvider> {
-    Arc::new(GateProvider {
-        inner: MockLlmProvider::new(),
-        gate,
-    })
-}
-
-fn options(tmp: &TempDir, provider: Arc<dyn LlmProvider>) -> DaemonOptions {
-    let mut options = DaemonOptions::new(tmp.path(), provider);
-    options.socket_path = tmp.path().join("intersect.sock");
-    options.start_watcher = false;
-    options
-}
-
-async fn start(tmp: &TempDir, provider: Arc<dyn LlmProvider>) -> Daemon {
-    Daemon::start(options(tmp, provider)).await.unwrap()
-}
-
-fn track_params(topic: &str) -> StartTrackParams {
-    StartTrackParams {
-        topic: Some(topic.into()),
-        capture_id: None,
-        target_level: None,
-        ambiguous: false,
-        source_ids: Vec::new(),
-        topic_id: None,
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    }
-}
-
 fn submit_answer() -> Command {
     Command::SubmitAnswer {
         submission: UserSubmission::PromptAndReason {
@@ -94,21 +35,6 @@ fn submit_answer() -> Command {
             final_answer: "a majority agrees".into(),
             confidence_pct: ConfidencePct::new(90).unwrap(),
         },
-    }
-}
-
-async fn wait_for_idle(handle: &DaemonHandle, session_id: &SessionId) {
-    let mut subscription = handle.subscribe(session_id).unwrap();
-    if !subscription.status.busy {
-        return;
-    }
-    loop {
-        match subscription.receiver.recv().await {
-            Ok(SessionEvent::Status(status)) if !status.busy => return,
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(err) => panic!("session stream closed: {err}"),
-        }
     }
 }
 

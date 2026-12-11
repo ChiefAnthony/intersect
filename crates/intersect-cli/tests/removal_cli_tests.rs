@@ -1,14 +1,15 @@
 //! `intersect delete ...` and `intersect reset ...`: they preview, ask, and run through the
 //! same daemon implementation the desktop app uses.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command as Process, Output, Stdio};
 
+use common::BIN;
 use serde_json::Value;
 use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_intersect");
 
 fn run(vault: &Path, args: &[&str]) -> Output {
     Process::new(BIN)

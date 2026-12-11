@@ -1,12 +1,11 @@
+mod common;
+
 use std::fs;
 
-use intersect_domain::{SourceId, SourceKind};
+use common::sid;
+use intersect_domain::SourceKind;
 use intersect_memory::chunk_source_path;
 use tempfile::TempDir;
-
-fn sid(raw: &str) -> SourceId {
-    SourceId::new(raw).unwrap()
-}
 
 fn prose_folder(tmp: &TempDir) -> std::path::PathBuf {
     let root = tmp.path().join("notes");

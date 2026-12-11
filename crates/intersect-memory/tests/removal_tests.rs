@@ -1,42 +1,24 @@
 //! Deleting and resetting tracks, sessions, sources and captures: semantics, recoverability,
 //! crash safety, and the traps around kept review sessions.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{TimeZone, Utc};
+use common::{at, bid, sess, sid, skid, subskill as base_subskill, tid, topic as base_topic};
 use intersect_domain::{
-    ActiveWorkspaceView, BeliefId, BeliefRecord, BeliefStatus, CaptureId, CaptureItem,
-    CaptureStatus, CheckKind, ConfidencePct, DomainEvent, EVENT_SCHEMA_VERSION, EventEnvelope,
-    EventSeq, EvidenceRecord, FsrsState, MasteryLevel, PrerequisiteWeight, ReviewCredit,
-    SemanticSurface, SessionId, SessionStage, SourceId, SourceKind, SourceRecord, StudyLanguage,
-    Subskill, SubskillId, Topic, TopicId, TrackPhase, TurnMode, TurnNumber, WorkspaceHeader,
+    ActiveWorkspaceView, BeliefRecord, BeliefStatus, CaptureId, CaptureItem, CaptureStatus,
+    CheckKind, ConfidencePct, DomainEvent, EventEnvelope, EventSeq, EvidenceRecord, FsrsState,
+    MasteryLevel, PrerequisiteWeight, ReviewCredit, SemanticSurface, SessionStage, SourceKind,
+    SourceRecord, StudyLanguage, Subskill, Topic, TrackPhase, TurnMode, TurnNumber,
+    WorkspaceHeader,
 };
 use intersect_memory::{
     RemovalOperation, RemovalTarget, SqliteIndex, SyncOutcome, VaultError, VaultStore, sync_path,
 };
 use tempfile::TempDir;
-
-fn tid(raw: &str) -> TopicId {
-    TopicId::new(raw).unwrap()
-}
-fn skid(raw: &str) -> SubskillId {
-    SubskillId::new(raw).unwrap()
-}
-fn sid(raw: &str) -> SourceId {
-    SourceId::new(raw).unwrap()
-}
-fn sess(raw: &str) -> SessionId {
-    SessionId::new(raw).unwrap()
-}
-fn bid(raw: &str) -> BeliefId {
-    BeliefId::new(raw).unwrap()
-}
-
-fn at() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()
-}
 
 fn view(topic: &str) -> ActiveWorkspaceView {
     ActiveWorkspaceView {
@@ -73,16 +55,12 @@ fn evidence() -> EvidenceRecord {
 
 fn topic(id: &str, subskills: &[&str], parent: Option<&str>, sources: &[&str]) -> Topic {
     Topic {
-        id: tid(id),
-        title: format!("Title of {id}"),
-        target_level: MasteryLevel::INDEPENDENT,
-        subskills: subskills.iter().map(|s| skid(s)).collect(),
         parent_topic: parent.map(tid),
         overview_markdown: format!("# {id}\n"),
         sources: sources.iter().map(|s| sid(s)).collect(),
-        source_scopes: Vec::new(),
         placement_completed: !subskills.is_empty(),
         study_language: StudyLanguage::Swedish,
+        ..base_topic(id, &format!("Title of {id}"), subskills)
     }
 }
 
@@ -92,11 +70,7 @@ fn skill(id: &str, topics: &[&str], prereqs: &[&str], level: MasteryLevel) -> Su
         weights.insert(skid(p), PrerequisiteWeight::new(0.7).unwrap());
     }
     Subskill {
-        id: skid(id),
         title: format!("Skill {id}"),
-        topics: topics.iter().map(|t| tid(t)).collect(),
-        mastery_level: level,
-        target_level: MasteryLevel::INDEPENDENT,
         prerequisites: prereqs.iter().map(|p| skid(p)).collect(),
         prerequisite_weights: weights,
         fsrs: FsrsState {
@@ -106,9 +80,8 @@ fn skill(id: &str, topics: &[&str], prereqs: &[&str], level: MasteryLevel) -> Su
             due: Some(at()),
         },
         evidence_at_current_level: vec![evidence()],
-        last_applied_events: BTreeMap::new(),
         notes_markdown: format!("# {id}\n\nMy own notes about {id}.\n"),
-        source_anchors: Vec::new(),
+        ..base_subskill(id, topics, level)
     }
 }
 
@@ -139,12 +112,7 @@ fn source(id: &str, origin: &Path, topics: &[&str]) -> SourceRecord {
 }
 
 fn envelope(seq: u64, event: DomainEvent) -> EventEnvelope {
-    EventEnvelope {
-        schema_version: EVENT_SCHEMA_VERSION,
-        seq: EventSeq::new(seq),
-        at: at(),
-        event,
-    }
+    common::envelope(seq, at(), event)
 }
 
 fn study_session(vault: &VaultStore, session: &str, topic_id: &str, touched: &str) {

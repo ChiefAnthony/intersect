@@ -242,142 +242,64 @@ async fn handle_request(
 }
 
 async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) -> MethodOutcome {
+    let daemon = connection.daemon_handle();
+    macro_rules! call {
+        (req $ty:ty => |$p:ident| $expr:expr) => {{
+            let $p = match parse_required::<$ty>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success($expr, BindingChange::None)
+        }};
+        (opt $ty:ty => |$p:ident| $expr:expr) => {{
+            let $p = match parse_params_or_empty::<$ty>(params) {
+                Ok(params) => params,
+                Err(error) => return failure(error),
+            };
+            success($expr, BindingChange::None)
+        }};
+        (empty $ty:ty => $expr:expr) => {{
+            if let Err(error) = parse_params_or_empty::<$ty>(params) {
+                return failure(error);
+            }
+            success($expr, BindingChange::None)
+        }};
+    }
+
     match method {
         methods::DISPATCH_COMMAND => {
-            let params = match parse_required::<DispatchCommandParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.dispatch_command(params).await,
-                BindingChange::None,
-            )
+            call!(req DispatchCommandParams => |p| connection.dispatch_command(p).await)
         }
-        methods::LIST_TOPICS => {
-            if let Err(error) = parse_params_or_empty::<ListParams>(params) {
-                return failure(error);
-            }
-            success(
-                connection.daemon_handle().list_topics(),
-                BindingChange::None,
-            )
-        }
-        methods::LIST_SESSIONS => {
-            if let Err(error) = parse_params_or_empty::<ListParams>(params) {
-                return failure(error);
-            }
-            success(
-                connection.daemon_handle().list_sessions(),
-                BindingChange::None,
-            )
-        }
-        methods::LIST_CAPTURES => {
-            if let Err(error) = parse_params_or_empty::<ListParams>(params) {
-                return failure(error);
-            }
-            success(
-                connection.daemon_handle().list_captures(),
-                BindingChange::None,
-            )
-        }
+        methods::LIST_TOPICS => call!(empty ListParams => daemon.list_topics()),
+        methods::LIST_SESSIONS => call!(empty ListParams => daemon.list_sessions()),
+        methods::LIST_CAPTURES => call!(empty ListParams => daemon.list_captures()),
         methods::INSPECT_WORKSPACE => {
-            let params = match parse_params_or_empty::<InspectWorkspaceParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(connection.inspect_workspace(params), BindingChange::None)
+            call!(opt InspectWorkspaceParams => |p| connection.inspect_workspace(p))
         }
-        methods::START_TRACK => {
-            let params = match parse_required::<StartTrackParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            match connection.start_track(params) {
-                Ok(accepted) => {
-                    let session_id = accepted.session_id.clone();
-                    MethodOutcome {
-                        result: to_value(accepted).map_err(MethodError::Typed),
-                        binding: BindingChange::Bound(session_id),
-                    }
-                }
-                Err(error) => failure(error),
-            }
-        }
+        methods::START_TRACK => match parse_required::<StartTrackParams>(params) {
+            Ok(params) => bound(connection.start_track(params)),
+            Err(error) => failure(error),
+        },
         methods::INGEST_SOURCE => {
-            let params = match parse_required::<IngestSourceParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(connection.ingest_source(params).await, BindingChange::None)
+            call!(req IngestSourceParams => |p| connection.ingest_source(p).await)
         }
-        methods::LIST_SOURCES => {
-            if let Err(error) = parse_params_or_empty::<ListParams>(params) {
-                return failure(error);
-            }
-            success(connection.list_sources().await, BindingChange::None)
-        }
+        methods::LIST_SOURCES => call!(empty ListParams => connection.list_sources().await),
         methods::GET_SOURCE_OUTLINE => {
-            let params = match parse_required::<GetSourceOutlineParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().get_source_outline(params),
-                BindingChange::None,
-            )
+            call!(req GetSourceOutlineParams => |p| daemon.get_source_outline(p))
         }
-        methods::PLAN_BOOK => {
-            let params = match parse_required::<PlanBookParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().plan_book(params),
-                BindingChange::None,
-            )
-        }
-        methods::RESUME_SESSION => {
-            let params = match parse_params_or_empty::<ResumeSessionParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            match connection.resume_session(params).await {
-                Ok((accepted, subscription)) => MethodOutcome {
-                    result: to_value(accepted).map_err(MethodError::Typed),
-                    binding: BindingChange::Attached(Box::new(subscription)),
-                },
-                Err(error) => failure(error),
-            }
-        }
-        methods::START_REVIEW => {
-            let params = match parse_params_or_empty::<StartReviewParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            match connection.start_review(params) {
-                Ok(accepted) => {
-                    let session_id = accepted.session_id.clone();
-                    MethodOutcome {
-                        result: to_value(accepted).map_err(MethodError::Typed),
-                        binding: BindingChange::Bound(session_id),
-                    }
-                }
-                Err(error) => failure(error),
-            }
-        }
-        methods::ATTACH_SESSION => {
-            let params = match parse_required::<AttachSessionParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            match connection.attach_session(params) {
-                Ok((accepted, subscription)) => MethodOutcome {
-                    result: to_value(accepted).map_err(MethodError::Typed),
-                    binding: BindingChange::Attached(Box::new(subscription)),
-                },
-                Err(error) => failure(error),
-            }
-        }
+        methods::PLAN_BOOK => call!(req PlanBookParams => |p| daemon.plan_book(p)),
+        methods::RESUME_SESSION => match parse_params_or_empty::<ResumeSessionParams>(params) {
+            Ok(params) => attached(connection.resume_session(params).await),
+            Err(error) => failure(error),
+        },
+        methods::START_REVIEW => match parse_params_or_empty::<StartReviewParams>(params) {
+            Ok(params) => bound(connection.start_review(params)),
+            Err(error) => failure(error),
+        },
+        methods::ATTACH_SESSION => match parse_required::<AttachSessionParams>(params) {
+            Ok(params) => attached(connection.attach_session(params)),
+            Err(error) => failure(error),
+        },
         methods::DETACH_SESSION => {
             if let Err(error) = parse_params_or_empty::<DetachSessionParams>(params) {
                 return failure(error);
@@ -385,163 +307,37 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
             success(connection.detach_session(), BindingChange::Detached)
         }
         methods::GET_KNOWLEDGE_FRONTIER => {
-            let params = match parse_params_or_empty::<GetKnowledgeFrontierParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().get_knowledge_frontier(params),
-                BindingChange::None,
-            )
+            call!(opt GetKnowledgeFrontierParams => |p| daemon.get_knowledge_frontier(p))
         }
         methods::LOG_MISCONCEPTION => {
-            let params = match parse_required::<LogMisconceptionParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().log_misconception(params).await,
-                BindingChange::None,
-            )
+            call!(req LogMisconceptionParams => |p| daemon.log_misconception(p).await)
         }
-        methods::CREATE_CAPTURE => {
-            let params = match parse_required::<CreateCaptureParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().create_capture(params),
-                BindingChange::None,
-            )
-        }
-        methods::GET_SETTINGS => {
-            if let Err(error) = parse_params_or_empty::<GetSettingsParams>(params) {
-                return failure(error);
-            }
-            success(
-                connection.daemon_handle().get_settings(),
-                BindingChange::None,
-            )
-        }
+        methods::CREATE_CAPTURE => call!(req CreateCaptureParams => |p| daemon.create_capture(p)),
+        methods::GET_SETTINGS => call!(empty GetSettingsParams => daemon.get_settings()),
         methods::UPDATE_SETTINGS => {
-            let params = match parse_params_or_empty::<UpdateSettingsParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().update_settings(params),
-                BindingChange::None,
-            )
+            call!(opt UpdateSettingsParams => |p| daemon.update_settings(p))
         }
-        methods::LIST_MODELS => {
-            let params = match parse_required::<ListModelsParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().list_models(params).await,
-                BindingChange::None,
-            )
-        }
-        methods::SET_API_KEY => {
-            let params = match parse_required::<SetApiKeyParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().set_api_key(params),
-                BindingChange::None,
-            )
-        }
-        methods::REBUILD_VAULT => {
-            if let Err(error) = parse_params_or_empty::<RebuildVaultParams>(params) {
-                return failure(error);
-            }
-            success(
-                connection.daemon_handle().rebuild_vault().await,
-                BindingChange::None,
-            )
-        }
+        methods::LIST_MODELS => call!(req ListModelsParams => |p| daemon.list_models(p).await),
+        methods::SET_API_KEY => call!(req SetApiKeyParams => |p| daemon.set_api_key(p)),
+        methods::REBUILD_VAULT => call!(empty RebuildVaultParams => daemon.rebuild_vault().await),
         methods::BACKFILL_EMBEDDINGS => {
-            let params = match parse_params_or_empty::<BackfillEmbeddingsParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().backfill_embeddings(params).await,
-                BindingChange::None,
-            )
+            call!(opt BackfillEmbeddingsParams => |p| daemon.backfill_embeddings(p).await)
         }
         methods::PREVIEW_REMOVAL => {
-            let params = match parse_required::<PreviewRemovalParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().preview_removal(params),
-                BindingChange::None,
-            )
+            call!(req PreviewRemovalParams => |p| daemon.preview_removal(p))
         }
-        methods::DELETE_TOPIC => {
-            let params = match parse_required::<DeleteTopicParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().delete_topic(params).await,
-                BindingChange::None,
-            )
-        }
-        methods::RESET_TOPIC => {
-            let params = match parse_required::<ResetTopicParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().reset_topic(params).await,
-                BindingChange::None,
-            )
-        }
+        methods::DELETE_TOPIC => call!(req DeleteTopicParams => |p| daemon.delete_topic(p).await),
+        methods::RESET_TOPIC => call!(req ResetTopicParams => |p| daemon.reset_topic(p).await),
         methods::DELETE_SESSION => {
-            let params = match parse_required::<DeleteSessionParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().delete_session(params).await,
-                BindingChange::None,
-            )
+            call!(req DeleteSessionParams => |p| daemon.delete_session(p).await)
         }
         methods::DELETE_SOURCE => {
-            let params = match parse_required::<DeleteSourceParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().delete_source(params).await,
-                BindingChange::None,
-            )
+            call!(req DeleteSourceParams => |p| daemon.delete_source(p).await)
         }
         methods::DELETE_CAPTURE => {
-            let params = match parse_required::<DeleteCaptureParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().delete_capture(params).await,
-                BindingChange::None,
-            )
+            call!(req DeleteCaptureParams => |p| daemon.delete_capture(p).await)
         }
-        methods::OPEN_SURFACE => {
-            let params = match parse_required::<OpenSurfaceParams>(params) {
-                Ok(params) => params,
-                Err(error) => return failure(error),
-            };
-            success(
-                connection.daemon_handle().open_surface(params).await,
-                BindingChange::None,
-            )
-        }
+        methods::OPEN_SURFACE => call!(req OpenSurfaceParams => |p| daemon.open_surface(p).await),
         _ => MethodOutcome {
             result: Err(MethodError::Standard(JsonRpcError {
                 code: METHOD_NOT_FOUND,
@@ -550,6 +346,31 @@ async fn dispatch(connection: &Connection, method: &str, params: Option<Value>) 
             })),
             binding: BindingChange::None,
         },
+    }
+}
+
+fn bound(result: Result<intersect_protocol::SessionAccepted, RpcError>) -> MethodOutcome {
+    match result {
+        Ok(accepted) => {
+            let session_id = accepted.session_id.clone();
+            MethodOutcome {
+                result: to_value(accepted).map_err(MethodError::Typed),
+                binding: BindingChange::Bound(session_id),
+            }
+        }
+        Err(error) => failure(error),
+    }
+}
+
+fn attached(
+    result: Result<(intersect_protocol::SessionAccepted, SessionSubscription), RpcError>,
+) -> MethodOutcome {
+    match result {
+        Ok((accepted, subscription)) => MethodOutcome {
+            result: to_value(accepted).map_err(MethodError::Typed),
+            binding: BindingChange::Attached(Box::new(subscription)),
+        },
+        Err(error) => failure(error),
     }
 }
 

@@ -9,13 +9,13 @@ use intersect_protocol::{
     AUTO_EMBEDDER, AttachSessionParams, BackfillEmbeddingsParams, BackfillEmbeddingsResult,
     CreateCaptureParams, CreateCaptureResult, DetachSessionParams, DetachSessionResult,
     DispatchCommandParams, GetSettingsParams, GetSourceOutlineParams, GetSourceOutlineResult,
-    HelloParams, HelloResult, IngestSourceParams, IngestSourceResult, InspectWorkspaceParams,
-    InspectWorkspaceResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    ListModelsParams, ListModelsResult, ListParams, PROTOCOL_VERSION, PlanBookParams,
-    PlanBookResult, PreviewRemovalParams, RebuildVaultParams, RebuildVaultResult, RemovalPreview,
-    RemovalResult, RemovalTarget, RequestId, ResumeSessionParams, RpcError, SessionAccepted,
-    SessionClosedParams, SessionStatusParams, SetApiKeyParams, SettingsResult, StartReviewParams,
-    StartTrackParams, UpdateSettingsParams, ViewUpdatedParams, methods,
+    HelloParams, HelloResult, IngestSourceParams, IngestSourceResult, JSONRPC_VERSION,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListModelsParams, ListModelsResult,
+    ListParams, PROTOCOL_VERSION, PlanBookParams, PlanBookResult, PreviewRemovalParams,
+    RebuildVaultParams, RebuildVaultResult, RemovalPreview, RemovalResult, RemovalTarget,
+    RequestId, ResumeSessionParams, RpcError, SessionAccepted, SessionClosedParams,
+    SessionStatusParams, SetApiKeyParams, SettingsResult, StartReviewParams, StartTrackParams,
+    UpdateSettingsParams, ViewUpdatedParams, methods,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -55,10 +55,7 @@ struct IoState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingKind {
     Dispatch,
-    Attach,
-    StartTrack,
-    ResumeSession,
-    StartReview,
+    BindSession,
     ListSessions,
     ListCaptures,
     ListTopics,
@@ -78,8 +75,6 @@ enum PendingKind {
     Remove,
     ReconnectAttach,
     ReconnectResume,
-    ReconnectAttachRetry,
-    ReconnectInspect,
 }
 
 impl IoState {
@@ -243,7 +238,7 @@ impl WorkspaceTransport for DaemonRpcTransport {
         self.send_request(
             methods::ATTACH_SESSION,
             AttachSessionParams { session_id },
-            PendingKind::Attach,
+            PendingKind::BindSession,
         )
     }
 
@@ -391,14 +386,14 @@ impl WorkspaceTransport for DaemonRpcTransport {
     }
 
     fn start_track(&self, params: StartTrackParams) -> Result<RequestId, TransportError> {
-        self.send_request(methods::START_TRACK, params, PendingKind::StartTrack)
+        self.send_request(methods::START_TRACK, params, PendingKind::BindSession)
     }
 
     fn resume_session(&self, session_id: Option<SessionId>) -> Result<RequestId, TransportError> {
         self.send_request(
             methods::RESUME_SESSION,
             ResumeSessionParams { session_id },
-            PendingKind::ResumeSession,
+            PendingKind::BindSession,
         )
     }
 
@@ -406,7 +401,7 @@ impl WorkspaceTransport for DaemonRpcTransport {
         self.send_request(
             methods::START_REVIEW,
             StartReviewParams { quick },
-            PendingKind::StartReview,
+            PendingKind::BindSession,
         )
     }
 
@@ -570,28 +565,7 @@ fn reconnect_resume_line(io: &IoState) -> Option<String> {
 }
 
 fn reconnect_attach_line(io: &IoState) -> Option<String> {
-    reconnect_session_line(
-        io,
-        PendingKind::ReconnectAttachRetry,
-        methods::ATTACH_SESSION,
-    )
-}
-
-/// `resume_session` binds without sending a snapshot, so hydrate explicitly. The snapshot
-/// carries the same `view_seq`, which lets the draft rule keep the learner's draft.
-fn reconnect_inspect_line(io: &IoState, session_id: SessionId) -> Option<String> {
-    let id = RequestId::Number(io.next_id.fetch_add(1, Ordering::Relaxed));
-    io.pending
-        .lock()
-        .ok()?
-        .insert(id.clone(), PendingKind::ReconnectInspect);
-    request_line(
-        id,
-        methods::INSPECT_WORKSPACE,
-        InspectWorkspaceParams {
-            session_id: Some(session_id),
-        },
-    )
+    reconnect_session_line(io, PendingKind::ReconnectAttach, methods::ATTACH_SESSION)
 }
 
 fn reconnect_session_line(io: &IoState, kind: PendingKind, method: &str) -> Option<String> {
@@ -673,17 +647,6 @@ fn response_event(
                 }
                 (Some(reconnect_error("reopen", &error)), None)
             }
-            PendingKind::ReconnectAttachRetry => {
-                // The other client may still be installing the session. Resume again; its
-                // eventual `SessionHeld` sends us back to attach.
-                if matches!(&error, ResponseError::Typed(RpcError::NotFound { .. }))
-                    && io.reconnect_retry()
-                    && let Some(line) = reconnect_resume_line(io)
-                {
-                    return (None, Some(line));
-                }
-                (Some(reconnect_error("re-attach", &error)), None)
-            }
             PendingKind::GetSourceOutline(source_id) => (
                 // An older daemon or a source without sections simply has no chooser.
                 Some(TransportEvent::SourceOutlineUnavailable(source_id)),
@@ -734,24 +697,19 @@ fn response_event(
 
     match kind {
         PendingKind::Dispatch => (Some(TransportEvent::Response { id, error: None }), None),
-        PendingKind::ReconnectAttach
-        | PendingKind::ReconnectResume
-        | PendingKind::ReconnectAttachRetry => {
+        PendingKind::ReconnectAttach | PendingKind::ReconnectResume | PendingKind::BindSession => {
             match serde_json::from_value::<SessionAccepted>(result) {
                 Ok(accepted) => {
-                    io.reset_reconnect_attempts();
+                    if matches!(
+                        kind,
+                        PendingKind::ReconnectAttach | PendingKind::ReconnectResume
+                    ) {
+                        io.reset_reconnect_attempts();
+                    }
                     if let Ok(mut slot) = io.last_session.lock() {
                         *slot = Some(accepted.session_id.clone());
                     }
-                    let followup = if matches!(
-                        kind,
-                        PendingKind::ReconnectResume | PendingKind::ReconnectAttachRetry
-                    ) {
-                        reconnect_inspect_line(io, accepted.session_id.clone())
-                    } else {
-                        None
-                    };
-                    (Some(TransportEvent::SessionBound(accepted)), followup)
+                    (Some(TransportEvent::SessionBound(accepted)), None)
                 }
                 Err(error) => (
                     Some(TransportEvent::Error(format!(
@@ -761,41 +719,6 @@ fn response_event(
                 ),
             }
         }
-        PendingKind::ReconnectInspect => {
-            match serde_json::from_value::<InspectWorkspaceResult>(result) {
-                Ok(inspected) => (
-                    Some(TransportEvent::ViewUpdated {
-                        view: inspected.view,
-                        is_header_only: false,
-                        view_seq: inspected.view_seq,
-                    }),
-                    None,
-                ),
-                Err(error) => (
-                    Some(TransportEvent::Error(format!(
-                        "invalid workspace snapshot: {error}"
-                    ))),
-                    None,
-                ),
-            }
-        }
-        PendingKind::Attach
-        | PendingKind::StartTrack
-        | PendingKind::ResumeSession
-        | PendingKind::StartReview => match serde_json::from_value::<SessionAccepted>(result) {
-            Ok(accepted) => {
-                if let Ok(mut slot) = io.last_session.lock() {
-                    *slot = Some(accepted.session_id.clone());
-                }
-                (Some(TransportEvent::SessionBound(accepted)), None)
-            }
-            Err(error) => (
-                Some(TransportEvent::Error(format!(
-                    "invalid session result: {error}"
-                ))),
-                None,
-            ),
-        },
         PendingKind::ListSessions => (map_result(result, TransportEvent::SessionsListed), None),
         PendingKind::ListCaptures => (map_result(result, TransportEvent::CapturesListed), None),
         PendingKind::ListTopics => (map_result(result, TransportEvent::TopicsListed), None),

@@ -24,11 +24,12 @@ use intersect_domain::{
 
 use crate::fsrs::retrievability;
 use crate::mastery::demote_subskill;
-use crate::reducer::{EngineError, EngineInput, MAX_VALIDATION_RETRIES};
-use crate::scheduling::{FsrsUpdate, nominate_weak_prereq, rating_for, schedule_outcome};
-use crate::validation::{
-    ValidationError, validate_suspected_prereq, validate_turn_fields_in_stage_with_language,
+use crate::reducer::{
+    EngineError, EngineInput, MAX_VALIDATION_RETRIES, extract_beliefs_effect, push_fsrs_updates,
+    push_mastery_update,
 };
+use crate::scheduling::{FsrsUpdate, nominate_weak_prereq, rating_for, schedule_outcome};
+use crate::validation::{ValidationError, validate_suspected_prereq, validate_turn_fields};
 
 pub const QUICK_REVIEW_CAP: usize = 5;
 pub const FULL_REVIEW_CAP: usize = 20;
@@ -355,16 +356,7 @@ impl Emitter {
 
     /// Append an event and fold it into the working state.
     fn emit(&mut self, event: DomainEvent) -> Result<EventSeq, EngineError> {
-        let env = EventEnvelope {
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: self.state.last_seq.next(),
-            at: self.now,
-            event,
-        };
-        self.state.apply_event(&env)?;
-        let seq = env.seq;
-        self.events.push(env);
-        Ok(seq)
+        emit_into(&mut self.state, &mut self.events, self.now, event)
     }
 
     fn finish(self) -> ReviewReduceOutput {
@@ -376,25 +368,34 @@ impl Emitter {
     }
 
     fn emit_fsrs(&mut self, updates: Vec<FsrsUpdate>) -> Result<(), EngineError> {
-        for u in updates {
-            let seq = self.emit(DomainEvent::FsrsUpdated {
-                subskill_id: u.subskill_id.clone(),
-                credit: u.credit,
-                before: u.before.clone(),
-                after: u.after.clone(),
-            })?;
-            self.effects.push(Effect::PersistVaultMutation {
-                mutation: VaultMutation::ApplyFsrsUpdate {
-                    session_id: self.state.session_id.clone(),
-                    seq,
-                    subskill_id: u.subskill_id,
-                    before: u.before,
-                    after: u.after,
-                },
-            });
-        }
-        Ok(())
+        let (sid, now, state, events) = (
+            self.state.session_id.clone(),
+            self.now,
+            &mut self.state,
+            &mut self.events,
+        );
+        push_fsrs_updates(&sid, updates, &mut self.effects, |e| {
+            emit_into(state, events, now, e)
+        })
     }
+}
+
+fn emit_into(
+    state: &mut ReviewSessionState,
+    events: &mut Vec<EventEnvelope>,
+    now: DateTime<Utc>,
+    event: DomainEvent,
+) -> Result<EventSeq, EngineError> {
+    let env = EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        seq: state.last_seq.next(),
+        at: now,
+        event,
+    };
+    state.apply_event(&env)?;
+    let seq = env.seq;
+    events.push(env);
+    Ok(seq)
 }
 
 fn topic_of(dag: &SkillDag, id: &SubskillId) -> Option<TopicId> {
@@ -662,16 +663,17 @@ fn reduce_active(
             let effect = tutor_effect(&em.state, dag, None, 0)?;
             em.effects.push(effect);
         }
-        EngineInput::Command(Command::PauseSession) => {
+        EngineInput::Command(Command::PauseSession)
+        | EngineInput::Command(Command::ResumeSession) => {
+            let paused = matches!(input, EngineInput::Command(Command::PauseSession));
             let mut view = state.active_view.clone();
-            view.header.paused = true;
-            em.emit(DomainEvent::SessionPaused { view: view.clone() })?;
-            em.effects.push(Effect::UpdateUiSurface { view });
-        }
-        EngineInput::Command(Command::ResumeSession) => {
-            let mut view = state.active_view.clone();
-            view.header.paused = false;
-            em.emit(DomainEvent::SessionResumed { view: view.clone() })?;
+            view.header.paused = paused;
+            let event = if paused {
+                DomainEvent::SessionPaused { view: view.clone() }
+            } else {
+                DomainEvent::SessionResumed { view: view.clone() }
+            };
+            em.emit(event)?;
             em.effects.push(Effect::UpdateUiSurface { view });
         }
         EngineInput::Runtime(RuntimeEvent::TutorValidationFailed { reason, attempt }) => {
@@ -715,7 +717,7 @@ fn handle_tutor_turn(
         .cloned()
         .ok_or_else(|| EngineError::Replay("review has no active subskill".into()))?;
 
-    validate_turn_fields_in_stage_with_language(
+    validate_turn_fields(
         &mut output,
         TrackPhase::Review,
         SessionStage::ColdRecall,
@@ -772,25 +774,18 @@ fn handle_tutor_turn(
         };
         em.emit_fsrs(schedule_outcome(dag, &check.prereq, rating, now, cfg))?;
         if !recalled && let Some(sub) = dag.subskills.get(&check.prereq) {
-            let (before_level, after_level, evidence_cleared) = demote_subskill(sub);
-            let seq = em.emit(DomainEvent::MasteryUpdated {
-                subskill_id: check.prereq.clone(),
-                before_level,
-                after_level,
-                evidence_added: None,
-                evidence_cleared,
-            })?;
-            em.effects.push(Effect::PersistVaultMutation {
-                mutation: VaultMutation::ApplyMasteryUpdate {
-                    session_id: state.session_id.clone(),
-                    seq,
-                    subskill_id: check.prereq.clone(),
-                    before_level,
-                    after_level,
-                    evidence_added: None,
-                    evidence_cleared,
-                },
-            });
+            let (before, after) = demote_subskill(sub);
+            let (s, evs, effs) = (&mut em.state, &mut em.events, &mut em.effects);
+            push_mastery_update(
+                &state.session_id,
+                &check.prereq,
+                before,
+                after,
+                None,
+                true,
+                effs,
+                |e| emit_into(s, evs, now, e),
+            )?;
         }
         next_target = next_queued(em)?.map(|id| (id, TurnMode::Normal));
     } else {
@@ -815,17 +810,13 @@ fn handle_tutor_turn(
         };
     }
 
-    let (scratchpad, answer) = submission.reasoning_and_answer();
-    if !scratchpad.trim().is_empty() || !answer.trim().is_empty() {
-        em.effects.push(Effect::ExtractBeliefs {
-            session_id: state.session_id.clone(),
-            turn: state.turn,
-            subskill_id: active.clone(),
-            scratchpad,
-            answer,
-            misconceptions: verdict.detected_misconceptions.clone(),
-        });
-    }
+    em.effects.extend(extract_beliefs_effect(
+        &state.session_id,
+        state.turn,
+        active.clone(),
+        &submission,
+        &verdict,
+    ));
 
     let explanation = output.explanation_markdown.clone();
     match next_target {

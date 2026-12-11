@@ -1,96 +1,25 @@
 //! CC-1 regression tests: the engine owns the active question, and every grading prompt and the
 //! belief extractor receive exactly the question the learner was shown.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use intersect_agents::provider::BoxFuture;
-use intersect_agents::{
-    AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider,
+use common::{
+    SpyProvider, answer, chunk_ref, finish_diagnostic_runtime as finish_diagnostic, hash_config,
+    submit_runtime as submit,
 };
 use intersect_daemon::{ReviewRuntime, SessionRuntime};
 use intersect_domain::{
-    Command, ConfidencePct, FsrsState, MasteryLevel, SemanticSurface, SourceChunkRef, SourceRecord,
-    SourceScope, Subskill, SubskillId, Topic, TopicId, TrackPhase, UserSubmission,
+    Command, FsrsState, MasteryLevel, SemanticSurface, SourceChunkRef, SourceRecord, SourceScope,
+    Subskill, SubskillId, Topic, TopicId, TrackPhase,
 };
-use intersect_memory::{VaultConfig, VaultStore, chunk_source_path, source_id_for};
+use intersect_memory::{VaultStore, chunk_source_path, source_id_for};
 use tempfile::TempDir;
-
-struct SpyProvider {
-    inner: MockLlmProvider,
-    requests: Mutex<Vec<CompletionRequest>>,
-}
-
-impl SpyProvider {
-    fn new() -> Self {
-        Self {
-            inner: MockLlmProvider::new(),
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn requests(&self) -> Vec<CompletionRequest> {
-        self.requests.lock().unwrap().clone()
-    }
-
-    fn prompts_for_role(&self, role: &str) -> Vec<String> {
-        let marker = format!("ROLE={role}");
-        self.requests()
-            .into_iter()
-            .filter(|request| {
-                request
-                    .dynamic_prompt
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.trim() == marker)
-            })
-            .map(|request| request.dynamic_prompt)
-            .collect()
-    }
-
-    fn last_tutor_prompt(&self) -> String {
-        self.prompts_for_role("tutor")
-            .pop()
-            .expect("a tutor prompt was recorded")
-    }
-}
-
-impl LlmProvider for SpyProvider {
-    fn complete<'a>(
-        &'a self,
-        req: &'a CompletionRequest,
-    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
-        Box::pin(async move {
-            self.requests.lock().unwrap().push(req.clone());
-            self.inner.complete(req).await
-        })
-    }
-}
-
-fn hash_config() -> VaultConfig {
-    let mut config = VaultConfig::default();
-    config.embeddings.provider = "hash".into();
-    config.embeddings.model = "hash".into();
-    config.embeddings.dimensions = intersect_domain::HASH_EMBEDDING_DIMS;
-    config
-}
-
-fn answer(text: &str, confidence: u8) -> UserSubmission {
-    UserSubmission::PromptAndReason {
-        reasoning_scratchpad: "reasoning through the invariant".into(),
-        final_answer: text.into(),
-        confidence_pct: ConfidencePct::new(confidence).unwrap(),
-    }
-}
-
-async fn submit(rt: &mut SessionRuntime, submission: UserSubmission) {
-    rt.dispatch(Command::SubmitAnswer { submission })
-        .await
-        .unwrap();
-}
 
 fn shown_prompt(rt: &SessionRuntime) -> String {
     match &rt.active_view().surface {
@@ -99,26 +28,6 @@ fn shown_prompt(rt: &SessionRuntime) -> String {
         } => prompt_markdown.clone(),
         other => panic!("expected a prompt surface, got {other:?}"),
     }
-}
-
-/// Completes the remaining diagnostic turns and confirms placement.
-async fn finish_diagnostic(rt: &mut SessionRuntime) {
-    while rt.state().phase == TrackPhase::Diagnostic {
-        submit(
-            rt,
-            UserSubmission::PromptAndReason {
-                reasoning_scratchpad: "not sure".into(),
-                final_answer: "idk".into(),
-                confidence_pct: ConfidencePct::new(20).unwrap(),
-            },
-        )
-        .await;
-    }
-    rt.dispatch(Command::ConfirmPlacement {
-        override_focus: None,
-    })
-    .await
-    .unwrap();
 }
 
 #[tokio::test]
@@ -360,15 +269,6 @@ fn shown_prompt_review(rt: &ReviewRuntime) -> String {
             prompt_markdown, ..
         } => prompt_markdown.clone(),
         other => panic!("expected a prompt surface, got {other:?}"),
-    }
-}
-
-fn chunk_ref(chunk: &intersect_domain::SourceChunk) -> SourceChunkRef {
-    SourceChunkRef {
-        source_id: chunk.source_id.clone(),
-        chunk_index: chunk.chunk_index,
-        citation: chunk.citation.clone(),
-        content_hash: chunk.content_hash.clone(),
     }
 }
 

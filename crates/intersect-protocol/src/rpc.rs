@@ -9,8 +9,8 @@ use crate::error::{RpcError, to_jsonrpc_error};
 
 pub const JSONRPC_VERSION: &str = "2.0";
 
-/// Serde helper: an absent optional field deserializes to `None` without requiring the
-/// payload type to implement `Default`.
+/// Generic `#[derive(Deserialize)]` adds `T: Default` for bare `#[serde(default)]`; this keeps
+/// `Option<P>` / `Option<R>` deserializable for payload types without `Default`.
 fn none<T>() -> Option<T> {
     None
 }
@@ -53,16 +53,6 @@ impl<P> JsonRpcRequest<P> {
             params: Some(params),
         }
     }
-
-    /// A request whose method takes no params (list methods and `detach_session` accept this).
-    pub fn without_params(id: impl Into<RequestId>, method: impl Into<String>) -> Self {
-        Self {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
-            id: id.into(),
-            method: method.into(),
-            params: None,
-        }
-    }
 }
 
 /// A JSON-RPC error object. `message` is always human-readable; `data` is the typed variant.
@@ -70,14 +60,8 @@ impl<P> JsonRpcRequest<P> {
 pub struct JsonRpcError {
     pub code: i64,
     pub message: String,
-    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<RpcError>,
-}
-
-impl JsonRpcError {
-    pub fn from_error(error: &RpcError) -> Self {
-        to_jsonrpc_error(error)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

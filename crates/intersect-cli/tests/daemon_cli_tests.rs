@@ -1,51 +1,16 @@
 //! End-to-end tests for the `intersect daemon` CLI contract and the `intersect ui` client.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, Output, Stdio};
+use std::process::{Command as Process, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use common::{BIN, kill_daemon, spawn_daemon, wait_for_socket};
 use intersect_daemon::VaultDaemonLock;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-const BIN: &str = env!("CARGO_BIN_EXE_intersect");
-
-fn wait_for_socket(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !path.exists() {
-        if Instant::now() >= deadline {
-            panic!("the daemon socket never appeared at {}", path.display());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // The listener is bound just before the file is visible.
-    std::thread::sleep(Duration::from_millis(100));
-}
-
-fn spawn_daemon(vault: &Path, socket: &Path) -> Child {
-    let child = Process::new(BIN)
-        .args([
-            "daemon",
-            "--vault",
-            vault.to_str().unwrap(),
-            "--socket",
-            socket.to_str().unwrap(),
-            "--mock",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    wait_for_socket(socket);
-    child
-}
-
-fn kill_daemon(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
 
 fn start_session(_vault: &Path, socket: &Path, topic: &str) -> String {
     let mut child = Process::new(BIN)

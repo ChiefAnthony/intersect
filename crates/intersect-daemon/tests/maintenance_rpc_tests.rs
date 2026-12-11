@@ -1,89 +1,14 @@
 //! `rebuild_vault` and `backfill_embeddings`, and the `auto` embedder, over JSON-RPC.
 
+mod common;
+
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use intersect_agents::MockLlmProvider;
-use intersect_daemon::{Daemon, DaemonHandle, DaemonOptions, spawn_duplex_connection};
+use common::{RpcClient, start_rpc as start};
 use intersect_protocol::methods;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
-use tokio::time::timeout;
-
-const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
-
-fn options(tmp: &TempDir, mock: bool) -> DaemonOptions {
-    let mut options = DaemonOptions::new(tmp.path(), Arc::new(MockLlmProvider::new()));
-    options.socket_path = tmp.path().join("intersect.sock");
-    options.start_watcher = false;
-    options.mock = mock;
-    options
-}
-
-async fn start(tmp: &TempDir, mock: bool) -> (Daemon, RpcClient) {
-    let daemon = Daemon::start(options(tmp, mock)).await.unwrap();
-    let client = connect(&daemon.handle()).await;
-    (daemon, client)
-}
-
-struct RpcClient {
-    reader: BufReader<ReadHalf<DuplexStream>>,
-    writer: WriteHalf<DuplexStream>,
-    next_id: u64,
-}
-
-impl RpcClient {
-    async fn call(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let mut line = serde_json::to_string(&frame).unwrap();
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await.unwrap();
-        self.writer.flush().await.unwrap();
-        loop {
-            let mut response = String::new();
-            let read = timeout(FRAME_TIMEOUT, self.reader.read_line(&mut response))
-                .await
-                .expect("timed out waiting for a daemon frame")
-                .unwrap();
-            assert!(read > 0, "the daemon closed the connection");
-            let value: Value = serde_json::from_str(response.trim()).unwrap();
-            if value.get("id") == Some(&json!(id)) {
-                return value;
-            }
-        }
-    }
-
-    async fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let frame = self.call(method, params).await;
-        if let Some(error) = frame.get("error") {
-            panic!("request `{method}` failed: {error}");
-        }
-        frame["result"].clone()
-    }
-
-    async fn call_error(&mut self, method: &str, params: Value) -> Value {
-        let frame = self.call(method, params).await;
-        frame
-            .get("error")
-            .cloned()
-            .unwrap_or_else(|| panic!("request `{method}` unexpectedly succeeded: {frame}"))
-    }
-}
-
-async fn connect(handle: &DaemonHandle) -> RpcClient {
-    let (client, server) = tokio::io::duplex(64 * 1024);
-    spawn_duplex_connection(handle, server);
-    let (reader, writer) = tokio::io::split(client);
-    RpcClient {
-        reader: BufReader::new(reader),
-        writer,
-        next_id: 1,
-    }
-}
 
 fn write_book(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("systems.md");

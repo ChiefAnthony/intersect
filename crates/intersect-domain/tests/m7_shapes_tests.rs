@@ -46,6 +46,26 @@ fn anchor(source: SourceId, chunk_index: u32) -> ProposedSourceAnchor {
     }
 }
 
+fn single_subskill_curriculum(source_anchors: Vec<ProposedSourceAnchor>) -> MappedCurriculum {
+    MappedCurriculum {
+        topic_id: TopicId::new("raft-consensus").unwrap(),
+        title: "Raft".into(),
+        subskills: vec![ProposedSubskill {
+            id: intersect_domain::SubskillId::new("raft-leader-election").unwrap(),
+            title: "Leader Election".into(),
+            prerequisites: Vec::new(),
+            prerequisite_weights: Default::default(),
+            initial_notes: String::new(),
+            source_anchors,
+            resolved_anchors: Vec::new(),
+        }],
+        overview_markdown: String::new(),
+        sources: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
+    }
+}
+
 #[test]
 fn source_section_round_trips_and_skips_missing_pages() {
     let section = SourceSection {
@@ -73,27 +93,6 @@ fn source_section_round_trips_and_skips_missing_pages() {
     let rendered = serde_json::to_string(&bare).unwrap();
     assert!(!rendered.contains("page_start"));
     assert!(!rendered.contains("page_end"));
-}
-
-#[test]
-fn source_chunk_round_trips_optional_section_index() {
-    let with_section = chunk(2, "raft.pdf p.3", "hash-two");
-    let json = serde_json::to_string(&with_section).unwrap();
-    assert_eq!(
-        serde_json::from_str::<SourceChunk>(&json).unwrap(),
-        with_section
-    );
-
-    let bare: SourceChunk = serde_json::from_str(
-        r#"{"source_id":"src-raft","chunk_index":0,"citation":"a","content":"c","content_hash":"h"}"#,
-    )
-    .unwrap();
-    assert_eq!(bare.section_index, None);
-    assert!(
-        !serde_json::to_string(&bare)
-            .unwrap()
-            .contains("section_index")
-    );
 }
 
 #[test]
@@ -363,118 +362,38 @@ fn validate_overwrites_llm_sources_scopes_and_parent_topic() {
 
 #[test]
 fn validate_rejects_empty_candidates() {
-    let curriculum = MappedCurriculum {
-        topic_id: TopicId::new("raft-consensus").unwrap(),
-        title: "Raft".into(),
-        subskills: vec![ProposedSubskill {
-            id: intersect_domain::SubskillId::new("raft-leader-election").unwrap(),
-            title: "Leader Election".into(),
-            prerequisites: Vec::new(),
-            prerequisite_weights: Default::default(),
-            initial_notes: String::new(),
-            source_anchors: vec![anchor(source_id(), 0)],
-            resolved_anchors: Vec::new(),
-        }],
-        overview_markdown: String::new(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    };
+    let curriculum = single_subskill_curriculum(vec![anchor(source_id(), 0)]);
     let error = validate_and_stamp_grounded_curriculum(curriculum, &[]).unwrap_err();
     assert!(error.contains("no candidate source chunks"), "{error}");
 }
 
 #[test]
 fn validate_rejects_subskill_without_anchors() {
-    let curriculum = MappedCurriculum {
-        topic_id: TopicId::new("raft-consensus").unwrap(),
-        title: "Raft".into(),
-        subskills: vec![ProposedSubskill {
-            id: intersect_domain::SubskillId::new("raft-leader-election").unwrap(),
-            title: "Leader Election".into(),
-            prerequisites: Vec::new(),
-            prerequisite_weights: Default::default(),
-            initial_notes: String::new(),
-            source_anchors: Vec::new(),
-            resolved_anchors: Vec::new(),
-        }],
-        overview_markdown: String::new(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    };
+    let curriculum = single_subskill_curriculum(Vec::new());
     let error = validate_and_stamp_grounded_curriculum(curriculum, &candidates()).unwrap_err();
     assert!(error.contains("has no source anchors"), "{error}");
 }
 
 #[test]
 fn validate_rejects_anchor_absent_from_candidates() {
-    let curriculum = MappedCurriculum {
-        topic_id: TopicId::new("raft-consensus").unwrap(),
-        title: "Raft".into(),
-        subskills: vec![ProposedSubskill {
-            id: intersect_domain::SubskillId::new("raft-leader-election").unwrap(),
-            title: "Leader Election".into(),
-            prerequisites: Vec::new(),
-            prerequisite_weights: Default::default(),
-            initial_notes: String::new(),
-            source_anchors: vec![anchor(source_id(), 99)],
-            resolved_anchors: Vec::new(),
-        }],
-        overview_markdown: String::new(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    };
+    let curriculum = single_subskill_curriculum(vec![anchor(source_id(), 99)]);
     let error = validate_and_stamp_grounded_curriculum(curriculum, &candidates()).unwrap_err();
     assert!(error.contains("missing chunk 99"), "{error}");
 
-    let wrong_source = MappedCurriculum {
-        topic_id: TopicId::new("raft-consensus").unwrap(),
-        title: "Raft".into(),
-        subskills: vec![ProposedSubskill {
-            id: intersect_domain::SubskillId::new("raft-leader-election").unwrap(),
-            title: "Leader Election".into(),
-            prerequisites: Vec::new(),
-            prerequisite_weights: Default::default(),
-            initial_notes: String::new(),
-            source_anchors: vec![anchor(other_source_id(), 1)],
-            resolved_anchors: Vec::new(),
-        }],
-        overview_markdown: String::new(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    };
+    let wrong_source = single_subskill_curriculum(vec![anchor(other_source_id(), 1)]);
     let error = validate_and_stamp_grounded_curriculum(wrong_source, &candidates()).unwrap_err();
     assert!(error.contains("src-other"), "{error}");
 }
 
 #[test]
 fn validate_deduplicates_anchors_preserving_first_seen_order() {
-    let curriculum = MappedCurriculum {
-        topic_id: TopicId::new("raft-consensus").unwrap(),
-        title: "Raft".into(),
-        subskills: vec![ProposedSubskill {
-            id: intersect_domain::SubskillId::new("raft-leader-election").unwrap(),
-            title: "Leader Election".into(),
-            prerequisites: Vec::new(),
-            prerequisite_weights: Default::default(),
-            initial_notes: String::new(),
-            source_anchors: vec![
-                anchor(source_id(), 1),
-                anchor(source_id(), 0),
-                anchor(source_id(), 1),
-                anchor(source_id(), 0),
-                anchor(source_id(), 3),
-            ],
-            resolved_anchors: Vec::new(),
-        }],
-        overview_markdown: String::new(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    };
+    let curriculum = single_subskill_curriculum(vec![
+        anchor(source_id(), 1),
+        anchor(source_id(), 0),
+        anchor(source_id(), 1),
+        anchor(source_id(), 0),
+        anchor(source_id(), 3),
+    ]);
     let stamped = validate_and_stamp_grounded_curriculum(curriculum, &candidates()).unwrap();
     let indices: Vec<u32> = stamped.subskills[0]
         .resolved_anchors

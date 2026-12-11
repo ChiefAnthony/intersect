@@ -151,6 +151,22 @@ fn is_question_word(word: &str) -> bool {
     INTERROGATIVE_WORDS.contains(&word) || AUXILIARY_STARTERS.contains(&word)
 }
 
+fn has_substantive_tail(tokens: &[&str], min_words: usize) -> bool {
+    let mut substantive = 0usize;
+    for tail in tokens {
+        if tail.contains('?') {
+            break;
+        }
+        if tail.chars().any(|c| c.is_alphanumeric()) {
+            substantive += 1;
+            if substantive >= min_words {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Detects a two-clause compound question inside one `?`:
 /// - comma/semicolon-coordinated second question (`, and/or <q-word> ...`, `; [and] <q-word> ...`),
 ///   or uncomma'd `and what/how/why ...` with at least two substantive words before `?`,
@@ -211,17 +227,8 @@ fn has_compound_question(cleaned: &str) -> bool {
             continue;
         };
 
-        let mut substantive = 0usize;
-        for tail in &tokens[second_q_idx + 1..] {
-            if tail.contains('?') {
-                break;
-            }
-            if tail.chars().any(|c| c.is_alphanumeric()) {
-                substantive += 1;
-            }
-            if substantive >= 2 {
-                return true;
-            }
+        if has_substantive_tail(&tokens[second_q_idx + 1..], 2) {
+            return true;
         }
     }
     false
@@ -266,17 +273,8 @@ fn has_swedish_compound_question(cleaned: &str) -> bool {
         if !SV_SECOND_QUESTION_WORDS.contains(&alpha_word(next).as_str()) {
             continue;
         }
-        let mut substantive = 0usize;
-        for tail in &tokens[i + 2..] {
-            if tail.contains('?') {
-                break;
-            }
-            if tail.chars().any(|c| c.is_alphanumeric()) {
-                substantive += 1;
-            }
-            if substantive >= 1 {
-                return true;
-            }
+        if has_substantive_tail(&tokens[i + 2..], 1) {
+            return true;
         }
     }
     false
@@ -320,57 +318,11 @@ pub fn validate_single_question_with_language(
     Ok(())
 }
 
-/// Field allow-list for FrontierClimb-style turns. See [`validate_turn_fields_in_stage`].
-pub fn validate_turn_fields(
-    output: &mut TutorTurnOutput,
-    phase: TrackPhase,
-    turn_mode: TurnMode,
-    failed_attempts: u8,
-    reveal_threshold: u8,
-    scaffolds_used: u8,
-    submission_pending: bool,
-) -> Result<(), ValidationError> {
-    validate_turn_fields_in_stage(
-        output,
-        phase,
-        SessionStage::FrontierClimb,
-        turn_mode,
-        failed_attempts,
-        reveal_threshold,
-        scaffolds_used,
-        submission_pending,
-    )
-}
-
 /// Stage-aware field allow-list. ColdRecall, CompressedSynthesis, and surprise-review turns are
 /// single hint-locked assessments: neither a scaffold nor an explanation is ever allowed.
+/// The compound-question gate is evaluated in `language`.
 #[allow(clippy::too_many_arguments)]
-pub fn validate_turn_fields_in_stage(
-    output: &mut TutorTurnOutput,
-    phase: TrackPhase,
-    stage: SessionStage,
-    turn_mode: TurnMode,
-    failed_attempts: u8,
-    reveal_threshold: u8,
-    scaffolds_used: u8,
-    submission_pending: bool,
-) -> Result<(), ValidationError> {
-    validate_turn_fields_in_stage_with_language(
-        output,
-        phase,
-        stage,
-        turn_mode,
-        failed_attempts,
-        reveal_threshold,
-        scaffolds_used,
-        submission_pending,
-        StudyLanguage::English,
-    )
-}
-
-/// Same allow-list, with the compound-question gate evaluated in the topic's study language.
-#[allow(clippy::too_many_arguments)]
-pub fn validate_turn_fields_in_stage_with_language(
+pub fn validate_turn_fields(
     output: &mut TutorTurnOutput,
     phase: TrackPhase,
     stage: SessionStage,
@@ -391,7 +343,7 @@ pub fn validate_turn_fields_in_stage_with_language(
         .is_some_and(|s| !s.trim().is_empty());
 
     match phase {
-        TrackPhase::Diagnostic => {
+        TrackPhase::Diagnostic | TrackPhase::FinalAssessment => {
             if has_scaffold {
                 return Err(ValidationError::ScaffoldNotAllowed {
                     phase,
@@ -408,25 +360,10 @@ pub fn validate_turn_fields_in_stage_with_language(
                 });
             }
             // Suppress any explanatory feedback during diagnostic calibration.
-            if let Some(verdict) = output.verdict.as_mut() {
+            if phase == TrackPhase::Diagnostic
+                && let Some(verdict) = output.verdict.as_mut()
+            {
                 verdict.explanation_of_gap = None;
-            }
-        }
-        TrackPhase::FinalAssessment => {
-            if has_scaffold {
-                return Err(ValidationError::ScaffoldNotAllowed {
-                    phase,
-                    mode: turn_mode,
-                    scaffolds_used,
-                });
-            }
-            if has_explanation {
-                return Err(ValidationError::ExplanationNotAllowed {
-                    phase,
-                    mode: turn_mode,
-                    failed_attempts,
-                    reveal_threshold,
-                });
             }
         }
         TrackPhase::DeepStudySession => {

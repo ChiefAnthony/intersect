@@ -1,16 +1,18 @@
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::{file_chunk, src, sub, tid};
 use intersect_agents::{
     AgentError, CurriculumArchitect, EMBEDDING_BATCH_SIZE, Embedder, EmbedderRegistry,
-    ExerciseAuthor, HashEmbedder, MockLlmProvider, OpenAiCompatibleEmbedder, batch_texts,
-    format_chunk_excerpt_markdown,
+    ExerciseAuthor, GroundingPolicy, HashEmbedder, MockLlmProvider, OpenAiCompatibleEmbedder,
+    batch_texts, format_chunk_excerpt_markdown,
 };
 use intersect_domain::{
-    DifficultyBias, HASH_EMBEDDING_DIMS, MasteryLevel, SourceChunk, SourceId, SubskillId, TopicId,
-    validate_excerpt_against_chunk,
+    DifficultyBias, HASH_EMBEDDING_DIMS, MasteryLevel, SourceChunk, validate_excerpt_against_chunk,
 };
 use intersect_memory::{EmbeddingConfig, ProviderConfig, VaultConfig, WireProtocol};
 
@@ -221,29 +223,7 @@ fn response_parsing_rejects_malformed_data() {
 }
 
 fn source_chunk(index: u32, citation: &str, path: Option<&str>, content: &str) -> SourceChunk {
-    source_chunk_for("raft-notes", index, citation, path, content)
-}
-
-fn source_chunk_for(
-    source: &str,
-    index: u32,
-    citation: &str,
-    path: Option<&str>,
-    content: &str,
-) -> SourceChunk {
-    SourceChunk {
-        source_id: SourceId::new(source).unwrap(),
-        chunk_index: index,
-        citation: citation.into(),
-        file_path: path.map(Into::into),
-        start_line: Some(1),
-        end_line: Some(3),
-        page: None,
-        heading: None,
-        content: content.into(),
-        content_hash: format!("hash-{index}"),
-        section_index: None,
-    }
+    file_chunk("raft-notes", index, citation, path, content)
 }
 
 fn candidates() -> Vec<SourceChunk> {
@@ -263,18 +243,33 @@ fn candidates() -> Vec<SourceChunk> {
     ]
 }
 
+async fn author_excerpt(
+    mock: &MockLlmProvider,
+    sources: &[SourceChunk],
+) -> Result<intersect_domain::ExcerptInterrogationArtifact, AgentError> {
+    ExerciseAuthor::new(mock, "mock-author")
+        .author_excerpt_interrogation_with_feedback(
+            &tid("raft-consensus"),
+            &sub("raft-elections"),
+            DifficultyBias::Standard,
+            sources,
+            None,
+        )
+        .await
+}
+
 #[tokio::test]
 async fn grounded_architect_cites_the_first_source_in_overview_and_notes() {
     let mock = MockLlmProvider::new();
     let architect = CurriculumArchitect::new(&mock, "mock-architect");
-    let topic = TopicId::new("raft-consensus").unwrap();
+    let topic = tid("raft-consensus");
     let sources = candidates();
     let curriculum = architect
-        .map_curriculum_with_sources(
+        .map_curriculum_with_grounding(
             &topic,
             "Raft Consensus",
             MasteryLevel::INDEPENDENT,
-            &sources,
+            GroundingPolicy::ClosedSource { passages: &sources },
             None,
         )
         .await
@@ -301,15 +296,8 @@ async fn grounded_architect_cites_the_first_source_in_overview_and_notes() {
 #[tokio::test]
 async fn excerpt_author_stamps_authoritative_source_citation_and_excerpt() {
     let mock = MockLlmProvider::new();
-    let author = ExerciseAuthor::new(&mock, "mock-author");
-    let topic = TopicId::new("raft-consensus").unwrap();
-    let subskill = SubskillId::new("raft-elections").unwrap();
     let sources = candidates();
-
-    let artifact = author
-        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
-        .await
-        .unwrap();
+    let artifact = author_excerpt(&mock, &sources).await.unwrap();
 
     let chosen = &sources[0];
     assert_eq!(artifact.source_id, chosen.source_id);
@@ -329,33 +317,20 @@ async fn excerpt_author_stamps_authoritative_source_citation_and_excerpt() {
 #[tokio::test]
 async fn excerpt_author_rejects_empty_candidates_fabricated_chunks_and_fake_anchors() {
     let mock = MockLlmProvider::new();
-    let author = ExerciseAuthor::new(&mock, "mock-author");
-    let topic = TopicId::new("raft-consensus").unwrap();
-    let subskill = SubskillId::new("raft-elections").unwrap();
-
-    let empty = author
-        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &[])
-        .await
-        .unwrap_err();
+    let empty = author_excerpt(&mock, &[]).await.unwrap_err();
     assert!(empty.to_string().contains("without candidate"), "{empty}");
 
     let sources = candidates();
     mock.push_response(
         r#"{"chunk_index":99,"highlighted_anchor":"x y z w","question":"Why?","grounding_rubric":"r"}"#,
     );
-    let fabricated = author
-        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
-        .await
-        .unwrap_err();
+    let fabricated = author_excerpt(&mock, &sources).await.unwrap_err();
     assert!(fabricated.to_string().contains("not among"), "{fabricated}");
 
     mock.push_response(
         r#"{"chunk_index":7,"highlighted_anchor":"this phrase never appears","question":"Why?","grounding_rubric":"r"}"#,
     );
-    let fake_anchor = author
-        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
-        .await
-        .unwrap_err();
+    let fake_anchor = author_excerpt(&mock, &sources).await.unwrap_err();
     assert!(
         fake_anchor.to_string().contains("does not occur"),
         "{fake_anchor}"
@@ -383,18 +358,15 @@ fn code_chunks_are_fenced_and_markdown_chunks_are_returned_verbatim() {
 #[tokio::test]
 async fn excerpt_author_disambiguates_equal_chunk_indexes_by_source_id() {
     let mock = MockLlmProvider::new();
-    let author = ExerciseAuthor::new(&mock, "mock-author");
-    let topic = TopicId::new("raft-consensus").unwrap();
-    let subskill = SubskillId::new("raft-elections").unwrap();
     let sources = vec![
-        source_chunk_for(
+        file_chunk(
             "repo",
             0,
             "src/lib.rs:1-2",
             Some("src/lib.rs"),
             "fn quorum() -> usize { 3 }",
         ),
-        source_chunk_for(
+        file_chunk(
             "paper",
             0,
             "paper.pdf p.1",
@@ -406,11 +378,8 @@ async fn excerpt_author_disambiguates_equal_chunk_indexes_by_source_id() {
     mock.push_response(
         r#"{"source_id":"paper","chunk_index":0,"highlighted_anchor":"A majority quorum must agree","question":"Why does a majority quorum prevent divergent commits?","grounding_rubric":"Must mention intersecting majorities and commit safety."}"#,
     );
-    let artifact = author
-        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
-        .await
-        .unwrap();
-    assert_eq!(artifact.source_id, SourceId::new("paper").unwrap());
+    let artifact = author_excerpt(&mock, &sources).await.unwrap();
+    assert_eq!(artifact.source_id, src("paper"));
     assert_eq!(artifact.chunk_index, 0);
     assert_eq!(artifact.citation, "paper.pdf p.1");
     assert_eq!(
@@ -422,10 +391,7 @@ async fn excerpt_author_disambiguates_equal_chunk_indexes_by_source_id() {
     mock.push_response(
         r#"{"chunk_index":0,"highlighted_anchor":"A majority quorum must agree","question":"Why?","grounding_rubric":"r"}"#,
     );
-    let ambiguous = author
-        .author_excerpt_interrogation(&topic, &subskill, DifficultyBias::Standard, &sources)
-        .await
-        .unwrap_err();
+    let ambiguous = author_excerpt(&mock, &sources).await.unwrap_err();
     assert!(ambiguous.to_string().contains("ambiguous"), "{ambiguous}");
 }
 

@@ -97,6 +97,42 @@ fn next_mode_for_level(
     TurnMode::Normal
 }
 
+fn commit_evidence(
+    subskill: &Subskill,
+    evidence: EvidenceRecord,
+    devils_advocate_resolved: Option<bool>,
+) -> MasteryOutcome {
+    let before_level = subskill.mastery_level;
+    let promoted =
+        meets_promotion_gate(before_level, &subskill.evidence_at_current_level, &evidence);
+    let after_level = if promoted {
+        before_level.promote()
+    } else {
+        before_level
+    };
+    let next_evidence: Vec<EvidenceRecord> = if promoted {
+        Vec::new()
+    } else {
+        subskill
+            .evidence_at_current_level
+            .iter()
+            .cloned()
+            .chain(std::iter::once(evidence.clone()))
+            .collect()
+    };
+    MasteryOutcome {
+        hold_devils_advocate: None,
+        devils_advocate_resolved,
+        before_level,
+        after_level,
+        evidence_added: if promoted { None } else { Some(evidence) },
+        evidence_cleared: promoted,
+        failed_attempts: 0,
+        next_mode: next_mode_for_level(after_level, subskill.target_level, &next_evidence),
+        prereq_check_target: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_mastery_step(
     subskill: &Subskill,
@@ -122,37 +158,7 @@ pub fn evaluate_mastery_step(
                 confidence_pct,
                 recorded_at: now,
             });
-            let promoted = meets_promotion_gate(
-                before_level,
-                &subskill.evidence_at_current_level,
-                &committed,
-            );
-            let after_level = if promoted {
-                before_level.promote()
-            } else {
-                before_level
-            };
-            let next_evidence: Vec<EvidenceRecord> = if promoted {
-                Vec::new()
-            } else {
-                subskill
-                    .evidence_at_current_level
-                    .iter()
-                    .cloned()
-                    .chain(std::iter::once(committed.clone()))
-                    .collect()
-            };
-            return MasteryOutcome {
-                hold_devils_advocate: None,
-                devils_advocate_resolved: Some(true),
-                before_level,
-                after_level,
-                evidence_added: if promoted { None } else { Some(committed) },
-                evidence_cleared: promoted,
-                failed_attempts: 0,
-                next_mode: next_mode_for_level(after_level, subskill.target_level, &next_evidence),
-                prereq_check_target: None,
-            };
+            return commit_evidence(subskill, committed, Some(true));
         } else {
             // Failed Devil's Advocate: drop held credit and keep probing.
             return MasteryOutcome {
@@ -196,51 +202,20 @@ pub fn evaluate_mastery_step(
             };
         }
 
-        let promoted = meets_promotion_gate(
-            before_level,
-            &subskill.evidence_at_current_level,
-            &candidate,
-        );
-        let after_level = if promoted {
-            before_level.promote()
-        } else {
-            before_level
-        };
-        let next_evidence: Vec<EvidenceRecord> = if promoted {
-            Vec::new()
-        } else {
-            subskill
-                .evidence_at_current_level
-                .iter()
-                .cloned()
-                .chain(std::iter::once(candidate.clone()))
-                .collect()
-        };
-
-        return MasteryOutcome {
-            hold_devils_advocate: None,
-            devils_advocate_resolved: None,
-            before_level,
-            after_level,
-            evidence_added: if promoted { None } else { Some(candidate) },
-            evidence_cleared: promoted,
-            failed_attempts: 0,
-            next_mode: next_mode_for_level(after_level, subskill.target_level, &next_evidence),
-            prereq_check_target: None,
-        };
+        return commit_evidence(subskill, candidate, None);
     }
 
     // Partial, Vague, or Incorrect.
     if turn_mode == TurnMode::PrereqCheck {
         // Confirmed weak prerequisite: demote by 1 level and shift to repair it.
-        let (before, after, cleared) = demote_subskill(subskill);
+        let (before, after) = demote_subskill(subskill);
         return MasteryOutcome {
             hold_devils_advocate: None,
             devils_advocate_resolved: None,
             before_level: before,
             after_level: after,
             evidence_added: None,
-            evidence_cleared: cleared,
+            evidence_cleared: true,
             failed_attempts: failed_attempts.saturating_add(1),
             next_mode: TurnMode::Normal,
             prereq_check_target: None,
@@ -307,8 +282,7 @@ pub fn evaluate_single_turn(
     outcome
 }
 
-pub fn demote_subskill(subskill: &Subskill) -> (MasteryLevel, MasteryLevel, bool) {
+pub fn demote_subskill(subskill: &Subskill) -> (MasteryLevel, MasteryLevel) {
     let before = subskill.mastery_level;
-    let after = before.demote();
-    (before, after, true)
+    (before, before.demote())
 }

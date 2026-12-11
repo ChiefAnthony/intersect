@@ -116,6 +116,5 @@ pub fn view_intent_guard(
         status_right: None,
         body,
         card: Some(card),
-        wide: false,
     }
 }

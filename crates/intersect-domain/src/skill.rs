@@ -283,15 +283,6 @@ impl SkillDag {
         Self::default()
     }
 
-    pub fn validate_acyclic(&self) -> Result<(), DomainError> {
-        let edges: BTreeMap<SubskillId, Vec<SubskillId>> = self
-            .subskills
-            .iter()
-            .map(|(id, s)| (id.clone(), s.prerequisites.clone()))
-            .collect();
-        Self::validate_edges(&edges)
-    }
-
     pub fn validate_acyclic_union(
         &self,
         proposed_edges: &BTreeMap<SubskillId, Vec<SubskillId>>,

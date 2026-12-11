@@ -1,19 +1,20 @@
+mod common;
+
 use std::collections::VecDeque;
 
+use common::{
+    assemble_en, belief as make_belief, file_chunk, make_dag, make_subskill, make_topic, src, sub,
+    tid, tutor_params,
+};
 use intersect_agents::{
-    GroundingPolicy, TutorPromptParams, assemble_architect_prompt,
-    assemble_architect_prompt_with_sources, assemble_excerpt_author_prompt_with_feedback,
+    TutorPromptParams, assemble_architect_prompt, assemble_excerpt_author_prompt,
     assemble_tutor_prompt,
 };
 use intersect_domain::{
-    CodeSpan, ConfidencePct, DifficultyBias, ExcerptInterrogationArtifact, FlawSpotterArtifact,
-    MasteryLevel, SessionStage, SkillDag, SourceChunk, SourceId, SubskillId, TopicId, TrackPhase,
-    TurnMode, UserSubmission,
+    BeliefRecord, BeliefStatus, CodeSpan, ConfidencePct, DifficultyBias,
+    ExcerptInterrogationArtifact, FlawSpotterArtifact, MasteryLevel, SessionStage, SkillDag,
+    SourceChunk, StudyLanguage, SubskillId, TrackPhase, TurnMode, UserSubmission,
 };
-
-fn sub(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
 
 fn key() -> FlawSpotterArtifact {
     FlawSpotterArtifact {
@@ -47,7 +48,7 @@ fn flaw_submission() -> UserSubmission {
 
 fn excerpt_artifact() -> ExcerptInterrogationArtifact {
     ExcerptInterrogationArtifact {
-        source_id: SourceId::new("raft-notes").unwrap(),
+        source_id: src("raft-notes"),
         chunk_index: 0,
         citation: "notes.md:1-3 (# Elections)".into(),
         excerpt_markdown: "Raft leader election uses randomized timeouts.".into(),
@@ -77,31 +78,20 @@ struct Spec<'a> {
 }
 
 fn prompt(spec: Spec<'_>) -> (String, String) {
-    let topic = TopicId::new("topic").unwrap();
+    let topic = tid("topic");
     let focus = sub("alpha");
-    assemble_tutor_prompt(
+    assemble_en(
         &SkillDag::new(),
-        &[],
-        &VecDeque::new(),
         &TutorPromptParams {
-            topic_id: &topic,
-            subskill_id: Some(&focus),
-            phase: TrackPhase::DeepStudySession,
             turn_mode: spec.mode,
-            difficulty: DifficultyBias::Standard,
-            failed_attempts: 0,
-            reveal_threshold: 3,
-            scaffolds_used: 0,
             latest_submission: spec.submission,
-            validation_feedback: None,
             stage: spec.stage,
             synthesis_targets: spec.targets,
             flaw_key: spec.key,
-            sandbox_result: None,
             excerpt_context: spec.excerpt,
             current_question: spec.current_question,
             next_subskill: spec.next_subskill,
-            grounding: GroundingPolicy::Unsourced,
+            ..tutor_params(&topic, Some(&focus))
         },
     )
 }
@@ -233,7 +223,7 @@ fn compressed_synthesis_detour_omits_synthesis_rule_when_targets_empty() {
 #[test]
 fn sandbox_result_stays_in_dynamic_tail_and_preserves_static_prefix() {
     let (base, _) = prompt(plain(SessionStage::FrontierClimb, TurnMode::Normal));
-    let topic = TopicId::new("topic").unwrap();
+    let topic = tid("topic");
     let focus = sub("alpha");
     let sandbox_sub = UserSubmission::SandboxExercise {
         submitted_artifact: "SELECT COUNT(*) FROM votes;".into(),
@@ -248,29 +238,12 @@ fn sandbox_result_stays_in_dynamic_tail_and_preserves_static_prefix() {
         stderr: String::new(),
         summary: "PASS: 1 row(s) matched expected output.".into(),
     };
-    let (st, dy) = assemble_tutor_prompt(
+    let (st, dy) = assemble_en(
         &SkillDag::new(),
-        &[],
-        &VecDeque::new(),
         &TutorPromptParams {
-            topic_id: &topic,
-            subskill_id: Some(&focus),
-            phase: TrackPhase::DeepStudySession,
-            turn_mode: TurnMode::Normal,
-            difficulty: DifficultyBias::Standard,
-            failed_attempts: 0,
-            reveal_threshold: 3,
-            scaffolds_used: 0,
             latest_submission: Some(&sandbox_sub),
-            validation_feedback: None,
-            stage: SessionStage::FrontierClimb,
-            synthesis_targets: &[],
-            flaw_key: None,
             sandbox_result: Some(&sandbox_res),
-            excerpt_context: None,
-            current_question: None,
-            next_subskill: None,
-            grounding: GroundingPolicy::Unsourced,
+            ..tutor_params(&topic, Some(&focus))
         },
     );
     assert_eq!(st, base);
@@ -328,38 +301,33 @@ fn excerpt_context_is_rendered_only_in_the_dynamic_tail_while_grading() {
 }
 
 fn source_chunk(index: u32, citation: &str, path: &str, content: &str) -> SourceChunk {
-    SourceChunk {
-        source_id: SourceId::new("raft-notes").unwrap(),
-        chunk_index: index,
-        citation: citation.into(),
-        file_path: Some(path.into()),
-        start_line: Some(1),
-        end_line: Some(3),
-        page: None,
-        heading: None,
-        content: content.into(),
-        content_hash: format!("hash-{index}"),
-        section_index: None,
-    }
+    file_chunk("raft-notes", index, citation, Some(path), content)
 }
 
 #[test]
 fn architect_prompt_appends_bounded_source_excerpts_without_touching_the_prefix() {
-    let topic = TopicId::new("raft-consensus").unwrap();
-    let (static_plain, dynamic_plain) =
-        assemble_architect_prompt(&topic, "Raft Consensus", MasteryLevel::INDEPENDENT, None);
+    let topic = tid("raft-consensus");
+    let (static_plain, dynamic_plain, _) = assemble_architect_prompt(
+        &topic,
+        "Raft Consensus",
+        MasteryLevel::INDEPENDENT,
+        &[],
+        None,
+        StudyLanguage::English,
+    );
     let sources = vec![source_chunk(
         0,
         "notes.md:1-3 (# Elections)",
         "notes.md",
         "Raft leader election uses randomized timeouts.",
     )];
-    let (static_grounded, dynamic_grounded) = assemble_architect_prompt_with_sources(
+    let (static_grounded, dynamic_grounded, _) = assemble_architect_prompt(
         &topic,
         "Raft Consensus",
         MasteryLevel::INDEPENDENT,
         &sources,
         None,
+        StudyLanguage::English,
     );
     assert_eq!(static_plain, static_grounded);
     assert!(!dynamic_plain.contains("SOURCE_EXCERPTS"));
@@ -383,12 +351,13 @@ fn architect_prompt_appends_bounded_source_excerpts_without_touching_the_prefix(
             )
         })
         .collect();
-    let (_, bounded) = assemble_architect_prompt_with_sources(
+    let (_, bounded, _) = assemble_architect_prompt(
         &topic,
         "Raft Consensus",
         MasteryLevel::INDEPENDENT,
         &many,
         None,
+        StudyLanguage::English,
     );
     // 16 rendered excerpts plus the one `[chunk_index=N]` anchor-rule template.
     assert!(bounded.matches("[chunk_index=").count() <= 17);
@@ -403,7 +372,7 @@ fn architect_prompt_appends_bounded_source_excerpts_without_touching_the_prefix(
 
 #[test]
 fn excerpt_author_prompt_lists_candidates_with_the_json_schema() {
-    let topic = TopicId::new("raft-consensus").unwrap();
+    let topic = tid("raft-consensus");
     let subskill = sub("raft-elections");
     let candidates = vec![
         source_chunk(
@@ -419,12 +388,13 @@ fn excerpt_author_prompt_lists_candidates_with_the_json_schema() {
             "Randomized timeouts avoid split votes.",
         ),
     ];
-    let (static_prefix, dynamic) = assemble_excerpt_author_prompt_with_feedback(
+    let (static_prefix, dynamic) = assemble_excerpt_author_prompt(
         &topic,
         &subskill,
         DifficultyBias::Standard,
         &candidates,
         Some("anchor was not verbatim"),
+        StudyLanguage::English,
     );
     assert!(dynamic.starts_with("ROLE=excerpt_author\n"));
     assert!(dynamic.contains("CANDIDATE_CHUNKS:"));
@@ -443,93 +413,54 @@ fn excerpt_author_prompt_lists_candidates_with_the_json_schema() {
 }
 
 fn mastery_dag(level: MasteryLevel) -> SkillDag {
-    let topic = TopicId::new("topic").unwrap();
-    let mut dag = SkillDag::new();
-    dag.topics.insert(
-        topic.clone(),
-        intersect_domain::Topic {
-            id: topic.clone(),
-            title: "Topic".into(),
-            target_level: MasteryLevel::CAN_TEACH,
-            subskills: vec![sub("alpha"), sub("beta")],
-            parent_topic: None,
-            overview_markdown: String::new(),
-            sources: Vec::new(),
-            source_scopes: Vec::new(),
-            placement_completed: false,
-            study_language: Default::default(),
-        },
-    );
-    for (id, title, prereqs) in [
-        ("alpha", "Alpha", Vec::new()),
-        ("beta", "Beta", vec![sub("alpha")]),
-    ] {
-        dag.subskills.insert(
-            sub(id),
-            intersect_domain::Subskill {
-                id: sub(id),
-                title: title.into(),
-                topics: vec![topic.clone()],
-                mastery_level: if id == "alpha" {
-                    level
-                } else {
-                    MasteryLevel::UNSEEN
-                },
-                target_level: MasteryLevel::CAN_TEACH,
-                prerequisites: prereqs,
-                prerequisite_weights: Default::default(),
-                fsrs: Default::default(),
-                evidence_at_current_level: Vec::new(),
-                last_applied_events: Default::default(),
-                notes_markdown: String::new(),
-                source_anchors: Vec::new(),
-            },
-        );
-    }
-    dag
+    make_dag(
+        make_topic(
+            "topic",
+            "Topic",
+            MasteryLevel::CAN_TEACH,
+            vec![sub("alpha"), sub("beta")],
+        ),
+        vec![
+            make_subskill(
+                "alpha",
+                "Alpha",
+                "topic",
+                level,
+                MasteryLevel::CAN_TEACH,
+                Vec::new(),
+                "",
+            ),
+            make_subskill(
+                "beta",
+                "Beta",
+                "topic",
+                MasteryLevel::UNSEEN,
+                MasteryLevel::CAN_TEACH,
+                vec![sub("alpha")],
+                "",
+            ),
+        ],
+    )
 }
 
-fn belief() -> intersect_domain::BeliefRecord {
-    intersect_domain::BeliefRecord {
-        id: intersect_domain::BeliefId::new("belief-1").unwrap(),
-        subskills: vec![sub("alpha")],
-        proposition: "Terms can be reused after a restart".into(),
-        reasoning_pattern: "Confused persistence with term ordering".into(),
-        status: intersect_domain::BeliefStatus::ActiveMisconception,
-        updated_at: chrono::Utc::now(),
-    }
+fn belief() -> BeliefRecord {
+    make_belief(
+        "belief-1",
+        "alpha",
+        "Terms can be reused after a restart",
+        "Confused persistence with term ordering",
+        BeliefStatus::ActiveMisconception,
+    )
 }
 
-fn prompt_for(
-    dag: &SkillDag,
-    beliefs: &[intersect_domain::BeliefRecord],
-    focus: &SubskillId,
-) -> (String, String) {
-    let topic = TopicId::new("topic").unwrap();
+fn prompt_for(dag: &SkillDag, beliefs: &[BeliefRecord], focus: &SubskillId) -> (String, String) {
+    let topic = tid("topic");
     assemble_tutor_prompt(
         dag,
         beliefs,
         &VecDeque::new(),
-        &TutorPromptParams {
-            topic_id: &topic,
-            subskill_id: Some(focus),
-            phase: TrackPhase::DeepStudySession,
-            turn_mode: TurnMode::Normal,
-            difficulty: DifficultyBias::Standard,
-            failed_attempts: 0,
-            reveal_threshold: 3,
-            scaffolds_used: 0,
-            latest_submission: None,
-            validation_feedback: None,
-            stage: SessionStage::FrontierClimb,
-            synthesis_targets: &[],
-            flaw_key: None,
-            sandbox_result: None,
-            excerpt_context: None,
-            current_question: None,
-            next_subskill: None,
-            grounding: GroundingPolicy::Unsourced,
-        },
+        &tutor_params(&topic, Some(focus)),
+        StudyLanguage::English,
     )
 }
 
@@ -594,29 +525,16 @@ fn diagnostic_tail_targets_the_next_subskill() {
         final_answer: "an answer".into(),
         confidence_pct: ConfidencePct::new(80).unwrap(),
     };
-    let (static_prefix, dynamic) = assemble_tutor_prompt(
+    let topic = tid("topic");
+    let focus = sub("subskill-1");
+    let (static_prefix, dynamic) = assemble_en(
         &SkillDag::new(),
-        &[],
-        &VecDeque::new(),
         &TutorPromptParams {
-            topic_id: &TopicId::new("topic").unwrap(),
-            subskill_id: Some(&sub("subskill-1")),
             phase: TrackPhase::Diagnostic,
-            turn_mode: TurnMode::Normal,
-            difficulty: DifficultyBias::Standard,
-            failed_attempts: 0,
-            reveal_threshold: 3,
-            scaffolds_used: 0,
             latest_submission: Some(&submission),
-            validation_feedback: None,
-            stage: SessionStage::FrontierClimb,
-            synthesis_targets: &[],
-            flaw_key: None,
-            sandbox_result: None,
-            excerpt_context: None,
             current_question: Some("Diagnostic opener?"),
             next_subskill: Some(&next),
-            grounding: GroundingPolicy::Unsourced,
+            ..tutor_params(&topic, Some(&focus))
         },
     );
     assert!(dynamic.contains("NEXT_SUBSKILL=subskill-2\n"));

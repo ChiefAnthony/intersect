@@ -25,7 +25,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::beliefs::DRAIN_TIMEOUT;
+use crate::beliefs::{DRAIN_TIMEOUT, flush_worker, shutdown_worker};
 use crate::maintenance::{self, MaintenanceError};
 
 #[derive(Debug, Error)]
@@ -140,40 +140,17 @@ impl SourceIngestionWorker {
         &self,
         params: IngestSourceParams,
     ) -> Result<IngestSourceResult, IngestionError> {
-        let tx = self
-            .tx
-            .lock()
-            .ok()
-            .and_then(|tx| tx.clone())
-            .ok_or(IngestionError::Closed)?;
-        let (reply, done) = oneshot::channel();
-        tx.send(Msg::Ingest { params, reply })
-            .map_err(|_| IngestionError::Closed)?;
-        done.await
-            .map_err(|_| IngestionError::Worker("ingestion worker dropped reply".into()))?
+        self.request(|reply| Msg::Ingest { params, reply }).await
     }
 
     pub async fn list_sources(&self) -> Result<Vec<SourceSummary>, IngestionError> {
-        let tx = self
-            .tx
-            .lock()
-            .ok()
-            .and_then(|tx| tx.clone())
-            .ok_or(IngestionError::Closed)?;
-        let (reply, done) = oneshot::channel();
-        tx.send(Msg::List { reply })
-            .map_err(|_| IngestionError::Closed)?;
-        done.await
-            .map_err(|_| IngestionError::Worker("ingestion worker dropped reply".into()))?
+        self.request(|reply| Msg::List { reply }).await
     }
 
     /// Rebuilds the index from the vault's files on the worker's own connection, queued behind
     /// any ingest already running.
     pub async fn rebuild(&self) -> Result<RebuildVaultResult, IngestionError> {
-        let (reply, done) = oneshot::channel();
-        self.send(Msg::Rebuild { reply })?;
-        done.await
-            .map_err(|_| IngestionError::Worker("ingestion worker dropped reply".into()))?
+        self.request(|reply| Msg::Rebuild { reply }).await
     }
 
     /// Embeds every chunk that has no vector, queued behind any ingest already running.
@@ -181,8 +158,16 @@ impl SourceIngestionWorker {
         &self,
         embedder: Option<String>,
     ) -> Result<BackfillEmbeddingsResult, IngestionError> {
+        self.request(|reply| Msg::Backfill { embedder, reply })
+            .await
+    }
+
+    async fn request<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, IngestionError>>) -> Msg,
+    ) -> Result<T, IngestionError> {
         let (reply, done) = oneshot::channel();
-        self.send(Msg::Backfill { embedder, reply })?;
+        self.send(build(reply))?;
         done.await
             .map_err(|_| IngestionError::Worker("ingestion worker dropped reply".into()))?
     }
@@ -199,38 +184,13 @@ impl SourceIngestionWorker {
 
     /// Resolves once every ingest queued before this call has finished.
     pub async fn flush(&self) {
-        let tx = self.tx.lock().ok().and_then(|tx| tx.clone());
-        let Some(tx) = tx else { return };
-        let (ack, done) = oneshot::channel();
-        if tx.send(Msg::Flush(ack)).is_ok() {
-            let _ = done.await;
-        }
+        flush_worker(&self.tx, Msg::Flush).await;
     }
 
     /// Closes the queue and waits up to `timeout` for the worker to finish. Returns false when
     /// the wait timed out and the remaining jobs were abandoned.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
-        let task = {
-            if let Ok(mut tx) = self.tx.lock() {
-                tx.take();
-            }
-            self.task.lock().ok().and_then(|mut task| task.take())
-        };
-        let Some(task) = task else {
-            return true;
-        };
-        let abort = task.abort_handle();
-        match tokio::time::timeout(timeout, task).await {
-            Ok(_) => true,
-            Err(_) => {
-                abort.abort();
-                eprintln!(
-                    "intersect: source ingestion did not finish within {}s; queued jobs dropped",
-                    timeout.as_secs()
-                );
-                false
-            }
-        }
+        shutdown_worker(&self.tx, &self.task, timeout, "source ingestion").await
     }
 
     pub async fn shutdown_default(&self) -> bool {
@@ -275,7 +235,7 @@ async fn ingest(
         )?
     {
         return Ok(IngestSourceResult {
-            source: summary_of(record),
+            source: source_summary(record),
             chunk_count: record.chunk_count,
             reused_existing: true,
             skipped: chunked.skipped.clone(),
@@ -360,7 +320,7 @@ async fn ingest(
     )?;
     Ok(IngestSourceResult {
         chunk_count: record.chunk_count,
-        source: summary_of(&record),
+        source: source_summary(&record),
         reused_existing: false,
         skipped: chunked.skipped,
     })
@@ -414,11 +374,11 @@ fn list_sources(vault: &VaultStore) -> Result<Vec<SourceSummary>, IngestionError
     Ok(vault
         .list_sources()?
         .iter()
-        .map(summary_of)
+        .map(source_summary)
         .collect::<Vec<_>>())
 }
 
-fn summary_of(record: &SourceRecord) -> SourceSummary {
+pub(crate) fn source_summary(record: &SourceRecord) -> SourceSummary {
     SourceSummary {
         source_id: record.id.clone(),
         title: record.title.clone(),

@@ -9,13 +9,13 @@ use intersect_agents::{
     EmbedderRegistry, GroundingPolicy, LiveSocraticTutor, LlmProvider, TutorPromptParams,
 };
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureItem, CaptureStatus, DifficultyBias, Effect,
-    ExcerptInterrogationArtifact, FlawSpotterArtifact, HASH_EMBEDDING_DIMS, MasteryLevel,
-    SandboxRunResult, SessionStage, SkillDag, SourceChunk, SourceChunkRef, SourceId, SourceScope,
-    SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode, UserSubmission, VaultMutation,
-    hash_embed,
+    ActiveWorkspaceView, DifficultyBias, Effect, ExcerptInterrogationArtifact, FlawSpotterArtifact,
+    HASH_EMBEDDING_DIMS, MasteryLevel, SandboxRunResult, SessionStage, SkillDag, SourceChunk,
+    SourceChunkRef, SourceId, SourceScope, SubskillId, TopicId, TrackPhase, TurnExchange, TurnMode,
+    UserSubmission, VaultMutation, hash_embed,
 };
 use intersect_exec::{EvaluatorRegistry, ExecutionLimits};
+use intersect_memory::index::IndexError;
 use intersect_memory::{RoleEfforts, RoleModels, SqliteIndex, VaultConfig, VaultStore};
 
 use crate::beliefs::{BeliefJob, BeliefWorker, DRAIN_TIMEOUT};
@@ -174,6 +174,63 @@ impl TutorInvocation {
     }
 }
 
+/// Merges explicit scopes, topic scopes, and whole-source scopes for every attached source,
+/// fills empty revision hashes from `index`, and verifies every scope against `index`.
+pub(crate) fn merge_and_pin_source_scopes(
+    index: &SqliteIndex,
+    dag: &SkillDag,
+    topic_id: Option<&TopicId>,
+    explicit_ids: &[SourceId],
+    explicit_scopes: &[SourceScope],
+) -> Result<Vec<SourceScope>, IndexError> {
+    let mut scopes: Vec<SourceScope> = Vec::new();
+    for scope in explicit_scopes {
+        if !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
+
+    let mut source_ids: Vec<SourceId> = explicit_ids.to_vec();
+    if let Some(topic_id) = topic_id
+        && let Some(topic) = dag.topics.get(topic_id)
+    {
+        for scope in &topic.source_scopes {
+            if !scopes.contains(scope) {
+                scopes.push(scope.clone());
+            }
+        }
+        source_ids.extend(topic.sources.iter().cloned());
+    }
+
+    let revision = |source_id: &SourceId| -> Result<String, IndexError> {
+        match index.source_content_hash(source_id)? {
+            Some(hash) if !hash.is_empty() => Ok(hash),
+            _ => Err(IndexError::SourceMissing(source_id.clone())),
+        }
+    };
+
+    for source_id in source_ids {
+        if !scopes.iter().any(|scope| scope.source_id == source_id) {
+            scopes.push(SourceScope {
+                source_content_hash: revision(&source_id)?,
+                source_id,
+                section_indices: Vec::new(),
+                page_start: None,
+                page_end: None,
+            });
+        }
+    }
+
+    for scope in &mut scopes {
+        if scope.source_content_hash.is_empty() {
+            scope.source_content_hash = revision(&scope.source_id)?;
+        }
+    }
+
+    index.verify_source_scopes(&scopes)?;
+    Ok(scopes)
+}
+
 pub(crate) struct Core {
     pub vault: VaultStore,
     pub index: SqliteIndex,
@@ -282,11 +339,6 @@ impl Core {
         config.models.author = model.to_owned();
     }
 
-    pub(crate) fn set_model_override(&mut self, model: String) {
-        Self::override_models(&mut self.config, &model);
-        self.beliefs.set_model(model);
-    }
-
     /// Applies the vault mutations among `effects`, then refreshes the index rows they touch.
     pub(crate) fn persist(
         &mut self,
@@ -344,61 +396,12 @@ impl Core {
         explicit_ids: &[SourceId],
         explicit_scopes: &[SourceScope],
     ) -> Result<Vec<SourceScope>, RuntimeError> {
-        let mut scopes: Vec<SourceScope> = Vec::new();
-        for scope in explicit_scopes {
-            if !scopes.contains(scope) {
-                scopes.push(scope.clone());
-            }
-        }
-
-        let mut source_ids: Vec<SourceId> = explicit_ids.to_vec();
-        if let Some(topic_id) = topic_id
-            && let Some(topic) = dag.topics.get(topic_id)
-        {
-            for scope in &topic.source_scopes {
-                if !scopes.contains(scope) {
-                    scopes.push(scope.clone());
-                }
-            }
-            source_ids.extend(topic.sources.iter().cloned());
-        }
-
-        for source_id in source_ids {
-            if !scopes.iter().any(|scope| scope.source_id == source_id) {
-                scopes.push(SourceScope {
-                    source_content_hash: self.source_revision(&source_id)?,
-                    source_id,
-                    section_indices: Vec::new(),
-                    page_start: None,
-                    page_end: None,
-                });
-            }
-        }
-
-        for scope in &mut scopes {
-            if scope.source_content_hash.is_empty() {
-                scope.source_content_hash = self.source_revision(&scope.source_id)?;
-            }
-        }
-
-        self.index.verify_source_scopes(&scopes).map_err(|error| {
-            RuntimeError::GroundingUnavailable(format!(
-                "source scopes are no longer usable: {error}"
-            ))
-        })?;
-        Ok(scopes)
-    }
-
-    fn source_revision(&self, source_id: &SourceId) -> Result<String, RuntimeError> {
-        match self.index.source_content_hash(source_id) {
-            Ok(Some(hash)) if !hash.is_empty() => Ok(hash),
-            Ok(_) => Err(RuntimeError::GroundingUnavailable(format!(
-                "source `{source_id}` has no indexed chunks; re-ingest it before grounding a session"
-            ))),
-            Err(error) => Err(RuntimeError::GroundingUnavailable(format!(
-                "cannot read the indexed revision of source `{source_id}`: {error}"
-            ))),
-        }
+        merge_and_pin_source_scopes(&self.index, dag, topic_id, explicit_ids, explicit_scopes)
+            .map_err(|error| {
+                RuntimeError::GroundingUnavailable(format!(
+                    "source scopes are no longer usable: {error}"
+                ))
+            })
     }
 
     /// The embedder that turns a retrieval query into a vector. Kept separate from the resolver
@@ -805,15 +808,6 @@ impl Core {
             }
         }
         rest
-    }
-
-    pub(crate) fn pending_captures(&self) -> Result<Vec<CaptureItem>, RuntimeError> {
-        Ok(self
-            .vault
-            .list_captures()?
-            .into_iter()
-            .filter(|c| c.status == CaptureStatus::Pending)
-            .collect())
     }
 
     pub(crate) async fn flush_beliefs(&self) {

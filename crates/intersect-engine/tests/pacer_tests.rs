@@ -1,203 +1,25 @@
 //! Block pacer, FSRS wiring, upward attribution, surprise reviews, repair frames, FlawSpotter
 //! and debriefs, driven through `reduce` with scripted tutor turns and an advancing clock.
 
-use std::collections::BTreeMap;
+mod common;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::Duration;
+use common::{
+    EASY_CONF, ELECTION, GOOD_CONF, REPLICATION, SAFETY, StartConfig, StudyHarness as Harness,
+    TERMS, chain_curriculum, dag_from, decayed_root_guided_frontier, event_name as name, explicit,
+    flaw_artifact as artifact, flaw_submission, fsrs_updates, has_event, prompt_submission, sched,
+    seed, sid, start_track_command, t0, tid, tutor_turn, verdict,
+};
 use intersect_domain::{
     ActiveWorkspaceView, AssessmentVerdict, CheckKind, CodeSpan, Command, ConfidencePct,
-    DomainEvent, Effect, EventEnvelope, FlawSpotterArtifact, FsrsRating, FsrsState,
-    MappedCurriculum, MasteryLevel, PrerequisiteWeight, ProposedSubskill, ReviewCredit,
-    RuntimeEvent, SchedulerConfig, SemanticSurface, SessionId, SessionStage, SkillDag, Subskill,
-    SubskillId, Topic, TopicId, TrackPhase, TurnMode, TutorTurnOutput, UserSubmission,
-    VaultMutation, VerdictKind,
+    DomainEvent, Effect, EventEnvelope, FsrsRating, MasteryLevel, ReviewCredit, RuntimeEvent,
+    SchedulerConfig, SemanticSurface, SessionStage, SkillDag, SubskillId, TopicId, TrackPhase,
+    TurnMode, TutorTurnOutput, UserSubmission, VerdictKind,
 };
 use intersect_engine::{
     EngineError, EngineInput, ReduceOutput, SessionState, ValidationError, reduce, retrievability,
 };
 use proptest::prelude::*;
-
-// ---------------------------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------------------------
-
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap()
-}
-
-/// Confident enough to count as evidence (>= 50) yet below the Easy cutoff (85).
-const GOOD_CONF: u8 = 70;
-/// At or above the Easy cutoff.
-const EASY_CONF: u8 = 90;
-
-fn sid(s: &str) -> SubskillId {
-    SubskillId::new(s).unwrap()
-}
-
-const TERMS: &str = "terms-and-clocks";
-const ELECTION: &str = "leader-election";
-const REPLICATION: &str = "log-replication";
-
-fn prompt_surface(q: &str) -> SemanticSurface {
-    SemanticSurface::PromptAndReasonSurface {
-        prompt_markdown: q.to_owned(),
-        scaffold_card: None,
-        explanation_card: None,
-        timer_seconds: None,
-        hint_locked: false,
-    }
-}
-
-/// A four-skill chain: terms-and-clocks -> leader-election -> log-replication -> safety-commit-rule.
-fn chain_curriculum() -> MappedCurriculum {
-    let w = PrerequisiteWeight::new(0.7).unwrap();
-    let node = |id: &str, title: &str, prereq: Option<&str>| ProposedSubskill {
-        id: sid(id),
-        title: title.into(),
-        prerequisites: prereq.map(sid).into_iter().collect(),
-        prerequisite_weights: prereq
-            .map(|p| (sid(p), w))
-            .into_iter()
-            .collect::<BTreeMap<_, _>>(),
-        initial_notes: String::new(),
-        source_anchors: Vec::new(),
-        resolved_anchors: Vec::new(),
-    };
-    MappedCurriculum {
-        topic_id: TopicId::new("raft-consensus").unwrap(),
-        title: "Raft Consensus".into(),
-        subskills: vec![
-            node(TERMS, "Terms and Logical Clocks", None),
-            node(ELECTION, "Leader Election", Some(TERMS)),
-            node(REPLICATION, "Log Replication", Some(ELECTION)),
-            node(
-                "safety-commit-rule",
-                "Safety Commit Rule",
-                Some(REPLICATION),
-            ),
-        ],
-        overview_markdown: "Raft consensus overview".into(),
-        sources: Vec::new(),
-        source_scopes: Vec::new(),
-        parent_topic: None,
-    }
-}
-
-fn dag_from(curr: &MappedCurriculum, target: MasteryLevel) -> SkillDag {
-    let mut dag = SkillDag::new();
-    dag.topics.insert(
-        curr.topic_id.clone(),
-        Topic {
-            id: curr.topic_id.clone(),
-            title: curr.title.clone(),
-            target_level: target,
-            subskills: curr.subskills.iter().map(|s| s.id.clone()).collect(),
-            parent_topic: None,
-            overview_markdown: curr.overview_markdown.clone(),
-            sources: Vec::new(),
-            source_scopes: Vec::new(),
-            placement_completed: false,
-            study_language: Default::default(),
-        },
-    );
-    for p in &curr.subskills {
-        dag.subskills.insert(
-            p.id.clone(),
-            Subskill {
-                id: p.id.clone(),
-                title: p.title.clone(),
-                topics: vec![curr.topic_id.clone()],
-                mastery_level: MasteryLevel::UNSEEN,
-                target_level: target,
-                prerequisites: p.prerequisites.clone(),
-                prerequisite_weights: p.prerequisite_weights.clone(),
-                fsrs: FsrsState::default(),
-                evidence_at_current_level: Vec::new(),
-                last_applied_events: BTreeMap::new(),
-                notes_markdown: String::new(),
-                source_anchors: Vec::new(),
-            },
-        );
-    }
-    dag
-}
-
-/// Seeds a skill's mastery level and, when given, a past review `(stability, days ago)`.
-fn seed(dag: &mut SkillDag, id: &str, level: u8, review: Option<(f64, i64)>) {
-    let sub = dag.subskills.get_mut(&sid(id)).unwrap();
-    sub.mastery_level = MasteryLevel::new(level).unwrap();
-    if let Some((stability, days_ago)) = review {
-        let last = t0() - Duration::days(days_ago);
-        sub.fsrs = FsrsState {
-            stability,
-            difficulty: 5.0,
-            last_reviewed: Some(last),
-            due: Some(last + Duration::days(stability.ceil() as i64)),
-        };
-    }
-}
-
-fn verdict(kind: VerdictKind) -> AssessmentVerdict {
-    AssessmentVerdict {
-        verdict: kind,
-        check_kind: CheckKind::CausalExplanation,
-        explanation_of_gap: None,
-        suspected_weak_prereq: None,
-        detected_misconceptions: vec![],
-    }
-}
-
-fn tutor_turn(v: Option<AssessmentVerdict>, question: &str) -> TutorTurnOutput {
-    TutorTurnOutput {
-        verdict: v,
-        scaffold_markdown: None,
-        explanation_markdown: None,
-        question: question.to_owned(),
-        surface: prompt_surface(question),
-    }
-}
-
-fn prompt_submission(answer: &str, confidence: u8) -> UserSubmission {
-    UserSubmission::PromptAndReason {
-        reasoning_scratchpad: "reasoning about quorums and terms".into(),
-        final_answer: answer.to_owned(),
-        confidence_pct: ConfidencePct::new(confidence).unwrap(),
-    }
-}
-
-fn apply_mutations(dag: &mut SkillDag, effects: &[Effect]) {
-    for effect in effects {
-        let Effect::PersistVaultMutation { mutation } = effect else {
-            continue;
-        };
-        match mutation {
-            VaultMutation::ApplyMasteryUpdate {
-                subskill_id,
-                after_level,
-                evidence_added,
-                evidence_cleared,
-                ..
-            } => {
-                if let Some(sub) = dag.subskills.get_mut(subskill_id) {
-                    sub.mastery_level = *after_level;
-                    if *evidence_cleared {
-                        sub.evidence_at_current_level.clear();
-                    } else if let Some(ev) = evidence_added {
-                        sub.evidence_at_current_level.push(ev.clone());
-                    }
-                }
-            }
-            VaultMutation::ApplyFsrsUpdate {
-                subskill_id, after, ..
-            } => {
-                if let Some(sub) = dag.subskills.get_mut(subskill_id) {
-                    sub.fsrs = after.clone();
-                }
-            }
-            _ => {}
-        }
-    }
-}
 
 struct Invocation {
     subskill_id: Option<SubskillId>,
@@ -224,250 +46,22 @@ fn invocation(effects: &[Effect]) -> Option<Invocation> {
     })
 }
 
-fn name(env: &EventEnvelope) -> String {
-    let text = format!("{:?}", env.event);
-    text.split([' ', '{']).next().unwrap_or_default().to_owned()
-}
-
-fn has_event(events: &[EventEnvelope], event_name: &str) -> bool {
-    events.iter().any(|e| name(e) == event_name)
-}
-
-fn fsrs_updates(events: &[EventEnvelope]) -> Vec<(SubskillId, ReviewCredit)> {
-    events
-        .iter()
-        .filter_map(|e| match &e.event {
-            DomainEvent::FsrsUpdated {
-                subskill_id,
-                credit,
-                ..
-            } => Some((subskill_id.clone(), credit.clone())),
-            _ => None,
-        })
-        .collect()
-}
-
-fn explicit(rating: FsrsRating) -> ReviewCredit {
-    ReviewCredit::Explicit { rating }
-}
-
-/// One `FsrsUpdated` event pairs with exactly one `ApplyFsrsUpdate` mutation carrying its seq.
-fn assert_fsrs_effects_match(out: &ReduceOutput) {
-    let from_events: Vec<_> = out
-        .events
-        .iter()
-        .filter(|e| matches!(e.event, DomainEvent::FsrsUpdated { .. }))
-        .map(|e| e.seq)
-        .collect();
-    let from_effects: Vec<_> = out
-        .effects
-        .iter()
-        .filter_map(|e| match e {
-            Effect::PersistVaultMutation {
-                mutation: VaultMutation::ApplyFsrsUpdate { seq, .. },
-            } => Some(*seq),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        from_events, from_effects,
-        "one FSRS mutation per FsrsUpdated"
-    );
-}
-
-// ---------------------------------------------------------------------------------------------
-// Harness
-// ---------------------------------------------------------------------------------------------
-
-/// Drives `reduce` the way the runtime does: it keeps the log, mirrors vault mutations into the
-/// DAG, advances the clock on request, and checks after every step that replaying the log
-/// reproduces the reducer's state.
-struct Harness {
-    state: SessionState,
-    dag: SkillDag,
-    log: Vec<EventEnvelope>,
-    now: DateTime<Utc>,
-    last: ReduceOutput,
-    /// Authored effects the reducer emitted, in order: "flaw", "sandbox", "excerpt".
-    authored: Vec<&'static str>,
-}
-
-impl Harness {
-    /// Runs the session through the diagnostic and stops in PlacementReview. `seed_dag` shapes
-    /// the vault before placement is confirmed.
-    fn start(
-        target: MasteryLevel,
-        scheduler: SchedulerConfig,
-        seed_dag: impl FnOnce(&mut SkillDag),
-    ) -> Self {
-        Self::start_gated(target, scheduler, true, seed_dag)
-    }
-
-    /// Like `start` but lets a test forbid code-bearing authored surfaces.
-    fn start_gated(
-        target: MasteryLevel,
-        scheduler: SchedulerConfig,
-        allow_code_exercises: bool,
-        seed_dag: impl FnOnce(&mut SkillDag),
-    ) -> Self {
-        let curr = chain_curriculum();
-        let empty = SkillDag::new();
-        let out = reduce(
-            None,
-            &empty,
-            EngineInput::Command(Command::StartTrack {
-                session_id: SessionId::new("pacer-session").unwrap(),
-                topic_prompt: "Raft Consensus".into(),
-                target_level: target,
-                reveal_threshold: 2,
-                ambiguous_intent: false,
-                allow_code_exercises,
-                scheduler,
-                source_ids: Vec::new(),
-                topic_id: None,
-                source_scopes: Vec::new(),
-                parent_topic: None,
-            }),
-            t0(),
-        )
-        .unwrap();
-        let mut dag = dag_from(&curr, target);
-        seed_dag(&mut dag);
-        let mut harness = Harness {
-            state: out.state.clone(),
-            dag: empty,
-            log: out.events.clone(),
-            now: t0(),
-            last: out,
-            authored: Vec::new(),
-        };
-        harness.run(EngineInput::Runtime(RuntimeEvent::CurriculumMapped {
-            curriculum: curr,
-        }));
-        harness.dag = dag;
-        harness.tutor(tutor_turn(None, "What does a Raft term number represent?"));
-        for _ in 0..harness.state.diagnostic_target_turns {
-            harness.submit(30);
-            harness.tutor(tutor_turn(
-                Some(verdict(VerdictKind::Incorrect)),
-                "Next diagnostic question?",
-            ));
-        }
-        assert_eq!(harness.state.phase, TrackPhase::PlacementReview);
-        harness
-    }
-
-    fn try_run(&mut self, input: EngineInput) -> Result<ReduceOutput, EngineError> {
-        let out = reduce(Some(&self.state), &self.dag, input, self.now)?;
-        self.log.extend(out.events.clone());
-        self.state = out.state.clone();
-        apply_mutations(&mut self.dag, &out.effects);
-        assert_fsrs_effects_match(&out);
-        // The effect the reducer asks for is exactly what a resumed runtime derives from state.
-        if let Some(effect) = out
-            .effects
-            .iter()
-            .find(|e| matches!(e, Effect::InvokeTutorAgent { .. }))
-        {
-            assert_eq!(
-                *effect,
-                intersect_engine::tutor_effect(&self.state, None, 0)
-            );
-        }
-        // A surprise review never shows in the header, and repairs never nest past two frames.
-        if self.state.surprise.is_some() {
-            assert_ne!(
-                self.state.active_view.header.turn_mode,
-                TurnMode::SurpriseReview
-            );
-        }
-        assert!(self.state.repair_stack.len() <= intersect_engine::MAX_REPAIR_DEPTH);
-        for effect in &out.effects {
-            match effect {
-                Effect::AuthorArtifact { .. } => self.authored.push("flaw"),
-                Effect::AuthorSandboxExercise { .. } => self.authored.push("sandbox"),
-                Effect::AuthorExcerptInterrogation { .. } => self.authored.push("excerpt"),
-                _ => {}
-            }
-        }
-        self.last = out.clone();
-        let replayed = SessionState::replay(&self.log).expect("log must replay");
-        assert_eq!(replayed, self.state, "replay must equal the reducer state");
-        Ok(out)
-    }
-
-    fn run(&mut self, input: EngineInput) -> ReduceOutput {
-        self.try_run(input).expect("reduce must accept the input")
-    }
-
-    fn later(&mut self, days: i64) {
-        self.now += Duration::days(days);
-    }
-
-    fn confirm(&mut self, focus: Option<&str>) -> ReduceOutput {
-        self.run(EngineInput::Command(Command::ConfirmPlacement {
-            override_focus: focus.map(sid),
-        }))
-    }
-
-    fn submit(&mut self, confidence: u8) -> ReduceOutput {
-        self.run(EngineInput::Command(Command::SubmitAnswer {
-            submission: prompt_submission("a considered answer", confidence),
-        }))
-    }
-
-    fn tutor(&mut self, output: TutorTurnOutput) -> ReduceOutput {
-        self.run(EngineInput::Runtime(RuntimeEvent::TutorTurnGenerated {
-            output: Box::new(output),
-        }))
-    }
-
-    /// The tutor's question when no submission is waiting for a verdict.
-    fn opener(&mut self) -> ReduceOutput {
-        self.tutor(tutor_turn(None, "Here is your next question."))
-    }
-
-    /// A learner answer followed by the tutor's verdict turn. Returns the verdict turn's output.
-    fn answer(&mut self, kind: VerdictKind, confidence: u8) -> ReduceOutput {
-        self.answer_with(verdict(kind), confidence)
-    }
-
-    fn answer_with(&mut self, v: AssessmentVerdict, confidence: u8) -> ReduceOutput {
-        self.submit(confidence);
-        self.tutor(tutor_turn(Some(v), "And the follow-up question?"))
-    }
-
-    fn view_header(&self) -> &intersect_domain::WorkspaceHeader {
-        &self.state.active_view.header
-    }
-
-    fn debrief(&self) -> &intersect_domain::DebriefSummary {
-        match &self.state.active_view.surface {
-            SemanticSurface::SessionDebriefSurface {
-                debrief,
-                track_completed,
-            } => {
-                assert!(
-                    !track_completed,
-                    "a block debrief does not complete the track"
-                );
-                debrief
-            }
-            other => panic!("expected a block debrief, got {other:?}"),
-        }
-    }
-}
-
-fn sched(f: impl FnOnce(&mut SchedulerConfig)) -> SchedulerConfig {
-    let mut cfg = SchedulerConfig::default();
-    f(&mut cfg);
-    cfg
-}
-
-/// terms-and-clocks mastered but decayed; leader-election at Guided is the frontier.
-fn decayed_root_guided_frontier(dag: &mut SkillDag) {
-    seed(dag, TERMS, 4, Some((2.0, 10)));
-    seed(dag, ELECTION, 2, None);
+fn start_gated(
+    target_level: MasteryLevel,
+    scheduler: SchedulerConfig,
+    allow_code_exercises: bool,
+    seed_dag: impl FnOnce(&mut SkillDag),
+) -> Harness {
+    Harness::start_with(
+        StartConfig {
+            session_id: "pacer-session".into(),
+            target_level,
+            scheduler,
+            allow_code_exercises,
+            ..StartConfig::default()
+        },
+        seed_dag,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -480,25 +74,11 @@ fn start_track_pins_the_scheduler_in_session_started() {
         c.desired_retention = 0.85;
         c.cold_recall_max = 1;
     });
-    let out = reduce(
-        None,
-        &SkillDag::new(),
-        EngineInput::Command(Command::StartTrack {
-            session_id: SessionId::new("pin").unwrap(),
-            topic_prompt: "Raft Consensus".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            reveal_threshold: 2,
-            ambiguous_intent: false,
-            allow_code_exercises: true,
-            scheduler: custom.clone(),
-            source_ids: Vec::new(),
-            topic_id: None,
-            source_scopes: Vec::new(),
-            parent_topic: None,
-        }),
-        t0(),
-    )
-    .unwrap();
+    let mut cmd = start_track_command("pin", "Raft Consensus");
+    if let Command::StartTrack { scheduler, .. } = &mut cmd {
+        *scheduler = custom.clone();
+    }
+    let out = reduce(None, &SkillDag::new(), EngineInput::Command(cmd), t0()).unwrap();
     assert!(matches!(
         &out.events[0].event,
         DomainEvent::SessionStarted { scheduler, .. } if *scheduler == custom
@@ -1660,11 +1240,11 @@ fn all_topics_mastered_keeps_the_final_exam_path() {
             seed(dag, TERMS, 2, None);
             seed(dag, ELECTION, 2, None);
             seed(dag, REPLICATION, 2, None);
-            seed(dag, "safety-commit-rule", 1, None);
+            seed(dag, SAFETY, 1, None);
         },
     );
     h.confirm(None);
-    assert_eq!(h.state.active_subskill, Some(sid("safety-commit-rule")));
+    assert_eq!(h.state.active_subskill, Some(sid(SAFETY)));
     h.opener();
     // Two confident, unprompted correct answers promote the last skill to the target.
     h.answer(VerdictKind::Correct, 85);
@@ -1786,30 +1366,6 @@ fn skill_map_shows_real_retrievability() {
 // ---------------------------------------------------------------------------------------------
 // FlawSpotter
 // ---------------------------------------------------------------------------------------------
-
-fn artifact() -> FlawSpotterArtifact {
-    FlawSpotterArtifact {
-        numbered_artifact: "1: fn vote(term: u64, current: &mut u64) {\n2:     *current = term;\n3:     grant();\n4: }".into(),
-        language_or_domain: "rust".into(),
-        prompt_question: "Which lines let a stale candidate win a vote?".into(),
-        flaw_spans: vec![CodeSpan {
-            start_line: 2,
-            end_line: 3,
-        }],
-        answer_explanation: "The term is overwritten before comparing it to the current term.".into(),
-    }
-}
-
-fn flaw_submission(start: u32, end: u32) -> UserSubmission {
-    UserSubmission::FlawSpotter {
-        selected_spans: vec![CodeSpan {
-            start_line: start,
-            end_line: end,
-        }],
-        explanation: "the term is accepted without comparison".into(),
-        confidence_pct: ConfidencePct::new(85).unwrap(),
-    }
-}
 
 /// Election at Guided; four assessed frontier turns later a FlawSpotter is due.
 fn flaw_ready() -> (Harness, ReduceOutput) {
@@ -2010,7 +1566,7 @@ mod pure {
     }
 
     fn topic() -> TopicId {
-        TopicId::new("raft-consensus").unwrap()
+        tid("raft-consensus")
     }
 
     #[test]
@@ -2232,7 +1788,7 @@ fn advance(h: &mut Harness, kind: VerdictKind, confidence: u8) -> bool {
 #[test]
 fn allow_code_exercises_gates_flaw_and_sandbox_surfaces() {
     fn play(allow_code_exercises: bool) -> Vec<&'static str> {
-        let mut h = Harness::start_gated(
+        let mut h = start_gated(
             MasteryLevel::INDEPENDENT,
             sched(|c| {
                 c.frontier_turn_budget = 10;

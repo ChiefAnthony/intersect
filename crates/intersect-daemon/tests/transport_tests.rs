@@ -1,13 +1,16 @@
 //! Transport tests over the in-memory duplex backend, plus the Unix socket bind rules.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{RpcClient, fast, gated, options, start_daemon as start};
 use intersect_agents::provider::{BoxFuture, mock_flaw_artifact_json};
 use intersect_agents::{
     AgentError, CompletionRequest, CompletionResponse, LlmProvider, MockLlmProvider,
 };
-use intersect_daemon::{Daemon, DaemonHandle, DaemonOptions, spawn_duplex_connection};
+use intersect_daemon::{Daemon, DaemonHandle};
 use intersect_domain::{
     ActiveWorkspaceView, CodeSpan, Command, ConfidencePct, DomainEvent, FlawSpotterArtifact,
     SemanticSurface, SessionId, SubskillId, TrackPhase, UserSubmission,
@@ -16,102 +19,11 @@ use intersect_memory::{VaultError, VaultStore};
 use intersect_protocol::PROTOCOL_VERSION;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
-
-const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
-
-fn fast() -> Arc<dyn LlmProvider> {
-    Arc::new(MockLlmProvider::new())
-}
-
-fn options(tmp: &TempDir, provider: Arc<dyn LlmProvider>) -> DaemonOptions {
-    let mut options = DaemonOptions::new(tmp.path(), provider);
-    options.socket_path = tmp.path().join("intersect.sock");
-    options.start_watcher = false;
-    options
-}
-
-async fn start(tmp: &TempDir, provider: Arc<dyn LlmProvider>) -> Daemon {
-    Daemon::start(options(tmp, provider)).await.unwrap()
-}
-
-struct RpcClient {
-    reader: BufReader<ReadHalf<DuplexStream>>,
-    writer: WriteHalf<DuplexStream>,
-    next_id: u64,
-    frames: Vec<Value>,
-}
-
-impl RpcClient {
-    fn new(stream: DuplexStream) -> Self {
-        let (reader, writer) = tokio::io::split(stream);
-        Self {
-            reader: BufReader::new(reader),
-            writer,
-            next_id: 1,
-            frames: Vec::new(),
-        }
-    }
-
-    async fn write_frame(&mut self, frame: &Value) {
-        let mut line = serde_json::to_string(frame).unwrap();
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await.unwrap();
-        self.writer.flush().await.unwrap();
-    }
-
-    async fn read_frame(&mut self) -> Value {
-        let mut line = String::new();
-        let read = timeout(FRAME_TIMEOUT, self.reader.read_line(&mut line))
-            .await
-            .expect("timed out waiting for a daemon frame")
-            .unwrap();
-        assert!(read > 0, "the daemon closed the connection");
-        let frame: Value = serde_json::from_str(line.trim()).unwrap();
-        self.frames.push(frame.clone());
-        frame
-    }
-
-    /// Sends a request and reads until its response, collecting notifications that arrived first.
-    async fn call(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.write_frame(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))
-        .await;
-        let mut notifications = Vec::new();
-        loop {
-            let frame = self.read_frame().await;
-            if frame.get("id") == Some(&json!(id)) {
-                return (frame, notifications);
-            }
-            notifications.push(frame);
-        }
-    }
-
-    async fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let (frame, _) = self.call(method, params).await;
-        if let Some(error) = frame.get("error") {
-            panic!("request `{method}` failed: {error}");
-        }
-        frame["result"].clone()
-    }
-
-    async fn notification(&mut self) -> Value {
-        self.read_frame().await
-    }
-}
 
 async fn connect(handle: &DaemonHandle) -> RpcClient {
-    let (client, server) = tokio::io::duplex(64 * 1024);
-    spawn_duplex_connection(handle, server);
-    RpcClient::new(client)
+    RpcClient::connect(handle).await
 }
 
 fn is_method(frame: &Value, method: &str) -> bool {
@@ -249,7 +161,7 @@ async fn dispatch_view(
 ) -> (ActiveWorkspaceView, u64) {
     let command = serde_json::to_value(command).unwrap();
     let (response, pending) = client
-        .call(
+        .call_with_notifications(
             "dispatch_command",
             json!({ "command": command, "expected_seq": expected_seq }),
         )
@@ -273,7 +185,7 @@ async fn two_clients_attached_to_one_session_receive_the_same_broadcast() {
 
     let (_, view_seq) = inspect(&mut a).await;
     let (response, notifications) = a
-        .call(
+        .call_with_notifications(
             "dispatch_command",
             json!({
                 "command": { "type": "set_difficulty", "direction": "harder" },
@@ -319,7 +231,7 @@ async fn responses_carry_ids_and_notifications_do_not() {
 
     // start_track's response carried its request id; start_study already verified the
     // hydration frames had none.
-    let (response, _) = client.call("inspect_workspace", json!({})).await;
+    let response = client.call("inspect_workspace", json!({})).await;
     assert!(response.get("id").is_some());
 
     let result = client.call_ok("detach_session", json!({})).await;
@@ -341,7 +253,7 @@ async fn hello_mismatch_v1_fallback_and_unbound_dispatch() {
         )
         .await;
     assert_eq!(hello["protocol_version"], json!(PROTOCOL_VERSION));
-    let (response, _) = client
+    let response = client
         .call("dispatch_command", json!({ "type": "show_progress" }))
         .await;
     assert_eq!(response["error"]["data"]["kind"], json!("not_attached"));
@@ -353,7 +265,7 @@ async fn hello_mismatch_v1_fallback_and_unbound_dispatch() {
 
     // A mismatched hello gets ProtocolMismatch.
     let mut mismatched = connect(&handle).await;
-    let (response, _) = mismatched
+    let response = mismatched
         .call(
             "hello",
             json!({ "protocol_version": PROTOCOL_VERSION + 1, "client_name": "old" }),
@@ -367,40 +279,11 @@ async fn hello_mismatch_v1_fallback_and_unbound_dispatch() {
     assert!(daemon.shutdown().await);
 }
 
-struct GateProvider {
-    inner: MockLlmProvider,
-    gate: Arc<Semaphore>,
-}
-
-impl LlmProvider for GateProvider {
-    fn complete<'a>(
-        &'a self,
-        req: &'a CompletionRequest,
-    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
-        Box::pin(async move {
-            let permit = self
-                .gate
-                .acquire()
-                .await
-                .map_err(|_| AgentError::ProviderHttp {
-                    status: 500,
-                    body: "gate closed".into(),
-                })?;
-            permit.forget();
-            self.inner.complete(req).await
-        })
-    }
-}
-
 #[tokio::test]
 async fn reconnect_attach_rehydrates_and_an_in_flight_cascade_survives() {
     let tmp = TempDir::new().unwrap();
     let gate = Arc::new(Semaphore::new(0));
-    let provider: Arc<dyn LlmProvider> = Arc::new(GateProvider {
-        inner: MockLlmProvider::new(),
-        gate: Arc::clone(&gate),
-    });
-    let daemon = start(&tmp, provider).await;
+    let daemon = start(&tmp, gated(Arc::clone(&gate))).await;
     let handle = daemon.handle();
 
     let mut first = connect(&handle).await;

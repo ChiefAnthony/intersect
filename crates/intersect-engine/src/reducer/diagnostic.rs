@@ -56,7 +56,8 @@ pub(super) fn handle_diagnostic_turn(
             (output.verdict.as_ref(), state.pending_submission.as_ref())
     {
         let rating = rating_for(verdict.verdict, submission.confidence_pct(), true, false);
-        record_fsrs_review(state, dag, &sub_id, rating, now, eb, effects);
+        let updates = schedule_outcome(dag, &sub_id, rating, now, &state.scheduler);
+        eb.emit_fsrs(effects, updates);
     }
 
     let completed = state.diagnostic_completed_turns.saturating_add(1);

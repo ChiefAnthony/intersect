@@ -1,22 +1,9 @@
-use chrono::{TimeZone, Utc};
-use intersect_domain::{
-    Command, DomainEvent, Effect, EventEnvelope, MasteryLevel, SchedulerConfig, SessionId,
-    SkillDag, SourceId, SourceScope, TopicId,
-};
+mod common;
+
+use common::{assert_json_replay, src as source, start_track_command, t0 as now, tid as topic};
+use intersect_domain::{Command, DomainEvent, Effect, SkillDag, SourceId, SourceScope, TopicId};
 use intersect_engine::{EngineInput, SessionState, reduce};
 use serde_json::json;
-
-fn now() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap()
-}
-
-fn source(id: &str) -> SourceId {
-    SourceId::new(id).unwrap()
-}
-
-fn topic(id: &str) -> TopicId {
-    TopicId::new(id).unwrap()
-}
 
 fn scope(id: &str, hash: &str) -> SourceScope {
     SourceScope {
@@ -36,19 +23,23 @@ fn start_track(
     parent_topic: Option<TopicId>,
     ambiguous_intent: bool,
 ) -> EngineInput {
-    EngineInput::Command(Command::StartTrack {
-        session_id: SessionId::new("sess-w2a").unwrap(),
-        topic_prompt: topic_prompt.into(),
-        target_level: MasteryLevel::INDEPENDENT,
-        reveal_threshold: 2,
-        ambiguous_intent,
-        allow_code_exercises: true,
-        scheduler: SchedulerConfig::default(),
-        source_ids,
-        topic_id,
-        source_scopes,
-        parent_topic,
-    })
+    let mut cmd = start_track_command("sess-w2a", topic_prompt);
+    if let Command::StartTrack {
+        ambiguous_intent: amb,
+        source_ids: sids,
+        topic_id: tid,
+        source_scopes: scopes,
+        parent_topic: parent,
+        ..
+    } = &mut cmd
+    {
+        *amb = ambiguous_intent;
+        *sids = source_ids;
+        *tid = topic_id;
+        *scopes = source_scopes;
+        *parent = parent_topic;
+    }
+    EngineInput::Command(cmd)
 }
 
 fn generate_curriculum(effects: &[Effect]) -> &Effect {
@@ -157,17 +148,10 @@ fn scopes_and_parent_topic_round_trip_through_events_state_and_effects() {
     assert_eq!(source_scopes, &scopes);
     assert_eq!(parent_topic, &Some(parent));
 
+    assert_json_replay(&out.events, &out.state);
     let replayed = SessionState::replay(&out.events).unwrap();
     assert_eq!(replayed.source_scopes, scopes);
     assert_eq!(replayed.parent_topic, Some(topic("book-container")));
-
-    let json = serde_json::to_string(&out.events).unwrap();
-    let decoded: Vec<EventEnvelope> = serde_json::from_str(&json).unwrap();
-    assert_eq!(decoded, out.events);
-    assert_eq!(
-        SessionState::replay(&decoded).unwrap().source_scopes,
-        scopes
-    );
 }
 
 #[test]

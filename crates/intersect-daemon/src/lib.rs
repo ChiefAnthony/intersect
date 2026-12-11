@@ -3,7 +3,6 @@
 
 pub mod beliefs;
 pub mod core;
-pub mod driver;
 mod failure;
 pub mod ingestion;
 pub mod lock;
@@ -15,11 +14,9 @@ pub mod runtime;
 pub mod session;
 pub(crate) mod settings;
 pub mod transport;
-pub mod watcher;
 
 pub use beliefs::BeliefWorker;
 pub use core::{IntoSharedProvider, ViewObserver};
-pub use driver::Driver;
 pub use ingestion::{IngestionError, SourceIngestionWorker};
 pub use lock::{VaultDaemonLock, VaultLockError, daemon_lock_is_held};
 pub use mcp::{DaemonHandleMcpBackend, McpBackend, serve_mcp_io, serve_mcp_stdio};
@@ -34,4 +31,3 @@ pub use transport::{
 };
 #[cfg(unix)]
 pub use transport::{UnixSocketTransport, bind_unix_listener, serve_unix};
-pub use watcher::spawn_vault_watcher;

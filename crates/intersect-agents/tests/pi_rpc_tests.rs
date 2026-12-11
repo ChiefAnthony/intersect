@@ -1,12 +1,15 @@
 //! `PiRpcClient` against a fake `pi` that speaks the RPC protocol from a shell script.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::completion_req;
 use intersect_agents::pi::PiRpcClient;
 use intersect_agents::{AgentError, CompletionRequest, LlmProvider};
 use tempfile::TempDir;
@@ -87,13 +90,7 @@ impl Fake {
 }
 
 fn request(prompt: &str, model: &str, effort: Option<&str>) -> CompletionRequest {
-    CompletionRequest {
-        model: model.into(),
-        static_system_prefix: "ROLE".into(),
-        dynamic_prompt: prompt.into(),
-        max_tokens: 100,
-        effort: effort.map(str::to_owned),
-    }
+    completion_req(model, "ROLE", prompt, 100, effort)
 }
 
 async fn ask(client: &PiRpcClient, req: CompletionRequest) -> Result<String, AgentError> {

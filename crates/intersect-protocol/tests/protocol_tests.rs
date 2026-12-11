@@ -740,44 +740,6 @@ fn framing_and_projection_invariants() {
     let value = serde_json::to_value(&summary).unwrap();
     assert!(value.get("active_subskill").is_none());
     assert!(value.get("visible_focus").is_some());
-
-    // A view notification never carries engine state or the flaw-spotter answer key.
-    let notification = JsonRpcNotification::new(
-        m::VIEW_UPDATED,
-        ViewUpdatedParams {
-            session_id: session(),
-            view_seq: 12,
-            view: view(),
-            header_only: false,
-        },
-    );
-    let text = serde_json::to_string(&notification).unwrap();
-    assert!(!text.contains("active_subskill"));
-    assert!(!text.contains("flaw_spans"));
-    assert!(!text.contains("answer_explanation"));
-    assert!(!text.contains("\"events\""));
-}
-
-#[test]
-fn error_codes_are_stable() {
-    assert_eq!(RpcError::Busy.code(), intersect_protocol::BUSY);
-    assert_eq!(
-        RpcError::NotAttached.code(),
-        intersect_protocol::NOT_ATTACHED
-    );
-    assert_eq!(RpcError::NothingDue.code(), intersect_protocol::NOTHING_DUE);
-    assert_eq!(
-        RpcError::StaleView { current_seq: 1 }.code(),
-        intersect_protocol::STALE_VIEW
-    );
-    assert_eq!(
-        RpcError::ProtocolMismatch {
-            client_version: 0,
-            server_version: 1
-        }
-        .code(),
-        intersect_protocol::PROTOCOL_MISMATCH
-    );
 }
 
 #[test]

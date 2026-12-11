@@ -10,15 +10,58 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use intersect_agents::{LlmProvider, MemoryBeliefExtractor};
 use intersect_domain::{BeliefRecord, BeliefStatus, SessionId, SubskillId, TurnNumber};
 use intersect_memory::{SqliteIndex, VaultStore, belief_id_for};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::runtime::study_language_for_subskill;
+
 /// How long a normal exit waits for queued extractions (decision 8).
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn flush_worker<M>(
+    tx: &Mutex<Option<mpsc::UnboundedSender<M>>>,
+    msg: impl FnOnce(oneshot::Sender<()>) -> M,
+) {
+    let tx = tx.lock().ok().and_then(|tx| tx.clone());
+    let Some(tx) = tx else { return };
+    let (ack, done) = oneshot::channel();
+    if tx.send(msg(ack)).is_ok() {
+        let _ = done.await;
+    }
+}
+
+pub(crate) async fn shutdown_worker<M>(
+    tx: &Mutex<Option<mpsc::UnboundedSender<M>>>,
+    task: &Mutex<Option<JoinHandle<()>>>,
+    timeout: Duration,
+    label: &str,
+) -> bool {
+    let task = {
+        if let Ok(mut tx) = tx.lock() {
+            tx.take();
+        }
+        task.lock().ok().and_then(|mut task| task.take())
+    };
+    let Some(task) = task else {
+        return true;
+    };
+    let abort = task.abort_handle();
+    match tokio::time::timeout(timeout, task).await {
+        Ok(_) => true,
+        Err(_) => {
+            abort.abort();
+            eprintln!(
+                "intersect: {label} did not finish within {}s; queued jobs dropped",
+                timeout.as_secs()
+            );
+            false
+        }
+    }
+}
 
 type WorkerError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -160,12 +203,6 @@ impl BeliefWorker {
         self.id
     }
 
-    pub fn set_model(&self, model: String) {
-        if let Ok(mut target) = self.target.lock() {
-            target.0 = model;
-        }
-    }
-
     /// Switches the extractor's model and effort together.
     pub fn set_target(&self, model: String, effort: String) {
         if let Ok(mut target) = self.target.lock() {
@@ -184,12 +221,7 @@ impl BeliefWorker {
 
     /// Resolves once every job submitted before this call has finished.
     pub async fn flush(&self) {
-        let tx = self.tx.lock().ok().and_then(|tx| tx.clone());
-        let Some(tx) = tx else { return };
-        let (ack, done) = oneshot::channel();
-        if tx.send(Msg::Flush(ack)).is_ok() {
-            let _ = done.await;
-        }
+        flush_worker(&self.tx, Msg::Flush).await;
     }
 
     /// Writes a belief directly through the single-writer worker so external callers (such as
@@ -223,27 +255,7 @@ impl BeliefWorker {
     /// Closes the queue and waits up to `timeout` for the worker to finish. Returns false when
     /// the wait timed out and the remaining jobs were abandoned.
     pub async fn shutdown(&self, timeout: Duration) -> bool {
-        let task = {
-            if let Ok(mut tx) = self.tx.lock() {
-                tx.take();
-            }
-            self.task.lock().ok().and_then(|mut task| task.take())
-        };
-        let Some(task) = task else {
-            return true;
-        };
-        let abort = task.abort_handle();
-        match tokio::time::timeout(timeout, task).await {
-            Ok(_) => true,
-            Err(_) => {
-                abort.abort();
-                eprintln!(
-                    "intersect: belief extraction did not finish within {}s; queued jobs dropped",
-                    timeout.as_secs()
-                );
-                false
-            }
-        }
+        shutdown_worker(&self.tx, &self.task, timeout, "belief extraction").await
     }
 }
 
@@ -268,14 +280,7 @@ async fn process(
     let study_language = vault
         .load_dag()
         .ok()
-        .and_then(|dag| {
-            let topic_id = dag
-                .subskills
-                .get(&job.subskill_id)
-                .and_then(|subskill| subskill.topics.first())
-                .cloned()?;
-            dag.topics.get(&topic_id).map(|topic| topic.study_language)
-        })
+        .map(|dag| study_language_for_subskill(&dag, &job.subskill_id))
         .unwrap_or_default();
     let extraction = MemoryBeliefExtractor::new(provider, model)
         .with_effort(effort)
@@ -296,25 +301,16 @@ async fn process(
     }
     let now = Utc::now();
     for proposed in extraction.beliefs {
-        let id = belief_id_for(&job.subskill_id, &proposed.proposition);
-        let mut subskills = existing
-            .iter()
-            .find(|b| b.id == id)
-            .map(|b| b.subskills.clone())
-            .unwrap_or_default();
-        if !subskills.contains(&job.subskill_id) {
-            subskills.push(job.subskill_id.clone());
-        }
-        let record = BeliefRecord {
-            id,
-            subskills,
-            proposition: proposed.proposition,
-            reasoning_pattern: proposed.reasoning_pattern,
-            status: proposed.status,
-            updated_at: now,
-        };
-        vault.upsert_belief(&record)?;
-        index.upsert_belief(&record)?;
+        persist_belief(
+            vault,
+            index,
+            &existing,
+            &job.subskill_id,
+            proposed.proposition,
+            proposed.reasoning_pattern,
+            proposed.status,
+            now,
+        )?;
     }
     for id in extraction.resolves {
         let record = vault.set_belief_status(&id, BeliefStatus::Resolved, now)?;
@@ -323,15 +319,17 @@ async fn process(
     Ok(())
 }
 
-fn upsert_direct(
+#[allow(clippy::too_many_arguments)]
+fn persist_belief(
     vault: &VaultStore,
     index: &mut SqliteIndex,
+    existing: &[BeliefRecord],
     subskill_id: &SubskillId,
     proposition: String,
     reasoning_pattern: String,
     status: BeliefStatus,
+    now: DateTime<Utc>,
 ) -> Result<BeliefRecord, WorkerError> {
-    let existing = vault.load_beliefs().unwrap_or_default();
     let id = belief_id_for(subskill_id, &proposition);
     let mut subskills = existing
         .iter()
@@ -347,9 +345,30 @@ fn upsert_direct(
         proposition,
         reasoning_pattern,
         status,
-        updated_at: Utc::now(),
+        updated_at: now,
     };
     vault.upsert_belief(&record)?;
     index.upsert_belief(&record)?;
     Ok(record)
+}
+
+fn upsert_direct(
+    vault: &VaultStore,
+    index: &mut SqliteIndex,
+    subskill_id: &SubskillId,
+    proposition: String,
+    reasoning_pattern: String,
+    status: BeliefStatus,
+) -> Result<BeliefRecord, WorkerError> {
+    let existing = vault.load_beliefs().unwrap_or_default();
+    persist_belief(
+        vault,
+        index,
+        &existing,
+        subskill_id,
+        proposition,
+        reasoning_pattern,
+        status,
+        Utc::now(),
+    )
 }

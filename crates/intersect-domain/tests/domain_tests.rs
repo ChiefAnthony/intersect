@@ -72,7 +72,7 @@ fn rejects_cycles_self_loops_and_missing_prerequisites_globally() {
         SubskillId::new("b").unwrap(),
         make_subskill("b", &["t1"], 0, 4, &["a"]),
     );
-    assert!(dag.validate_acyclic().is_ok());
+    assert!(dag.validate_acyclic_union(&BTreeMap::new()).is_ok());
 
     // Union introducing cycle a -> b -> a across topics must fail.
     let mut proposed = BTreeMap::new();

@@ -88,10 +88,21 @@ fn source_chunk_round_trips_and_skips_absent_locators() {
     let json = serde_json::to_string(&chunk).unwrap();
     assert_eq!(serde_json::from_str::<SourceChunk>(&json).unwrap(), chunk);
 
+    let with_section = SourceChunk {
+        section_index: Some(1),
+        ..chunk
+    };
+    let with_section_json = serde_json::to_string(&with_section).unwrap();
+    assert_eq!(
+        serde_json::from_str::<SourceChunk>(&with_section_json).unwrap(),
+        with_section
+    );
+
     let bare: SourceChunk = serde_json::from_str(
         r#"{"source_id":"src-raft","chunk_index":0,"citation":"a","content":"c","content_hash":"h"}"#,
     )
     .unwrap();
+    assert_eq!(bare.section_index, None);
     let rendered = serde_json::to_string(&bare).unwrap();
     for absent in [
         "file_path",

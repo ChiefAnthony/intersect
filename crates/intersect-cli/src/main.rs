@@ -172,6 +172,19 @@ fn confirmed(yes: bool, json: bool) -> Result<bool, BoxError> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
+fn emit<T: serde::Serialize>(
+    json: bool,
+    value: &T,
+    render: impl FnOnce(&T) -> String,
+) -> Result<(), BoxError> {
+    if json {
+        println!("{}", serde_json::to_string(value)?);
+    } else {
+        print!("{}", render(value));
+    }
+    Ok(())
+}
+
 /// Shows what would change, then runs the removal through the daemon (or an in-process one
 /// when none is running), so the CLI and the desktop app share one implementation.
 async fn run_removal(
@@ -182,21 +195,13 @@ async fn run_removal(
 ) -> Result<(), BoxError> {
     let mut client = client_for(config, vault_path).await?;
     let preview = client.preview_removal(&target).await?;
-    if config.json {
-        println!("{}", serde_json::to_string(&preview)?);
-    } else {
-        print!("{}", render_removal_preview(&preview));
-    }
+    emit(config.json, &preview, render_removal_preview)?;
     if !confirmed(yes, config.json)? {
         client.shutdown().await?;
         return Err("Nothing was changed. Run it again with --yes to go ahead.".into());
     }
     let result = client.remove(&target).await?;
-    if config.json {
-        println!("{}", serde_json::to_string(&result)?);
-    } else {
-        print!("{}", render_removal_result(&result));
-    }
+    emit(config.json, &result, render_removal_result)?;
     client.shutdown().await?;
     Ok(())
 }
@@ -315,11 +320,7 @@ async fn run_config(
     };
     client.shutdown().await?;
 
-    if config.json {
-        println!("{}", serde_json::to_string(&result)?);
-    } else {
-        print!("{}", render_settings(&result));
-    }
+    emit(config.json, &result, render_settings)?;
     if let Some(provider) = selected
         && let Some(info) = result.providers.iter().find(|info| info.id == provider)
         && !info.available
@@ -621,7 +622,15 @@ async fn run_interactive_loop(client: &mut DaemonClient) -> Result<(), BoxError>
                     }
                 }
                 SemanticSurface::ExcerptInterrogationSurface { .. } => {
-                    if !excerpt_interrogation_step(client).await? {
+                    if !submit_reasoned_step(
+                        client,
+                        "Reasoning scratchpad (optional, or command): ",
+                        true,
+                        true,
+                        false,
+                    )
+                    .await?
+                    {
                         break;
                     }
                 }
@@ -631,7 +640,15 @@ async fn run_interactive_loop(client: &mut DaemonClient) -> Result<(), BoxError>
                     }
                 }
                 _ => {
-                    if !prompt_step(client).await? {
+                    if !submit_reasoned_step(
+                        client,
+                        "Reasoning scratchpad (or command): ",
+                        false,
+                        false,
+                        false,
+                    )
+                    .await?
+                    {
                         break;
                     }
                 }
@@ -747,61 +764,61 @@ async fn sandbox_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
     Ok(true)
 }
 
-async fn prompt_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
-    let Some(reasoning) = read_line("Reasoning scratchpad (or command): ")? else {
+async fn submit_reasoned_step(
+    client: &mut DaemonClient,
+    reasoning_prompt: &str,
+    require_answer: bool,
+    excerpt: bool,
+    review_mode: bool,
+) -> Result<bool, BoxError> {
+    let Some(reasoning_scratchpad) = read_line(reasoning_prompt)? else {
         return Ok(false);
     };
-    if let Some(keep_going) = handle_command_word(client, &reasoning).await {
+    if review_mode {
+        match reasoning_scratchpad.to_ascii_lowercase().as_str() {
+            "quit" | "exit" => return Ok(false),
+            "pause" => {
+                if dispatch_or_report(client, Command::PauseSession).await {
+                    println!(
+                        "Review paused. Resume with: intersect resume {}",
+                        client.session_id().map(|id| id.as_str()).unwrap_or("-")
+                    );
+                }
+                return Ok(false);
+            }
+            "retry" => {
+                eprintln!("retry is not available over the daemon protocol");
+                return Ok(true);
+            }
+            _ => {}
+        }
+    } else if let Some(keep_going) = handle_command_word(client, &reasoning_scratchpad).await {
         return Ok(keep_going);
     }
     let Some(final_answer) = read_line("Final answer: ")? else {
         return Ok(false);
     };
-    let Some(confidence_pct) = read_confidence()? else {
-        return Ok(false);
-    };
-    dispatch_or_report(
-        client,
-        Command::SubmitAnswer {
-            submission: UserSubmission::PromptAndReason {
-                reasoning_scratchpad: reasoning,
-                final_answer,
-                confidence_pct,
-            },
-        },
-    )
-    .await;
-    Ok(true)
-}
-
-async fn excerpt_interrogation_step(client: &mut DaemonClient) -> Result<bool, BoxError> {
-    let Some(reasoning) = read_line("Reasoning scratchpad (optional, or command): ")? else {
-        return Ok(false);
-    };
-    if let Some(keep_going) = handle_command_word(client, &reasoning).await {
-        return Ok(keep_going);
-    }
-    let Some(final_answer) = read_line("Final answer: ")? else {
-        return Ok(false);
-    };
-    if final_answer.trim().is_empty() {
+    if require_answer && final_answer.trim().is_empty() {
         eprintln!("Final answer cannot be empty.");
         return Ok(true);
     }
     let Some(confidence_pct) = read_confidence()? else {
         return Ok(false);
     };
-    dispatch_or_report(
-        client,
-        Command::SubmitAnswer {
-            submission: UserSubmission::ExcerptInterrogation {
-                reasoning_scratchpad: reasoning,
-                final_answer,
-                confidence_pct,
-            },
-        },
-    )
-    .await;
+    let submission = if excerpt {
+        UserSubmission::ExcerptInterrogation {
+            reasoning_scratchpad,
+            final_answer,
+            confidence_pct,
+        }
+    } else {
+        UserSubmission::PromptAndReason {
+            reasoning_scratchpad,
+            final_answer,
+            confidence_pct,
+        }
+    };
+    dispatch_or_report(client, Command::SubmitAnswer { submission }).await;
     Ok(true)
 }
 
@@ -887,50 +904,26 @@ async fn run_review_interactive(client: &mut DaemonClient) -> Result<(), BoxErro
         if client.is_finished() {
             break;
         }
-        let Some(reasoning) = read_line("Reasoning scratchpad (or command): ")? else {
-            break;
-        };
-        match reasoning.to_ascii_lowercase().as_str() {
-            "quit" | "exit" => break,
-            "pause" => {
-                if dispatch_or_report(client, Command::PauseSession).await {
-                    println!(
-                        "Review paused. Resume with: intersect resume {}",
-                        client.session_id().map(|id| id.as_str()).unwrap_or("-")
-                    );
-                }
-                break;
-            }
-            "retry" => {
-                eprintln!("retry is not available over the daemon protocol");
-                continue;
-            }
-            _ => {}
-        }
-        let Some(final_answer) = read_line("Final answer: ")? else {
-            break;
-        };
-        let Some(confidence_pct) = read_confidence()? else {
-            break;
-        };
-        dispatch_or_report(
+        if !submit_reasoned_step(
             client,
-            Command::SubmitAnswer {
-                submission: UserSubmission::PromptAndReason {
-                    reasoning_scratchpad: reasoning,
-                    final_answer,
-                    confidence_pct,
-                },
-            },
+            "Reasoning scratchpad (or command): ",
+            false,
+            false,
+            true,
         )
-        .await;
+        .await?
+        {
+            break;
+        }
     }
     Ok(())
 }
 
-async fn drive_session(mut client: DaemonClient, json: bool) -> Result<(), BoxError> {
+async fn drive_session(mut client: DaemonClient, json: bool, review: bool) -> Result<(), BoxError> {
     let result = if json {
         run_json_loop(&mut client).await
+    } else if review {
+        run_review_interactive(&mut client).await
     } else {
         run_interactive_loop(&mut client).await
     };
@@ -940,44 +933,10 @@ async fn drive_session(mut client: DaemonClient, json: bool) -> Result<(), BoxEr
     Ok(())
 }
 
-async fn drive_review_session(mut client: DaemonClient, json: bool) -> Result<(), BoxError> {
-    let result = if json {
-        run_json_loop(&mut client).await
-    } else {
-        run_review_interactive(&mut client).await
-    };
-    let shutdown = client.shutdown().await;
-    result?;
-    shutdown?;
-    Ok(())
-}
-
-async fn find_session(
+/// The most recent non-completed study session, optionally filtered to one topic.
+async fn find_study_session(
     client: &mut DaemonClient,
-    topic: Option<&str>,
-    only_study: bool,
-) -> Result<Option<SessionId>, BoxError> {
-    let sessions = client.list_sessions().await?;
-    let filter = topic.map(TopicId::from_title).transpose()?;
-    let mut candidates: Vec<_> = sessions
-        .sessions
-        .into_iter()
-        .filter(|session| {
-            session.phase != TrackPhase::Completed
-                && (!only_study || session.kind == SessionKind::Study)
-                && filter
-                    .as_ref()
-                    .is_none_or(|topic| session.topic.as_ref() == Some(topic))
-        })
-        .collect();
-    candidates.sort_by_key(|session| session.last_activity_at);
-    Ok(candidates.pop().map(|session| session.session_id))
-}
-
-/// The open study session already learning `topic_id`, if any.
-async fn find_session_for_topic(
-    client: &mut DaemonClient,
-    topic_id: &TopicId,
+    topic_id: Option<&TopicId>,
 ) -> Result<Option<SessionId>, BoxError> {
     let sessions = client.list_sessions().await?;
     let mut candidates: Vec<_> = sessions
@@ -986,7 +945,7 @@ async fn find_session_for_topic(
         .filter(|session| {
             session.phase != TrackPhase::Completed
                 && session.kind == SessionKind::Study
-                && session.topic.as_ref() == Some(topic_id)
+                && topic_id.is_none_or(|topic| session.topic.as_ref() == Some(topic))
         })
         .collect();
     candidates.sort_by_key(|session| session.last_activity_at);
@@ -1409,22 +1368,14 @@ async fn run() -> Result<(), BoxError> {
             SourcesCommand::List => {
                 let mut client = client_for(&config, &vault_path).await?;
                 let result = client.list_sources().await?;
-                if config.json {
-                    println!("{}", serde_json::to_string(&result)?);
-                } else {
-                    print!("{}", render_sources(&result));
-                }
+                emit(config.json, &result, render_sources)?;
                 client.shutdown().await?;
             }
             SourcesCommand::Outline { source_id } => {
                 let source_id = SourceId::new(source_id)?;
                 let mut client = client_for(&config, &vault_path).await?;
                 let outline = client.get_source_outline(&source_id).await?;
-                if config.json {
-                    println!("{}", serde_json::to_string(&outline)?);
-                } else {
-                    print!("{}", render_source_outline(&outline));
-                }
+                emit(config.json, &outline, render_source_outline)?;
                 client.shutdown().await?;
             }
         },
@@ -1496,21 +1447,13 @@ async fn run() -> Result<(), BoxError> {
                     study_language: language,
                 })
                 .await?;
-            if config.json {
-                println!("{}", serde_json::to_string(&plan)?);
-            } else {
-                print!("{}", render_plan_book(&plan));
-            }
+            emit(config.json, &plan, render_plan_book)?;
             client.shutdown().await?;
         }
         Commands::Topics => {
             let mut client = client_for(&config, &vault_path).await?;
             let result = client.list_topics().await?;
-            if config.json {
-                println!("{}", serde_json::to_string(&result)?);
-            } else {
-                print!("{}", render_topics(&result.topics));
-            }
+            emit(config.json, &result, |r| render_topics(&r.topics))?;
             client.shutdown().await?;
         }
         Commands::Start {
@@ -1583,7 +1526,7 @@ async fn run() -> Result<(), BoxError> {
                     parent_topic: None,
                 })
                 .await?;
-            drive_session(client, config.json).await?;
+            drive_session(client, config.json, false).await?;
         }
         Commands::Study { topic, topic_id } => {
             let mut client = client_for(&config, &vault_path).await?;
@@ -1591,9 +1534,9 @@ async fn run() -> Result<(), BoxError> {
             let resolved =
                 resolve_study_topic(&topics.topics, topic.as_deref(), topic_id.as_deref())?;
             let existing = match &resolved {
-                Some(topic) => find_session_for_topic(&mut client, &topic.id).await?,
+                Some(topic) => find_study_session(&mut client, Some(&topic.id)).await?,
                 None if topic.is_none() && topic_id.is_none() => {
-                    find_session(&mut client, None, true).await?
+                    find_study_session(&mut client, None).await?
                 }
                 None => None,
             };
@@ -1638,46 +1581,32 @@ async fn run() -> Result<(), BoxError> {
                         .await?;
                 }
             }
-            drive_session(client, config.json).await?;
+            drive_session(client, config.json, false).await?;
         }
         Commands::Resume { session_id } => {
             let mut client = client_for(&config, &vault_path).await?;
             let session_id = match session_id {
                 Some(raw) => SessionId::new(raw)?,
-                None => find_session(&mut client, None, true)
+                None => find_study_session(&mut client, None)
                     .await?
                     .ok_or("no active sessions found in vault")?,
             };
-            let is_open = client
-                .list_sessions()
-                .await?
-                .sessions
-                .iter()
-                .any(|session| session.session_id == session_id);
-            if is_open {
-                client.attach_session(session_id.clone()).await?;
-            } else {
-                client
-                    .resume_session(ResumeSessionParams {
-                        session_id: Some(session_id.clone()),
-                    })
-                    .await?;
-            }
+            client
+                .resume_session(ResumeSessionParams {
+                    session_id: Some(session_id.clone()),
+                })
+                .await?;
             if client.is_paused() {
                 client
                     .dispatch(Command::ResumeSession, Some(client.view_seq()))
                     .await?;
             }
-            if session_id.as_str().starts_with("rev-") {
-                drive_review_session(client, config.json).await?;
-            } else {
-                drive_session(client, config.json).await?;
-            }
+            drive_session(client, config.json, session_id.as_str().starts_with("rev-")).await?;
         }
         Commands::Review { quick } => {
             let mut client = client_for(&config, &vault_path).await?;
             match client.start_review(StartReviewParams { quick }).await {
-                Ok(_) => drive_review_session(client, config.json).await?,
+                Ok(_) => drive_session(client, config.json, true).await?,
                 Err(error) if error.data_kind() == Some("nothing_due") => {
                     print_nothing_due(config.json)?;
                     client.shutdown().await?;

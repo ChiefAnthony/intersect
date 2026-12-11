@@ -50,11 +50,11 @@ async fn mcp_tools_drive_frontier_captures_misconceptions_and_live_open_surface(
     let (cli_r, mut cli_w) = tokio::io::split(client_io);
     let mut cli_reader = BufReader::new(cli_r);
 
-    let mcp_task = tokio::spawn(serve_mcp_io(
-        srv_r,
-        srv_w,
-        DaemonHandleMcpBackend::new(handle.clone()),
-    ));
+    let mcp_handle = handle.clone();
+    let mcp_task = tokio::spawn(async move {
+        let mut backend = DaemonHandleMcpBackend::new(mcp_handle);
+        serve_mcp_io(srv_r, srv_w, &mut backend).await
+    });
 
     // 1. Handshake + notifications/initialized + tools/list.
     let init = send_mcp(

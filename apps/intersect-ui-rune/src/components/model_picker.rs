@@ -17,12 +17,10 @@ const LIST_MAX_ROWS: f32 = 6.5;
 /// A level the way a button should read: "xhigh" is a flag's spelling.
 pub fn effort_label(level: &str) -> String {
     if level == "xhigh" {
-        return "Extra high".to_owned();
+        "Extra high".to_owned()
+    } else {
+        crate::sentence_case(level)
     }
-    let mut chars = level.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
 }
 
 /// A quiet pressable row; `on` marks the one in effect.

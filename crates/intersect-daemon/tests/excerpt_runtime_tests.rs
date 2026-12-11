@@ -1,13 +1,15 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write as IoWrite};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-use intersect_agents::{CompletionRequest, LlmProvider, MockLlmProvider};
-use intersect_daemon::{Daemon, DaemonOptions, IngestionError};
+use common::{build_pdf, daemon_options as options, sid, submit_connection as submit, wait_until};
+use intersect_agents::{CompletionRequest, MockLlmProvider};
+use intersect_daemon::{Daemon, IngestionError};
 use intersect_domain::{
     Command, ConfidencePct, DomainEvent, MasteryLevel, SemanticSurface, SessionId, SourceId,
     Subskill, SubskillId, Topic, TopicId, UserSubmission,
@@ -20,76 +22,7 @@ use intersect_protocol::{
     DispatchCommandParams, IngestSourceParams, InspectWorkspaceParams, ListSourcesResult, RpcError,
     StartTrackParams,
 };
-use pdf_extract::content::{Content, Operation};
-use pdf_extract::{Document, Object, Stream, dictionary};
 use tempfile::TempDir;
-
-fn page_stream(text: &str) -> Stream {
-    let content = Content {
-        operations: vec![
-            Operation::new("BT", vec![]),
-            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
-            Operation::new("Td", vec![72.into(), 720.into()]),
-            Operation::new("Tj", vec![Object::string_literal(text.as_bytes().to_vec())]),
-            Operation::new("ET", vec![]),
-        ],
-    };
-    Stream::new(dictionary! {}, content.encode().unwrap())
-}
-
-fn build_pdf(pages: &[&str]) -> Vec<u8> {
-    let mut doc = Document::with_version("1.7");
-    let pages_id = doc.new_object_id();
-    let font_id = doc.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-        "Encoding" => "WinAnsiEncoding",
-    });
-    let resources_id = doc.add_object(dictionary! {
-        "Font" => dictionary! { "F1" => font_id },
-    });
-    let mut kids = Vec::new();
-    for text in pages {
-        let content_id = doc.add_object(page_stream(text));
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-            "Resources" => resources_id,
-            "Contents" => content_id,
-        });
-        kids.push(page_id.into());
-    }
-    doc.objects.insert(
-        pages_id,
-        Object::Dictionary(dictionary! {
-            "Type" => "Pages",
-            "Kids" => kids,
-            "Count" => pages.len() as i64,
-        }),
-    );
-    let catalog_id = doc.add_object(dictionary! {
-        "Type" => "Catalog",
-        "Pages" => pages_id,
-    });
-    doc.trailer.set("Root", catalog_id);
-    let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).unwrap();
-    bytes
-}
-
-fn options(dir: &Path, provider: Arc<dyn LlmProvider>, mock: bool) -> DaemonOptions {
-    let mut options = DaemonOptions::new(dir, provider);
-    options.socket_path = dir.join("intersect.sock");
-    options.start_watcher = false;
-    options.mock = mock;
-    options
-}
-
-fn sid(raw: &str) -> SourceId {
-    SourceId::new(raw).unwrap()
-}
 
 fn sub_with(id: &str, topic: &TopicId, title: &str, mastery: MasteryLevel) -> Subskill {
     Subskill {
@@ -181,49 +114,6 @@ fn pdf_fixture(dir: &Path) -> std::path::PathBuf {
     )
     .unwrap();
     path
-}
-
-async fn wait_until(
-    connection: &intersect_daemon::Connection,
-    label: &str,
-    mut predicate: impl FnMut(&intersect_protocol::InspectWorkspaceResult) -> bool,
-) -> intersect_protocol::InspectWorkspaceResult {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let result = connection
-            .inspect_workspace(InspectWorkspaceParams { session_id: None })
-            .unwrap();
-        if predicate(&result) && !result.busy {
-            return result;
-        }
-        if Instant::now() > deadline {
-            panic!(
-                "timed out waiting for {label}; phase={:?} surface={:?} busy={}",
-                result.phase, result.view.surface, result.busy
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn submit(
-    connection: &intersect_daemon::Connection,
-    submission: UserSubmission,
-) -> intersect_protocol::InspectWorkspaceResult {
-    let before = connection
-        .inspect_workspace(InspectWorkspaceParams { session_id: None })
-        .unwrap()
-        .view_seq;
-    connection
-        .dispatch_command(DispatchCommandParams::Bare(Command::SubmitAnswer {
-            submission,
-        }))
-        .await
-        .unwrap();
-    wait_until(connection, "committed turn", |result| {
-        result.view_seq > before
-    })
-    .await
 }
 
 async fn start_sourced_track(

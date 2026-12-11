@@ -1,20 +1,45 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
-use chrono::{TimeZone, Utc};
+use common::{envelope, sess, skid, subskill, tid, utc};
 use intersect_domain::{
-    ActiveWorkspaceView, CheckKind, ConfidencePct, DomainEvent, EVENT_SCHEMA_VERSION,
-    EventEnvelope, EventSeq, EvidenceRecord, FsrsState, MappedCurriculum, MasteryLevel,
-    PrerequisiteWeight, ProposedSubskill, SemanticSurface, SessionId, SessionStage, Subskill,
-    SubskillId, TopicId, TrackPhase, TurnMode, TurnNumber, WorkspaceHeader,
+    ActiveWorkspaceView, CheckKind, ConfidencePct, DomainEvent, EventEnvelope, EventSeq,
+    EvidenceRecord, FsrsState, MappedCurriculum, MasteryLevel, PrerequisiteWeight,
+    ProposedSubskill, SemanticSurface, SessionId, SessionStage, Subskill, SubskillId, TopicId,
+    TrackPhase, TurnMode, TurnNumber, WorkspaceHeader,
 };
 use intersect_engine::SessionState;
 use intersect_memory::{ConflictKind, SqliteIndex, VaultError, VaultStore};
 use tempfile::TempDir;
 
-fn fixed_time() -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap()
+fn fixed_time() -> chrono::DateTime<chrono::Utc> {
+    utc(3, 12)
+}
+
+fn env(seq: u64, event: DomainEvent) -> EventEnvelope {
+    envelope(seq, fixed_time(), event)
+}
+
+fn started_event(session_id: &SessionId, topic_id: &str, title: &str) -> DomainEvent {
+    DomainEvent::SessionStarted {
+        session_id: session_id.clone(),
+        topic_id: tid(topic_id),
+        topic_title: title.into(),
+        target_level: MasteryLevel::INDEPENDENT,
+        reveal_threshold: 2,
+        initial_prompt: title.into(),
+        ambiguous_intent: false,
+        allow_code_exercises: true,
+        scheduler: Default::default(),
+        source_ids: Vec::new(),
+        source_scopes: Vec::new(),
+        parent_topic: None,
+        view: starter_view(topic_id, false),
+        topic_subskills: Vec::new(),
+    }
 }
 
 fn starter_view(topic: &str, paused: bool) -> ActiveWorkspaceView {
@@ -45,22 +70,15 @@ fn markdown_frontmatter_wikilinks_and_user_body_round_trip() {
     let vault = VaultStore::open(tmp.path()).unwrap();
 
     let sub = Subskill {
-        id: SubskillId::new("raft-leader-election").unwrap(),
         title: "Raft Leader Election".into(),
-        topics: vec![TopicId::new("distributed-systems").unwrap()],
-        mastery_level: MasteryLevel::DEVELOPING,
-        target_level: MasteryLevel::INDEPENDENT,
-        prerequisites: vec![
-            SubskillId::new("logical-clocks").unwrap(),
-            SubskillId::new("quorum-consensus").unwrap(),
-        ],
+        prerequisites: vec![skid("logical-clocks"), skid("quorum-consensus")],
         prerequisite_weights: BTreeMap::from([
             (
-                SubskillId::new("logical-clocks").unwrap(),
+                skid("logical-clocks"),
                 PrerequisiteWeight::new(0.4).unwrap(),
             ),
             (
-                SubskillId::new("quorum-consensus").unwrap(),
+                skid("quorum-consensus"),
                 PrerequisiteWeight::new(0.7).unwrap(),
             ),
         ]),
@@ -78,9 +96,12 @@ fn markdown_frontmatter_wikilinks_and_user_body_round_trip() {
             confidence_pct: ConfidencePct::new(80).unwrap(),
             recorded_at: fixed_time(),
         }],
-        last_applied_events: BTreeMap::new(),
         notes_markdown: "# My Obsidian Notes\n\nCustom user insight about split votes.\n".into(),
-        source_anchors: Vec::new(),
+        ..subskill(
+            "raft-leader-election",
+            &["distributed-systems"],
+            MasteryLevel::DEVELOPING,
+        )
     };
 
     vault.save_subskill(&sub).unwrap();
@@ -99,13 +120,7 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
     let vault = VaultStore::open(tmp.path()).unwrap();
 
     let existing = Subskill {
-        id: SubskillId::new("log-replication").unwrap(),
         title: "Log Replication".into(),
-        topics: vec![TopicId::new("topic-a").unwrap()],
-        mastery_level: MasteryLevel::INDEPENDENT,
-        target_level: MasteryLevel::INDEPENDENT,
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
         fsrs: FsrsState {
             stability: 12.0,
             difficulty: 4.5,
@@ -120,9 +135,8 @@ fn shared_subskill_merge_preserves_existing_mastery_evidence_and_notes() {
             confidence_pct: ConfidencePct::new(90).unwrap(),
             recorded_at: fixed_time(),
         }],
-        last_applied_events: BTreeMap::new(),
         notes_markdown: "# Personal notes\nDo not wipe me!\n".into(),
-        source_anchors: Vec::new(),
+        ..subskill("log-replication", &["topic-a"], MasteryLevel::INDEPENDENT)
     };
     vault.save_subskill(&existing).unwrap();
 
@@ -230,60 +244,29 @@ fn crash_between_event_fsync_and_markdown_write_is_healed_on_vault_open() {
     let tmp = TempDir::new().unwrap();
     let vault = VaultStore::open_without_reconcile(tmp.path()).unwrap();
 
-    let sub_id = SubskillId::new("shared-skill").unwrap();
+    let sub_id = skid("shared-skill");
     let sub = Subskill {
-        id: sub_id.clone(),
         title: "Shared Skill".into(),
-        topics: vec![TopicId::new("topic-a").unwrap()],
-        mastery_level: MasteryLevel::GUIDED,
-        target_level: MasteryLevel::INDEPENDENT,
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
-        fsrs: FsrsState::default(),
-        evidence_at_current_level: Vec::new(),
-        last_applied_events: BTreeMap::new(),
         notes_markdown: "keep body\n".into(),
-        source_anchors: Vec::new(),
+        ..subskill("shared-skill", &["topic-a"], MasteryLevel::GUIDED)
     };
     vault.save_subskill(&sub).unwrap();
 
     // Simulate process writing & fsyncing events.jsonl then dying before writing subskills/shared-skill.md.
-    let sid = SessionId::new("sess-crash").unwrap();
+    let sid = sess("sess-crash");
     let lock = vault.acquire_session_lock(&sid).unwrap();
     let events = vec![
-        EventEnvelope {
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: EventSeq::new(1),
-            at: fixed_time(),
-            event: DomainEvent::SessionStarted {
-                session_id: sid.clone(),
-                topic_id: TopicId::new("topic-a").unwrap(),
-                topic_title: "Topic A".into(),
-                target_level: MasteryLevel::INDEPENDENT,
-                reveal_threshold: 2,
-                initial_prompt: "Topic A".into(),
-                ambiguous_intent: false,
-                allow_code_exercises: true,
-                scheduler: Default::default(),
-                source_ids: Vec::new(),
-                source_scopes: Vec::new(),
-                parent_topic: None,
-                view: starter_view("topic-a", false),
-                topic_subskills: Vec::new(),
-            },
-        },
-        EventEnvelope {
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: EventSeq::new(2),
-            at: fixed_time(),
-            event: DomainEvent::MasteryUpdated {
+        env(1, started_event(&sid, "topic-a", "Topic A")),
+        env(
+            2,
+            DomainEvent::MasteryUpdated {
                 subskill_id: sub_id.clone(),
                 before_level: MasteryLevel::GUIDED,
                 after_level: MasteryLevel::DEVELOPING,
                 evidence_added: None,
                 evidence_cleared: true,
             },
-        },
+        ),
     ];
     vault.append_events(&lock, &events).unwrap();
     drop(lock);
@@ -310,69 +293,36 @@ fn two_sessions_sharing_subskill_detect_conflict_without_undoing_newer_promotion
     let tmp = TempDir::new().unwrap();
     let vault = VaultStore::open_without_reconcile(tmp.path()).unwrap();
 
-    let sub_id = SubskillId::new("shared-skill").unwrap();
+    let sub_id = skid("shared-skill");
     let mut sub = Subskill {
-        id: sub_id.clone(),
         title: "Shared Skill".into(),
-        topics: vec![
-            TopicId::new("topic-1").unwrap(),
-            TopicId::new("topic-2").unwrap(),
-        ],
-        mastery_level: MasteryLevel::INDEPENDENT, // Already promoted to 4 by session B.
-        target_level: MasteryLevel::INDEPENDENT,
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
-        fsrs: FsrsState::default(),
-        evidence_at_current_level: Vec::new(),
-        last_applied_events: BTreeMap::from([(
-            SessionId::new("sess-b").unwrap(),
-            EventSeq::new(5),
-        )]),
-        notes_markdown: String::new(),
-        source_anchors: Vec::new(),
+        last_applied_events: BTreeMap::from([(sess("sess-b"), EventSeq::new(5))]),
+        ..subskill(
+            "shared-skill",
+            &["topic-1", "topic-2"],
+            MasteryLevel::INDEPENDENT, // Already promoted to 4 by session B.
+        )
     };
     vault.save_subskill(&sub).unwrap();
 
     // Session A had an unapplied stale event (2 -> 3).
-    let sid_a = SessionId::new("sess-a").unwrap();
+    let sid_a = sess("sess-a");
     let lock_a = vault.acquire_session_lock(&sid_a).unwrap();
     vault
         .append_events(
             &lock_a,
             &[
-                EventEnvelope {
-                    schema_version: EVENT_SCHEMA_VERSION,
-                    seq: EventSeq::new(1),
-                    at: fixed_time(),
-                    event: DomainEvent::SessionStarted {
-                        session_id: sid_a.clone(),
-                        topic_id: TopicId::new("topic-1").unwrap(),
-                        topic_title: "Topic 1".into(),
-                        target_level: MasteryLevel::INDEPENDENT,
-                        reveal_threshold: 2,
-                        initial_prompt: "Topic 1".into(),
-                        ambiguous_intent: false,
-                        allow_code_exercises: true,
-                        scheduler: Default::default(),
-                        source_ids: Vec::new(),
-                        source_scopes: Vec::new(),
-                        parent_topic: None,
-                        view: starter_view("topic-1", false),
-                        topic_subskills: Vec::new(),
-                    },
-                },
-                EventEnvelope {
-                    schema_version: EVENT_SCHEMA_VERSION,
-                    seq: EventSeq::new(2),
-                    at: fixed_time(),
-                    event: DomainEvent::MasteryUpdated {
+                env(1, started_event(&sid_a, "topic-1", "Topic 1")),
+                env(
+                    2,
+                    DomainEvent::MasteryUpdated {
                         subskill_id: sub_id.clone(),
                         before_level: MasteryLevel::GUIDED,
                         after_level: MasteryLevel::DEVELOPING,
                         evidence_added: None,
                         evidence_cleared: true,
                     },
-                },
+                ),
             ],
         )
         .unwrap();
@@ -406,27 +356,7 @@ fn torn_trailing_jsonl_line_recovers_seq_gaps_fail_and_lockfile_blocks_concurren
         Err(VaultError::SessionLocked(_))
     ));
 
-    let env1 = EventEnvelope {
-        schema_version: EVENT_SCHEMA_VERSION,
-        seq: EventSeq::new(1),
-        at: fixed_time(),
-        event: DomainEvent::SessionStarted {
-            session_id: sid.clone(),
-            topic_id: TopicId::new("topic-1").unwrap(),
-            topic_title: "Topic 1".into(),
-            target_level: MasteryLevel::INDEPENDENT,
-            reveal_threshold: 2,
-            initial_prompt: "Topic 1".into(),
-            ambiguous_intent: false,
-            allow_code_exercises: true,
-            scheduler: Default::default(),
-            source_ids: Vec::new(),
-            source_scopes: Vec::new(),
-            parent_topic: None,
-            view: starter_view("topic-1", false),
-            topic_subskills: Vec::new(),
-        },
-    };
+    let env1 = env(1, started_event(&sid, "topic-1", "Topic 1"));
     vault.append_events(&lock, &[env1]).unwrap();
     drop(lock);
 
@@ -458,14 +388,12 @@ fn torn_trailing_jsonl_line_recovers_seq_gaps_fail_and_lockfile_blocks_concurren
             .append(true)
             .open(vault.session_events_path(&sid))
             .unwrap();
-        let bad = EventEnvelope {
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: EventSeq::new(3),
-            at: fixed_time(),
-            event: DomainEvent::DifficultyChanged {
+        let bad = env(
+            3,
+            DomainEvent::DifficultyChanged {
                 difficulty: intersect_domain::DifficultyBias::Harder,
             },
-        };
+        );
         writeln!(f, "{}", serde_json::to_string(&bad).unwrap()).unwrap();
     }
     assert!(matches!(
@@ -533,44 +461,20 @@ fn deleting_sqlite_index_mid_session_rebuilds_identically_from_vault() {
     let sid = SessionId::new("sess-rebuild").unwrap();
     let lock = vault.acquire_session_lock(&sid).unwrap();
     let events = vec![
-        EventEnvelope {
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: EventSeq::new(1),
-            at: fixed_time(),
-            event: DomainEvent::SessionStarted {
-                session_id: sid.clone(),
-                topic_id: TopicId::new("raft").unwrap(),
-                topic_title: "Raft".into(),
-                target_level: MasteryLevel::INDEPENDENT,
-                reveal_threshold: 2,
-                initial_prompt: "Raft".into(),
-                ambiguous_intent: false,
-                allow_code_exercises: true,
-                scheduler: Default::default(),
-                source_ids: Vec::new(),
-                source_scopes: Vec::new(),
-                parent_topic: None,
-                view: starter_view("raft", false),
-                topic_subskills: Vec::new(),
-            },
-        },
-        EventEnvelope {
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: EventSeq::new(2),
-            at: fixed_time(),
-            event: DomainEvent::JustTellMeInvoked {
-                subskill_id: SubskillId::new("shared-skill").unwrap(),
+        env(1, started_event(&sid, "raft", "Raft")),
+        env(
+            2,
+            DomainEvent::JustTellMeInvoked {
+                subskill_id: skid("shared-skill"),
                 next_mode: TurnMode::ForcedRetest,
             },
-        },
-        EventEnvelope {
-            schema_version: EVENT_SCHEMA_VERSION,
-            seq: EventSeq::new(3),
-            at: fixed_time(),
-            event: DomainEvent::SessionPaused {
+        ),
+        env(
+            3,
+            DomainEvent::SessionPaused {
                 view: starter_view("raft", true),
             },
-        },
+        ),
     ];
     vault.append_events(&lock, &events).unwrap();
     drop(lock);
@@ -604,41 +508,33 @@ fn conflicting_event_is_consumed_so_stale_promotion_never_resurrects() {
     let tmp = TempDir::new().unwrap();
     let vault = VaultStore::open_without_reconcile(tmp.path()).unwrap();
 
-    let sub_id = SubskillId::new("shared-skill").unwrap();
+    let sub_id = skid("shared-skill");
     let sub = Subskill {
-        id: sub_id.clone(),
         title: "Shared Skill".into(),
-        topics: vec![TopicId::new("topic-1").unwrap()],
-        mastery_level: MasteryLevel::INDEPENDENT, // Session B promoted 2 -> 4.
-        target_level: MasteryLevel::INDEPENDENT,
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
-        fsrs: FsrsState::default(),
-        evidence_at_current_level: Vec::new(),
-        last_applied_events: BTreeMap::new(),
-        notes_markdown: String::new(),
-        source_anchors: Vec::new(),
+        ..subskill(
+            "shared-skill",
+            &["topic-1"],
+            MasteryLevel::INDEPENDENT, // Session B promoted 2 -> 4.
+        )
     };
     vault.save_subskill(&sub).unwrap();
 
     // Session A logged 2 -> 3 and crashed before applying it.
-    let sid_a = SessionId::new("sess-a").unwrap();
+    let sid_a = sess("sess-a");
     let lock_a = vault.acquire_session_lock(&sid_a).unwrap();
     vault
         .append_events(
             &lock_a,
-            &[EventEnvelope {
-                schema_version: EVENT_SCHEMA_VERSION,
-                seq: EventSeq::new(1),
-                at: fixed_time(),
-                event: DomainEvent::MasteryUpdated {
+            &[env(
+                1,
+                DomainEvent::MasteryUpdated {
                     subskill_id: sub_id.clone(),
                     before_level: MasteryLevel::GUIDED,
                     after_level: MasteryLevel::DEVELOPING,
                     evidence_added: None,
                     evidence_cleared: true,
                 },
-            }],
+            )],
         )
         .unwrap();
     drop(lock_a);
@@ -665,20 +561,10 @@ fn index_reflects_mastery_healed_by_reconcile_at_open() {
     let tmp = TempDir::new().unwrap();
     let vault = VaultStore::open_without_reconcile(tmp.path()).unwrap();
 
-    let sub_id = SubskillId::new("shared-skill").unwrap();
+    let sub_id = skid("shared-skill");
     let sub = Subskill {
-        id: sub_id.clone(),
         title: "Shared Skill".into(),
-        topics: vec![TopicId::new("topic-a").unwrap()],
-        mastery_level: MasteryLevel::GUIDED,
-        target_level: MasteryLevel::INDEPENDENT,
-        prerequisites: vec![],
-        prerequisite_weights: BTreeMap::new(),
-        fsrs: FsrsState::default(),
-        evidence_at_current_level: Vec::new(),
-        last_applied_events: BTreeMap::new(),
-        notes_markdown: String::new(),
-        source_anchors: Vec::new(),
+        ..subskill("shared-skill", &["topic-a"], MasteryLevel::GUIDED)
     };
     vault.save_subskill(&sub).unwrap();
     let idx = SqliteIndex::open_or_rebuild(&vault).unwrap();
@@ -686,23 +572,21 @@ fn index_reflects_mastery_healed_by_reconcile_at_open() {
     drop(idx);
 
     // Events were fsynced (level 2 -> 3) but the process died before Markdown was written.
-    let sid = SessionId::new("sess-crash").unwrap();
+    let sid = sess("sess-crash");
     let lock = vault.acquire_session_lock(&sid).unwrap();
     vault
         .append_events(
             &lock,
-            &[EventEnvelope {
-                schema_version: EVENT_SCHEMA_VERSION,
-                seq: EventSeq::new(1),
-                at: fixed_time(),
-                event: DomainEvent::MasteryUpdated {
+            &[env(
+                1,
+                DomainEvent::MasteryUpdated {
                     subskill_id: sub_id.clone(),
                     before_level: MasteryLevel::GUIDED,
                     after_level: MasteryLevel::DEVELOPING,
                     evidence_added: None,
                     evidence_cleared: true,
                 },
-            }],
+            )],
         )
         .unwrap();
     drop(lock);
@@ -731,14 +615,12 @@ fn corrupt_sqlite_index_is_discarded_and_rebuilt() {
 }
 
 fn difficulty_env(seq: u64) -> EventEnvelope {
-    EventEnvelope {
-        schema_version: EVENT_SCHEMA_VERSION,
-        seq: EventSeq::new(seq),
-        at: fixed_time(),
-        event: DomainEvent::DifficultyChanged {
+    env(
+        seq,
+        DomainEvent::DifficultyChanged {
             difficulty: intersect_domain::DifficultyBias::Harder,
         },
-    }
+    )
 }
 
 #[test]
@@ -789,20 +671,10 @@ fn concurrent_sessions_on_one_shared_subskill_lose_no_updates() {
     let seed = VaultStore::open(&root).unwrap();
 
     for round in 0..ROUNDS {
-        let sub_id = SubskillId::new(format!("shared-{round}")).unwrap();
+        let sub_id = skid(&format!("shared-{round}"));
         seed.save_subskill(&Subskill {
-            id: sub_id.clone(),
             title: "Shared".into(),
-            topics: vec![TopicId::new("topic-1").unwrap()],
-            mastery_level: MasteryLevel::DEVELOPING,
-            target_level: MasteryLevel::INDEPENDENT,
-            prerequisites: vec![],
-            prerequisite_weights: BTreeMap::new(),
-            fsrs: FsrsState::default(),
-            evidence_at_current_level: Vec::new(),
-            last_applied_events: BTreeMap::new(),
-            notes_markdown: String::new(),
-            source_anchors: Vec::new(),
+            ..subskill(sub_id.as_str(), &["topic-1"], MasteryLevel::DEVELOPING)
         })
         .unwrap();
 

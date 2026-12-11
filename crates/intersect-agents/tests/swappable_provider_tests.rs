@@ -1,18 +1,15 @@
+mod common;
+
 use std::sync::Arc;
 
+use common::completion_req;
 use intersect_agents::{
     AgentError, CompletionRequest, LlmProvider, MockLlmProvider, SwappableProvider,
     UnavailableProvider,
 };
 
 fn request(model: &str) -> CompletionRequest {
-    CompletionRequest {
-        model: model.into(),
-        static_system_prefix: "ROLE=tutor".into(),
-        dynamic_prompt: "hello".into(),
-        max_tokens: 16,
-        effort: None,
-    }
+    completion_req(model, "ROLE=tutor", "hello", 16, None)
 }
 
 #[tokio::test]

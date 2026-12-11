@@ -6,11 +6,11 @@ use std::time::Duration;
 use chrono::Utc;
 use intersect_agents::{AgentError, CurriculumArchitect, ExerciseAuthor, GroundingPolicy};
 use intersect_domain::{
-    ActiveWorkspaceView, CaptureId, CaptureItem, CaptureStatus, Command, DifficultyBias,
-    DomainError, Effect, EventEnvelope, FlawSpotterArtifact, MappedCurriculum, MasteryLevel,
-    ProposedSubskill, RuntimeEvent, SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig,
-    SessionId, SkillDag, SourceId, SourceKind, SourceScope, StudyLanguage, SubskillId, TopicId,
-    TrackPhase, UserSubmission, validate_excerpt_artifact_structure, validate_flaw_artifact,
+    ActiveWorkspaceView, CaptureId, CaptureStatus, Command, DifficultyBias, DomainError, Effect,
+    EventEnvelope, FlawSpotterArtifact, MappedCurriculum, MasteryLevel, ProposedSubskill,
+    RuntimeEvent, SandboxExerciseArtifact, SandboxRunResult, SchedulerConfig, SessionId, SkillDag,
+    SourceChunk, SourceId, SourceKind, SourceScope, StudyLanguage, SubskillId, TopicId, TrackPhase,
+    UserSubmission, validate_excerpt_artifact_structure, validate_flaw_artifact,
     validate_sandbox_artifact,
 };
 use intersect_engine::{
@@ -28,7 +28,10 @@ const MAX_EFFECT_STEPS: usize = 32;
 
 /// Language of the topic that owns `subskill_id`. Falls back to English when the DAG does not
 /// link the subskill to a topic yet.
-fn study_language_for_subskill(dag: &SkillDag, subskill_id: &SubskillId) -> StudyLanguage {
+pub(crate) fn study_language_for_subskill(
+    dag: &SkillDag,
+    subskill_id: &SubskillId,
+) -> StudyLanguage {
     dag.subskills
         .get(subskill_id)
         .and_then(|sub| sub.topics.first())
@@ -242,22 +245,6 @@ impl SessionRuntime {
         .await
     }
 
-    pub async fn resume_session_with_model(
-        vault: VaultStore,
-        provider: impl IntoSharedProvider,
-        session_id: SessionId,
-        model_override: Option<String>,
-    ) -> Result<Self, RuntimeError> {
-        let mut config = vault.load_config()?;
-        if let Some(model) = model_override {
-            Core::override_models(&mut config, &model);
-        }
-        let core = Core::open(vault, provider.into_shared(), config)?;
-        let mut rt = Self::resume_pending(core, session_id)?;
-        rt.recover().await?;
-        Ok(rt)
-    }
-
     /// Replays an existing study log without running resume recovery. The caller owns the
     /// returned runtime and can run [`Self::recover`] in its own task.
     pub(crate) fn resume_pending(core: Core, session_id: SessionId) -> Result<Self, RuntimeError> {
@@ -290,7 +277,11 @@ impl SessionRuntime {
         provider: impl IntoSharedProvider,
         session_id: SessionId,
     ) -> Result<Self, RuntimeError> {
-        Self::resume_session_with_model(vault, provider, session_id, None).await
+        let config = vault.load_config()?;
+        let core = Core::open(vault, provider.into_shared(), config)?;
+        let mut rt = Self::resume_pending(core, session_id)?;
+        rt.recover().await?;
+        Ok(rt)
     }
 
     /// Re-derives and runs any step owed by the session (curriculum, tutor turn or final exam)
@@ -334,10 +325,6 @@ impl SessionRuntime {
             .ok_or(RuntimeError::NoSessionsFound)
     }
 
-    pub fn set_model_override(&mut self, model: String) {
-        self.core.set_model_override(model);
-    }
-
     pub fn session_id(&self) -> &SessionId {
         &self.state.session_id
     }
@@ -352,11 +339,6 @@ impl SessionRuntime {
 
     pub fn vault(&self) -> &VaultStore {
         &self.core.vault
-    }
-
-    /// Captures still waiting to be mapped, for the block debrief.
-    pub fn pending_captures(&self) -> Result<Vec<CaptureItem>, RuntimeError> {
-        self.core.pending_captures()
     }
 
     /// Marks a capture `Mapped` to this session's topic and refreshes its index row.
@@ -577,89 +559,62 @@ impl SessionRuntime {
                             linked_sources.push(scope.source_id.clone());
                         }
                     }
-                    let study_language = self
-                        .core
-                        .config
-                        .study_language
-                        .or_else(|| dag.topics.get(&topic_id).map(|topic| topic.study_language))
-                        .or_else(|| {
-                            linked_sources.iter().find_map(|source_id| {
-                                self.core
-                                    .vault
-                                    .load_source(source_id)
-                                    .ok()
-                                    .map(|source| source.detected_language)
-                            })
-                        })
-                        .unwrap_or_default();
+                    let study_language =
+                        self.resolve_study_language(&dag, &topic_id, &linked_sources);
                     let architect_model = self.core.models().architect;
                     let architect_effort = self.core.efforts().architect;
                     let architect =
                         CurriculumArchitect::new(self.core.provider.as_ref(), &architect_model)
                             .with_effort(&architect_effort)
                             .with_study_language(study_language);
+                    let chunks = if scopes.is_empty() {
+                        None
+                    } else {
+                        let query_vector = self
+                            .core
+                            .retrieval_plan()
+                            .embed_for_grounding(&dag, &[], &topic_prompt)
+                            .await
+                            .query;
+                        Some(self.core.retrieve_topic_curriculum_chunks(
+                            &scopes,
+                            &topic_prompt,
+                            query_vector.as_deref(),
+                            16,
+                        )?)
+                    };
+                    let grounding = grounding_for(chunks.as_deref());
                     let state = &self.state;
                     let architect = &architect;
                     let dag = &dag;
                     let topic_id_ref = &topic_id;
                     let topic_prompt_ref = &topic_prompt;
-                    let out = if scopes.is_empty() {
-                        retry_bounded(|feedback| async move {
-                            let curriculum = architect
-                                .map_curriculum(
-                                    topic_id_ref,
-                                    topic_prompt_ref,
-                                    target_level,
-                                    feedback.as_deref(),
-                                )
-                                .await?;
-                            Ok(reduce(
-                                Some(state),
-                                dag,
-                                EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
-                                Utc::now(),
-                            )?)
-                        })
-                        .await?
-                    } else {
-                        let query_vector = self
-                            .core
-                            .retrieval_plan()
-                            .embed_for_grounding(dag, &[], &topic_prompt)
-                            .await
-                            .query;
-                        let chunks = self.core.retrieve_topic_curriculum_chunks(
-                            &scopes,
-                            &topic_prompt,
-                            query_vector.as_deref(),
-                            16,
-                        )?;
-                        let scopes = &scopes;
-                        let chunks = &chunks;
-                        let linked_sources = &linked_sources;
-                        let parent_topic = &parent_topic;
-                        retry_bounded(|feedback| async move {
-                            let mut curriculum = architect
-                                .map_curriculum_with_sources(
-                                    topic_id_ref,
-                                    topic_prompt_ref,
-                                    target_level,
-                                    chunks,
-                                    feedback.as_deref(),
-                                )
-                                .await?;
-                            curriculum.sources = linked_sources.clone();
-                            curriculum.source_scopes = scopes.clone();
-                            curriculum.parent_topic = parent_topic.clone();
-                            Ok(reduce(
-                                Some(state),
-                                dag,
-                                EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
-                                Utc::now(),
-                            )?)
-                        })
-                        .await?
-                    };
+                    let scopes_ref = &scopes;
+                    let linked_sources_ref = &linked_sources;
+                    let parent_topic_ref = &parent_topic;
+                    let out = retry_bounded(|feedback| async move {
+                        let mut curriculum = architect
+                            .map_curriculum_with_grounding(
+                                topic_id_ref,
+                                topic_prompt_ref,
+                                target_level,
+                                grounding,
+                                feedback.as_deref(),
+                            )
+                            .await?;
+                        if !scopes_ref.is_empty() {
+                            curriculum.sources = linked_sources_ref.clone();
+                            curriculum.source_scopes = scopes_ref.clone();
+                            curriculum.parent_topic = parent_topic_ref.clone();
+                        }
+                        Ok(reduce(
+                            Some(state),
+                            dag,
+                            EngineInput::Runtime(RuntimeEvent::CurriculumMapped { curriculum }),
+                            Utc::now(),
+                        )?)
+                    })
+                    .await?;
                     let rest = self.commit_output(out, "")?;
                     if let Ok(mut topic) = self.core.vault.load_topic(&topic_id) {
                         topic.study_language = study_language;
@@ -685,114 +640,82 @@ impl SessionRuntime {
                         &self.state.source_scopes,
                     )?;
                     let query = format!("{} {}", self.state.topic_title, topic_id);
-                    let study_language = self
-                        .core
-                        .config
-                        .study_language
-                        .or_else(|| dag.topics.get(&topic_id).map(|topic| topic.study_language))
-                        .or_else(|| {
-                            self.state.source_ids.iter().find_map(|source_id| {
-                                self.core
-                                    .vault
-                                    .load_source(source_id)
-                                    .ok()
-                                    .map(|source| source.detected_language)
-                            })
-                        })
-                        .unwrap_or_default();
+                    let study_language =
+                        self.resolve_study_language(&dag, &topic_id, &self.state.source_ids);
                     let architect_model = self.core.models().architect;
                     let architect_effort = self.core.efforts().architect;
                     let architect =
                         CurriculumArchitect::new(self.core.provider.as_ref(), &architect_model)
                             .with_effort(&architect_effort)
                             .with_study_language(study_language);
-                    let state = &self.state;
-                    let architect = &architect;
-                    let dag = &dag;
-                    let out = if scopes.is_empty() {
-                        let topic_id = &topic_id;
-                        let subskills = &subskills;
-                        retry_bounded(|_feedback| async move {
-                            let plan = architect.generate_final_exam(topic_id, subskills).await?;
-                            Ok(reduce(
-                                Some(state),
-                                dag,
-                                EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
-                                Utc::now(),
-                            )?)
-                        })
-                        .await?
+                    let passages = if scopes.is_empty() {
+                        None
                     } else {
                         let budget = (subskills.len() * 2).max(12);
                         let vectors = self
                             .core
                             .retrieval_plan()
-                            .embed_for_grounding(dag, &subskills, &query)
+                            .embed_for_grounding(&dag, &subskills, &query)
                             .await;
-                        let passages = self.core.resolve_closed_source_passages(
-                            dag, &subskills, &scopes, &query, &vectors, budget,
-                        )?;
-                        let grounding = GroundingPolicy::ClosedSource {
-                            passages: &passages,
-                        };
-                        let topic_id = &topic_id;
-                        let subskills = &subskills;
-                        retry_bounded(|_feedback| async move {
-                            let plan = architect
-                                .generate_final_exam_with_grounding(topic_id, subskills, grounding)
-                                .await?;
-                            Ok(reduce(
-                                Some(state),
-                                dag,
-                                EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
-                                Utc::now(),
-                            )?)
-                        })
-                        .await?
+                        Some(self.core.resolve_closed_source_passages(
+                            &dag, &subskills, &scopes, &query, &vectors, budget,
+                        )?)
                     };
+                    let grounding = grounding_for(passages.as_deref());
+                    let state = &self.state;
+                    let architect = &architect;
+                    let dag = &dag;
+                    let topic_id = &topic_id;
+                    let subskills = &subskills;
+                    let out = retry_bounded(|_feedback| async move {
+                        let plan = architect
+                            .generate_final_exam_with_grounding(topic_id, subskills, grounding)
+                            .await?;
+                        Ok(reduce(
+                            Some(state),
+                            dag,
+                            EngineInput::Runtime(RuntimeEvent::FinalExamGenerated { plan }),
+                            Utc::now(),
+                        )?)
+                    })
+                    .await?;
                     let rest = self.commit_output(out, "")?;
                     queue.extend(rest);
                 }
-                Effect::AuthorArtifact {
-                    subskill_id,
-                    difficulty,
-                } => {
+                Effect::AuthorArtifact { .. }
+                | Effect::AuthorSandboxExercise { .. }
+                | Effect::AuthorExcerptInterrogation { .. } => {
                     // The committed view says "Preparing an exercise...". If authoring fails, a
                     // fresh tutor opener replaces it so the session never stalls on a transition.
-                    if let Some(rest) = self.author_artifact(&subskill_id, difficulty).await? {
-                        queue.extend(rest);
-                    } else {
-                        queue.push_back(tutor_effect(&self.state, None, 0));
-                    }
-                }
-                Effect::AuthorSandboxExercise {
-                    subskill_id,
-                    difficulty,
-                } => {
-                    if let Some(rest) = self
-                        .author_sandbox_exercise(&subskill_id, difficulty)
-                        .await?
-                    {
-                        queue.extend(rest);
-                    } else {
-                        queue.push_back(tutor_effect(&self.state, None, 0));
-                    }
-                }
-                Effect::AuthorExcerptInterrogation {
-                    subskill_id,
-                    source_ids,
-                    source_scopes,
-                    difficulty,
-                } => {
-                    if let Some(rest) = self
-                        .author_excerpt_interrogation(
-                            &subskill_id,
-                            &source_ids,
-                            &source_scopes,
+                    let rest = match effect {
+                        Effect::AuthorArtifact {
+                            subskill_id,
                             difficulty,
-                        )
-                        .await?
-                    {
+                        } => self.author_artifact(&subskill_id, difficulty).await?,
+                        Effect::AuthorSandboxExercise {
+                            subskill_id,
+                            difficulty,
+                        } => {
+                            self.author_sandbox_exercise(&subskill_id, difficulty)
+                                .await?
+                        }
+                        Effect::AuthorExcerptInterrogation {
+                            subskill_id,
+                            source_ids,
+                            source_scopes,
+                            difficulty,
+                        } => {
+                            self.author_excerpt_interrogation(
+                                &subskill_id,
+                                &source_ids,
+                                &source_scopes,
+                                difficulty,
+                            )
+                            .await?
+                        }
+                        _ => unreachable!(),
+                    };
+                    if let Some(rest) = rest {
                         queue.extend(rest);
                     } else {
                         queue.push_back(tutor_effect(&self.state, None, 0));
@@ -866,10 +789,7 @@ impl SessionRuntime {
                 &dag, &targets, &scopes, &query, &vectors, budget,
             )?)
         };
-        let grounding = match &passages {
-            Some(passages) => GroundingPolicy::ClosedSource { passages },
-            None => GroundingPolicy::Unsourced,
-        };
+        let grounding = grounding_for(passages.as_deref());
         let (out, answered_question) = self
             .core
             .run_tutor_step(
@@ -919,6 +839,83 @@ impl SessionRuntime {
         targets
     }
 
+    fn resolve_study_language(
+        &self,
+        dag: &SkillDag,
+        topic_id: &TopicId,
+        sources: &[SourceId],
+    ) -> StudyLanguage {
+        self.core
+            .config
+            .study_language
+            .or_else(|| dag.topics.get(topic_id).map(|topic| topic.study_language))
+            .or_else(|| {
+                sources.iter().find_map(|source_id| {
+                    self.core
+                        .vault
+                        .load_source(source_id)
+                        .ok()
+                        .map(|source| source.detected_language)
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    async fn subskill_grounding_passages(
+        &mut self,
+        dag: &SkillDag,
+        subskill_id: &SubskillId,
+    ) -> Result<Option<Vec<SourceChunk>>, RuntimeError> {
+        let scopes = self.core.effective_source_scopes(
+            dag,
+            Some(&self.state.topic_id),
+            &self.state.source_ids,
+            &self.state.source_scopes,
+        )?;
+        if scopes.is_empty() {
+            return Ok(None);
+        }
+        let query = dag
+            .subskills
+            .get(subskill_id)
+            .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
+            .unwrap_or_else(|| subskill_id.to_string());
+        let vectors = self
+            .core
+            .retrieval_plan()
+            .embed_for_grounding(dag, std::slice::from_ref(subskill_id), &query)
+            .await;
+        Ok(Some(self.core.resolve_closed_source_passages(
+            dag,
+            std::slice::from_ref(subskill_id),
+            &scopes,
+            &query,
+            &vectors,
+            5,
+        )?))
+    }
+
+    fn commit_authored_event(
+        &mut self,
+        dag: &SkillDag,
+        label: &str,
+        subskill_id: &SubskillId,
+        event: RuntimeEvent,
+    ) -> Result<Option<Vec<Effect>>, RuntimeError> {
+        match reduce(
+            Some(&self.state),
+            dag,
+            EngineInput::Runtime(event),
+            Utc::now(),
+        ) {
+            Ok(out) => Ok(Some(self.commit_output(out, "")?)),
+            Err(err) => {
+                eprintln!("intersect: {label} artifact for {subskill_id} rejected: {err}");
+                Ok(None)
+            }
+        }
+    }
+
     /// Authors and presents a FlawSpotter artifact. Returns the effects of the commit, or
     /// `None` when authoring failed (logged, not fatal).
     async fn author_artifact(
@@ -927,90 +924,37 @@ impl SessionRuntime {
         difficulty: DifficultyBias,
     ) -> Result<Option<Vec<Effect>>, RuntimeError> {
         let dag = self.core.vault.load_dag()?;
-        let scopes = self.core.effective_source_scopes(
-            &dag,
-            Some(&self.state.topic_id),
-            &self.state.source_ids,
-            &self.state.source_scopes,
-        )?;
-        let passages = if scopes.is_empty() {
-            None
-        } else {
-            let query = dag
-                .subskills
-                .get(subskill_id)
-                .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
-                .unwrap_or_else(|| subskill_id.to_string());
-            let vectors = self
-                .core
-                .retrieval_plan()
-                .embed_for_grounding(&dag, std::slice::from_ref(subskill_id), &query)
-                .await;
-            Some(self.core.resolve_closed_source_passages(
-                &dag,
-                std::slice::from_ref(subskill_id),
-                &scopes,
-                &query,
-                &vectors,
-                5,
-            )?)
-        };
-        let grounding = match &passages {
-            Some(passages) => GroundingPolicy::ClosedSource { passages },
-            None => GroundingPolicy::Unsourced,
-        };
-        let author_model = self.core.models().author;
-        let author_effort = self.core.efforts().author;
-        let author = ExerciseAuthor::new(self.core.provider.as_ref(), &author_model)
-            .with_effort(&author_effort)
+        let passages = self.subskill_grounding_passages(&dag, subskill_id).await?;
+        let grounding = grounding_for(passages.as_deref());
+        let model = self.core.models().author;
+        let effort = self.core.efforts().author;
+        let author = ExerciseAuthor::new(self.core.provider.as_ref(), &model)
+            .with_effort(&effort)
             .with_study_language(study_language_for_subskill(&dag, subskill_id));
-        let mut last_error: Option<String> = None;
-        let mut authored: Option<FlawSpotterArtifact> = None;
-        for _ in 0..=MAX_VALIDATION_RETRIES {
-            match author
+        let dag_ref = &dag;
+        let author_ref = &author;
+        let Some(artifact) = retry_authoring("FlawSpotter", subskill_id, |feedback| async move {
+            let artifact = author_ref
                 .author_flaw_spotter_with_grounding_and_feedback(
-                    &dag,
+                    dag_ref,
                     subskill_id,
                     difficulty,
                     grounding,
-                    last_error.as_deref(),
+                    feedback.as_deref(),
                 )
-                .await
-            {
-                Ok(artifact) => match validate_flaw_artifact(&artifact) {
-                    Ok(()) => {
-                        authored = Some(artifact);
-                        break;
-                    }
-                    Err(reason) => last_error = Some(reason),
-                },
-                Err(AgentError::Parse(reason)) => last_error = Some(reason),
-                Err(err) => {
-                    last_error = Some(err.to_string());
-                    break;
-                }
-            }
-        }
-        let Some(artifact) = authored else {
-            let reason = last_error.unwrap_or_default();
-            eprintln!("intersect: FlawSpotter authoring for {subskill_id} failed: {reason}");
+                .await?;
+            Ok(validate_flaw_artifact(&artifact).map(|()| artifact))
+        })
+        .await
+        else {
             return Ok(None);
         };
-        match reduce(
-            Some(&self.state),
+        self.commit_authored_event(
             &dag,
-            EngineInput::Runtime(RuntimeEvent::ArtifactAuthored { artifact }),
-            Utc::now(),
-        ) {
-            Ok(out) => {
-                let rest = self.commit_output(out, "")?;
-                Ok(Some(rest))
-            }
-            Err(err) => {
-                eprintln!("intersect: FlawSpotter artifact for {subskill_id} rejected: {err}");
-                Ok(None)
-            }
-        }
+            "FlawSpotter",
+            subskill_id,
+            RuntimeEvent::ArtifactAuthored { artifact },
+        )
     }
 
     /// Authors, reference-verifies, and presents a `SandboxExerciseArtifact`. Best-effort:
@@ -1021,112 +965,56 @@ impl SessionRuntime {
         difficulty: DifficultyBias,
     ) -> Result<Option<Vec<Effect>>, RuntimeError> {
         let dag = self.core.vault.load_dag()?;
-        let scopes = self.core.effective_source_scopes(
-            &dag,
-            Some(&self.state.topic_id),
-            &self.state.source_ids,
-            &self.state.source_scopes,
-        )?;
-        let passages = if scopes.is_empty() {
-            None
-        } else {
-            let query = dag
-                .subskills
-                .get(subskill_id)
-                .map(|sub| format!("{} {}", sub.title, sub.notes_markdown))
-                .unwrap_or_else(|| subskill_id.to_string());
-            let vectors = self
-                .core
-                .retrieval_plan()
-                .embed_for_grounding(&dag, std::slice::from_ref(subskill_id), &query)
-                .await;
-            Some(self.core.resolve_closed_source_passages(
-                &dag,
-                std::slice::from_ref(subskill_id),
-                &scopes,
-                &query,
-                &vectors,
-                5,
-            )?)
-        };
-        let grounding = match &passages {
-            Some(passages) => GroundingPolicy::ClosedSource { passages },
-            None => GroundingPolicy::Unsourced,
-        };
+        let passages = self.subskill_grounding_passages(&dag, subskill_id).await?;
+        let grounding = grounding_for(passages.as_deref());
         let evaluators = Arc::clone(&self.core.evaluators);
         let limits = self.core.execution_limits();
-        let provider = Arc::clone(&self.core.provider);
         let model = self.core.models().author;
         let effort = self.core.efforts().author;
-
-        let mut last_error: Option<String> = None;
-        let mut authored: Option<SandboxExerciseArtifact> = None;
-        for _ in 0..=MAX_VALIDATION_RETRIES {
-            let author = ExerciseAuthor::new(provider.as_ref(), &model)
-                .with_effort(&effort)
-                .with_study_language(study_language_for_subskill(&dag, subskill_id));
-            match author
-                .author_sandbox_exercise_with_grounding_and_feedback(
-                    &dag,
-                    subskill_id,
-                    difficulty,
-                    grounding,
-                    last_error.as_deref(),
-                )
-                .await
-            {
-                Ok(artifact) => {
-                    if let Err(reason) = validate_sandbox_artifact(&artifact) {
-                        last_error = Some(reason);
-                        continue;
-                    }
-                    match evaluators
-                        .evaluate(&artifact, &artifact.reference_solution, &limits)
-                        .await
-                    {
-                        Ok(run) if run.passed => {
-                            authored = Some(artifact);
-                            break;
-                        }
-                        Ok(run) => {
-                            last_error = Some(format!(
-                                "reference_solution failed test_code: {}",
-                                run.summary
-                            ));
-                        }
-                        Err(err) => {
-                            last_error = Some(format!("reference_solution check errored: {err}"));
-                        }
-                    }
+        let author = ExerciseAuthor::new(self.core.provider.as_ref(), &model)
+            .with_effort(&effort)
+            .with_study_language(study_language_for_subskill(&dag, subskill_id));
+        let dag_ref = &dag;
+        let author_ref = &author;
+        let limits_ref = &limits;
+        let Some(artifact) = retry_authoring("SandboxExercise", subskill_id, |feedback| {
+            let evaluators = Arc::clone(&evaluators);
+            async move {
+                let artifact = author_ref
+                    .author_sandbox_exercise_with_grounding_and_feedback(
+                        dag_ref,
+                        subskill_id,
+                        difficulty,
+                        grounding,
+                        feedback.as_deref(),
+                    )
+                    .await?;
+                if let Err(reason) = validate_sandbox_artifact(&artifact) {
+                    return Ok(Err(reason));
                 }
-                Err(AgentError::Parse(reason)) => last_error = Some(reason),
-                Err(err) => {
-                    last_error = Some(err.to_string());
-                    break;
+                match evaluators
+                    .evaluate(&artifact, &artifact.reference_solution, limits_ref)
+                    .await
+                {
+                    Ok(run) if run.passed => Ok(Ok(artifact)),
+                    Ok(run) => Ok(Err(format!(
+                        "reference_solution failed test_code: {}",
+                        run.summary
+                    ))),
+                    Err(err) => Ok(Err(format!("reference_solution check errored: {err}"))),
                 }
             }
-        }
-
-        let Some(artifact) = authored else {
-            let reason = last_error.unwrap_or_default();
-            eprintln!("intersect: SandboxExercise authoring for {subskill_id} failed: {reason}");
+        })
+        .await
+        else {
             return Ok(None);
         };
-        match reduce(
-            Some(&self.state),
+        self.commit_authored_event(
             &dag,
-            EngineInput::Runtime(RuntimeEvent::SandboxExerciseAuthored { artifact }),
-            Utc::now(),
-        ) {
-            Ok(out) => {
-                let rest = self.commit_output(out, "")?;
-                Ok(Some(rest))
-            }
-            Err(err) => {
-                eprintln!("intersect: SandboxExercise artifact for {subskill_id} rejected: {err}");
-                Ok(None)
-            }
-        }
+            "SandboxExercise",
+            subskill_id,
+            RuntimeEvent::SandboxExerciseAuthored { artifact },
+        )
     }
 
     /// Authors, validates, and presents an `ExcerptInterrogationArtifact` stamped from a
@@ -1164,74 +1052,46 @@ impl SessionRuntime {
             return Ok(None);
         }
         let candidates = self.core.retrieve_scoped_curriculum_chunks(&scopes, 6)?;
-
-        let provider = Arc::clone(&self.core.provider);
+        let study_language = study_language_for_subskill(&dag, subskill_id);
         let model = self.core.models().author;
         let effort = self.core.efforts().author;
-        let topic_id = self.state.topic_id.clone();
-        let mut last_error: Option<String> = None;
-        let mut authored = None;
-        for _ in 0..=MAX_VALIDATION_RETRIES {
-            let author = ExerciseAuthor::new(provider.as_ref(), &model)
-                .with_effort(&effort)
-                .with_study_language(study_language_for_subskill(&dag, subskill_id));
-            match author
-                .author_excerpt_interrogation_with_feedback(
-                    &topic_id,
-                    subskill_id,
-                    difficulty,
-                    &candidates,
-                    last_error.as_deref(),
-                )
-                .await
-            {
-                Ok(artifact) => {
-                    if let Err(reason) = validate_excerpt_artifact_structure(&artifact) {
-                        last_error = Some(reason);
-                        continue;
-                    }
-                    if let Err(reason) = validate_single_question_with_language(
-                        &artifact.question,
-                        study_language_for_subskill(&dag, subskill_id),
-                    ) {
-                        last_error = Some(reason.to_string());
-                        continue;
-                    }
-                    authored = Some(artifact);
-                    break;
+        let author = ExerciseAuthor::new(self.core.provider.as_ref(), &model)
+            .with_effort(&effort)
+            .with_study_language(study_language);
+        let topic_id = &self.state.topic_id;
+        let candidates_ref = &candidates;
+        let author_ref = &author;
+        let Some(artifact) =
+            retry_authoring("ExcerptInterrogation", subskill_id, |feedback| async move {
+                let artifact = author_ref
+                    .author_excerpt_interrogation_with_feedback(
+                        topic_id,
+                        subskill_id,
+                        difficulty,
+                        candidates_ref,
+                        feedback.as_deref(),
+                    )
+                    .await?;
+                if let Err(reason) = validate_excerpt_artifact_structure(&artifact) {
+                    return Ok(Err(reason));
                 }
-                Err(AgentError::Parse(reason)) => last_error = Some(reason),
-                Err(err) => {
-                    last_error = Some(err.to_string());
-                    break;
+                if let Err(reason) =
+                    validate_single_question_with_language(&artifact.question, study_language)
+                {
+                    return Ok(Err(reason.to_string()));
                 }
-            }
-        }
-
-        let Some(artifact) = authored else {
-            let reason = last_error.unwrap_or_default();
-            eprintln!(
-                "intersect: ExcerptInterrogation authoring for {subskill_id} failed: {reason}"
-            );
+                Ok(Ok(artifact))
+            })
+            .await
+        else {
             return Ok(None);
         };
-        match reduce(
-            Some(&self.state),
+        self.commit_authored_event(
             &dag,
-            EngineInput::Runtime(RuntimeEvent::ExcerptInterrogationAuthored { artifact }),
-            Utc::now(),
-        ) {
-            Ok(out) => {
-                let rest = self.commit_output(out, "")?;
-                Ok(Some(rest))
-            }
-            Err(err) => {
-                eprintln!(
-                    "intersect: ExcerptInterrogation artifact for {subskill_id} rejected: {err}"
-                );
-                Ok(None)
-            }
-        }
+            "ExcerptInterrogation",
+            subskill_id,
+            RuntimeEvent::ExcerptInterrogationAuthored { artifact },
+        )
     }
 
     async fn run_sandbox_check(
@@ -1268,6 +1128,40 @@ impl SessionRuntime {
         )?;
         self.commit_output(out, "")
     }
+}
+
+fn grounding_for(passages: Option<&[SourceChunk]>) -> GroundingPolicy<'_> {
+    match passages {
+        Some(passages) => GroundingPolicy::ClosedSource { passages },
+        None => GroundingPolicy::Unsourced,
+    }
+}
+
+/// Runs a best-effort artifact authoring attempt up to `MAX_VALIDATION_RETRIES + 1` times,
+/// feeding parse or validation errors back into the next prompt.
+async fn retry_authoring<T, F, Fut>(
+    label: &str,
+    subskill_id: &SubskillId,
+    mut attempt: F,
+) -> Option<T>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: Future<Output = Result<Result<T, String>, AgentError>>,
+{
+    let mut last_error: Option<String> = None;
+    for _ in 0..=MAX_VALIDATION_RETRIES {
+        match attempt(last_error.clone()).await {
+            Ok(Ok(artifact)) => return Some(artifact),
+            Ok(Err(reason)) | Err(AgentError::Parse(reason)) => last_error = Some(reason),
+            Err(err) => {
+                last_error = Some(err.to_string());
+                break;
+            }
+        }
+    }
+    let reason = last_error.unwrap_or_default();
+    eprintln!("intersect: {label} authoring for {subskill_id} failed: {reason}");
+    None
 }
 
 /// Runs `attempt` up to `MAX_VALIDATION_RETRIES + 1` times, retrying on unparseable agent

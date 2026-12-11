@@ -1,17 +1,16 @@
 //! A session runs each job on that job's own model and effort: the strong tutor, the course
 //! planner, the exercise writer and the note-taker are four different requests to the provider.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
+use common::{Recorded, finish_diagnostic_runtime as finish_diagnostic, submit_runtime as submit};
 use intersect_agents::{CompletionRequest, MockLlmProvider};
 use intersect_daemon::SessionRuntime;
-use intersect_domain::{
-    Command, ConfidencePct, MasteryLevel, SemanticSurface, TrackPhase, UserSubmission,
-};
+use intersect_domain::{ConfidencePct, MasteryLevel, SemanticSurface, UserSubmission};
 use intersect_memory::{RoleEfforts, RoleModels, VaultConfig, VaultStore};
 use tempfile::TempDir;
-
-type Recorded = Arc<Mutex<Vec<CompletionRequest>>>;
 
 fn role_of(request: &CompletionRequest) -> String {
     request
@@ -41,12 +40,6 @@ fn assert_all(recorded: &Recorded, role: &str, model: &str, effort: &str) {
         assert_eq!(got_model, model, "{role} model");
         assert_eq!(got_effort.as_deref(), Some(effort), "{role} effort");
     }
-}
-
-async fn submit(rt: &mut SessionRuntime, submission: UserSubmission) {
-    rt.dispatch(Command::SubmitAnswer { submission })
-        .await
-        .unwrap();
 }
 
 fn answer(confidence: u8) -> UserSubmission {
@@ -99,14 +92,7 @@ async fn each_job_is_sent_to_the_provider_with_its_own_model_and_effort() {
     .await
     .unwrap();
 
-    while rt.state().phase == TrackPhase::Diagnostic {
-        submit(&mut rt, answer(20)).await;
-    }
-    rt.dispatch(Command::ConfirmPlacement {
-        override_focus: None,
-    })
-    .await
-    .unwrap();
+    finish_diagnostic(&mut rt).await;
     // Climb until an exercise has been authored (a flaw spotter or a SQL exercise).
     for _ in 0..12 {
         match rt.active_view().surface.clone() {
