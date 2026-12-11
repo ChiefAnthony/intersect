@@ -535,6 +535,7 @@ fn transport_event(frame: WireFrame, io: &IoState) -> (Option<TransportEvent>, O
             Some(TransportEvent::SessionStatus {
                 busy: notification.params.busy,
                 view_seq: notification.params.view_seq,
+                error: notification.params.error,
             }),
             None,
         ),

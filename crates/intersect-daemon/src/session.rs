@@ -41,6 +41,7 @@ use tokio::task::JoinHandle;
 
 use crate::beliefs::{BeliefWorker, DRAIN_TIMEOUT};
 use crate::core::{Core, ViewObserver};
+use crate::failure::learner_message;
 use crate::ingestion::{IngestionError, SourceIngestionWorker};
 use crate::lock::{VaultDaemonLock, VaultLockError};
 use crate::review::ReviewRuntime;
@@ -1465,11 +1466,16 @@ impl DaemonInner {
         // Subscribe before reading the snapshot: the client can ignore frames whose view_seq
         // does not exceed the snapshot it received.
         let receiver = handle.broadcast.subscribe();
-        let (mut view, view_seq, busy) = {
+        let (mut view, view_seq, busy, error) = {
             let shared = handle.shared.lock().map_err(|_| RpcError::Internal {
                 message: "session snapshot is poisoned".into(),
             })?;
-            (shared.view.clone(), shared.view_seq, shared.busy)
+            (
+                shared.view.clone(),
+                shared.view_seq,
+                shared.busy,
+                shared.error.clone(),
+            )
         };
         self.enrich_skill_map_misconceptions(&mut view);
         Ok(SessionSubscription {
@@ -1484,6 +1490,7 @@ impl DaemonInner {
                 session_id: session_id.clone(),
                 busy,
                 view_seq,
+                error,
             },
             receiver,
         })
@@ -1738,8 +1745,22 @@ impl DaemonInner {
                 (shared.view.header.paused, shared.busy)
             };
             if !paused {
-                if !busy {
-                    let _ = handle.tx.send(ActorCommand::Recover);
+                // Retrying a failed step: go busy before the snapshot, so the client sees the
+                // retry start instead of the old error again.
+                if handle.has_failed() {
+                    if handle.try_begin()
+                        && handle
+                            .tx
+                            .send(ActorCommand::Recover { retry: true })
+                            .is_err()
+                    {
+                        handle.set_busy(false);
+                        return Err(RpcError::Internal {
+                            message: "session actor is gone".into(),
+                        });
+                    }
+                } else if !busy {
+                    let _ = handle.tx.send(ActorCommand::Recover { retry: false });
                 }
                 return Ok(());
             }
@@ -1808,6 +1829,7 @@ impl DaemonInner {
             view: initial_view,
             view_seq: runtime.last_seq(),
             busy: true,
+            error: None,
             last_activity_at: Utc::now(),
         }));
         let (broadcast, _) = broadcast::channel(BROADCAST_CAPACITY);
@@ -1975,6 +1997,8 @@ struct SharedState {
     view: ActiveWorkspaceView,
     view_seq: u64,
     busy: bool,
+    /// Learner-facing reason the last cascade failed; cleared when the next one starts.
+    error: Option<String>,
     last_activity_at: chrono::DateTime<Utc>,
 }
 
@@ -2006,11 +2030,32 @@ impl SessionHandle {
                 return false;
             }
             shared.busy = true;
+            shared.error = None;
             shared.last_activity_at = Utc::now();
             shared.view_seq
         };
-        self.send_status(true, view_seq);
+        self.send_status(true, view_seq, None);
         true
+    }
+
+    fn has_failed(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|shared| shared.error.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Goes idle, showing `error` to clients when a step is still owed.
+    fn settle(&self, error: Option<String>) {
+        let view_seq = {
+            let Ok(mut shared) = self.shared.lock() else {
+                return;
+            };
+            shared.busy = false;
+            shared.error = error.clone();
+            shared.view_seq
+        };
+        self.send_status(false, view_seq, error);
     }
 
     fn set_busy(&self, busy: bool) {
@@ -2019,21 +2064,23 @@ impl SessionHandle {
                 return;
             };
             shared.busy = busy;
+            shared.error = None;
             if busy {
                 shared.last_activity_at = Utc::now();
             }
             shared.view_seq
         };
-        self.send_status(busy, view_seq);
+        self.send_status(busy, view_seq, None);
     }
 
-    fn send_status(&self, busy: bool, view_seq: u64) {
+    fn send_status(&self, busy: bool, view_seq: u64, error: Option<String>) {
         let _ = self
             .broadcast
             .send(SessionEvent::Status(SessionStatusParams {
                 session_id: self.id.clone(),
                 busy,
                 view_seq,
+                error,
             }));
     }
 }
@@ -2076,7 +2123,11 @@ enum ActorCommand {
         flaw_artifact: Option<Box<FlawSpotterArtifact>>,
         reply: oneshot::Sender<Result<OpenSurfaceResult, RpcError>>,
     },
-    Recover,
+    /// Runs whatever step the session owes. `retry` means the last cascade failed and the
+    /// sender already marked the session busy.
+    Recover {
+        retry: bool,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -2187,6 +2238,29 @@ impl ActiveRuntime {
     }
 }
 
+/// Ends a cascade. A failure is logged in full and shown to clients in plain words. It stays
+/// shown after a command that leaves the failed step owed, such as a difficulty change.
+fn finish_cascade(
+    handle: &SessionHandle,
+    runtime: &ActiveRuntime,
+    failure: &mut Option<String>,
+    what: &str,
+    result: Result<(), RuntimeError>,
+) {
+    let shown = match result {
+        Err(err) => {
+            eprintln!(
+                "intersect daemon: session {} {what} failed: {err}",
+                handle.id
+            );
+            *failure = Some(learner_message(&err));
+            failure.clone()
+        }
+        Ok(()) => failure.clone().filter(|_| runtime.has_pending_work()),
+    };
+    handle.settle(shown);
+}
+
 fn spawn_actor(
     mut runtime: ActiveRuntime,
     initial: InitialWork,
@@ -2195,25 +2269,17 @@ fn spawn_actor(
     mut commands: mpsc::UnboundedReceiver<ActorCommand>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut failure: Option<String> = None;
         match initial {
             InitialWork::Effects(effects) => {
-                if let Err(err) = runtime.drain_effects(effects).await {
-                    eprintln!(
-                        "intersect daemon: session {} cascade failed: {err}",
-                        handle.id
-                    );
-                }
+                let result = runtime.drain_effects(effects).await;
+                finish_cascade(&handle, &runtime, &mut failure, "cascade", result);
             }
             InitialWork::Recover => {
-                if let Err(err) = runtime.recover().await {
-                    eprintln!(
-                        "intersect daemon: session {} resume recovery failed: {err}",
-                        handle.id
-                    );
-                }
+                let result = runtime.recover().await;
+                finish_cascade(&handle, &runtime, &mut failure, "resume recovery", result);
             }
         }
-        handle.set_busy(false);
 
         while let Some(command) = commands.recv().await {
             match command {
@@ -2225,18 +2291,20 @@ fn spawn_actor(
                                 view_seq: handle.view_seq(),
                             };
                             let _ = reply.send(Ok(result));
-                            if let Err(err) = runtime.drain_effects(effects).await {
-                                eprintln!(
-                                    "intersect daemon: session {} command cascade failed: {err}",
-                                    handle.id
-                                );
-                            }
+                            let result = runtime.drain_effects(effects).await;
+                            finish_cascade(
+                                &handle,
+                                &runtime,
+                                &mut failure,
+                                "command cascade",
+                                result,
+                            );
                         }
                         Err(err) => {
                             let _ = reply.send(Err(map_dispatch_error(err)));
+                            finish_cascade(&handle, &runtime, &mut failure, "command", Ok(()));
                         }
                     }
-                    handle.set_busy(false);
                 }
                 ActorCommand::OpenSurface {
                     surface,
@@ -2258,29 +2326,27 @@ fn spawn_actor(
                                 view,
                             };
                             let _ = reply.send(Ok(result));
-                            if let Err(err) = runtime.drain_effects(effects).await {
-                                eprintln!(
-                                    "intersect daemon: session {} open_surface cascade failed: {err}",
-                                    handle.id
-                                );
-                            }
+                            let result = runtime.drain_effects(effects).await;
+                            finish_cascade(
+                                &handle,
+                                &runtime,
+                                &mut failure,
+                                "open_surface cascade",
+                                result,
+                            );
                         }
                         Err(err) => {
                             let _ = reply.send(Err(err));
+                            finish_cascade(&handle, &runtime, &mut failure, "command", Ok(()));
                         }
                     }
-                    handle.set_busy(false);
                 }
-                ActorCommand::Recover => {
-                    if runtime.has_pending_work() {
+                ActorCommand::Recover { retry } => {
+                    if retry || runtime.has_pending_work() {
+                        failure = None;
                         handle.set_busy(true);
-                        if let Err(err) = runtime.recover().await {
-                            eprintln!(
-                                "intersect daemon: session {} resume recovery failed: {err}",
-                                handle.id
-                            );
-                        }
-                        handle.set_busy(false);
+                        let result = runtime.recover().await;
+                        finish_cascade(&handle, &runtime, &mut failure, "resume recovery", result);
                     }
                 }
                 ActorCommand::Shutdown { reply } => {

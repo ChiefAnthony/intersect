@@ -883,14 +883,69 @@ mod tests {
         state.apply_transport_event(TransportEvent::SessionStatus {
             busy: true,
             view_seq: 1,
+            error: None,
         });
         assert!(state.session_busy);
 
         state.apply_transport_event(TransportEvent::SessionStatus {
             busy: false,
             view_seq: 2,
+            error: None,
         });
         assert!(!state.session_busy);
+    }
+
+    #[test]
+    fn a_failed_step_shows_its_error_and_retry_resumes_the_session() {
+        let (mut state, recorder) = state_with_view("mapping_busy");
+        let session = SessionId::new("sess-1517a38a").expect("session id");
+        state.apply_transport_event(TransportEvent::SessionBound(SessionAccepted {
+            session_id: session.clone(),
+            view_seq: 1,
+        }));
+        state.apply_transport_event(TransportEvent::SessionStatus {
+            busy: false,
+            view_seq: 1,
+            error: Some("agy failed: not signed in".to_owned()),
+        });
+        assert!(!state.session_busy);
+        assert_eq!(
+            state.session_error.as_deref(),
+            Some("agy failed: not signed in")
+        );
+
+        recorder.take_requests();
+        state.retry_session();
+        state.retry_session();
+        assert_eq!(
+            recorder.take_requests(),
+            vec![RecordedRequest::ResumeSession(Some(session))],
+            "a second press while the first is in flight sends nothing"
+        );
+
+        // A refused retry keeps the error and the button.
+        state.apply_transport_event(TransportEvent::RequestFailed(ResponseError::Message(
+            "session actor is gone".to_owned(),
+        )));
+        assert!(state.session_error.is_some());
+        state.retry_session();
+        assert_eq!(recorder.take_requests().len(), 1);
+
+        state.apply_transport_event(TransportEvent::SessionStatus {
+            busy: true,
+            view_seq: 1,
+            error: None,
+        });
+        assert!(state.session_busy);
+        assert!(state.session_error.is_none());
+    }
+
+    #[test]
+    fn leaving_a_failed_session_drops_its_error() {
+        let (mut state, _) = state_with_view("mapping_busy");
+        state.session_error = Some("agy failed".to_owned());
+        state.show_launcher();
+        assert!(state.session_error.is_none());
     }
 
     #[test]
@@ -1823,6 +1878,7 @@ mod tests {
         state.apply_transport_event(TransportEvent::SessionStatus {
             busy: true,
             view_seq: 2,
+            error: None,
         });
         assert!(state.session_busy);
         assert_eq!(draft_final_answer(&state), "keep through busy");

@@ -76,7 +76,7 @@ pub fn evaluating_label(phase: TrackPhase) -> Option<&'static str> {
 }
 
 /// The one notice under the status line, most severe first: protocol mismatch, daemon not
-/// reachable, unsent answer, error, evaluating, tutor thinking.
+/// reachable, failed step, unsent answer, error, evaluating, tutor thinking.
 fn active_notice(state: &UiAppState, k: &Kit) -> Option<El> {
     if let Some(mismatch) = state.protocol_mismatch {
         return Some(
@@ -101,6 +101,31 @@ fn active_notice(state: &UiAppState, k: &Kit) -> Option<El> {
                 k,
             )
             .key("connection-strip"),
+        );
+    }
+    if let Some(error) = &state.session_error {
+        let retry = QuietButton::new("Retry")
+            .disabled(state.launcher.binding)
+            .on_press(|s: &mut UiAppState| s.retry_session())
+            .build(k)
+            .key("btn-retry-session");
+        let detail = match &state.last_error {
+            Some(refused) => format!("{error} {refused}"),
+            None => error.clone(),
+        };
+        return Some(
+            row()
+                .key("session-error")
+                .w_full()
+                .gap(layout::SPACE_3)
+                .center_y()
+                .child(col().grow(1.0).min_w(0.0).child(ds::notice(
+                    Severity::Danger,
+                    "The tutor could not continue.",
+                    &detail,
+                    k,
+                )))
+                .child(retry),
         );
     }
     if let Some(note) = &state.unsent_answer {

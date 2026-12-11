@@ -287,6 +287,8 @@ pub struct UiAppState {
     pub unsent_answer: Option<UnsentAnswer>,
     pub pending_request: Option<RequestId>,
     pub session_busy: bool,
+    /// Why the session's last step failed, until it is retried or the session is left.
+    pub session_error: Option<String>,
     pub protocol_mismatch: Option<ProtocolMismatchInfo>,
     pub launcher: LauncherState,
     /// The provider and model line on the Study Desk and its panel.
@@ -333,6 +335,7 @@ impl UiAppState {
             unsent_answer: None,
             pending_request: None,
             session_busy: false,
+            session_error: None,
             protocol_mismatch: None,
             launcher: LauncherState::default(),
             settings: SettingsState::default(),
@@ -375,6 +378,7 @@ impl UiAppState {
     pub fn set_scene(&mut self, name: &str) {
         self.connection = ConnectionStatus::Fixture;
         self.session_busy = false;
+        self.session_error = None;
         self.last_error = None;
         self.validation_error = None;
         self.unsent_answer = None;
@@ -416,6 +420,13 @@ impl UiAppState {
     pub fn scene_mapping_busy(&mut self) {
         self.set_scene("mapping_busy");
         self.session_busy = true;
+    }
+
+    /// `CurriculumMapping` after the model call failed.
+    pub fn scene_mapping_failed(&mut self) {
+        self.set_scene("mapping_busy");
+        self.session_error =
+            Some("agy did not answer within 180 seconds. Check that it is signed in.".to_owned());
     }
 
     /// A final-assessment item with a real draft, evaluated by the daemon.
@@ -705,6 +716,22 @@ impl UiAppState {
         }
     }
 
+    /// Run the step that failed again. Resuming an open session does exactly that; the status
+    /// the daemon sends back clears the error.
+    pub fn retry_session(&mut self) {
+        if self.launcher.binding || !self.transport_ready() || !self.dispatch_enabled() {
+            return;
+        }
+        let Some(session_id) = self.bound_session.clone() else {
+            return;
+        };
+        self.last_error = None;
+        match self.transport.resume_session(Some(session_id)) {
+            Ok(_) => self.launcher.binding = true,
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+    }
+
     pub(crate) fn refresh_launcher(&mut self) {
         if !self.transport_ready() {
             return;
@@ -727,6 +754,7 @@ impl UiAppState {
         self.launcher.notice = None;
         self.launcher.focus = 0;
         self.session_busy = false;
+        self.session_error = None;
         self.refresh_launcher();
     }
 
@@ -852,8 +880,9 @@ impl UiAppState {
                 self.launcher.binding = false;
                 self.launcher.notice = None;
             }
-            TransportEvent::SessionStatus { busy, .. } => {
+            TransportEvent::SessionStatus { busy, error, .. } => {
                 self.session_busy = busy;
+                self.session_error = error;
             }
             TransportEvent::Response { id, error } => {
                 if self.pending_request.as_ref() == Some(&id) {
@@ -1519,6 +1548,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
                 s.show_shortcut_help = true;
             }),
             ("mapping_busy", |s| s.scene_mapping_busy()),
+            ("mapping_failed", |s| s.scene_mapping_failed()),
             ("evaluating", |s| s.scene_evaluating()),
             ("quick_exit_debrief", |s| s.set_scene("quick_exit_debrief")),
             ("stale_view_note", |s| s.scene_stale_view_note()),

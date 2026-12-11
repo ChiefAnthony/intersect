@@ -53,6 +53,8 @@ pub enum AgentError {
     MissingHarnessKind(String),
     #[error("embedding configuration error: {0}")]
     Config(String),
+    #[error("the model reported an error: {0}")]
+    HarnessReported(String),
     #[error("no usable LLM provider: {0}")]
     ProviderUnavailable(String),
 }
@@ -467,9 +469,7 @@ impl CliHarnessClient {
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                     if val.get("is_error").and_then(Value::as_bool) == Some(true) {
                         let reason = Self::failure_detail("", trimmed);
-                        return Err(AgentError::Parse(format!(
-                            "the model reported an error: {reason}"
-                        )));
+                        return Err(AgentError::HarnessReported(reason));
                     }
                     for ptr in ["/result", "/text", "/content", "/response"] {
                         if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
