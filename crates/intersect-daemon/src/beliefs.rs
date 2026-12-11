@@ -120,6 +120,27 @@ impl BeliefWorker {
         model: String,
         effort: String,
     ) -> Self {
+        Self::spawn_inner(vault, Some(index), provider, model, effort)
+    }
+
+    /// Spawns the worker task opening its SQLite connection lazily on first job, keeping a
+    /// duplicate `SqliteIndex::open_or_rebuild` off the daemon boot path.
+    pub fn spawn_lazy(
+        vault: VaultStore,
+        provider: Arc<dyn LlmProvider>,
+        model: String,
+        effort: String,
+    ) -> Self {
+        Self::spawn_inner(vault, None, provider, model, effort)
+    }
+
+    fn spawn_inner(
+        vault: VaultStore,
+        initial_index: Option<SqliteIndex>,
+        provider: Arc<dyn LlmProvider>,
+        model: String,
+        effort: String,
+    ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
@@ -128,20 +149,30 @@ impl BeliefWorker {
         let revoked = Arc::new(Mutex::new(BTreeSet::new()));
         let worker_revoked = Arc::clone(&revoked);
         let task = tokio::spawn(async move {
-            let mut index = index;
+            let mut index_slot = initial_index;
             while let Some(msg) = rx.recv().await {
                 match msg {
                     Msg::Job(job) => {
                         if is_revoked(&worker_revoked, &job.session_id) {
                             continue;
                         }
+                        let index = match index_slot.as_mut() {
+                            Some(idx) => idx,
+                            None => match SqliteIndex::open_or_rebuild(&vault) {
+                                Ok(idx) => index_slot.insert(idx),
+                                Err(err) => {
+                                    eprintln!("intersect: belief worker index open failed: {err}");
+                                    continue;
+                                }
+                            },
+                        };
                         let (model, effort) = worker_target
                             .lock()
                             .map(|target| target.clone())
                             .unwrap_or_default();
                         if let Err(err) = process(
                             &vault,
-                            &mut index,
+                            index,
                             provider.as_ref(),
                             &model,
                             &effort,
@@ -164,15 +195,23 @@ impl BeliefWorker {
                         status,
                         reply,
                     } => {
-                        let res = upsert_direct(
-                            &vault,
-                            &mut index,
-                            &subskill_id,
-                            proposition,
-                            reasoning_pattern,
-                            status,
-                        )
-                        .map_err(|e| e.to_string());
+                        let res = match index_slot.as_mut() {
+                            Some(idx) => Ok(idx),
+                            None => SqliteIndex::open_or_rebuild(&vault)
+                                .map(|idx| index_slot.insert(idx))
+                                .map_err(|e| e.to_string()),
+                        }
+                        .and_then(|index| {
+                            upsert_direct(
+                                &vault,
+                                index,
+                                &subskill_id,
+                                proposition,
+                                reasoning_pattern,
+                                status,
+                            )
+                            .map_err(|e| e.to_string())
+                        });
                         let _ = reply.send(res);
                     }
                     Msg::Flush(ack) => {

@@ -143,17 +143,16 @@ impl Daemon {
             .unwrap_or_else(|| config.default_provider.clone());
         let models = Arc::new(RwLock::new(config.models.clone()));
         let efforts = Arc::new(RwLock::new(config.efforts.clone()));
-        let worker_index = SqliteIndex::open_or_rebuild(&vault)?;
-        let beliefs = Arc::new(BeliefWorker::spawn(
+        let ingestion_index = SqliteIndex::open_or_rebuild(&vault)?;
+        let beliefs = Arc::new(BeliefWorker::spawn_lazy(
             vault.clone(),
-            worker_index,
             Arc::clone(&provider),
             config.models.extractor.clone(),
             config.efforts.extractor.clone(),
         ));
         let ingestion = Arc::new(SourceIngestionWorker::spawn(
             vault.clone(),
-            SqliteIndex::open_or_rebuild(&vault)?,
+            ingestion_index,
             config.clone(),
             options.mock,
         ));
@@ -1645,7 +1644,7 @@ impl DaemonHandle {
         let allow_code_exercises =
             derive_allow_code_exercises(&self.inner.vault, &effective_source_ids)
                 .map_err(|err| self.map_runtime_error(err))?;
-        let core = self.core_for_actor()?;
+        let core = self.core_for_actor_with_index(index);
         let (mut runtime, effects) = SessionRuntime::start_track_pending(
             core,
             StartTrackInput {
@@ -1853,7 +1852,11 @@ impl DaemonHandle {
             SqliteIndex::open_or_rebuild(&self.inner.vault).map_err(|err| RpcError::Internal {
                 message: err.to_string(),
             })?;
-        Ok(Core::from_shared(
+        Ok(self.core_for_actor_with_index(index))
+    }
+
+    fn core_for_actor_with_index(&self, index: SqliteIndex) -> Core {
+        Core::from_shared(
             self.inner.vault.clone(),
             index,
             Arc::clone(&self.inner.provider),
@@ -1862,7 +1865,7 @@ impl DaemonHandle {
             self.inner.mock,
         )
         .with_live_models(Arc::clone(&self.inner.models))
-        .with_live_efforts(Arc::clone(&self.inner.efforts)))
+        .with_live_efforts(Arc::clone(&self.inner.efforts))
     }
 
     async fn ingest_source(

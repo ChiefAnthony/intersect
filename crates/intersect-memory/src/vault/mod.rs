@@ -417,6 +417,7 @@ struct DagCache {
     beliefs: HashMap<PathBuf, (FileStamp, BeliefFileEntries)>,
     beliefs_snapshot: Option<BeliefsSnapshot>,
     captures: HashMap<PathBuf, (FileStamp, Option<CaptureItem>)>,
+    reconciled_clean: HashMap<PathBuf, (FileStamp, Option<FileStamp>)>,
 }
 
 pub(super) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -513,6 +514,14 @@ pub fn sync_file(file: &File) -> std::io::Result<()> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    atomic_write_opt_dir_sync(path, bytes, true)
+}
+
+fn atomic_write_opt_dir_sync(
+    path: &Path,
+    bytes: &[u8],
+    do_sync_dir: bool,
+) -> Result<(), VaultError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.is_dir() {
         fs::create_dir_all(parent).map_err(|e| VaultError::Io {
@@ -533,8 +542,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
         let _ = fs::remove_file(&tmp_path);
         return result;
     }
-    // The rename is only durable once the directory entry itself reaches disk.
-    sync_dir(parent)
+    if do_sync_dir {
+        // The rename is only durable once the directory entry itself reaches disk.
+        sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 fn write_temp_and_rename(tmp_path: &Path, path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
@@ -619,6 +631,7 @@ impl VaultStore {
         if let Ok(mut cache) = self.dag_cache.write() {
             cache.dag_snapshot = None;
             cache.beliefs_snapshot = None;
+            cache.reconciled_clean.clear();
         }
     }
 
@@ -1194,6 +1207,14 @@ impl VaultStore {
     }
 
     pub fn save_subskill(&self, subskill: &Subskill) -> Result<(), VaultError> {
+        self.save_subskill_inner(subskill, true)
+    }
+
+    fn save_subskill_inner(
+        &self,
+        subskill: &Subskill,
+        do_sync_dir: bool,
+    ) -> Result<(), VaultError> {
         let fm = SubskillFrontmatter {
             id: subskill.id.clone(),
             title: subskill.title.clone(),
@@ -1210,7 +1231,7 @@ impl VaultStore {
         };
         let path = self.subskill_path(&subskill.id);
         let doc = render_frontmatter_doc(&fm, &subskill.notes_markdown, &path)?;
-        atomic_write(&path, doc.as_bytes())?;
+        atomic_write_opt_dir_sync(&path, doc.as_bytes(), do_sync_dir)?;
         if let Ok(mut cache) = self.dag_cache.write() {
             if let Some(stamp) = FileStamp::of_path(&path) {
                 cache
@@ -1659,7 +1680,7 @@ impl VaultStore {
                     }
                 }
                 union_source_anchors(&mut existing_sub.source_anchors, &proposed.resolved_anchors);
-                self.save_subskill(&existing_sub)?;
+                self.save_subskill_inner(&existing_sub, false)?;
             } else {
                 let notes = if proposed.initial_notes.is_empty() {
                     format!("# {}\n", proposed.title)
@@ -1682,8 +1703,11 @@ impl VaultStore {
                     notes_markdown: notes,
                     source_anchors,
                 };
-                self.save_subskill(&sub)?;
+                self.save_subskill_inner(&sub, false)?;
             }
+        }
+        if !curriculum.subskills.is_empty() {
+            sync_dir(&self.subskills_dir())?;
         }
 
         Ok(())

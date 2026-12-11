@@ -1,5 +1,18 @@
 use super::*;
 
+#[derive(Deserialize)]
+struct ReconcileProbe<'a> {
+    seq: EventSeq,
+    #[serde(borrow)]
+    event: ReconcileEventProbe<'a>,
+}
+
+#[derive(Deserialize)]
+struct ReconcileEventProbe<'a> {
+    #[serde(default)]
+    subskill_id: Option<&'a str>,
+}
+
 impl VaultStore {
     /// Reconciles all session logs against subskill Markdown files on vault open,
     /// healing any crash between `.events.jsonl` fsync and `.md` atomic write.
@@ -16,6 +29,19 @@ impl VaultStore {
     pub fn reconcile_session(&self, session_id: &SessionId) -> Result<ReconcileReport, VaultError> {
         let mut report = ReconcileReport::default();
         let path = self.session_events_path(session_id);
+        let session_stamp = FileStamp::of_path(&path);
+        let subskills_dir_stamp = FileStamp::of_path(&self.subskills_dir());
+        if let Some(st) = session_stamp
+            && self.watcher_attached.load(Ordering::Acquire)
+            && let Ok(cache) = self.dag_cache.read()
+            && cache
+                .reconciled_clean
+                .get(&path)
+                .is_some_and(|(s, d)| *s == st && *d == subskills_dir_stamp)
+        {
+            return Ok(report);
+        }
+
         let bytes = match fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
@@ -24,9 +50,19 @@ impl VaultStore {
         if !contains_subslice(&bytes, b"\"mastery_updated\"")
             && !contains_subslice(&bytes, b"\"fsrs_updated\"")
         {
+            if let Some(st) = session_stamp
+                && let Ok(mut cache) = self.dag_cache.write()
+            {
+                cache
+                    .reconciled_clean
+                    .insert(path, (st, subskills_dir_stamp));
+            }
             return Ok(report);
         }
 
+        // Cache loaded subskill watermarks across lines in this session so already-applied
+        // mutations avoid both repeated `load_subskill` calls and full `EventEnvelope` parsing.
+        let mut applied_cache: HashMap<String, Option<EventSeq>> = HashMap::new();
         let mut offset = 0usize;
         while offset < bytes.len() {
             let line_start = offset;
@@ -51,10 +87,49 @@ impl VaultStore {
                 continue;
             }
 
-            let env: EventEnvelope = match std::str::from_utf8(trimmed)
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<EventEnvelope>(s).map_err(|e| e.to_string()))
+            let Ok(line_str) = std::str::from_utf8(trimmed) else {
+                if is_last {
+                    break;
+                }
+                return Err(VaultError::CorruptEventLog {
+                    path,
+                    reason: format!("mid-file utf-8 error at byte {line_start}"),
+                });
+            };
+
+            if let Ok(probe) = serde_json::from_str::<ReconcileProbe<'_>>(line_str)
+                && let Some(sub_str) = probe.event.subskill_id
             {
+                let applied = if let Some(cached) = applied_cache.get(sub_str) {
+                    *cached
+                } else if let Ok(sub_id) = SubskillId::new(sub_str) {
+                    let val = match self.load_subskill(&sub_id) {
+                        Ok(sub) => Some(
+                            sub.last_applied_events
+                                .get(session_id)
+                                .copied()
+                                .unwrap_or_else(|| EventSeq::new(0)),
+                        ),
+                        Err(VaultError::Io { source, .. })
+                            if source.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            None
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    applied_cache.insert(sub_str.to_owned(), val);
+                    val
+                } else {
+                    None
+                };
+                match applied {
+                    None => continue,
+                    Some(max_seq) if max_seq >= probe.seq => continue,
+                    Some(_) => {}
+                }
+            }
+
+            let env: EventEnvelope = match serde_json::from_str::<EventEnvelope>(line_str) {
                 Ok(env) => env,
                 Err(_) if is_last => break,
                 Err(err) => {
@@ -84,6 +159,7 @@ impl VaultStore {
                 .get(session_id)
                 .is_some_and(|applied| *applied >= env.seq)
             {
+                applied_cache.insert(subskill_id.as_str().to_owned(), Some(env.seq));
                 continue;
             }
             let outcome = match &env.event {
@@ -112,10 +188,21 @@ impl VaultStore {
                     )?,
                 _ => continue,
             };
+            applied_cache.insert(subskill_id.as_str().to_owned(), Some(env.seq));
             match outcome {
                 Some(conflict) => report.conflicts.push(conflict),
                 None => report.reapplied += 1,
             }
+        }
+
+        if report.reapplied == 0
+            && report.conflicts.is_empty()
+            && let Some(st) = session_stamp
+            && let Ok(mut cache) = self.dag_cache.write()
+        {
+            cache
+                .reconciled_clean
+                .insert(path, (st, subskills_dir_stamp));
         }
         Ok(report)
     }
