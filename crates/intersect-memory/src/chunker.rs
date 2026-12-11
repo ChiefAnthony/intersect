@@ -72,21 +72,27 @@ pub fn chunk_source_path_with_mode(
             .to_owned();
         match path.extension().and_then(|e| e.to_str()) {
             Some(ext) if ext.eq_ignore_ascii_case("pdf") => chunk_pdf(source_id, path, title, mode),
-            Some(ext) if is_prose_ext(ext) => chunk_markdown(
-                source_id,
-                path.parent().unwrap_or(path),
-                &[path.to_path_buf()],
-                title,
-                Vec::new(),
-            ),
-            _ => chunk_code(
-                source_id,
-                path.parent().unwrap_or(path),
-                &[path.to_path_buf()],
-                SourceKind::File,
-                title,
-                Vec::new(),
-            ),
+            Some(ext) if is_prose_ext(ext) => {
+                let raw = read_text(path)?;
+                chunk_markdown(
+                    source_id,
+                    path.parent().unwrap_or(path),
+                    &[(path.to_path_buf(), raw)],
+                    title,
+                    Vec::new(),
+                )
+            }
+            _ => {
+                let raw = read_text(path)?;
+                chunk_code(
+                    source_id,
+                    path.parent().unwrap_or(path),
+                    &[(path.to_path_buf(), raw)],
+                    SourceKind::File,
+                    title,
+                    Vec::new(),
+                )
+            }
         }
     } else if path.is_dir() {
         let (files, skipped) = collect_files(path)?;
@@ -98,7 +104,7 @@ pub fn chunk_source_path_with_mode(
             .and_then(|s| s.to_str())
             .unwrap_or("source")
             .to_owned();
-        if files.iter().all(|file| is_prose_file(file)) {
+        if files.iter().all(|(file, _)| is_prose_file(file)) {
             chunk_markdown(source_id, path, &files, title, skipped)
         } else {
             chunk_code(
@@ -153,16 +159,6 @@ fn read_text(path: &Path) -> Result<String, SourceError> {
         path: path.to_path_buf(),
         source,
     })
-}
-
-/// Reads a prose file, converting HTML into Markdown-shaped plain text first.
-fn read_prose_text(path: &Path) -> Result<String, SourceError> {
-    let raw = read_text(path)?;
-    if is_html(path) {
-        Ok(html_to_text(&raw))
-    } else {
-        Ok(raw)
-    }
 }
 
 /// Converts an HTML page to readable text: drops script/style/nav/head content and tags,
@@ -350,14 +346,20 @@ fn aggregate_hash(chunks: &[SourceChunk]) -> String {
             .cmp(&b.citation)
             .then_with(|| a.content.cmp(&b.content))
     });
-    let mut bytes = Vec::new();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &byte in bytes {
+            *h ^= u64::from(byte);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
     for chunk in ordered {
-        bytes.extend_from_slice(chunk.citation.as_bytes());
-        bytes.push(0);
-        bytes.extend_from_slice(chunk.content.as_bytes());
-        bytes.push(0);
+        feed(&mut hash, chunk.citation.as_bytes());
+        feed(&mut hash, &[0]);
+        feed(&mut hash, chunk.content.as_bytes());
+        feed(&mut hash, &[0]);
     }
-    format!("{:016x}", fnv1a64(&bytes))
+    format!("{hash:016x}")
 }
 
 fn chunk_pdf(
@@ -1166,7 +1168,7 @@ fn pdf_outline_markdown(title: &str, sections: &[SourceSection]) -> String {
 fn chunk_markdown(
     source_id: &SourceId,
     root: &Path,
-    files: &[PathBuf],
+    files: &[(PathBuf, String)],
     title: String,
     skipped: Vec<String>,
 ) -> Result<ChunkedSource, SourceError> {
@@ -1175,9 +1177,15 @@ fn chunk_markdown(
     let mut sections = Vec::new();
     let mut section_index = 0u32;
     let mut outline = format!("# {title}\n\n");
-    for file in files {
+    for (file, raw) in files {
         let relative = relative_path(root, file);
-        let content = read_prose_text(file)?;
+        let converted;
+        let content: &str = if is_html(file) {
+            converted = html_to_text(raw);
+            &converted
+        } else {
+            raw
+        };
         let lines: Vec<&str> = content.lines().collect();
         outline.push_str(&format!("- {relative}\n"));
         for section in markdown_sections(&lines) {
@@ -1240,7 +1248,7 @@ fn chunk_markdown(
 fn chunk_code(
     source_id: &SourceId,
     root: &Path,
-    files: &[PathBuf],
+    files: &[(PathBuf, String)],
     kind: SourceKind,
     title: String,
     skipped: Vec<String>,
@@ -1250,9 +1258,8 @@ fn chunk_code(
     let mut sections = Vec::new();
     let mut section_index = 0u32;
     let mut outline = format!("# {title}\n\n");
-    for file in files {
+    for (file, content) in files {
         let relative = relative_path(root, file);
-        let content = read_text(file)?;
         let lines: Vec<&str> = content.lines().collect();
         outline.push_str(&format!("- {relative}\n"));
         let chunk_start = chunk_index;
@@ -1482,11 +1489,13 @@ fn hard_split(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-fn collect_files(root: &Path) -> Result<(Vec<PathBuf>, Vec<String>), SourceError> {
+type LoadedFile = (PathBuf, String);
+
+fn collect_files(root: &Path) -> Result<(Vec<LoadedFile>, Vec<String>), SourceError> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
     walk_files(root, root, &mut files, &mut skipped)?;
-    files.sort_by_key(|path| relative_path(root, path));
+    files.sort_by_key(|(path, _)| relative_path(root, path));
     skipped.sort();
     Ok((files, skipped))
 }
@@ -1494,7 +1503,7 @@ fn collect_files(root: &Path) -> Result<(Vec<PathBuf>, Vec<String>), SourceError
 fn walk_files(
     root: &Path,
     dir: &Path,
-    files: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, String)>,
     skipped: &mut Vec<String>,
 ) -> Result<(), SourceError> {
     let io_err = |source| SourceError::Io {
@@ -1521,37 +1530,40 @@ fn walk_files(
                 walk_files(root, &path, files, skipped)?;
             }
         } else if file_type.is_file() {
-            match skip_reason(&path)? {
-                Some(reason) => skipped.push(format!("{}: {reason}", relative_path(root, &path))),
-                None => files.push(path),
+            match read_ingestable_text(&path)? {
+                Err(reason) => skipped.push(format!("{}: {reason}", relative_path(root, &path))),
+                Ok(text) => files.push((path, text)),
             }
         }
     }
     Ok(())
 }
 
-/// Returns why a folder entry cannot be ingested as text, or `None` when it can.
-fn skip_reason(path: &Path) -> Result<Option<&'static str>, SourceError> {
+/// Reads a folder entry once, returning `Ok(text)` if ingestable or `Err(reason)` if skipped.
+fn read_ingestable_text(path: &Path) -> Result<Result<String, &'static str>, SourceError> {
     if path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
     {
-        return Ok(Some("pdf is not ingested from folders"));
+        return Ok(Err("pdf is not ingested from folders"));
     }
     let metadata = fs::metadata(path).map_err(|source| SourceError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     if metadata.len() > MAX_FILE_BYTES {
-        return Ok(Some("larger than 512 KiB"));
+        return Ok(Err("larger than 512 KiB"));
     }
     let bytes = fs::read(path).map_err(|source| SourceError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-        return Ok(Some("binary or non-UTF-8"));
+    if bytes.contains(&0) {
+        return Ok(Err("binary or non-UTF-8"));
     }
-    Ok(None)
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(Ok(text)),
+        Err(_) => Ok(Err("binary or non-UTF-8")),
+    }
 }
