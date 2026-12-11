@@ -4,6 +4,7 @@
 pub mod beliefs;
 pub mod core;
 pub mod driver;
+mod failure;
 pub mod ingestion;
 pub mod lock;
 pub mod maintenance;

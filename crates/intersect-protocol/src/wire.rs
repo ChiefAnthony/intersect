@@ -431,6 +431,10 @@ pub struct SessionStatusParams {
     pub session_id: SessionId,
     pub busy: bool,
     pub view_seq: u64,
+    /// Why the last cascade failed, in words for the learner. Absent while busy and after a
+    /// cascade that finished. `resume_session` retries the step.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub type SessionStatusNotification = JsonRpcNotification<SessionStatusParams>;

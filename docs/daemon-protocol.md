@@ -243,6 +243,13 @@ cascade, including before the early `start_track` / `resume_session` / `start_re
 `dispatch_command` result is flushed. Every attached client can show a calm "thinking" state.
 It carries no view and no session state.
 
+When a cascade fails (the model call timed out, the CLI harness exited with an error, the reply
+was unusable), the `busy: false` frame also carries `error`: one line for the learner, for
+example `"agy failed: not signed in"`. It is absent otherwise, and an attach or resume snapshot
+repeats it until the next cascade starts. It never quotes a model reply. Call `resume_session`
+with the session id to retry the step the session still owes; the snapshot that follows is
+already `busy: true`.
+
 ## 6. Attach and reconnect hydration
 
 - `attach_session` immediately sends one full snapshot notification with
@@ -328,6 +335,11 @@ handle `Busy`, `StaleView`, and `NotAttached` by `data.kind`; use `session_statu
 ## 10. Changes since freeze
 
 No existing request, result, notification, or error shape has changed since the freeze.
+
+### Additive `session_status.error`
+
+`session_status` gained an optional `error` string (section 5.3). It is omitted when there is no
+error, so older clients are unaffected.
 
 ### Additive M5 RPC methods (MCP bridge and external surface opening)
 

@@ -69,24 +69,21 @@ impl Forwarder {
 
 struct Hydration {
     view_seq: u64,
-    busy: bool,
 }
 
 impl Hydration {
     fn from(subscription: &SessionSubscription) -> Self {
         Self {
             view_seq: subscription.view.view_seq,
-            busy: subscription.status.busy,
         }
     }
 
-    /// Drop frames at or before the snapshot the client just received.
+    /// Drop views at or before the snapshot the client just received, and statuses before it.
+    /// A cascade can end without a new view, so a status at the same `view_seq` is news.
     fn accepts(&self, event: &SessionEvent) -> bool {
         match event {
             SessionEvent::View(view) => view.view_seq > self.view_seq,
-            SessionEvent::Status(status) => {
-                status.view_seq > self.view_seq || status.busy != self.busy
-            }
+            SessionEvent::Status(status) => status.view_seq >= self.view_seq,
             SessionEvent::Closed(_) => true,
         }
     }

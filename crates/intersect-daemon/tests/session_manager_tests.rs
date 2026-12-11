@@ -778,3 +778,96 @@ async fn resume_session_unpauses_an_open_session() {
 
     assert!(daemon.shutdown().await);
 }
+
+/// A provider whose calls fail until the test repairs it.
+struct FlakyProvider {
+    inner: MockLlmProvider,
+    broken: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LlmProvider for FlakyProvider {
+    fn complete<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> BoxFuture<'a, Result<CompletionResponse, AgentError>> {
+        Box::pin(async move {
+            if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AgentError::HarnessFailed {
+                    binary: "/opt/bin/agy".into(),
+                    status: Some(1),
+                    stderr: "Error: not signed in".into(),
+                });
+            }
+            self.inner.complete(req).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_cascade_reports_its_error_and_resume_session_retries_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let broken = Arc::new(AtomicBool::new(true));
+    let daemon = start(
+        &tmp,
+        Arc::new(FlakyProvider {
+            inner: MockLlmProvider::new(),
+            broken: Arc::clone(&broken),
+        }),
+    )
+    .await;
+    let handle = daemon.handle();
+    let connection = handle.connect();
+    let session_id = connection
+        .start_track(track_params("Raft Consensus"))
+        .unwrap()
+        .session_id;
+    wait_for_idle(&handle, &session_id).await;
+
+    // A client that attaches after the failure still learns about it.
+    let failed = handle.subscribe(&session_id).unwrap().status;
+    assert!(!failed.busy);
+    assert_eq!(failed.error.as_deref(), Some("agy failed: not signed in"));
+
+    let resume = || ResumeSessionParams {
+        session_id: Some(session_id.clone()),
+    };
+
+    // A rejected command must not hide the error while the step is still owed.
+    connection
+        .dispatch_command(DispatchCommandParams::Bare(submit_answer()))
+        .await
+        .ok();
+    wait_for_idle(&handle, &session_id).await;
+    assert!(
+        handle
+            .subscribe(&session_id)
+            .unwrap()
+            .status
+            .error
+            .is_some()
+    );
+
+    // Still broken: the retry runs, fails, and reports again.
+    let (_, subscription) = connection.resume_session(resume()).await.unwrap();
+    assert!(subscription.status.busy);
+    assert!(subscription.status.error.is_none());
+    wait_for_idle(&handle, &session_id).await;
+    assert!(
+        handle
+            .subscribe(&session_id)
+            .unwrap()
+            .status
+            .error
+            .is_some()
+    );
+
+    broken.store(false, Ordering::SeqCst);
+    connection.resume_session(resume()).await.unwrap();
+    wait_for_idle(&handle, &session_id).await;
+    let fixed = handle.subscribe(&session_id).unwrap();
+    assert!(fixed.status.error.is_none());
+    assert_eq!(fixed.view.view.header.phase, TrackPhase::Diagnostic);
+    daemon.shutdown().await;
+}

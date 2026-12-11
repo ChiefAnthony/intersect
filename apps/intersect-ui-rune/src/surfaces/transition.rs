@@ -16,25 +16,34 @@ pub fn view_mapping(
     prompt: &str,
 ) -> SurfaceLayout {
     let busy = s.session_busy;
+    let failed = s.session_error.is_some();
 
     let body = col()
         .key("mapping-content")
         .w_full()
         .gap(layout::SPACE_4)
         .child(
-            text(prompt)
-                .key("mapping-detail")
-                .w_full()
-                .wrap()
-                .font(theme::lesson_body_style(k))
-                .color(theme::ink_body()),
+            text(if failed {
+                "This step did not finish."
+            } else {
+                prompt
+            })
+            .key("mapping-detail")
+            .w_full()
+            .wrap()
+            .font(theme::lesson_body_style(k))
+            .color(theme::ink_body()),
         )
         .child(
-            text("This can take a few seconds. Your place is saved and the desk stays responsive.")
-                .w_full()
-                .wrap()
-                .font(theme::lesson_hint_style(k))
-                .color(theme::ink_secondary()),
+            text(if failed {
+                "Your place is saved. Retry, or choose another model on the Study Desk first."
+            } else {
+                "This can take a minute or two. Your place is saved and the desk stays responsive."
+            })
+            .w_full()
+            .wrap()
+            .font(theme::lesson_hint_style(k))
+            .color(theme::ink_secondary()),
         );
 
     let spinner = busy.then(|| {
@@ -47,7 +56,9 @@ pub fn view_mapping(
 
     SurfaceLayout {
         title: Some(
-            if busy {
+            if failed {
+                "Your study plan isn't ready"
+            } else if busy {
                 "Mapping your curriculum…"
             } else {
                 "Finishing your study plan…"

@@ -88,10 +88,11 @@ pub enum TransportEvent {
         view_seq: u64,
     },
     /// The session actor entered or left an effect cascade. Drives the "thinking"
-    /// indicator for every attached client.
+    /// indicator for every attached client. `error` says why the last cascade failed.
     SessionStatus {
         busy: bool,
         view_seq: u64,
+        error: Option<String>,
     },
     /// The response to a request this client sent. `id` is the request id returned
     /// by `dispatch`.

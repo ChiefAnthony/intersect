@@ -415,6 +415,7 @@ fn golden_fixtures_round_trip() {
                 session_id: session(),
                 busy: true,
                 view_seq: 12,
+                error: None,
             },
         ),
     );
