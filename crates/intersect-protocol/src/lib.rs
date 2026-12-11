@@ -51,6 +51,8 @@ pub mod methods {
     pub const PLAN_BOOK: &str = "plan_book";
     pub const GET_SETTINGS: &str = "get_settings";
     pub const UPDATE_SETTINGS: &str = "update_settings";
+    pub const LIST_MODELS: &str = "list_models";
+    pub const SET_API_KEY: &str = "set_api_key";
     pub const REBUILD_VAULT: &str = "rebuild_vault";
     pub const BACKFILL_EMBEDDINGS: &str = "backfill_embeddings";
     pub const PREVIEW_REMOVAL: &str = "preview_removal";

@@ -381,6 +381,9 @@ impl UiAppState {
     }
 
     pub(crate) fn book_planned(&mut self, result: PlanBookResult) {
+        self.launcher
+            .open_books
+            .insert(result.parent_topic.topic_id.clone());
         if let Some(plan) = self.library.plan.as_mut() {
             plan.planning = false;
             plan.error = None;

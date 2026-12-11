@@ -11,11 +11,11 @@ use intersect_protocol::{
     DispatchCommandParams, GetSettingsParams, GetSourceOutlineParams, GetSourceOutlineResult,
     HelloParams, HelloResult, IngestSourceParams, IngestSourceResult, InspectWorkspaceParams,
     InspectWorkspaceResult, JSONRPC_VERSION, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    ListParams, PROTOCOL_VERSION, PlanBookParams, PlanBookResult, PreviewRemovalParams,
-    RebuildVaultParams, RebuildVaultResult, RemovalPreview, RemovalResult, RemovalTarget,
-    RequestId, ResumeSessionParams, RpcError, SessionAccepted, SessionClosedParams,
-    SessionStatusParams, SettingsResult, StartReviewParams, StartTrackParams, UpdateSettingsParams,
-    ViewUpdatedParams, methods,
+    ListModelsParams, ListModelsResult, ListParams, PROTOCOL_VERSION, PlanBookParams,
+    PlanBookResult, PreviewRemovalParams, RebuildVaultParams, RebuildVaultResult, RemovalPreview,
+    RemovalResult, RemovalTarget, RequestId, ResumeSessionParams, RpcError, SessionAccepted,
+    SessionClosedParams, SessionStatusParams, SetApiKeyParams, SettingsResult, StartReviewParams,
+    StartTrackParams, UpdateSettingsParams, ViewUpdatedParams, methods,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -65,6 +65,8 @@ enum PendingKind {
     GetSourceOutline(SourceId),
     GetSettings,
     UpdateSettings,
+    ListModels(String),
+    SetApiKey,
     IngestSource,
     PlanBook,
     CreateCapture,
@@ -288,6 +290,20 @@ impl WorkspaceTransport for DaemonRpcTransport {
             GetSettingsParams {},
             PendingKind::GetSettings,
         )
+    }
+
+    fn list_models(&self, provider: &str) -> Result<RequestId, TransportError> {
+        self.send_request(
+            methods::LIST_MODELS,
+            ListModelsParams {
+                provider: provider.to_owned(),
+            },
+            PendingKind::ListModels(provider.to_owned()),
+        )
+    }
+
+    fn set_api_key(&self, params: SetApiKeyParams) -> Result<RequestId, TransportError> {
+        self.send_request(methods::SET_API_KEY, params, PendingKind::SetApiKey)
     }
 
     fn update_settings(&self, params: UpdateSettingsParams) -> Result<RequestId, TransportError> {
@@ -677,6 +693,10 @@ fn response_event(
             PendingKind::UpdateSettings => {
                 (Some(TransportEvent::SettingsUpdateFailed(error)), None)
             }
+            PendingKind::ListModels(provider) => {
+                (Some(TransportEvent::ModelsUnavailable(provider)), None)
+            }
+            PendingKind::SetApiKey => (Some(TransportEvent::ApiKeyFailed(error)), None),
             PendingKind::IngestSource => (Some(TransportEvent::SourceIngestFailed(error)), None),
             PendingKind::PlanBook => (Some(TransportEvent::BookPlanFailed(error)), None),
             PendingKind::PreviewRemoval => {
@@ -789,6 +809,14 @@ fn response_event(
         ),
         PendingKind::UpdateSettings => (
             map_result::<SettingsResult>(result, TransportEvent::SettingsUpdated),
+            None,
+        ),
+        PendingKind::ListModels(_) => (
+            map_result::<ListModelsResult>(result, TransportEvent::ModelsListed),
+            None,
+        ),
+        PendingKind::SetApiKey => (
+            map_result::<SettingsResult>(result, TransportEvent::ApiKeySaved),
             None,
         ),
         PendingKind::IngestSource => (

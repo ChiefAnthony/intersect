@@ -9,8 +9,9 @@ use intersect_daemon::{Daemon, DaemonHandle, DaemonOptions, SessionEvent};
 use intersect_domain::{Command, ConfidencePct, SessionId, UserSubmission};
 use intersect_memory::VaultStore;
 use intersect_protocol::{
-    DispatchCommandEnvelope, DispatchCommandParams, PartialRoleEfforts, PartialRoleModels,
-    ProviderKind, RpcError, SettingsResult, StartTrackParams, UpdateSettingsParams,
+    ApiKeyStatus, DispatchCommandEnvelope, DispatchCommandParams, ListModelsParams,
+    PartialRoleEfforts, PartialRoleModels, ProviderKind, RpcError, SetApiKeyParams, SettingsResult,
+    StartTrackParams, UpdateSettingsParams,
 };
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -425,7 +426,10 @@ async fn get_settings_offers_each_provider_its_split_and_effort_levels() {
 
     let codex = provider_named(&settings, "codex");
     assert_eq!(codex.recommended_models, None);
-    assert_eq!(codex.effort_levels, ["low", "medium", "high"]);
+    assert_eq!(
+        codex.effort_levels,
+        ["low", "medium", "high", "xhigh", "max", "ultra"]
+    );
     let opencode = provider_named(&settings, "opencode-cli");
     assert!(opencode.recommended_models.is_some());
     assert_eq!(opencode.recommended_efforts, None);
@@ -472,14 +476,14 @@ async fn switching_to_a_provider_without_a_recommendation_clears_to_its_default(
     let result = update(
         &handle,
         UpdateSettingsParams {
-            default_provider: Some("agy".into()),
+            default_provider: Some("codex".into()),
             ..UpdateSettingsParams::default()
         },
     )
     .unwrap();
     assert_eq!(models_of_result(&result), ["", "", "", ""]);
     assert_eq!(result.models.ingestion, "");
-    // agy takes effort, so it gets the effort split even with no model recommendation.
+    // codex takes effort, so it gets the effort split even with no model recommendation.
     assert_eq!(efforts_of(&result), ["high", "high", "medium", "low"]);
 
     // Then to a provider with models but no effort levels: efforts do not carry over.
@@ -574,8 +578,8 @@ async fn an_effort_the_provider_does_not_accept_is_refused_and_writes_nothing() 
     );
     // A level one provider has and another lacks is judged against the provider that results.
     refuse(UpdateSettingsParams {
-        default_provider: Some("codex".into()),
-        efforts: Some(tutor("xhigh")),
+        default_provider: Some("agy".into()),
+        efforts: Some(tutor("max")),
         ..UpdateSettingsParams::default()
     });
     // A provider with no effort levels takes none at all.
@@ -672,4 +676,101 @@ fn efforts_for(recorded: &Recorded, role: &str) -> Vec<Option<String>> {
         .filter(|request| request.dynamic_prompt.contains(&format!("ROLE={role}")))
         .map(|request| request.effort.clone())
         .collect()
+}
+
+#[tokio::test]
+async fn an_api_key_is_saved_outside_the_vault_and_never_returned() {
+    let tmp = TempDir::new().unwrap();
+    let keys = TempDir::new().unwrap();
+    let file = keys.path().join("credentials.toml");
+    intersect_memory::use_credentials_file(file.clone());
+    let (daemon, _) = start(&tmp).await;
+    let set = |provider: &str, key: &str| {
+        daemon.handle().set_api_key(SetApiKeyParams {
+            provider: provider.into(),
+            key: key.into(),
+        })
+    };
+
+    let before = daemon.handle().get_settings().unwrap();
+    assert_eq!(
+        provider_named(&before, "keyless").api_key,
+        Some(ApiKeyStatus::Missing)
+    );
+    assert_eq!(provider_named(&before, "claude-code").api_key, None);
+
+    let saved = set("keyless", "  sk-test-secret\n").unwrap();
+    let keyless = provider_named(&saved, "keyless");
+    assert!(keyless.available);
+    assert_eq!(keyless.api_key, Some(ApiKeyStatus::Stored));
+    assert!(
+        !serde_json::to_string(&saved)
+            .unwrap()
+            .contains("sk-test-secret")
+    );
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("sk-test-secret")
+    );
+    let config = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert!(!config.contains("sk-test-secret"));
+
+    // The provider can now be chosen, which an unset key refuses.
+    update(
+        &daemon.handle(),
+        UpdateSettingsParams {
+            default_provider: Some("keyless".into()),
+            ..UpdateSettingsParams::default()
+        },
+    )
+    .unwrap();
+
+    for (provider, key) in [
+        ("keyless", "two sk-words"),
+        ("claude-code", "sk-x"),
+        ("nope", "sk-x"),
+    ] {
+        match set(provider, key).unwrap_err() {
+            RpcError::InvalidParams { message } => assert!(!message.contains("sk-"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let removed = set("keyless", "").unwrap();
+    assert_eq!(
+        provider_named(&removed, "keyless").api_key,
+        Some(ApiKeyStatus::Missing)
+    );
+    assert!(daemon.shutdown().await);
+}
+
+#[tokio::test]
+async fn list_models_falls_back_to_presets_and_says_why() {
+    let tmp = TempDir::new().unwrap();
+    let (daemon, _) = start(&tmp).await;
+    let list = async |provider: &str| {
+        daemon
+            .handle()
+            .list_models(ListModelsParams {
+                provider: provider.into(),
+            })
+            .await
+    };
+    let claude = list("claude-code").await.unwrap();
+    assert_eq!(claude.error, None);
+    assert_eq!(claude.models[0].id, "opus");
+    assert_eq!(claude.models[0].label, "Opus");
+    assert!(claude.models[0].effort_levels.contains(&"max".to_owned()));
+
+    // No key, so the provider cannot be asked.
+    let keyless = list("keyless").await.unwrap();
+    assert!(keyless.error.is_some());
+    assert!(keyless.models.is_empty());
+
+    assert!(matches!(
+        list("nope").await,
+        Err(RpcError::InvalidParams { .. })
+    ));
+    assert!(daemon.shutdown().await);
 }

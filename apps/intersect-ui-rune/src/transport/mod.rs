@@ -4,10 +4,11 @@ pub mod fixture;
 use intersect_domain::{ActiveWorkspaceView, Command, SessionId, SourceId};
 use intersect_protocol::{
     BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult, GetSourceOutlineResult,
-    IngestSourceParams, IngestSourceResult, ListCapturesResult, ListSessionsResult,
-    ListSourcesResult, ListTopicsResult, PlanBookParams, PlanBookResult, RebuildVaultResult,
-    RemovalPreview, RemovalResult, RemovalTarget, RequestId, RpcError, SessionAccepted,
-    SessionClosedParams, SettingsResult, StartTrackParams, UpdateSettingsParams,
+    IngestSourceParams, IngestSourceResult, ListCapturesResult, ListModelsResult,
+    ListSessionsResult, ListSourcesResult, ListTopicsResult, PlanBookParams, PlanBookResult,
+    RebuildVaultResult, RemovalPreview, RemovalResult, RemovalTarget, RequestId, RpcError,
+    SessionAccepted, SessionClosedParams, SetApiKeyParams, SettingsResult, StartTrackParams,
+    UpdateSettingsParams,
 };
 use thiserror::Error;
 
@@ -119,6 +120,13 @@ pub enum TransportEvent {
     /// The daemon rejected `get_settings` (an older daemon). The Study Desk shows no
     /// provider line.
     SettingsUnavailable,
+    /// A `list_models` result: what one provider offers.
+    ModelsListed(ListModelsResult),
+    /// The daemon could not answer `list_models` for this provider (an older daemon).
+    ModelsUnavailable(String),
+    /// A `set_api_key` result: the settings after the key was saved or removed.
+    ApiKeySaved(SettingsResult),
+    ApiKeyFailed(ResponseError),
     /// `ingest_source` finished: the source, its chunk count and any skipped folder entries.
     SourceIngested(IngestSourceResult),
     SourceIngestFailed(ResponseError),
@@ -191,6 +199,12 @@ pub trait WorkspaceTransport: Send + Sync {
         unsupported()
     }
     fn get_settings(&self) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn list_models(&self, _provider: &str) -> Result<RequestId, TransportError> {
+        unsupported()
+    }
+    fn set_api_key(&self, _params: SetApiKeyParams) -> Result<RequestId, TransportError> {
         unsupported()
     }
     fn update_settings(&self, _params: UpdateSettingsParams) -> Result<RequestId, TransportError> {

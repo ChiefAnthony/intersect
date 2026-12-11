@@ -1,6 +1,7 @@
 pub mod confidence;
 pub mod ds;
 pub mod markdown_view;
+pub mod model_picker;
 pub mod overlays;
 pub mod row_menu;
 pub mod shell;

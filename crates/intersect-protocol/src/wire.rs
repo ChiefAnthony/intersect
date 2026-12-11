@@ -450,6 +450,16 @@ pub enum ProviderKind {
     Http,
 }
 
+/// Where an HTTP provider's API key comes from. The key itself never travels back to a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyStatus {
+    Missing,
+    /// Saved with `set_api_key`.
+    Stored,
+    Environment,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderInfo {
     /// Key in `config.providers`, for example `claude-code`.
@@ -473,6 +483,51 @@ pub struct ProviderInfo {
     /// value is refused as `InvalidParams`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effort_levels: Vec<String>,
+    /// Absent for a provider that takes no API key, and from older daemons.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<ApiKeyStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListModelsParams {
+    /// Key in `config.providers`.
+    pub provider: String,
+}
+
+/// One model a provider offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// The value for a role's model setting.
+    pub id: String,
+    pub label: String,
+    /// Effort levels this model accepts, weakest first; empty when it takes none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_levels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListModelsResult {
+    pub provider: String,
+    pub models: Vec<ModelInfo>,
+    /// Why the provider could not be asked; `models` then holds only the built-in presets.
+    #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetApiKeyParams {
+    /// Key in `config.providers`.
+    pub provider: String,
+    /// An empty string removes the stored key.
+    pub key: String,
+}
+
+impl std::fmt::Debug for SetApiKeyParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetApiKeyParams")
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

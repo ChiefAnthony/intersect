@@ -1,5 +1,6 @@
 pub mod chunker;
 pub mod config;
+pub mod credentials;
 pub mod index;
 mod toc;
 pub mod vault;
@@ -16,6 +17,7 @@ pub use config::{
     effort_levels, provider_availability, provider_binary, recommended_efforts, recommended_models,
     suggested_models,
 };
+pub use credentials::{ApiKey, ApiKeySource, api_key, store_api_key, use_credentials_file};
 pub use index::{FtsHit, IndexError, MemoryError, SqliteIndex};
 pub use vault::{
     ConflictKind, ReconcileConflict, ReconcileReport, RemovalOperation, RemovalOutcome,

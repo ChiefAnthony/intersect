@@ -4,10 +4,10 @@
 
 use intersect_domain::{MasteryLevel, SessionStage, SourceKind};
 use intersect_protocol::{SessionKind, SessionSummary, TopicSummary};
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
-use rune_kit::{Kit, TextInput};
+use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
+use rune_kit::{Kit, TextInput, glyphs};
 
-use crate::app::{LauncherRow, UiAppState};
+use crate::app::{DeskSection, LauncherRow, UiAppState};
 use crate::components::ds::{
     self, Chip, PrimaryButton, QuietButton, Severity, focusable, level_name,
 };
@@ -18,7 +18,9 @@ use crate::surfaces::desk_library;
 use crate::theme::{self, layout};
 use crate::transport::ConnectionStatus;
 
-const TOPIC_ROW_HEIGHT: f32 = 56.0;
+/// One line: the title, then what there is to know about it.
+const TOPIC_ROW_HEIGHT: f32 = 36.0;
+const TOPIC_META_WIDTH: f32 = 280.0;
 const SIDEBAR_ROW_HEIGHT: f32 = 28.0;
 /// Three full chapter-chip rows (28px) plus two 8px gaps: 100px, on the 4px grid.
 const CHAPTERS_MAX_HEIGHT: f32 = layout::SPACE_8 * 3.0 + layout::SPACE_1;
@@ -182,8 +184,90 @@ pub(crate) fn topic_groups(topics: &[TopicSummary]) -> Vec<TopicGroup> {
     groups
 }
 
-/// A topic as a quiet row: name over meta line. Pressing it starts that exact topic; child
-/// chapters indent one step under their book.
+/// A topic's title with its meta at the right, on one line.
+fn topic_line(s: &UiAppState, topic: &TopicSummary, k: &Kit) -> El {
+    row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(layout::SPACE_3)
+        .center_y()
+        .child(
+            text(topic.title.clone())
+                .font(theme::ui_style(k))
+                .color(theme::ink())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(
+            text(topic_meta(s, topic))
+                .font(theme::ui_small_style(k))
+                .color(theme::ink_muted())
+                .max_w(TOPIC_META_WIDTH)
+                .truncate()
+                .a11y_hidden(),
+        )
+}
+
+/// The little arrow that says whether what is under it is showing.
+fn chevron(open: bool) -> El {
+    icon(
+        if open {
+            &glyphs::CHEVRON_DOWN
+        } else {
+            &glyphs::CHEVRON_RIGHT
+        },
+        16.0,
+    )
+    .color(theme::ink_muted())
+    .a11y_hidden()
+}
+
+/// A list heading that folds the list away.
+pub(crate) fn section_heading(
+    s: &UiAppState,
+    section: DeskSection,
+    label: &str,
+    count: usize,
+    k: &Kit,
+) -> El {
+    let open = !s.launcher.collapsed.contains(&section);
+    let text_ = if open {
+        label.to_owned()
+    } else {
+        format!("{label} · {count}")
+    };
+    let e = row()
+        .key(format!("desk-section-{section:?}"))
+        .role("button")
+        .label(label.to_owned())
+        .expanded(open)
+        .w_full()
+        .h(SIDEBAR_ROW_HEIGHT)
+        .px(layout::SPACE_1)
+        .gap(layout::SPACE_1)
+        .center_y()
+        .radius(layout::RADIUS_SM)
+        .hover_fill(theme::fill_subtle())
+        .press_fill(theme::fill_selected())
+        .child(chevron(open))
+        .child(
+            text(text_)
+                .font(theme::label_style(k))
+                .color(theme::ink_muted())
+                .a11y_hidden(),
+        );
+    focusable(e, true)
+        .on_press(move |state: &mut UiAppState| state.launcher.toggle_section(section))
+}
+
+pub(crate) fn section_open(s: &UiAppState, section: DeskSection) -> bool {
+    !s.launcher.collapsed.contains(&section)
+}
+
+/// A topic as a quiet row. Pressing it starts that exact topic; child chapters indent one
+/// step under their book.
 fn topic_row(s: &UiAppState, index: usize, indented: bool, k: &Kit) -> El {
     let topic = &s.launcher.topics[index];
     let selected = s.launcher.selected_topic.as_ref() == Some(&topic.topic_id);
@@ -194,7 +278,8 @@ fn topic_row(s: &UiAppState, index: usize, indented: bool, k: &Kit) -> El {
         .h(TOPIC_ROW_HEIGHT)
         .px(layout::SPACE_3)
         .pl(if indented {
-            layout::SPACE_6
+            // Under the book's title: past its arrow and the gap after it.
+            layout::SPACE_3 + 16.0 + layout::SPACE_2
         } else {
             layout::SPACE_3
         })
@@ -211,25 +296,7 @@ fn topic_row(s: &UiAppState, index: usize, indented: bool, k: &Kit) -> El {
             theme::fill_subtle()
         })
         .press_fill(theme::fill_selected())
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(topic.title.clone())
-                        .font(theme::ui_style(k))
-                        .color(theme::ink())
-                        .truncate()
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(topic_meta(s, topic))
-                        .font(theme::ui_small_style(k))
-                        .color(theme::ink_muted())
-                        .truncate()
-                        .a11y_hidden(),
-                ),
-        );
+        .child(topic_line(s, topic, k));
     let e = focusable(e, true).on_press(move |state: &mut UiAppState| {
         state.start_track_from_topic(index);
     });
@@ -251,32 +318,27 @@ pub(crate) fn topic_item(topic: &TopicSummary) -> RemovalItem {
     }
 }
 
-/// A non-startable book row: human title over its chapter count.
+/// A book: pressing it shows or hides its chapters.
 fn book_header(s: &UiAppState, index: usize, k: &Kit) -> El {
     let topic = &s.launcher.topics[index];
+    let open = s.launcher.open_books.contains(&topic.topic_id);
+    let id = topic.topic_id.clone();
     let header = row()
         .key(format!("launcher-book-{index}"))
+        .role("button")
+        .label(format!("{}, {}", topic.title, topic_meta(s, topic)))
+        .expanded(open)
+        .h(TOPIC_ROW_HEIGHT)
         .px(layout::SPACE_3)
-        .pt(layout::SPACE_2)
-        .pb(layout::SPACE_1)
+        .gap(layout::SPACE_2)
         .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(topic.title.clone())
-                        .font(theme::ui_style(k))
-                        .color(theme::ink())
-                        .truncate(),
-                )
-                .child(
-                    text(topic_meta(s, topic))
-                        .font(theme::ui_small_style(k))
-                        .color(theme::ink_muted())
-                        .truncate(),
-                ),
-        );
+        .radius(layout::RADIUS_SM)
+        .hover_fill(theme::fill_subtle())
+        .press_fill(theme::fill_selected())
+        .child(chevron(open))
+        .child(topic_line(s, topic, k));
+    let header = focusable(header, true)
+        .on_press(move |state: &mut UiAppState| state.launcher.toggle_book(&id));
     with_row_menu(header, topic_item(topic), s, k)
 }
 
@@ -466,14 +528,6 @@ fn new_track_card(s: &UiAppState, k: &Kit, ready: bool, primary_here: bool) -> E
 
 // ---- Sidebar ------------------------------------------------------------------------------
 
-fn group_heading(label: &str, k: &Kit) -> El {
-    text(label)
-        .font(theme::label_style(k))
-        .color(theme::ink_muted())
-        .px(layout::SPACE_2)
-        .pb(layout::SPACE_1)
-}
-
 /// A short, clickable sidebar row; the focused row takes `fill_selected()`. `menu` adds the
 /// row's "…" control.
 #[allow(clippy::too_many_arguments)]
@@ -564,8 +618,15 @@ pub fn sidebar_section(state: &UiAppState, k: &Kit) -> Option<El> {
         let mut list = col()
             .key("launcher-sessions")
             .w_full()
-            .child(group_heading("Continue", k));
-        for (index, summary) in state.launcher.sessions.iter().enumerate() {
+            .child(section_heading(
+                state,
+                DeskSection::Continue,
+                "Continue",
+                sessions,
+                k,
+            ));
+        let open = section_open(state, DeskSection::Continue);
+        for (index, summary) in state.launcher.sessions.iter().enumerate().filter(|_| open) {
             let name = session_name(state, summary);
             let trailing = if summary.paused {
                 Some(paused_marker(k))
@@ -595,11 +656,12 @@ pub fn sidebar_section(state: &UiAppState, k: &Kit) -> Option<El> {
         section = section.child(list);
     }
 
-    section = section.child(
-        col()
-            .key("launcher-reviews")
-            .w_full()
-            .child(group_heading("Review", k))
+    let mut reviews = col()
+        .key("launcher-reviews")
+        .w_full()
+        .child(section_heading(state, DeskSection::Review, "Review", 2, k));
+    if section_open(state, DeskSection::Review) {
+        reviews = reviews
             .child(sidebar_row(
                 "launcher-review-Quick".to_owned(),
                 "Quick review".to_owned(),
@@ -619,15 +681,23 @@ pub fn sidebar_section(state: &UiAppState, k: &Kit) -> Option<El> {
                 None,
                 state,
                 k,
-            )),
-    );
+            ));
+    }
+    section = section.child(reviews);
 
     if !state.launcher.captures.is_empty() {
         let mut list = col()
             .key("launcher-captures")
             .w_full()
-            .child(group_heading("Captured concepts", k));
-        for (index, capture) in state.launcher.captures.iter().enumerate() {
+            .child(section_heading(
+                state,
+                DeskSection::Captures,
+                "Captured concepts",
+                state.launcher.captures.len(),
+                k,
+            ));
+        let open = section_open(state, DeskSection::Captures);
+        for (index, capture) in state.launcher.captures.iter().enumerate().filter(|_| open) {
             list = list.child(sidebar_row(
                 format!("launcher-capture-{index}"),
                 format!("Start a track from capture {}", capture.concept),
@@ -734,21 +804,25 @@ pub fn view_launcher(s: &UiAppState, k: &Kit, _cx: &mut rune::Cx<UiAppState>) ->
             ));
         }
     } else {
-        let mut list = col().key("launcher-topics").w_full().child(
-            text("Topics")
-                .font(theme::label_style(k))
-                .color(theme::ink_muted())
-                .px(layout::SPACE_3)
-                .pb(layout::SPACE_1),
-        );
-        for group in topic_groups(&s.launcher.topics) {
+        let groups = topic_groups(&s.launcher.topics);
+        let mut list = col().key("launcher-topics").w_full().child(section_heading(
+            s,
+            DeskSection::Topics,
+            "Topics",
+            groups.len(),
+            k,
+        ));
+        let open = section_open(s, DeskSection::Topics);
+        for group in groups.into_iter().filter(|_| open) {
             let root = &s.launcher.topics[group.root];
-            if root.is_book_container {
-                list = list.child(book_header(s, group.root, k));
+            let show_children =
+                !root.is_book_container || s.launcher.open_books.contains(&root.topic_id);
+            list = list.child(if root.is_book_container {
+                book_header(s, group.root, k)
             } else {
-                list = list.child(topic_row(s, group.root, false, k));
-            }
-            for child in group.children {
+                topic_row(s, group.root, false, k)
+            });
+            for child in group.children.into_iter().filter(|_| show_children) {
                 list = list.child(topic_row(s, child, true, k));
             }
         }

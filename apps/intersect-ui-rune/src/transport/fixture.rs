@@ -10,13 +10,13 @@ use intersect_domain::{
     WorkspaceHeader,
 };
 use intersect_protocol::{
-    BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult, GetSourceOutlineResult,
-    IngestSourceParams, IngestSourceResult, ListCapturesResult, ListSessionsResult,
-    ListSourcesResult, ListTopicsResult, PlanBookParams, PlanBookResult, ProviderInfo,
-    ProviderKind, RebuildVaultResult, RemovalOperation, RemovalPreview, RemovalResult,
-    RemovalTarget, RequestId, RoleEffortsWire, RoleModelsWire, RpcError, SessionAccepted,
-    SessionKind, SessionSummary, SettingsResult, SourceSummary, StartTrackParams, TopicSummary,
-    UpdateSettingsParams,
+    ApiKeyStatus, BackfillEmbeddingsResult, CreateCaptureParams, CreateCaptureResult,
+    GetSourceOutlineResult, IngestSourceParams, IngestSourceResult, ListCapturesResult,
+    ListModelsResult, ListSessionsResult, ListSourcesResult, ListTopicsResult, ModelInfo,
+    PlanBookParams, PlanBookResult, ProviderInfo, ProviderKind, RebuildVaultResult,
+    RemovalOperation, RemovalPreview, RemovalResult, RemovalTarget, RequestId, RoleEffortsWire,
+    RoleModelsWire, RpcError, SessionAccepted, SessionKind, SessionSummary, SetApiKeyParams,
+    SettingsResult, SourceSummary, StartTrackParams, TopicSummary, UpdateSettingsParams,
 };
 
 use super::{ConnectionStatus, ResponseError, TransportError, TransportEvent, WorkspaceTransport};
@@ -349,6 +349,15 @@ impl WorkspaceTransport for FixtureTransport {
             wake();
         }
         Ok(id)
+    }
+
+    fn list_models(&self, provider: &str) -> Result<RequestId, TransportError> {
+        let provider = provider.to_owned();
+        self.answer(|inner| fixture_models(&inner.settings, provider))
+    }
+
+    fn set_api_key(&self, params: SetApiKeyParams) -> Result<RequestId, TransportError> {
+        self.answer(|inner| fixture_api_key(&mut inner.settings, &params))
     }
 
     fn update_settings(&self, params: UpdateSettingsParams) -> Result<RequestId, TransportError> {
@@ -1189,6 +1198,7 @@ pub fn fixture_settings() -> SettingsResult {
         recommended_models: split,
         recommended_efforts: (!effort_levels.is_empty()).then(efforts),
         effort_levels,
+        api_key: (kind == ProviderKind::Http).then_some(ApiKeyStatus::Missing),
     };
     let one = "opencode/deepseek-v4.1-flash-free";
     let all = ["low", "medium", "high", "xhigh", "max"];
@@ -1267,6 +1277,70 @@ pub fn fixture_settings() -> SettingsResult {
             ),
         ],
     }
+}
+
+fn fixture_models(settings: &SettingsResult, provider: String) -> TransportEvent {
+    let model = |id: &str, label: &str, levels: &[&str]| ModelInfo {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        effort_levels: levels.iter().map(|level| (*level).to_owned()).collect(),
+    };
+    let models = match provider.as_str() {
+        "claude-code" => [
+            ("opus", "Opus"),
+            ("sonnet", "Sonnet"),
+            ("haiku", "Haiku"),
+            ("fable", "Fable"),
+        ]
+        .map(|(id, label)| model(id, label, &["low", "medium", "high", "xhigh", "max"]))
+        .to_vec(),
+        "agy" => vec![
+            model(
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                &["low", "medium", "high", "xhigh"],
+            ),
+            model(
+                "gemini-4-hydrogen",
+                "Gemini 4 Hydrogen",
+                &["low", "medium", "high", "xhigh"],
+            ),
+            model("gemini-pro-orchestrator", "Orchestrator (Carbon)", &[]),
+            model(
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                &["low", "medium", "high"],
+            ),
+        ],
+        id => settings
+            .providers
+            .iter()
+            .filter(|info| info.id == id)
+            .flat_map(|info| &info.suggested_models)
+            .map(|id| model(id, id, &[]))
+            .collect(),
+    };
+    TransportEvent::ModelsListed(ListModelsResult {
+        provider,
+        models,
+        error: None,
+    })
+}
+
+fn fixture_api_key(settings: &mut SettingsResult, params: &SetApiKeyParams) -> TransportEvent {
+    let saved = !params.key.trim().is_empty();
+    for info in &mut settings.providers {
+        if info.id == params.provider {
+            info.available = saved;
+            info.unavailable_reason = (!saved).then(|| "The API key is not set".to_owned());
+            info.api_key = Some(if saved {
+                ApiKeyStatus::Stored
+            } else {
+                ApiKeyStatus::Missing
+            });
+        }
+    }
+    TransportEvent::ApiKeySaved(settings.clone())
 }
 
 /// What the fixture "daemon" does with an update, in the daemon's own terms: an unknown or

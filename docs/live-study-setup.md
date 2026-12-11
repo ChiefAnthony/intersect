@@ -121,6 +121,10 @@ model = "text-embedding-3-small"
 dimensions = 1024
 ```
 
+An API key can also be saved in the app: open **Provider and models** (`Cmd+,`) and press the
+provider. Saved keys live in `~/.intersect/credentials.toml`, outside the vault, and win over the
+environment variable.
+
 Blank and whitespace-only API-key environment variables count as unset. Missing keys fail fast
 instead of silently falling back.
 
