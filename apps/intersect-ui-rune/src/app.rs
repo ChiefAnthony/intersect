@@ -323,6 +323,9 @@ pub struct UiAppState {
     pub unsent_answer: Option<UnsentAnswer>,
     pub pending_request: Option<RequestId>,
     pub session_busy: bool,
+    /// Whole seconds the session has been busy, as shown beside the thinking label.
+    pub busy_secs: u64,
+    busy_since: Option<f64>,
     /// Why the session's last step failed, until it is retried or the session is left.
     pub session_error: Option<String>,
     pub protocol_mismatch: Option<ProtocolMismatchInfo>,
@@ -371,6 +374,8 @@ impl UiAppState {
             unsent_answer: None,
             pending_request: None,
             session_busy: false,
+            busy_secs: 0,
+            busy_since: None,
             session_error: None,
             protocol_mismatch: None,
             launcher: LauncherState::default(),
@@ -458,6 +463,7 @@ impl UiAppState {
     pub fn scene_mapping_busy(&mut self) {
         self.set_scene("mapping_busy");
         self.session_busy = true;
+        self.busy_secs = 42;
     }
 
     /// `CurriculumMapping` after the model call failed.
@@ -476,6 +482,7 @@ impl UiAppState {
             );
         }
         self.session_busy = true;
+        self.busy_secs = 12;
     }
 
     /// A draft displaced onto a new surface by a `StaleView` response.
@@ -1425,6 +1432,17 @@ impl UiAppState {
         };
         self.last_clock = Some(clock);
 
+        if self.session_busy {
+            let waited = clock - *self.busy_since.get_or_insert(clock);
+            let secs = waited.max(0.0) as u64;
+            changed |= secs != self.busy_secs;
+            self.busy_secs = secs;
+            tx.wake_after(Duration::from_secs(1));
+        } else {
+            self.busy_since = None;
+            self.busy_secs = 0;
+        }
+
         if !self.is_paused()
             && let SurfaceDraft::PromptAndReason {
                 timer_remaining_secs: Some(rem),
@@ -1592,6 +1610,7 @@ pub fn app_spec() -> AppSpec<UiAppState> {
             ("mapping_busy", |s| s.scene_mapping_busy()),
             ("mapping_failed", |s| s.scene_mapping_failed()),
             ("evaluating", |s| s.scene_evaluating()),
+            ("math", |s| s.set_scene("math")),
             ("quick_exit_debrief", |s| s.set_scene("quick_exit_debrief")),
             ("stale_view_note", |s| s.scene_stale_view_note()),
             ("reconnecting", |s| s.scene_reconnecting()),

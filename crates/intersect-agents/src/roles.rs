@@ -102,19 +102,128 @@ fn code_language(extension: &str) -> &str {
     }
 }
 
-pub fn strip_json_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
+/// The first complete JSON object in a model's reply, with its LaTeX escapes repaired.
+pub fn strip_json_fence(raw: &str) -> String {
+    let repaired = repair_latex_escapes(raw);
+    let trimmed = repaired.trim();
     // Take the first complete JSON object that starts at any `{`, ignoring fences and
     // any prose (including stray braces) before or after it.
     for (start, _) in trimmed.match_indices('{') {
         let mut stream =
             serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<serde_json::Value>();
         if let Some(Ok(_)) = stream.next() {
-            return &trimmed[start..start + stream.byte_offset()];
+            return trimmed[start..start + stream.byte_offset()].to_owned();
         }
     }
-    trimmed
+    trimmed.to_owned()
 }
+
+/// Doubles the backslashes a model forgot to. `"$\sqrt{x}$"` is not JSON, and worse,
+/// `"$\frac{a}{b}$"` is: `\f` is a form feed, so the fraction would silently lose its name.
+/// An escape that is valid JSON is left alone unless it spells a LaTeX command.
+fn repair_latex_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut in_math = false;
+    while let Some(at) = rest.find(['\\', '$', '"']) {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        if !tail.starts_with('\\') {
+            // A quote ends any string, and so any math in it.
+            in_math = tail.starts_with('$') && !in_math;
+            out.push_str(&tail[..1]);
+            rest = &tail[1..];
+            continue;
+        }
+        let after = &tail[1..];
+        let word_len = after
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after.len());
+        let word = &after[..word_len];
+        let keep = match after.chars().next() {
+            Some('"' | '\\' | '/') => true,
+            Some('u') => {
+                after.len() >= 5 && after.as_bytes()[1..5].iter().all(u8::is_ascii_hexdigit)
+            }
+            Some('b' | 'f' | 'r' | 't') => !LATEX_COMMANDS.contains(&word),
+            // `\n` is common in prose, where a word starting "e" or "u" may follow it.
+            Some('n') => !(in_math && LATEX_N_COMMANDS.contains(&word)),
+            _ => false,
+        };
+        if keep {
+            let len = 1 + after.chars().next().map_or(0, char::len_utf8);
+            out.push_str(&tail[..len]);
+            rest = &tail[len..];
+        } else {
+            out.push_str("\\\\");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// LaTeX commands that begin like a JSON escape other than `\n`.
+const LATEX_COMMANDS: &[&str] = &[
+    "bar",
+    "because",
+    "begin",
+    "beta",
+    "big",
+    "bigcap",
+    "bigcup",
+    "bigg",
+    "bigl",
+    "bigr",
+    "binom",
+    "bmod",
+    "boldsymbol",
+    "bot",
+    "boxed",
+    "bullet",
+    "flat",
+    "forall",
+    "frac",
+    "rangle",
+    "rbrace",
+    "rceil",
+    "rfloor",
+    "rho",
+    "right",
+    "rightarrow",
+    "rightleftharpoons",
+    "rm",
+    "tan",
+    "tanh",
+    "tau",
+    "text",
+    "textbf",
+    "textit",
+    "tfrac",
+    "therefore",
+    "theta",
+    "tilde",
+    "times",
+    "to",
+    "top",
+    "triangle",
+];
+const LATEX_N_COMMANDS: &[&str] = &[
+    "nabla",
+    "natural",
+    "ne",
+    "nearrow",
+    "neg",
+    "neq",
+    "ngeq",
+    "ni",
+    "nleq",
+    "nmid",
+    "not",
+    "notin",
+    "nparallel",
+    "nu",
+];
 
 pub struct CurriculumArchitect<'a> {
     provider: &'a dyn LlmProvider,
@@ -224,7 +333,7 @@ impl<'a> CurriculumArchitect<'a> {
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
-        let curriculum: MappedCurriculum = serde_json::from_str(cleaned).map_err(|e| {
+        let curriculum: MappedCurriculum = serde_json::from_str(&cleaned).map_err(|e| {
             AgentError::Parse(format!(
                 "invalid MappedCurriculum JSON: {e} (raw: {cleaned})"
             ))
@@ -280,7 +389,7 @@ impl<'a> CurriculumArchitect<'a> {
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(cleaned).map_err(|e| {
+        serde_json::from_str(&cleaned).map_err(|e| {
             AgentError::Parse(format!("invalid FinalExamPlan JSON: {e} (raw: {cleaned})"))
         })
     }
@@ -347,7 +456,7 @@ impl<'a> LiveSocraticTutor<'a> {
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(cleaned).map_err(|e| {
+        serde_json::from_str(&cleaned).map_err(|e| {
             AgentError::Parse(format!(
                 "invalid TutorTurnOutput JSON: {e} (raw: {cleaned})"
             ))
@@ -430,7 +539,7 @@ impl<'a> MemoryBeliefExtractor<'a> {
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
-        let mut extraction: BeliefExtraction = serde_json::from_str(cleaned).map_err(|e| {
+        let mut extraction: BeliefExtraction = serde_json::from_str(&cleaned).map_err(|e| {
             AgentError::Parse(format!(
                 "invalid BeliefExtraction JSON: {e} (raw: {cleaned})"
             ))
@@ -552,7 +661,7 @@ impl<'a> ExerciseAuthor<'a> {
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(cleaned).map_err(|e| {
+        serde_json::from_str(&cleaned).map_err(|e| {
             AgentError::Parse(format!(
                 "invalid FlawSpotterArtifact JSON: {e} (raw: {cleaned})"
             ))
@@ -640,7 +749,7 @@ impl<'a> ExerciseAuthor<'a> {
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
-        serde_json::from_str(cleaned).map_err(|e| {
+        serde_json::from_str(&cleaned).map_err(|e| {
             AgentError::Parse(format!(
                 "invalid SandboxExerciseArtifact JSON: {e} (raw: {cleaned})"
             ))
@@ -701,7 +810,7 @@ impl<'a> ExerciseAuthor<'a> {
             })
             .await?;
         let cleaned = strip_json_fence(&resp.content);
-        let proposal: ExcerptAuthorProposal = serde_json::from_str(cleaned).map_err(|e| {
+        let proposal: ExcerptAuthorProposal = serde_json::from_str(&cleaned).map_err(|e| {
             AgentError::Parse(format!(
                 "invalid ExcerptInterrogation proposal JSON: {e} (raw: {cleaned})"
             ))

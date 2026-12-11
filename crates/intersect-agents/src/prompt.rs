@@ -30,6 +30,14 @@ LANGUAGE_RULE: Write every question, feedback, foothold, explanation, and author
 LANGUAGE. Keep all JSON keys and enum values in English. Quote the source passage in its own \
 language.";
 
+/// The app renders LaTeX in lesson text but cannot tell prose from an equation left in ASCII.
+pub const MATH_RULE: &str = concat!(
+    r"MATH_RULE: Write every formula, fraction, power and variable in prose as LaTeX in single ",
+    r"dollar signs, like $\frac{z}{5} = x^2$; long equations go on their own line in $$. Never plain ",
+    r"z/5 = x^2. In JSON double each backslash: $\\frac{z}{5}$. No LaTeX in code, headings, machine-",
+    r"checked answers or verbatim quotes.",
+);
+
 const TUTOR_GROUNDING_MAX_CHARS: usize = 6_000;
 const FINAL_EXAM_GROUNDING_MAX_CHARS: usize = 12_000;
 
@@ -273,6 +281,8 @@ pub fn assemble_tutor_prompt_with_language(
     let mut static_prefix = String::from(SOCRATIC_RULES_PREFIX);
     static_prefix.push_str("\n\n");
     static_prefix.push_str(LANGUAGE_RULE);
+    static_prefix.push_str("\n\n");
+    static_prefix.push_str(MATH_RULE);
     static_prefix.push_str("\n\n## Active Topic DAG\n");
     for sub in dag.topic_subskills(params.topic_id) {
         let prereqs: Vec<&str> = sub.prerequisites.iter().map(|p| p.as_str()).collect();
@@ -672,7 +682,7 @@ pub fn assemble_excerpt_author_prompt_with_feedback_and_language(
     if let Some(feedback) = validation_feedback {
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
-    let static_prefix = format!("{EXCERPT_AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}");
+    let static_prefix = format!("{EXCERPT_AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}\n\n{MATH_RULE}");
     (static_prefix, dynamic)
 }
 
@@ -717,7 +727,7 @@ Return ONLY raw JSON matching this exact schema:
   ]
 }"
     .to_owned();
-    let static_prefix = format!("{static_prefix}\n\n{LANGUAGE_RULE}");
+    let static_prefix = format!("{static_prefix}\n\n{LANGUAGE_RULE}\n\n{MATH_RULE}");
     let joined = subskills
         .iter()
         .map(|s| s.as_str())
@@ -915,7 +925,7 @@ pub fn assemble_author_prompt_with_grounding_and_feedback_and_language(
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
     append_closed_source_tail(&mut dynamic, grounding, TUTOR_GROUNDING_MAX_CHARS);
-    let static_prefix = format!("{AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}");
+    let static_prefix = format!("{AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}\n\n{MATH_RULE}");
     (static_prefix, dynamic)
 }
 
@@ -1010,7 +1020,7 @@ pub fn assemble_sandbox_author_prompt_with_grounding_and_feedback_and_language(
         dynamic.push_str(&format!("VALIDATION_FEEDBACK={}\n", one_line(feedback)));
     }
     append_closed_source_tail(&mut dynamic, grounding, TUTOR_GROUNDING_MAX_CHARS);
-    let static_prefix = format!("{SANDBOX_AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}");
+    let static_prefix = format!("{SANDBOX_AUTHOR_PREFIX}\n\n{LANGUAGE_RULE}\n\n{MATH_RULE}");
     (static_prefix, dynamic)
 }
 

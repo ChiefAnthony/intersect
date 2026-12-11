@@ -757,6 +757,21 @@ pub fn fixture_for_scene(name: &str) -> ActiveWorkspaceView {
             });
             view
         }
+        "math" => {
+            let mut view = fixture_for_scene("prompt_reason");
+            if let SemanticSurface::PromptAndReasonSurface {
+                prompt_markdown, ..
+            } = &mut view.surface
+            {
+                *prompt_markdown = r"När man löser ekvationen $\frac{z}{5} - \frac{z}{8} = \frac{1}{20}$ multipliceras båda leden med MGN $= 40$. Varför har ekvationen ändå samma lösning för $z$?".to_owned();
+            }
+            view.last_feedback = Some(TurnFeedback {
+                verdict: VerdictKind::Partial,
+                summary: r"Du fick $z = \frac{2}{3}$, men du sade inte varför."
+                    .to_owned(),
+            });
+            view
+        }
         "skill_map" => ActiveWorkspaceView {
             header: base_header(
                 TrackPhase::DeepStudySession,

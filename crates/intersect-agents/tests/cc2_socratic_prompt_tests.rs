@@ -183,7 +183,7 @@ fn diagnostic_tail_targets_the_next_subskill_title_and_notes() {
 }
 
 #[test]
-fn socratic_static_prefix_stays_under_3200_chars() {
+fn socratic_static_prefix_stays_under_3500_chars() {
     let mut dag = dag();
     for index in 0..10 {
         let id = format!("skill-{index}");
@@ -200,7 +200,7 @@ fn socratic_static_prefix_stays_under_3200_chars() {
         None,
     );
     assert!(
-        static_prefix.chars().count() < 3_200,
+        static_prefix.chars().count() < 3_500,
         "static prefix was {} chars",
         static_prefix.chars().count()
     );

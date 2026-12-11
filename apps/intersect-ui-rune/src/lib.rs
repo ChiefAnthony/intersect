@@ -1944,6 +1944,28 @@ mod tests {
     }
 
     #[test]
+    fn the_thinking_pill_says_what_is_happening_and_counts_the_wait() {
+        use crate::components::shell::{thinking_label, thinking_time};
+        let (mut state, _) = state_with_view("prompt_reason");
+        let mut tx = Tx::default();
+        assert_eq!(thinking_label(&state), None);
+        state.poll_frame(100.0, &mut tx);
+        state.session_busy = true;
+        assert_eq!(thinking_label(&state), Some("Tutor is thinking…"));
+        state.poll_frame(160.0, &mut tx);
+        assert_eq!(state.busy_secs, 0, "time spent idle does not count");
+        assert!(state.poll_frame(235.5, &mut tx));
+        assert_eq!(state.busy_secs, 75);
+        assert_eq!(thinking_time(75).as_deref(), Some("1:15"));
+        assert_eq!(thinking_time(2), None);
+        state.session_error = Some("failed".to_owned());
+        assert_eq!(thinking_label(&state), None);
+        state.session_busy = false;
+        state.poll_frame(236.0, &mut tx);
+        assert_eq!(state.busy_secs, 0);
+    }
+
+    #[test]
     fn scene_evaluating_keeps_a_real_draft_while_busy() {
         let (mut state, _) = state_with_view("prompt_reason");
         state.scene_evaluating();
