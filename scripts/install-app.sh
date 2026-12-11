@@ -10,8 +10,8 @@ ui=apps/intersect-ui-rune
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-cargo build --release -p intersect-cli
-(cd "$ui" && cargo build --release)
+cargo build --release --locked -p intersect-cli
+(cd "$ui" && cargo build --release --locked)
 
 app="$work/Intersect.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -23,10 +23,16 @@ xcrun actool "$ui/macos/AppIcon.icon" --compile "$app/Contents/Resources" --plat
   --minimum-deployment-target 13.0 --app-icon AppIcon \
   --output-partial-info-plist "$work/icon.plist" >/dev/null
 test -f "$app/Contents/Resources/AppIcon.icns"
+# What the app updates itself from (see src/update.rs). HTTPS, so it needs no SSH key.
+{
+  git rev-parse HEAD
+  git remote get-url origin | sed 's#^git@github.com:#https://github.com/#'
+} >"$app/Contents/Resources/build.txt"
 codesign --force --sign - "$app/Contents/MacOS/intersect"
 codesign --force --sign - "$app"
 
-# Copy beside the old app first, so a failed copy never leaves a broken one.
+# Copy beside the old app first, so a failed copy never leaves a broken one. The old one may be
+# running: it keeps its files until it quits.
 mkdir -p "$dest"
 new="$dest/.Intersect.app.new"
 rm -rf "$new"

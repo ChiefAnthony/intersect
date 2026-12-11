@@ -141,7 +141,7 @@ const SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `PATH` a terminal would have. An app opened from Finder gets a bare one, without the
 /// folders the model CLIs (and the `node` some of them run on) live in.
-fn login_shell_path() -> Option<OsString> {
+pub(crate) fn login_shell_path() -> Option<OsString> {
     let shell = non_empty_env("SHELL").unwrap_or_else(|| "/bin/zsh".into());
     let mut child = std::process::Command::new(shell)
         .arg("-ilc")
@@ -177,11 +177,14 @@ fn marked_path(line: &str) -> Option<String> {
 pub struct DaemonCommand {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// The vault whose daemon this one takes over from, if that one predates the Mac app.
+    pub replaces_in: Option<PathBuf>,
 }
 
 impl DaemonCommand {
     pub fn socket(program: PathBuf, vault: &Path, socket: &Path) -> Self {
         Self {
+            replaces_in: bundled_daemon(&program).map(|_| vault.to_owned()),
             program,
             args: vec![
                 "daemon".into(),
@@ -195,6 +198,7 @@ impl DaemonCommand {
 
     pub fn stdio(program: PathBuf, vault: &Path) -> Self {
         Self {
+            replaces_in: None,
             program,
             args: vec![
                 "daemon".into(),
@@ -252,6 +256,81 @@ pub trait DaemonSystem {
 }
 
 pub struct ProcessDaemonSystem;
+
+/// How long an outdated daemon gets to finish what it is doing.
+const REPLACE_WAIT: Duration = Duration::from_secs(12);
+
+/// Stop a daemon that was already running when `program` was installed, so the next one runs the
+/// new code. It holds `vault`'s lock file, which names its pid and socket. Does nothing if no
+/// such daemon serves `socket`.
+pub fn stop_outdated_daemon(program: &Path, vault: &Path, socket: &Path) {
+    let Some(pid) = std::fs::read_to_string(vault.join(DAEMON_LOCK))
+        .ok()
+        .and_then(|lock| lock_holder(&lock, socket))
+    else {
+        return;
+    };
+    let Some(program_age) = std::fs::metadata(program)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|installed| installed.elapsed().ok())
+    else {
+        return;
+    };
+    let process = || {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "etime=,command=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        let line = String::from_utf8(output.stdout).ok()?;
+        daemon_age(line.trim())
+    };
+    if process().is_none_or(|age| age <= program_age) {
+        return;
+    }
+    // Asked politely first: the daemon finishes its writes on an interrupt.
+    for signal in ["-INT", "-TERM"] {
+        let _ = std::process::Command::new("/bin/kill")
+            .args([signal, &pid.to_string()])
+            .status();
+        let asked = std::time::Instant::now();
+        while asked.elapsed() < REPLACE_WAIT {
+            if process().is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+const DAEMON_LOCK: &str = ".intersect-daemon.lock";
+
+/// The pid in a vault's lock file, if its daemon serves `socket`.
+fn lock_holder(lock: &str, socket: &Path) -> Option<u32> {
+    let mut lines = lock.lines().map(str::trim);
+    let pid = lines.next()?.parse().ok()?;
+    (Path::new(lines.next()?) == socket).then_some(pid)
+}
+
+/// How long the process in a `ps -o etime=,command=` line has run, if it is an Intersect daemon.
+/// A pid from a stale lock file may belong to anything by now.
+fn daemon_age(line: &str) -> Option<Duration> {
+    let (etime, command) = line.split_once(char::is_whitespace)?;
+    let (program, args) = command.trim().split_once(" daemon")?;
+    let ours = Path::new(program).file_name()? == DEFAULT_DAEMON_PROGRAM;
+    if !ours || !(args.is_empty() || args.starts_with(' ')) {
+        return None;
+    }
+    let (days, clock) = match etime.split_once('-') {
+        Some((days, clock)) => (days.parse().ok()?, clock),
+        None => (0u64, etime),
+    };
+    let mut secs = 0u64;
+    for part in clock.split(':') {
+        secs = secs * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(Duration::from_secs(days * 86_400 + secs))
+}
 
 impl DaemonSystem for ProcessDaemonSystem {
     fn socket_answers(&self, path: &Path) -> bool {
@@ -585,6 +664,26 @@ mod tests {
             marked_path("__INTERSECT_PATH__/opt/bin:/bin").as_deref(),
             Some("/opt/bin:/bin")
         );
+    }
+
+    #[test]
+    fn only_an_intersect_daemon_on_this_socket_is_replaced() {
+        let socket = Path::new("/run/a.sock");
+        assert_eq!(lock_holder("123\n/run/a.sock\n", socket), Some(123));
+        assert_eq!(lock_holder("123\n/run/b.sock\n", socket), None);
+        assert_eq!(lock_holder("", socket), None);
+
+        assert_eq!(
+            daemon_age("02-03:04:05 /Users/me/.local/bin/intersect daemon --vault /v"),
+            Some(Duration::from_secs(2 * 86_400 + 3 * 3_600 + 4 * 60 + 5))
+        );
+        assert_eq!(
+            daemon_age("00:07 intersect daemon"),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(daemon_age("00:07 /usr/bin/vim notes"), None);
+        assert_eq!(daemon_age("00:07 /usr/bin/other daemon"), None);
+        assert_eq!(daemon_age(""), None);
     }
 
     fn command() -> DaemonCommand {

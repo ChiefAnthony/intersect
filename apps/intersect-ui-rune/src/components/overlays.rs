@@ -11,6 +11,7 @@ use crate::app::UiAppState;
 use crate::settings::Job;
 use crate::shortcuts;
 use crate::theme::{self, layout};
+use crate::update::UpdatePhase;
 
 /// A full-window scrim; the overlay's card goes inside it.
 fn scrim(key: &str, label: &str) -> El {
@@ -182,6 +183,8 @@ pub fn shortcut_help_overlay(state: &UiAppState, k: &Kit) -> El {
 
 /// The settings card is a little wider than the pause and shortcut cards: provider rows carry
 /// the reason a provider is unavailable.
+/// Changes named before the rest are only counted.
+const UPDATE_CHANGES_SHOWN: usize = 5;
 const SETTINGS_CARD_WIDTH: f32 = 560.0;
 
 /// "Rebuild index" and "Backfill embeddings": the vault upkeep `intersect vault rebuild` does.
@@ -244,6 +247,92 @@ fn maintenance_section(state: &UiAppState, k: &Kit) -> El {
         );
     }
     block
+}
+
+/// Getting a newer version of the installed app.
+fn update_section(state: &UiAppState, k: &Kit) -> Option<El> {
+    let update = &state.update;
+    if !update.supported {
+        return None;
+    }
+    let line = |words: String| {
+        text(words)
+            .w_full()
+            .wrap()
+            .font(theme::ui_small_style(k))
+            .color(theme::ink_secondary())
+    };
+    let button = match &update.phase {
+        UpdatePhase::Available(_) => QuietButton::new("Update and restart")
+            .on_press(|s: &mut UiAppState| s.update.install())
+            .build(k),
+        UpdatePhase::Ready => QuietButton::new("Restart")
+            .build(k)
+            .on_press_tx(|_: &mut UiAppState, tx: &mut rune::Tx| tx.relaunch()),
+        _ => QuietButton::new("Check for updates")
+            .disabled(update.busy())
+            .on_press(|s: &mut UiAppState| s.update.check())
+            .build(k),
+    };
+    let mut block = col()
+        .key("settings-update")
+        .w_full()
+        .gap(layout::SPACE_2)
+        .px(layout::SPACE_3)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("App updates")
+                        .font(theme::label_style(k))
+                        .color(theme::ink_muted()),
+                )
+                .child(spacer())
+                .child(button.key("btn-settings-update")),
+        );
+    match &update.phase {
+        UpdatePhase::Idle => {}
+        UpdatePhase::Checking => block = block.child(ds::notice_busy("Checking…", k)),
+        UpdatePhase::UpToDate => {
+            block = block.child(line("You have the latest version.".to_owned()));
+        }
+        UpdatePhase::Available(changes) if changes.is_empty() => {
+            block = block.child(line(
+                "This copy has changes that are not published. Updating replaces it with the \
+                 published version."
+                    .to_owned(),
+            ));
+        }
+        UpdatePhase::Available(changes) => {
+            block = block.child(line("A newer version is available:".to_owned()));
+            for change in changes.iter().take(UPDATE_CHANGES_SHOWN) {
+                block = block.child(line(format!("• {change}")));
+            }
+            if let Some(more) = changes
+                .len()
+                .checked_sub(UPDATE_CHANGES_SHOWN)
+                .filter(|more| *more > 0)
+            {
+                block = block.child(line(format!("and {more} more")));
+            }
+        }
+        UpdatePhase::Installing => {
+            block = block.child(ds::notice_busy(
+                "Updating. Keep studying; Intersect restarts when it is done…",
+                k,
+            ));
+        }
+        UpdatePhase::Ready => {
+            block = block.child(line(
+                "The new version is ready. Restart to use it.".to_owned(),
+            ));
+        }
+        UpdatePhase::Failed(reason) => {
+            block = block.child(ds::notice(Severity::Danger, reason, "", k));
+        }
+    }
+    Some(block)
 }
 
 /// One job: its title, what it does, its model (picked from what the provider offers) and, when the provider takes one, its reasoning effort. The tutor is drawn as
@@ -417,6 +506,7 @@ pub fn settings_overlay(state: &UiAppState, k: &Kit) -> El {
         .gap(layout::SPACE_4)
         .scroll(rune::ScrollSpec::default());
 
+    body = body.children(update_section(state, k));
     if settings.current.is_none() {
         body = body.child(
             ds::notice_busy("Waiting for the daemon to report its settings…", k)

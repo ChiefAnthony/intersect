@@ -26,6 +26,7 @@ use super::{
 };
 use crate::launcher::{
     DaemonCommand, ProcessDaemonSystem, SpawnWait, backoff_delay, ensure_daemon,
+    stop_outdated_daemon,
 };
 
 /// `hello` must be the first request on a connection, so it owns the lowest id.
@@ -991,6 +992,9 @@ async fn run_socket(
             && !spawn_attempted
         {
             spawn_attempted = true;
+            if let Some(vault) = &command.replaces_in {
+                stop_outdated_daemon(&command.program, vault, &path);
+            }
             if let Err(reason) =
                 ensure_daemon(&path, command, &ProcessDaemonSystem, SpawnWait::default())
             {
