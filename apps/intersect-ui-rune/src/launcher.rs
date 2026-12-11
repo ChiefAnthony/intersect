@@ -235,8 +235,8 @@ pub struct SpawnWait {
 impl Default for SpawnWait {
     fn default() -> Self {
         Self {
-            attempts: 50,
-            interval: Duration::from_millis(100),
+            attempts: 500,
+            interval: Duration::from_millis(10),
         }
     }
 }

@@ -159,6 +159,7 @@ impl DaemonClient {
 
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut last_error = None;
+        let mut poll_ms = 2u64;
         loop {
             match Self::try_connect(socket_path).await {
                 Ok(Some(client)) => return Ok(client),
@@ -174,7 +175,8 @@ impl DaemonClient {
                     ))
                 }));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(50);
         }
     }
 

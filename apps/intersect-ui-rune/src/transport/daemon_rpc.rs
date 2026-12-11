@@ -204,10 +204,9 @@ impl DaemonRpcTransport {
     ) -> Result<RequestId, TransportError> {
         self.require_connected()?;
         let id = RequestId::Number(self.io.next_id.fetch_add(1, Ordering::Relaxed));
-        let mut line = request_line(id.clone(), method, params).ok_or_else(|| {
+        let line = request_line(id.clone(), method, params).ok_or_else(|| {
             TransportError::Serialization("request is not serializable".to_owned())
         })?;
-        line.push('\n');
         if let Ok(mut pending) = self.io.pending.lock() {
             pending.insert(id.clone(), kind);
         }
