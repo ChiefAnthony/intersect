@@ -416,6 +416,8 @@ impl CliHarnessClient {
                 args.push(combined);
                 args
             }
+            // Pi runs as a persistent RPC process (`PiRpcClient`) and reads its prompts there.
+            HarnessKind::Pi => crate::pi::rpc_args(),
         }
     }
 
@@ -497,6 +499,7 @@ impl CliHarnessClient {
                 }
                 Ok(last_text.unwrap_or_else(|| trimmed.to_owned()))
             }
+            HarnessKind::Pi => Ok(trimmed.to_owned()),
         }
     }
 }
@@ -652,11 +655,15 @@ impl ProviderRegistry {
                     HarnessKind::Agy => "agy",
                     HarnessKind::ClaudeCode => "claude",
                     HarnessKind::Codex => "codex",
+                    HarnessKind::Pi => "pi",
                 };
                 let binary = resolved
                     .config
                     .binary
                     .unwrap_or_else(|| default_bin.to_owned());
+                if harness == HarnessKind::Pi {
+                    return Ok(Box::new(crate::pi::PiRpcClient::new(binary)));
+                }
                 Ok(Box::new(CliHarnessClient::new(harness, binary)))
             }
             WireProtocol::Anthropic => {

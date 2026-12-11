@@ -56,7 +56,7 @@ an open desktop app and its open sessions pick the change up on their next LLM c
 running they use an in-process one and write `vault/config.toml` atomically. For `config use`,
 `--model` is the new model for every role, not a per-invocation override. `config use` refuses an
 unknown provider, and a provider that cannot start (for example an unset API key). Older vaults get
-the built-in presets (`claude-code`, `opencode-cli`, `codex`, `agy`) merged in automatically.
+the built-in presets (`claude-code`, `opencode-cli`, `codex`, `agy`, `pi`) merged in automatically.
 
 ### What `claude-code` strips
 
@@ -97,6 +97,7 @@ The built-in `[providers]` table in `vault/config.toml` defines every shipped pr
 | `claude-code`  | local CLI harness     | the `claude` binary         |
 | `codex`        | local CLI harness     | the `codex` binary          |
 | `agy`          | local CLI harness     | the `agy` binary            |
+| `pi`           | local CLI harness     | the `pi` binary, signed in  |
 | `anthropic`    | Anthropic HTTP API    | `ANTHROPIC_API_KEY`         |
 | `openai`       | OpenAI-compatible API | `OPENAI_API_KEY`            |
 | `opencode`     | OpenAI-compatible API | `OPENCODE_API_KEY`          |

@@ -32,6 +32,7 @@ This document records the settled design decisions that refine [prd.md](prd.md) 
   - `opencode-cli` (`opencode run --archived --format json`, defaulting to free `opencode/deepseek-v4.1-flash-free`)
   - `agy` (`agy --output-format json --disable-slash-commands -p=<prompt>`)
   - `claude-code` (`claude -p --output-format json --tools "" --no-session-persistence`)
+  - `pi` (`pi --mode rpc --no-session --no-tools --no-approve`, plus flags that turn off MCP, skills, prompt templates, context files and themes). `PiRpcClient` keeps one Pi process running, so only the first call pays its startup. Calls take turns on it, and each starts with `new_session`, then pins the model (`provider/model`) and thinking level, so nothing carries over between calls. Pi fixes its system prompt at startup, so the role instructions open each message instead. Extensions stay enabled because some supply model providers.
   - `codex` (`codex exec --ephemeral --skip-git-repo-check --sandbox read-only --json`)
 - Direct cloud HTTP providers remain supported via `AnthropicClient` (with `cache_control: ephemeral` on the static prefix) and `OpenAiCompatibleClient` with presets for `anthropic`, `openai`, `opencode`, `openrouter`, and custom `base_url`.
 - M6 `sqlite-vec` chunk embeddings use OpenAI-compatible `/v1/embeddings` behind an `Embedder` trait plus a deterministic offline hash embedder for tests.

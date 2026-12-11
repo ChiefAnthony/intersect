@@ -18,6 +18,7 @@ pub enum HarnessKind {
     Agy,
     ClaudeCode,
     Codex,
+    Pi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +180,16 @@ impl Default for VaultConfig {
                 binary: Some("codex".into()),
             },
         );
+        providers.insert(
+            "pi".into(),
+            ProviderConfig {
+                protocol: WireProtocol::CliHarness,
+                base_url: String::new(),
+                api_key_env: String::new(),
+                harness: Some(HarnessKind::Pi),
+                binary: Some("pi".into()),
+            },
+        );
 
         // Direct cloud HTTP providers (optional API keys).
         providers.insert(
@@ -295,6 +306,7 @@ pub fn effort_levels(provider_id: &str) -> &'static [&'static str] {
     match provider_id {
         "claude-code" | "anthropic" | "agy" => &["low", "medium", "high", "xhigh", "max"],
         "codex" => &["low", "medium", "high"],
+        "pi" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         _ => &[],
     }
 }
@@ -326,6 +338,7 @@ fn harness_default_binary(harness: HarnessKind) -> &'static str {
         HarnessKind::Agy => "agy",
         HarnessKind::ClaudeCode => "claude",
         HarnessKind::Codex => "codex",
+        HarnessKind::Pi => "pi",
     }
 }
 
