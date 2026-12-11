@@ -1,7 +1,7 @@
 //! State shared by the deep-study and review runtimes: the vault, the index, the shared
 //! provider, the belief worker, and the effect handlers that do not depend on a reducer.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -458,23 +458,25 @@ impl Core {
             ))
         })?;
 
-        let allowed = self
-            .index
-            .list_scoped_chunks(scopes, usize::MAX)
-            .map_err(|error| {
+        let needs_anchor_keys = targets.iter().any(|target| {
+            dag.subskills
+                .get(target)
+                .is_some_and(|subskill| !subskill.source_anchors.is_empty())
+        });
+        let allowed_keys: HashSet<(SourceId, u32)> = if needs_anchor_keys {
+            self.index.list_scoped_chunk_keys(scopes).map_err(|error| {
                 RuntimeError::GroundingUnavailable(format!(
                     "cannot read scoped source chunks: {error}"
                 ))
-            })?;
-        let allowed_keys: Vec<(SourceId, u32)> = allowed
-            .iter()
-            .map(|chunk| (chunk.source_id.clone(), chunk.chunk_index))
-            .collect();
+            })?
+        } else {
+            HashSet::new()
+        };
 
         let max_passages = budget.max(targets.len());
         let mut reserved: Vec<SourceChunk> = Vec::new();
         let mut extras: Vec<SourceChunk> = Vec::new();
-        let mut seen: Vec<(SourceId, u32)> = Vec::new();
+        let mut seen: HashSet<(SourceId, u32)> = HashSet::new();
 
         for target in targets {
             let mut candidates: Vec<SourceChunk> = Vec::new();
@@ -515,10 +517,9 @@ impl Core {
             let mut target_reserved = false;
             for chunk in candidates {
                 let key = (chunk.source_id.clone(), chunk.chunk_index);
-                if seen.contains(&key) {
+                if !seen.insert(key) {
                     continue;
                 }
-                seen.push(key);
                 if target_reserved {
                     extras.push(chunk);
                 } else {
@@ -551,8 +552,7 @@ impl Core {
                 self.scoped_retrieval(scopes, &query, vectors.query.as_deref(), remaining)?
             {
                 let key = (chunk.source_id.clone(), chunk.chunk_index);
-                if !seen.contains(&key) {
-                    seen.push(key);
+                if seen.insert(key) {
                     passages.push(chunk);
                 }
             }

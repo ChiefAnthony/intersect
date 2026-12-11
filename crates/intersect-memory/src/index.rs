@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -106,22 +107,17 @@ fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
 }
 
 fn meta_value(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT value FROM meta WHERE key = ?1",
-        params![key],
-        |row| row.get(0),
-    )
-    .ok()
+    let mut stmt = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = ?1")
+        .ok()?;
+    stmt.query_row(params![key], |row| row.get(0)).ok()
 }
 
 fn table_exists(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        params![name],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|count| count > 0)
-    .unwrap_or(false)
+    conn.prepare_cached("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1")
+        .and_then(|mut stmt| stmt.query_row(params![name], |row| row.get::<_, i64>(0)))
+        .map(|count| count > 0)
+        .unwrap_or(false)
 }
 
 /// Recreates the `vec0` table when the embedding model or dimensionality changes.
@@ -1192,7 +1188,7 @@ impl SqliteIndex {
     pub fn verify_source_scopes(&self, scopes: &[SourceScope]) -> Result<(), IndexError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT content_hash FROM sources WHERE id = ?1")?;
+            .prepare_cached("SELECT content_hash FROM sources WHERE id = ?1")?;
         for scope in scopes {
             let mut rows = stmt.query(params![scope.source_id.as_str()])?;
             let Some(row) = rows.next()? else {
@@ -1208,6 +1204,37 @@ impl SqliteIndex {
             }
         }
         Ok(())
+    }
+
+    /// Returns `(source_id, chunk_index)` keys matching any scope's section/page filters without
+    /// fetching chunk bodies.
+    pub fn list_scoped_chunk_keys(
+        &self,
+        scopes: &[SourceScope],
+    ) -> Result<HashSet<(SourceId, u32)>, IndexError> {
+        self.verify_source_scopes(scopes)?;
+        if scopes.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut sql =
+            String::from("SELECT sc.source_id, sc.chunk_index FROM source_chunks sc WHERE 1 = 1");
+        let mut values = Vec::new();
+        push_scope_filter(scopes, &mut sql, &mut values);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let keys = stmt
+            .query_map(params_from_iter(values), |row| {
+                let source_id: String = row.get(0)?;
+                let source_id = SourceId::new(&source_id).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                Ok((source_id, row.get::<_, i64>(1)? as u32))
+            })?
+            .collect::<Result<HashSet<_>, _>>()?;
+        Ok(keys)
     }
 
     /// Returns chunks matching any scope's section/page filters, sampled evenly across the
@@ -1242,7 +1269,7 @@ impl SqliteIndex {
             "SELECT {SOURCE_CHUNK_COLUMNS} FROM source_chunks sc
              WHERE sc.source_id = ?1 AND sc.chunk_index = ?2"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut chunks = Vec::with_capacity(refs.len());
         for reference in refs {
             let mut rows = stmt.query(params![
