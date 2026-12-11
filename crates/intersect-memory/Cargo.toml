@@ -8,6 +8,7 @@ license.workspace = true
 chrono.workspace = true
 fs4.workspace = true
 intersect-domain = { path = "../intersect-domain" }
+libc.workspace = true
 notify.workspace = true
 pdf-extract.workspace = true
 rusqlite.workspace = true

@@ -464,12 +464,41 @@ fn split_frontmatter<'a>(content: &'a str, path: &Path) -> Result<(&'a str, &'a 
     Ok((&rest[..end_idx.0], &rest[end_idx.1..]))
 }
 
+/// Flushes a file or directory descriptor to the storage controller.
+///
+/// On macOS, `File::sync_all` and `File::sync_data` both call `fcntl(F_FULLFSYNC)` (~3-10 ms
+/// per barrier). Calling POSIX `fsync` directly matches SQLite's default macOS durability while
+/// staying durable across process crashes and restarts.
+pub fn sync_file(file: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::fsync(fd) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_all()
+    }
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| VaultError::Io {
-        path: parent.to_path_buf(),
-        source: e,
-    })?;
+    if !parent.is_dir() {
+        fs::create_dir_all(parent).map_err(|e| VaultError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
@@ -496,7 +525,7 @@ fn write_temp_and_rename(tmp_path: &Path, path: &Path, bytes: &[u8]) -> Result<(
         path: tmp_path.to_path_buf(),
         source: e,
     })?;
-    f.sync_all().map_err(|e| VaultError::Io {
+    sync_file(&f).map_err(|e| VaultError::Io {
         path: tmp_path.to_path_buf(),
         source: e,
     })?;
@@ -513,7 +542,7 @@ fn sync_dir(dir: &Path) -> Result<(), VaultError> {
     #[cfg(unix)]
     {
         File::open(dir)
-            .and_then(|d| d.sync_all())
+            .and_then(|d| sync_file(&d))
             .map_err(|e| VaultError::Io {
                 path: dir.to_path_buf(),
                 source: e,
@@ -842,7 +871,7 @@ impl VaultStore {
             let len = file.metadata().map_err(io_err)?.len();
             if len > valid_len as u64 {
                 file.set_len(valid_len as u64).map_err(io_err)?;
-                file.sync_all().map_err(io_err)?;
+                sync_file(&file).map_err(io_err)?;
                 valid_len as u64
             } else {
                 len
@@ -861,7 +890,7 @@ impl VaultStore {
             buf.insert(0, b'\n');
         }
         file.write_all(&buf).map_err(io_err)?;
-        file.sync_all().map_err(io_err)?;
+        sync_file(&file).map_err(io_err)?;
         if newly_created && let Some(parent) = path.parent() {
             sync_dir(parent)?;
         }

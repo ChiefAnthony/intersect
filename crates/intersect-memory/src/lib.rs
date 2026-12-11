@@ -22,6 +22,6 @@ pub use index::{FtsHit, IndexError, SqliteIndex};
 pub use vault::{
     ConflictKind, ReconcileConflict, ReconcileReport, RemovalOperation, RemovalOutcome,
     RemovalPreview, RemovalTarget, SessionLock, SessionLogHint, SettingsError, SettingsPlan,
-    TopicRef, VaultError, VaultStore, belief_id_for, new_capture_id, source_id_for,
+    TopicRef, VaultError, VaultStore, belief_id_for, new_capture_id, source_id_for, sync_file,
 };
 pub use watcher::{SyncOutcome, VaultWatcher, WatcherHandle, sync_path};
