@@ -428,6 +428,25 @@ pub(super) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// True when `"track_completed"` appears as a JSON string value rather than the
+/// `SessionDebriefSurface.track_completed` boolean field key.
+fn line_may_be_track_completed(line: &[u8]) -> bool {
+    let needle = b"\"track_completed\"";
+    let mut start = 0;
+    while let Some(rel) = line[start..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
+        let after = &line[start + rel + needle.len()..];
+        let next_non_ws = after.iter().copied().find(|b| !b.is_ascii_whitespace());
+        if next_non_ws != Some(b':') {
+            return true;
+        }
+        start += rel + needle.len();
+    }
+    false
+}
+
 pub(super) fn list_md_files(dir: &Path) -> Result<Vec<PathBuf>, VaultError> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| VaultError::Io {
@@ -1040,7 +1059,15 @@ impl VaultStore {
             seen_last = true;
         }
 
-        let completed = contains_subslice(&bytes, b"\"track_completed\"");
+        let completed = contains_subslice(&bytes, b"\"track_completed\"")
+            && bytes.split(|&b| b == b'\n').any(|line| {
+                let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                line_may_be_track_completed(trimmed)
+                    && std::str::from_utf8(trimmed)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<EventEnvelope>(s).ok())
+                        .is_some_and(|env| matches!(env.event, DomainEvent::TrackCompleted { .. }))
+            });
         Ok(Some(SessionLogHint {
             topic_id,
             completed,
