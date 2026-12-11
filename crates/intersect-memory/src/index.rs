@@ -1644,6 +1644,30 @@ impl SqliteIndex {
         Ok(())
     }
 
+    /// Commits a batch of topic, subskill, and session-debrief index updates in one transaction.
+    pub fn upsert_batch(
+        &mut self,
+        topics: &[Topic],
+        subskills: &[Subskill],
+        debriefs: &[(SessionId, String)],
+    ) -> Result<(), IndexError> {
+        if topics.is_empty() && subskills.is_empty() && debriefs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for topic in topics {
+            Self::write_topic(&tx, topic)?;
+        }
+        for sub in subskills {
+            Self::write_subskill(&tx, sub)?;
+        }
+        for (sid, content) in debriefs {
+            Self::write_session_debrief(&tx, sid, content)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn write_belief(
         tx: &rusqlite::Transaction<'_>,
         belief: &BeliefRecord,

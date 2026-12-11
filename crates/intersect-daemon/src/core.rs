@@ -339,12 +339,17 @@ impl Core {
         config.models.author = model.to_owned();
     }
 
-    /// Applies the vault mutations among `effects`, then refreshes the index rows they touch.
+    /// Applies the vault mutations among `effects`, then refreshes all touched index rows in
+    /// one batched SQLite transaction.
     pub(crate) fn persist(
         &mut self,
         effects: &[Effect],
         target_level: MasteryLevel,
     ) -> Result<(), RuntimeError> {
+        let mut touched_topics: Vec<TopicId> = Vec::new();
+        let mut touched_subskills: Vec<SubskillId> = Vec::new();
+        let mut debriefs: Vec<(intersect_domain::SessionId, String)> = Vec::new();
+
         for eff in effects {
             let Effect::PersistVaultMutation { mutation } = eff else {
                 continue;
@@ -356,30 +361,46 @@ impl Core {
             }
             match mutation {
                 VaultMutation::MergeCurriculum(curr) => {
-                    let topic = self.vault.load_topic(&curr.topic_id)?;
-                    self.index.upsert_topic(&topic)?;
+                    if !touched_topics.contains(&curr.topic_id) {
+                        touched_topics.push(curr.topic_id.clone());
+                    }
                     for s in &curr.subskills {
-                        let sub = self.vault.load_subskill(&s.id)?;
-                        self.index.upsert_subskill(&sub)?;
+                        if !touched_subskills.contains(&s.id) {
+                            touched_subskills.push(s.id.clone());
+                        }
                     }
                 }
                 // Re-upserting keeps the `fsrs_due` column behind `due_subskills` fresh.
                 VaultMutation::ApplyMasteryUpdate { subskill_id, .. }
                 | VaultMutation::ApplyFsrsUpdate { subskill_id, .. } => {
-                    let sub = self.vault.load_subskill(subskill_id)?;
-                    self.index.upsert_subskill(&sub)?;
+                    if !touched_subskills.contains(subskill_id) {
+                        touched_subskills.push(subskill_id.clone());
+                    }
                 }
                 VaultMutation::WriteSessionDebrief { session_id, .. } => {
                     let path = self.vault.session_debrief_path(session_id);
                     if let Ok(content) = std::fs::read_to_string(&path) {
-                        self.index.upsert_session_debrief(session_id, &content)?;
+                        debriefs.push((session_id.clone(), content));
                     }
                 }
                 VaultMutation::MarkTopicPlaced { topic_id } => {
-                    let topic = self.vault.load_topic(topic_id)?;
-                    self.index.upsert_topic(&topic)?;
+                    if !touched_topics.contains(topic_id) {
+                        touched_topics.push(topic_id.clone());
+                    }
                 }
             }
+        }
+
+        if !touched_topics.is_empty() || !touched_subskills.is_empty() || !debriefs.is_empty() {
+            let mut topics = Vec::with_capacity(touched_topics.len());
+            for id in &touched_topics {
+                topics.push(self.vault.load_topic(id)?);
+            }
+            let mut subskills = Vec::with_capacity(touched_subskills.len());
+            for id in &touched_subskills {
+                subskills.push(self.vault.load_subskill(id)?);
+            }
+            self.index.upsert_batch(&topics, &subskills, &debriefs)?;
         }
         Ok(())
     }

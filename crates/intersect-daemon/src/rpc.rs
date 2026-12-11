@@ -136,11 +136,20 @@ async fn writer_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut rx: mpsc::UnboundedReceiver<String>,
 ) {
+    let mut buf = Vec::with_capacity(4096);
     while let Some(line) = rx.recv().await {
-        if writer.write_all(line.as_bytes()).await.is_err() {
-            break;
+        buf.clear();
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        // Drain any already-queued frames so notifications and responses coalesce into one write.
+        while let Ok(next) = rx.try_recv() {
+            buf.extend_from_slice(next.as_bytes());
+            buf.push(b'\n');
+            if buf.len() >= 65_536 {
+                break;
+            }
         }
-        if writer.write_all(b"\n").await.is_err() {
+        if writer.write_all(&buf).await.is_err() {
             break;
         }
         if writer.flush().await.is_err() {
@@ -167,15 +176,15 @@ async fn handle_request(
             return Ok(BindingChange::None);
         }
     };
-    let request: JsonRpcRequest<Value> = match serde_json::from_value(value.clone()) {
+    let fallback_id = value.get("id").cloned().unwrap_or(Value::Null);
+    let request: JsonRpcRequest<Value> = match serde_json::from_value(value) {
         Ok(request) => request,
         Err(err) => {
-            let id = value.get("id").cloned().unwrap_or(Value::Null);
             send_raw_error(
                 out_tx,
                 INVALID_REQUEST,
                 format!("invalid request: {err}"),
-                id,
+                fallback_id,
             )?;
             return Ok(BindingChange::None);
         }
